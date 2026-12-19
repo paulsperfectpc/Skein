@@ -1,0 +1,21 @@
+{
+  "name": "skein-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Skein embedded Web Dashboard (Preact + TypeScript + Vite)",
+  "scripts": {
+    "dev": "vite --port 5173",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --port 4173"
+  },
+  "dependencies": {
+    "preact": "^10.25.4"
+  },
+  "devDependencies": {
+    "@preact/preset-vite": "^2.9.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0"
+  }
+}
