@@ -1,0 +1,146 @@
+# Skein BYOM & Ollama Setup Guide
+
+### *100% `claude-mem`-grade memory fidelity. 0% primary coding-agent quota burn.*
+
+Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) asynchronously over NATS JetStream (`SKEIN_MEM_INGEST`). That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
+
+---
+
+## 1. Recommended Ollama Models by Hardware
+
+| Hardware Profile | Recommended Model | Pull Size / VRAM | Tuning Notes |
+| :--- | :--- | :--- | :--- |
+| **8 GB VRAM *(Sweet Spot)*** | **`qwen3:4b`** *(or `qwen3.5:4b`)* | ~2.6–3.5 GB | Leaves ~4.5 GB headroom for 8k–16k KV cache; fast strict JSON schema extraction with `"think": false`. |
+| **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Excels at git diffs, stack traces, and API schemas; set `num_ctx = 8192` to avoid CPU offload. |
+| **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across multi-file refactors and long debugging sessions. |
+| **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Async NATS worker ensures 3–5s CPU inference never blocks the agent loop. |
+| **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Enables vector recall (`sqlite-vec`) alongside `qwen3:4b` comfortably inside 8 GB VRAM. |
+
+---
+
+## 2. Quickstart with Host Ollama (macOS / Linux / Windows)
+
+### Step 1: Pull your model(s)
+```sh
+# Recommended default (8 GB VRAM or Apple Silicon)
+ollama pull qwen3:4b
+
+# Optional: code-heavy alternative
+# ollama pull qwen2.5-coder:7b
+
+# Optional: semantic vector search
+ollama pull nomic-embed-text
+```
+
+### Step 2: Configure Shared-GPU VRAM Hygiene
+On a workstation or server sharing a GPU with other workloads, configure Ollama to release VRAM automatically after idle memory flushes:
+
+```sh
+export OLLAMA_KEEP_ALIVE=3m
+export OLLAMA_FLASH_ATTENTION=1
+export OLLAMA_KV_CACHE_TYPE=q8_0
+```
+
+- **`OLLAMA_KEEP_ALIVE=3m`**: Keeps the model hot during active coding bursts, then frees VRAM 3 minutes after the last observation/summary.
+- **`OLLAMA_FLASH_ATTENTION=1` + `OLLAMA_KV_CACHE_TYPE=q8_0`**: Cuts KV-cache VRAM footprint roughly in half so 8k–16k contexts stay 100% resident on an 8 GB GPU.
+
+On Linux `systemd`, add these under `[Service]` via `sudo systemctl edit ollama`:
+```ini
+[Service]
+Environment="OLLAMA_KEEP_ALIVE=3m"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+```
+
+### Step 3: Configure Skein
+Run the interactive BYOM wizard:
+```sh
+skein init
+```
+
+Or configure `~/.skein/config.toml` directly:
+```toml
+[memory]
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3:4b"
+disable_thinking = true
+temperature = 0.1
+num_ctx = 8192
+enable_vectors = false
+embedding_model = "nomic-embed-text"
+daily_token_cap = 250000
+allow_oauth_bridge = false
+```
+
+---
+
+## 3. Why `"think": false` + Structured JSON `format` Matters
+
+Qwen3 / Qwen3.5 models emit chain-of-thought `<think>` tokens by default, which can add 5–15 seconds of latency and break strict JSON parsers during high-frequency `PostToolUse` extraction.
+
+Skein's Ollama worker automatically sends:
+- **`"think": false`** (when `disable_thinking = true`, the default) — suppresses verbose thinking tokens for sub-second extraction.
+- **`"format": { ... }`** — passes Ollama's native JSON Schema constraint so every `observations` record (`type`, `title`, `subtitle`, `facts`, `narrative`, `concepts`, `files_read`, `files_modified`) and every 5-part `session_summaries` record (`request`, `investigated`, `learned`, `completed`, `next_steps`) parses cleanly on the first try.
+- **`"options": { "temperature": 0.1, "num_ctx": 8192 }`** — keeps extractions deterministic and VRAM-bounded.
+
+### Verify Your Ollama Endpoint Manually
+```sh
+curl -sS http://127.0.0.1:11434/api/chat -d '{
+  "model": "qwen3:4b",
+  "stream": false,
+  "think": false,
+  "format": {
+    "type": "object",
+    "properties": {
+      "type": {"type": "string"},
+      "title": {"type": "string"},
+      "facts": {"type": "array", "items": {"type": "string"}}
+    },
+    "required": ["type", "title", "facts"]
+  },
+  "options": {"temperature": 0.1, "num_ctx": 8192},
+  "messages": [
+    {"role": "user", "content": "Extract a structured observation: Fixed CAS revision conflict retry in task claim handler."}
+  ]
+}'
+```
+
+---
+
+## 4. Docker Compose Setup (Host Ollama vs. Bundled Ollama)
+
+### Option A: Connect Dockerized `skein-hub` to Host Ollama *(Default)*
+`deploy/docker-compose.yml` defaults `SKEIN_MEMORY_BASE_URL` to `http://host.docker.internal:11434` (with `host-gateway` enabled for Linux):
+```sh
+docker compose -f deploy/docker-compose.yml up -d
+```
+Make sure host Ollama is listening on the Docker bridge or `0.0.0.0:11434` (`OLLAMA_HOST=0.0.0.0:11434` on Linux if firewall-restricted to private/bridge subnets).
+
+### Option B: Run Bundled Ollama via Compose Profile
+```sh
+SKEIN_MEMORY_BASE_URL=http://ollama:11434 \
+  docker compose -f deploy/docker-compose.yml --profile ollama up -d
+
+docker exec -it skein-ollama ollama pull qwen3:4b
+```
+
+---
+
+## 5. Other Supported BYOM Providers
+
+You can switch providers anytime via `skein init`, `skein.toml`, or the **Memory → BYOM Settings** panel in the Web Dashboard (`PATCH /api/v1/memory/config`):
+
+| Provider Key | Example `base_url` | Example `model` | Notes |
+| :--- | :--- | :--- | :--- |
+| `ollama` | `http://127.0.0.1:11434` | `qwen3:4b` | Local, free, strict JSON schema + `"think": false` |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | `qwen2.5-coder-7b-instruct` | OpenAI-compatible local server |
+| `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` | Set `OPENAI_API_KEY` env var |
+| `gemini` | `https://generativelanguage.googleapis.com` | `gemini-2.5-flash` | Set `GEMINI_API_KEY` env var |
+| `openrouter` | `https://openrouter.ai/api/v1` | `qwen/qwen-2.5-coder-7b-instruct` | Set `OPENROUTER_API_KEY` env var |
+| `anthropic` | `https://api.anthropic.com` | `claude-haiku-4-5` | Separate pay-as-you-go API key (`ANTHROPIC_API_KEY`) |
+| `deterministic` | *(none)* | `rule-based` | Tier-0 zero-LLM heuristic extractor (0 GPU, 0 API cost) |
+
+> **Zero-Burn Verification:** Open the Skein Web Dashboard (`http://127.0.0.1:8787`) or query `GET /api/v1/metrics` and confirm:
+> - `"primary_quota_mem_tokens": 0`
+> - `"buckets.byom_memory_offload"` increments on every summarized session.
