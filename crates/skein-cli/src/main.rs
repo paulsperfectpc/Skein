@@ -233,6 +233,19 @@ enum TaskCmd {
         #[arg(long, default_value = "")]
         branch: String,
     },
+    Claim {
+        id: String,
+        #[arg(long, name = "as")]
+        as_agent: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
     Update {
         id: String,
         #[arg(long)]
@@ -618,6 +631,30 @@ async fn main() -> Result<()> {
                             &json!({
                                 "id": id, "sprint": sprint, "owner": owner,
                                 "branch": branch, "title": title, "status": status
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TaskCmd::Claim {
+                    id,
+                    as_agent,
+                    project,
+                    sprint,
+                    branch,
+                    expected_revision,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let owner = as_agent.unwrap_or_else(|| client.cfg.agent_name.clone());
+                    let res = client
+                        .patch_json(
+                            &format!("/api/v1/projects/{proj}/tasks/{id}"),
+                            &json!({
+                                "sprint": sprint,
+                                "owner": owner,
+                                "status": "in_progress",
+                                "branch": branch,
+                                "expected_revision": expected_revision
                             }),
                         )
                         .await?;
