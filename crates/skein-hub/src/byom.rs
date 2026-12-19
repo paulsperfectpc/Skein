@@ -45,6 +45,12 @@ pub struct ByomWorker {
     http: reqwest::Client,
 }
 
+impl Default for ByomWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ByomWorker {
     pub fn new() -> Self {
         let http = reqwest::Client::builder()

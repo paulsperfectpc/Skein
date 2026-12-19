@@ -202,6 +202,7 @@ impl HubState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn store_scratch_blob(
         &self,
         project: &str,
@@ -302,7 +303,7 @@ fn scratch_obj_key(project: &str, handle: &str) -> String {
     format!("scratch/{project}/{}", handle.trim_start_matches('#'))
 }
 
-fn load_or_create_admin_key(data_dir: &PathBuf) -> Result<String> {
+fn load_or_create_admin_key(data_dir: &std::path::Path) -> Result<String> {
     if let Ok(k) = std::env::var("SKEIN_ADMIN_KEY") {
         if !k.trim().is_empty() {
             return Ok(k.trim().to_string());

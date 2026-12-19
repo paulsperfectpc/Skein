@@ -4,19 +4,14 @@ use std::path::{Path, PathBuf};
 
 use crate::{DEFAULT_SCRATCH_MAX_BYTES, MIN_SCRATCH_MAX_BYTES};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum WireTier {
     T0,
+    #[default]
     T1,
     T2,
     T3,
-}
-
-impl Default for WireTier {
-    fn default() -> Self {
-        Self::T1
-    }
 }
 
 impl WireTier {
@@ -58,17 +53,12 @@ impl WireTier {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecurityMode {
+    #[default]
     Open,
     Strict,
-}
-
-impl Default for SecurityMode {
-    fn default() -> Self {
-        Self::Open
-    }
 }
 
 impl SecurityMode {
@@ -80,7 +70,7 @@ impl SecurityMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkeinConfig {
     pub hub: HubConfig,
@@ -88,18 +78,6 @@ pub struct SkeinConfig {
     pub scratch: ScratchConfig,
     pub memory: MemoryConfig,
     pub security: SecurityConfig,
-}
-
-impl Default for SkeinConfig {
-    fn default() -> Self {
-        Self {
-            hub: HubConfig::default(),
-            wire: WireConfig::default(),
-            scratch: ScratchConfig::default(),
-            memory: MemoryConfig::default(),
-            security: SecurityConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

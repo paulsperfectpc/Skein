@@ -72,6 +72,7 @@ pub fn sign_hmac_request(api_key: &str, ts: i64, method: &str, path: &str, body:
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn verify_hmac_request(
     api_key: &str,
     ts: i64,
