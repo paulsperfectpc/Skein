@@ -41,7 +41,6 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: skein-hub:local
     container_name: skein-hub
     restart: unless-stopped
     depends_on:
