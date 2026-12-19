@@ -6,6 +6,7 @@ import { MessageFeed } from './components/MessageFeed';
 import { MetricsPanel } from './components/MetricsPanel';
 import { PlansPanel } from './components/PlansPanel';
 import { ScratchPanel } from './components/ScratchPanel';
+import { SecurityPanel } from './components/SecurityPanel';
 import { TasksPanel } from './components/TasksPanel';
 import type {
   ActiveTab,
@@ -200,6 +201,10 @@ export function App() {
           void refreshScratch();
           break;
         }
+        case 'device': {
+          notify('Device enrollment or security status updated', 'info');
+          break;
+        }
         default:
           break;
       }
@@ -344,6 +349,7 @@ export function App() {
     { id: 'plans', label: 'Plans', count: plans.length },
     { id: 'scratch', label: 'Scratch Pool', count: scratchObjects.length },
     { id: 'memory', label: 'Memory & BYOM' },
+    { id: 'security', label: 'Security & Audit' },
   ];
 
   return (
@@ -456,6 +462,14 @@ export function App() {
         )}
 
         {tab === 'memory' && <MemoryPanel project={project} onNotify={notify} />}
+
+        {tab === 'security' && (
+          <SecurityPanel
+            project={project}
+            securityMode={info?.security_mode || 'open'}
+            onNotify={notify}
+          />
+        )}
       </main>
 
       {/* Scratch Artifact Preview Modal */}

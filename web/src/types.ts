@@ -153,7 +153,9 @@ export interface ScratchObject {
   key?: string;
   project?: string;
   filename: string;
-  size_bytes: number;
+  raw_bytes: number;
+  stored_bytes?: number;
+  size_bytes?: number;
   compressed_bytes?: number;
   sha256?: string;
   task_id?: string | null;
@@ -162,6 +164,7 @@ export interface ScratchObject {
   pinned: boolean;
   created_at: string;
   expires_at?: string | null;
+  expires_at_epoch?: number;
 }
 
 export interface PlanMeta {
@@ -171,6 +174,7 @@ export interface PlanMeta {
   title: string;
   format: 'md' | 'html' | string;
   version?: number;
+  bytes?: number;
   size_bytes?: number;
   created_at: string;
 }
@@ -322,4 +326,5 @@ export type ActiveTab =
   | 'metrics'
   | 'plans'
   | 'scratch'
-  | 'memory';
+  | 'memory'
+  | 'security';

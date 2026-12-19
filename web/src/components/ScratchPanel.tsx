@@ -366,10 +366,10 @@ export function ScratchPanel({
                       )}
                     </td>
                     <td class="mono">
-                      {formatBytes(obj.size_bytes)}
-                      {obj.compressed_bytes ? (
+                      {formatBytes(obj.raw_bytes ?? obj.size_bytes)}
+                      {(obj.stored_bytes ?? obj.compressed_bytes) ? (
                         <div style="font-size:11px;color:var(--green)">
-                          zstd: {formatBytes(obj.compressed_bytes)}
+                          zstd: {formatBytes(obj.stored_bytes ?? obj.compressed_bytes)}
                         </div>
                       ) : null}
                     </td>

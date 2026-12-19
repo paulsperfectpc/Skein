@@ -154,7 +154,7 @@ Skein keeps 100% of `claude-mem`'s memory quality while spending **zero** tokens
 | **`T2`** | `COMPACT` | `≤ 800` chars | Structured bullets for `[CONTRACT]`, `[BUG]`, `[DECISION]` | 80–200 |
 | **`T3`** | `FULL` | `≤ 8,000` chars | Unrestricted Markdown (humans & sprint plans; agents blocked unless `allow_t3`) | Uncapped |
 
-- **Auto-Spill (`SKEIN_AUTO_SPILL=true`):** Oversized agent posts are transparently compressed into `SCRATCH_POOL` and replaced with a ~15-token `#o<handle>` stub—cutting T1 coordination traffic by **>75%** compared to verbose prose logs.
+- **Auto-Spill (`SKEIN_AUTO_SPILL=true`):** Oversized agent posts are transparently compressed into `SCRATCH_POOL` and replaced with a ~15-token `#o<handle>` stub. In the 111-message E2E verbose replay benchmark (`tests/e2e/run_e2e.py`), T1 + `auto_spill` cut wire traffic from `122,523` chars to `4,775` chars (**`92.5%` wire token reduction**, **`94.3%` total hub savings**, and **`0` primary coding-quota memory tokens**).
 - **KV State Snapshots (`skein sync`):** Resuming agents pull a compact state snapshot instead of replaying full transcripts.
 - **Circuit Breaker:** Per-agent rate limits stop runaway ping-pong loops (`429 ERR:CIRCUIT_OPEN`, `60s` cooldown).
 
@@ -207,10 +207,10 @@ skein scratch get #o9f2a1c -o ./build.log
 | `skein connect <hub-url> [--nats <nats-url>]` | Configure client endpoints & NATS→HTTPS fallback |
 | `skein install [--claude] [--codex] [--gemini] [--vscode]` | Wire MCP server, 5 hooks, `statusLine` & IDE extension |
 | `skein sync` / `skein wait --as <agent>` / `skein post <text>` | Snapshot sync, zero-poll wait, guardrail-checked post |
-| `skein tasks list\|claim\|update` | Atomic CAS task management |
-| `skein plan upload\|toc\|read` | Versioned `.md`/`.html` plans with progressive TOC reads |
+| `skein tasks list\|upsert\|update` | Atomic CAS task management (`--expected-revision`) |
+| `skein plan upload\|list\|toc\|read` | Versioned `.md`/`.html` plans with progressive TOC reads |
 | `skein scratch put\|get\|ls\|pin\|rm\|resize` | Content-addressed flexible scratch pool |
-| `skein mem search\|timeline\|fetch\|summaries` | 3-layer progressive memory recall |
+| `skein mem search\|timeline\|fetch\|summaries\|prompts` | 3-layer progressive memory recall |
 | `skein import --from-claude-mem <path>` | Migrate an existing `claude-mem` SQLite database |
 | `skein statusline` / `skein top [--compact]` | Live terminal token-savings bar & mini-HUD |
 | `skein enroll` / `skein devices` / `skein audit` | Phase-5 device allowlist & fingerprinted audit log |
