@@ -1,0 +1,70 @@
+{
+  "name": "skein-status",
+  "displayName": "Skein — Live Token-Savings Status Bar",
+  "description": "Thin status-bar pill for VS Code, Cursor, Windsurf, and Antigravity displaying live Skein Token-Savings, 4-bucket breakdown, and one-click dashboard launch.",
+  "version": "1.0.0",
+  "publisher": "skein",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/paulsperfectpc/Skein"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Other", "Visualization"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "skein.openDashboard",
+        "title": "Skein: Open Web Dashboard"
+      },
+      {
+        "command": "skein.refreshMetrics",
+        "title": "Skein: Refresh Token-Savings Metrics"
+      }
+    ],
+    "configuration": {
+      "title": "Skein",
+      "properties": {
+        "skein.hubUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:8787",
+          "description": "Base URL of the Skein Hub web dashboard and REST/WebSocket API."
+        },
+        "skein.telemetryUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional override for local Skein telemetry endpoint (e.g. http://127.0.0.1:8788). Defaults to skein.hubUrl."
+        },
+        "skein.project": {
+          "type": "string",
+          "default": "",
+          "description": "Optional project slug to scope metrics (leave blank for global metrics)."
+        },
+        "skein.apiKey": {
+          "type": "string",
+          "default": "",
+          "description": "Optional X-Skein-Key header for Phase-5 Strict Trust Mode hubs."
+        },
+        "skein.deviceFp": {
+          "type": "string",
+          "default": "",
+          "description": "Optional X-Device-FP header for Phase-5 Strict Trust Mode hubs."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.7.3"
+  }
+}
