@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+embed-ui = ["skein-hub/embed-ui"]
+
 [[bin]]
 name = "skein"
 path = "src/main.rs"

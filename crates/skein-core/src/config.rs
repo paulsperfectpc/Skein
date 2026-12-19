@@ -1,0 +1,475 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::{DEFAULT_SCRATCH_MAX_BYTES, MIN_SCRATCH_MAX_BYTES};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum WireTier {
+    T0,
+    #[default]
+    T1,
+    T2,
+    T3,
+}
+
+impl WireTier {
+    pub fn max_chars(self) -> usize {
+        match self {
+            Self::T0 => 80,
+            Self::T1 => 280,
+            Self::T2 => 800,
+            Self::T3 => 8000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::T0 => "SIGIL",
+            Self::T1 => "TERSE",
+            Self::T2 => "COMPACT",
+            Self::T3 => "FULL",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::T0 => "T0",
+            Self::T1 => "T1",
+            Self::T2 => "T2",
+            Self::T3 => "T3",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_uppercase().as_str() {
+            "T0" | "SIGIL" => Ok(Self::T0),
+            "T1" | "TERSE" => Ok(Self::T1),
+            "T2" | "COMPACT" => Ok(Self::T2),
+            "T3" | "FULL" => Ok(Self::T3),
+            other => bail!("invalid wire tier '{other}'; expected T0, T1, T2, or T3"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecurityMode {
+    #[default]
+    Open,
+    Strict,
+}
+
+impl SecurityMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkeinConfig {
+    pub hub: HubConfig,
+    pub wire: WireConfig,
+    pub scratch: ScratchConfig,
+    pub memory: MemoryConfig,
+    pub security: SecurityConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HubConfig {
+    pub http_addr: String,
+    pub nats_url: String,
+    pub manage_local_nats: bool,
+    pub data_dir: String,
+    pub web_dir: Option<String>,
+}
+
+impl Default for HubConfig {
+    fn default() -> Self {
+        Self {
+            http_addr: "0.0.0.0:8787".to_string(),
+            nats_url: "nats://127.0.0.1:4222".to_string(),
+            manage_local_nats: true,
+            data_dir: "~/.skein/hub".to_string(),
+            web_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WireConfig {
+    pub default_tier: WireTier,
+    pub auto_spill: bool,
+    pub max_msgs_per_5min: u32,
+    pub max_tokens_per_hour: u64,
+    pub cooldown_secs: u64,
+}
+
+impl Default for WireConfig {
+    fn default() -> Self {
+        Self {
+            default_tier: WireTier::T1,
+            auto_spill: true,
+            max_msgs_per_5min: 15,
+            max_tokens_per_hour: 2500,
+            cooldown_secs: 60,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScratchConfig {
+    pub max_size: String,
+    pub default_ttl_secs: u64,
+    pub compression: String,
+}
+
+impl Default for ScratchConfig {
+    fn default() -> Self {
+        Self {
+            max_size: "2GiB".to_string(),
+            default_ttl_secs: 259_200, // 72h
+            compression: "zstd".to_string(),
+        }
+    }
+}
+
+impl ScratchConfig {
+    pub fn max_bytes(&self) -> Result<u64> {
+        let bytes = parse_byte_size(&self.max_size)?;
+        if bytes < MIN_SCRATCH_MAX_BYTES {
+            bail!(
+                "scratch.max_size ({bytes} bytes) is below minimum floor ({MIN_SCRATCH_MAX_BYTES} bytes / 256MiB)"
+            );
+        }
+        Ok(bytes)
+    }
+
+    pub fn max_bytes_clamped(&self) -> u64 {
+        parse_byte_size(&self.max_size)
+            .unwrap_or(DEFAULT_SCRATCH_MAX_BYTES)
+            .max(MIN_SCRATCH_MAX_BYTES)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub provider: String, // ollama | lmstudio | openai | gemini | anthropic | openrouter | deterministic
+    pub base_url: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_env: Option<String>,
+    pub disable_thinking: bool,
+    pub temperature: f32,
+    pub num_ctx: u32,
+    pub enable_vectors: bool,
+    pub embedding_model: String,
+    pub ignore_tools: Vec<String>,
+    pub ignore_globs: Vec<String>,
+    pub allow_oauth_bridge: bool,
+    pub daily_token_cap: u64,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            provider: "ollama".to_string(),
+            base_url: "http://127.0.0.1:11434".to_string(),
+            model: "qwen3:4b".to_string(),
+            api_key_env: None,
+            disable_thinking: true,
+            temperature: 0.1,
+            num_ctx: 8192,
+            enable_vectors: false,
+            embedding_model: "nomic-embed-text".to_string(),
+            ignore_tools: vec!["pwd".to_string(), "ls".to_string()],
+            ignore_globs: vec![
+                ".env".to_string(),
+                ".env.*".to_string(),
+                "*.pem".to_string(),
+                "*.key".to_string(),
+                "id_rsa*".to_string(),
+            ],
+            allow_oauth_bridge: false,
+            daily_token_cap: 250_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    pub mode: SecurityMode,
+    pub api_key_header: String,
+    pub device_fp_header: String,
+    pub require_hmac: bool,
+    pub hmac_window_secs: u64,
+    pub audit_jsonl: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            mode: SecurityMode::Open,
+            api_key_header: "X-Skein-Key".to_string(),
+            device_fp_header: "X-Device-FP".to_string(),
+            require_hmac: false,
+            hmac_window_secs: 60,
+            audit_jsonl: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    pub hub_url: String,
+    pub nats_url: String,
+    pub agent_name: String,
+    pub agent_runtime: String,
+    pub default_project: Option<String>,
+    pub default_sprint: String,
+    pub api_key: Option<String>,
+    pub device_fp: Option<String>,
+    pub nkey_seed_path: Option<String>,
+    pub mcp_stats_footer: bool,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            hub_url: "http://127.0.0.1:8787".to_string(),
+            nats_url: "nats://127.0.0.1:4222".to_string(),
+            agent_name: "agent".to_string(),
+            agent_runtime: "cli".to_string(),
+            default_project: None,
+            default_sprint: "s1".to_string(),
+            api_key: None,
+            device_fp: None,
+            nkey_seed_path: None,
+            mcp_stats_footer: false,
+        }
+    }
+}
+
+impl SkeinConfig {
+    pub fn load_or_default(path: Option<&Path>) -> Result<Self> {
+        let mut cfg = if let Some(p) = path {
+            if p.exists() {
+                let raw = std::fs::read_to_string(p)
+                    .with_context(|| format!("reading config {}", p.display()))?;
+                toml::from_str(&raw).with_context(|| format!("parsing config {}", p.display()))?
+            } else {
+                Self::default()
+            }
+        } else {
+            let default_path = default_config_path();
+            if default_path.exists() {
+                let raw = std::fs::read_to_string(&default_path)?;
+                toml::from_str(&raw)?
+            } else {
+                Self::default()
+            }
+        };
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(v) = std::env::var("SKEIN_HTTP_ADDR") {
+            self.hub.http_addr = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_NATS_URL") {
+            self.hub.nats_url = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_DATA_DIR") {
+            self.hub.data_dir = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_WEB_DIR") {
+            self.hub.web_dir = Some(v);
+        }
+        if let Ok(v) = std::env::var("SKEIN_SCRATCH_MAX_SIZE") {
+            self.scratch.max_size = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_SCRATCH_TTL_SECS") {
+            if let Ok(secs) = v.parse() {
+                self.scratch.default_ttl_secs = secs;
+            }
+        }
+        if let Ok(v) = std::env::var("SKEIN_WIRE_TIER") {
+            if let Ok(t) = WireTier::parse_str(&v) {
+                self.wire.default_tier = t;
+            }
+        }
+        if let Ok(v) = std::env::var("SKEIN_AUTO_SPILL") {
+            self.wire.auto_spill = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+        }
+        if let Ok(v) = std::env::var("SKEIN_SECURITY_MODE") {
+            match v.to_ascii_lowercase().as_str() {
+                "strict" => self.security.mode = SecurityMode::Strict,
+                "open" => self.security.mode = SecurityMode::Open,
+                _ => {}
+            }
+        }
+        if let Ok(v) = std::env::var("SKEIN_MEMORY_PROVIDER") {
+            self.memory.provider = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_MEMORY_BASE_URL") {
+            self.memory.base_url = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_MEMORY_MODEL") {
+            self.memory.model = v;
+        }
+    }
+
+    pub fn resolved_data_dir(&self) -> PathBuf {
+        expand_tilde(&self.hub.data_dir)
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let body = toml::to_string_pretty(self)?;
+        std::fs::write(path, body)?;
+        Ok(())
+    }
+}
+
+impl ClientConfig {
+    pub fn load_or_default() -> Self {
+        let p = default_client_config_path();
+        if let Ok(raw) = std::fs::read_to_string(&p) {
+            if let Ok(cfg) = toml::from_str::<Self>(&raw) {
+                return cfg;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save(&self) -> Result<PathBuf> {
+        let p = default_client_config_path();
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&p, toml::to_string_pretty(self)?)?;
+        Ok(p)
+    }
+}
+
+pub fn skein_home_dir() -> PathBuf {
+    if let Ok(v) = std::env::var("SKEIN_HOME") {
+        return expand_tilde(&v);
+    }
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".skein")
+}
+
+pub fn default_config_path() -> PathBuf {
+    skein_home_dir().join("config.toml")
+}
+
+pub fn default_client_config_path() -> PathBuf {
+    skein_home_dir().join("client.toml")
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    } else if raw == "~" {
+        if let Some(home) = dirs::home_dir() {
+            return home;
+        }
+    }
+    PathBuf::from(raw)
+}
+
+/// Parses human-friendly byte strings such as `2GiB`, `25GB`, `512MiB`, `256MB`, or raw bytes.
+pub fn parse_byte_size(input: &str) -> Result<u64> {
+    let s = input.trim();
+    if s.is_empty() {
+        bail!("empty byte size");
+    }
+    let split = s
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(s.len());
+    let (num_part, unit_part) = s.split_at(split);
+    let val: f64 = num_part
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid number in byte size '{input}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        bail!("byte size must be non-negative: '{input}'");
+    }
+    let mult: f64 = match unit_part.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1_000.0,
+        "ki" | "kib" => 1024.0,
+        "m" | "mb" => 1_000_000.0,
+        "mi" | "mib" => 1024.0 * 1024.0,
+        "g" | "gb" => 1_000_000_000.0,
+        "gi" | "gib" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1_000_000_000_000.0,
+        "ti" | "tib" => 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        other => bail!("unknown byte unit '{other}' in '{input}'"),
+    };
+    Ok((val * mult).round() as u64)
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Computes JetStream `max_file_store` with headroom above `scratch_max_bytes`.
+pub fn jetstream_file_store_bytes(scratch_max_bytes: u64) -> u64 {
+    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    scratch_max_bytes.saturating_add(TWO_GIB).max(FOUR_GIB)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_size_parsing_handles_binary_and_decimal() {
+        assert_eq!(parse_byte_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("256MiB").unwrap(), 256 * 1024 * 1024);
+        assert_eq!(parse_byte_size("25GB").unwrap(), 25_000_000_000);
+        assert_eq!(parse_byte_size("1.5GiB").unwrap(), 1_610_612_736);
+        assert!(parse_byte_size("invalid").is_err());
+    }
+
+    #[test]
+    fn scratch_floor_enforced() {
+        let mut sc = ScratchConfig::default();
+        assert_eq!(sc.max_bytes().unwrap(), DEFAULT_SCRATCH_MAX_BYTES);
+        sc.max_size = "100MiB".to_string();
+        assert!(sc.max_bytes().is_err());
+        assert_eq!(sc.max_bytes_clamped(), MIN_SCRATCH_MAX_BYTES);
+    }
+}

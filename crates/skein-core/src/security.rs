@@ -1,0 +1,171 @@
+use anyhow::{bail, Result};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use sha2::{Digest, Sha256};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hex::encode(hasher.finalize())
+}
+
+/// Deterministic local machine fingerprint (SHA-256 of hostname + OS + arch + machine ID).
+pub fn compute_device_fingerprint() -> String {
+    let hostname = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "unknown-host".to_string())
+        });
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown-user".to_string());
+    let material = format!(
+        "skein-fp|{}|{}|{}|{}",
+        hostname,
+        user,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    sha256_hex(material.as_bytes())
+}
+
+/// Generates a new Ed25519 NATS user NKey pair `(public_key, seed)`.
+pub fn generate_user_nkey() -> Result<(String, String)> {
+    let kp = nkeys::KeyPair::new_user();
+    Ok((kp.public_key(), kp.seed()?))
+}
+
+/// Generates a random API key with `skn_` prefix, returning `(plaintext_key, key_prefix, sha256_hash)`.
+pub fn generate_api_key() -> (String, String, String) {
+    let mut raw = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let key = format!("skn_{}", hex::encode(raw));
+    let prefix = key.chars().take(12).collect();
+    let hash = sha256_hex(key.as_bytes());
+    (key, prefix, hash)
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Signs an HTTPS request using HMAC-SHA256 over `"{ts}.{method}.{path}.{sha256(body)}"`.
+pub fn sign_hmac_request(api_key: &str, ts: i64, method: &str, path: &str, body: &[u8]) -> Result<String> {
+    let body_hash = sha256_hex(body);
+    let msg = format!("{ts}.{}.{path}.{body_hash}", method.to_ascii_uppercase());
+    let mut mac = HmacSha256::new_from_slice(api_key.as_bytes())?;
+    mac.update(msg.as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_hmac_request(
+    api_key: &str,
+    ts: i64,
+    now_epoch: i64,
+    window_secs: u64,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    provided_sig: &str,
+) -> Result<()> {
+    let skew = (now_epoch - ts).unsigned_abs();
+    if skew > window_secs {
+        bail!("HMAC timestamp outside replay window ({skew}s > {window_secs}s)");
+    }
+    let expected = sign_hmac_request(api_key, ts, method, path, body)?;
+    if !constant_time_eq(expected.as_bytes(), provided_sig.trim().as_bytes()) {
+        bail!("HMAC signature mismatch");
+    }
+    Ok(())
+}
+
+/// Builds a NATS subject ACL permission summary for an approved device (used for JWT/NKey scoping).
+pub fn build_nats_acl_json(public_nkey: &str, projects: &[String]) -> serde_json::Value {
+    let pub_allow: Vec<String> = projects
+        .iter()
+        .flat_map(|p| {
+            if p == "*" {
+                vec![
+                    "skein.>".to_string(),
+                    "$JS.API.>".to_string(),
+                    "$KV.>".to_string(),
+                    "$OBJ.SCRATCH_POOL.>".to_string(),
+                ]
+            } else {
+                vec![
+                    format!("skein.{p}.>"),
+                    format!("$KV.TASKS.{p}.>"),
+                    format!("$KV.PRESENCE.{p}.>"),
+                    "$KV.METRICS.>".to_string(),
+                    "$OBJ.SCRATCH_POOL.>".to_string(),
+                ]
+            }
+        })
+        .collect();
+    serde_json::json!({
+        "sub": public_nkey,
+        "nats": {
+            "pub": { "allow": pub_allow },
+            "sub": { "allow": pub_allow },
+            "subs": -1,
+            "data": -1,
+            "payload": 4194304
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nkey_and_hmac_roundtrip() {
+        let (pub_k, seed) = generate_user_nkey().unwrap();
+        assert!(pub_k.starts_with('U'));
+        assert!(seed.starts_with("SU"));
+
+        let (key, prefix, hash) = generate_api_key();
+        assert!(key.starts_with("skn_"));
+        assert_eq!(prefix.len(), 12);
+        assert_eq!(hash.len(), 64);
+
+        let sig = sign_hmac_request(&key, 1_700_000_000, "POST", "/api/v1/projects/demo/messages", b"{}").unwrap();
+        assert!(verify_hmac_request(
+            &key,
+            1_700_000_000,
+            1_700_000_020,
+            60,
+            "POST",
+            "/api/v1/projects/demo/messages",
+            b"{}",
+            &sig
+        )
+        .is_ok());
+        assert!(verify_hmac_request(
+            &key,
+            1_700_000_000,
+            1_700_000_200,
+            60,
+            "POST",
+            "/api/v1/projects/demo/messages",
+            b"{}",
+            &sig
+        )
+        .is_err());
+    }
+}

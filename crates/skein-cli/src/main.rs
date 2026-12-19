@@ -1,3 +1,1027 @@
-fn main() {
-    println!("{}", skein_hub::banner());
+mod client;
+mod hooks;
+mod hud;
+mod install;
+mod mcp;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use serde_json::json;
+use std::path::PathBuf;
+
+use skein_core::{
+    config::{
+        default_config_path, parse_byte_size, skein_home_dir, ClientConfig, SecurityMode,
+        SkeinConfig, WireTier,
+    },
+    db::SkeinDb,
+    security::{compute_device_fingerprint, generate_user_nkey},
+};
+
+use crate::client::SkeinClient;
+
+#[derive(Parser)]
+#[command(
+    name = "skein",
+    version,
+    about = "Skein — Interwoven agent context. NATS-first multi-agent bus, claude-mem BYOM memory, live tasks & flexible scratch pool."
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Start the Skein Hub (+ managed local nats-server sidecar unless --no-nats)
+    Up {
+        #[arg(long, default_value = "0.0.0.0:8787")]
+        http_addr: String,
+        #[arg(long)]
+        port: Option<u16>,
+        #[arg(long)]
+        nats_url: Option<String>,
+        #[arg(long)]
+        no_nats: bool,
+        #[arg(long)]
+        scratch_max: Option<String>,
+        #[arg(long)]
+        web_dir: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Interactive BYOM summarizer & flexible scratch pool setup wizard
+    Init {
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        scratch_max: Option<String>,
+        #[arg(long)]
+        non_interactive: bool,
+    },
+    /// Configure client connection to a self-hosted Skein Hub
+    Connect {
+        hub_url: String,
+        #[arg(long)]
+        nats: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        api_key: Option<String>,
+    },
+    /// Auto-wire thin MCP server, 5 claude-mem hooks & live statusLine counter
+    Install {
+        #[arg(long)]
+        claude: bool,
+        #[arg(long)]
+        codex: bool,
+        #[arg(long)]
+        gemini: bool,
+        #[arg(long)]
+        vscode: bool,
+    },
+    /// Run the minimal 7-tool stdio MCP server
+    Mcp,
+    /// Fast (<5ms) lifecycle hook runner (session-start | user-prompt | post-tool | stop | session-end)
+    Hook {
+        event: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        runtime: Option<String>,
+    },
+    /// Post a guardrail-checked message to the Skein bus
+    Post {
+        text: String,
+        #[arg(long, default_value = "All")]
+        to: String,
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long, default_value = "handoff")]
+        kind: String,
+        #[arg(long, default_value = "")]
+        tag: String,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        human: bool,
+    },
+    /// Fetch compact KV task snapshot + unread message index delta
+    Sync {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long, name = "as")]
+        as_agent: Option<String>,
+    },
+    /// Zero-poll blocking NATS wait for the next matching message
+    Wait {
+        #[arg(long, name = "as")]
+        as_agent: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Manage Live Tasks (list | upsert | claim | update)
+    Tasks {
+        #[command(subcommand)]
+        action: TaskCmd,
+    },
+    /// Upload or progressively read per-project / per-sprint plans
+    Plan {
+        #[command(subcommand)]
+        action: PlanCmd,
+    },
+    /// Upload, download, pin, list, remove, or live-resize the flexible Scratch Pool
+    Scratch {
+        #[command(subcommand)]
+        action: ScratchCmd,
+    },
+    /// Query claude-mem-compatible project memory (search | timeline | fetch | summaries | prompts)
+    Mem {
+        #[command(subcommand)]
+        action: MemCmd,
+    },
+    /// Import an existing claude-mem SQLite database into Skein
+    Import {
+        #[arg(long = "from-claude-mem")]
+        from_claude_mem: PathBuf,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// View or update live hub settings (e.g. `skein config set scratch.max_size 25GiB`)
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Fast (<5ms) Claude Code statusLine formatter with live token-savings counter
+    Statusline,
+    /// Live terminal HUD (ratatui) for Codex / tmux / split-pane token savings & tasks
+    Top {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        compact: bool,
+    },
+    /// Generate Ed25519 NKey + device fingerprint and request hub enrollment (Phase 5)
+    Enroll {
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "cli")]
+        runtime: String,
+    },
+    /// Admin device allowlist management (list | approve | revoke)
+    Devices {
+        #[command(subcommand)]
+        action: DeviceCmd,
+    },
+    /// View fingerprinted security & activity audit trail
+    Audit {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum TaskCmd {
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        sprint: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+    },
+    Upsert {
+        id: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long, default_value = "pending")]
+        status: String,
+        #[arg(long, default_value = "")]
+        branch: String,
+    },
+    Claim {
+        id: String,
+        #[arg(long, name = "as")]
+        as_agent: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    Update {
+        id: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        sha: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PlanCmd {
+    Upload {
+        file: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "s1")]
+        sprint: String,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        sprint: Option<String>,
+    },
+    Toc {
+        plan_id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Read {
+        plan_id: String,
+        #[arg(long)]
+        section: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScratchCmd {
+    Put {
+        file: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        pin: bool,
+        #[arg(long)]
+        ttl: Option<u64>,
+    },
+    Get {
+        handle: String,
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Ls {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Pin {
+        handle: String,
+        #[arg(long)]
+        unpin: bool,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Rm {
+        handle: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Resize {
+        size: String,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MemCmd {
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, name = "type")]
+        obs_type: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    Timeline {
+        anchor_id: i64,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Fetch {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        obs: Vec<i64>,
+        #[arg(long)]
+        summary: Vec<i64>,
+        #[arg(long)]
+        prompt: Vec<i64>,
+    },
+    Summaries {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
+    Prompts {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    Get { key: Option<String> },
+    Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
+enum DeviceCmd {
+    List,
+    Approve {
+        id: String,
+        #[arg(long, default_value = "*")]
+        projects: String,
+        #[arg(long, default_value = "T1")]
+        tier: String,
+        #[arg(long)]
+        allow_t3: bool,
+    },
+    Revoke {
+        id: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Up {
+            http_addr,
+            port,
+            nats_url,
+            no_nats,
+            scratch_max,
+            web_dir,
+            config,
+            strict,
+        } => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "info".into()),
+                )
+                .init();
+            let mut cfg = SkeinConfig::load_or_default(config.as_deref())?;
+            if let Some(p) = port {
+                cfg.hub.http_addr = format!("0.0.0.0:{p}");
+            } else if http_addr != "0.0.0.0:8787" {
+                cfg.hub.http_addr = http_addr;
+            }
+            if let Some(n) = nats_url {
+                cfg.hub.nats_url = n;
+            }
+            if no_nats {
+                cfg.hub.manage_local_nats = false;
+            }
+            if let Some(s) = scratch_max {
+                let _ = parse_byte_size(&s)?;
+                cfg.scratch.max_size = s;
+            }
+            if let Some(w) = web_dir {
+                cfg.hub.web_dir = Some(w);
+            }
+            if strict {
+                cfg.security.mode = SecurityMode::Strict;
+            }
+            let hub = skein_hub::start_hub(cfg).await?;
+            println!("Skein Hub live at http://{}", hub.addr);
+            println!(
+                "  NATS: {} | Scratch Quota: {} | Security: {}",
+                if hub.state.nats.is_some() {
+                    "connected"
+                } else {
+                    "degraded (HTTP/SQLite)"
+                },
+                skein_core::config::format_bytes_human(*hub.state.scratch_max_bytes.read().unwrap()),
+                hub.state.config.read().unwrap().security.mode.as_str()
+            );
+            println!("  Admin key file: {}/admin.key", hub.state.data_dir.display());
+            tokio::signal::ctrl_c().await?;
+            hub.server_task.abort();
+            drop(hub.sidecar);
+        }
+        Commands::Init {
+            provider,
+            base_url,
+            model,
+            scratch_max,
+            non_interactive,
+        } => {
+            install::run_init_wizard(provider, base_url, model, scratch_max, non_interactive)?;
+        }
+        Commands::Connect {
+            hub_url,
+            nats,
+            agent,
+            project,
+            api_key,
+        } => {
+            let mut cfg = ClientConfig::load_or_default();
+            cfg.hub_url = hub_url;
+            if let Some(n) = nats {
+                cfg.nats_url = n;
+            }
+            if let Some(a) = agent {
+                cfg.agent_name = a;
+            }
+            if project.is_some() {
+                cfg.default_project = project;
+            }
+            if api_key.is_some() {
+                cfg.api_key = api_key;
+            }
+            cfg.device_fp = Some(compute_device_fingerprint());
+            let saved = cfg.save()?;
+            println!("Saved Skein client config to {}", saved.display());
+        }
+        Commands::Install {
+            claude,
+            codex,
+            gemini,
+            vscode,
+        } => {
+            install::run_install(claude, codex, gemini, vscode)?;
+        }
+        Commands::Mcp => {
+            let client = SkeinClient::load();
+            mcp::run_mcp_server(client).await?;
+        }
+        Commands::Hook {
+            event,
+            project,
+            runtime,
+        } => {
+            let client = SkeinClient::load();
+            hooks::run_hook(&client, &event, project.as_deref(), runtime.as_deref()).await?;
+        }
+        Commands::Post {
+            text,
+            to,
+            from,
+            project,
+            sprint,
+            kind,
+            tag,
+            task,
+            tier,
+            human,
+        } => {
+            let client = SkeinClient::load();
+            let proj = client.resolve_project(project.as_deref());
+            let parsed_tier = tier.as_deref().map(WireTier::parse_str).transpose()?;
+            let res = client
+                .post_json(
+                    &format!("/api/v1/projects/{proj}/messages"),
+                    &json!({
+                        "sprint": sprint,
+                        "sender": from.unwrap_or_else(|| client.cfg.agent_name.clone()),
+                        "sender_type": if human { "human" } else { "agent" },
+                        "recipient": to,
+                        "kind": kind,
+                        "tag": tag,
+                        "task_id": task,
+                        "tier": parsed_tier,
+                        "text": text
+                    }),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Sync {
+            project,
+            sprint,
+            after,
+            as_agent,
+        } => {
+            let client = SkeinClient::load();
+            let proj = client.resolve_project(project.as_deref());
+            let agent = as_agent.unwrap_or_else(|| client.cfg.agent_name.clone());
+            let res = client
+                .get_json(&format!(
+                    "/api/v1/projects/{proj}/sync?sprint={sprint}&after={after}&agent={agent}"
+                ))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Wait {
+            as_agent,
+            project,
+            sprint,
+            after,
+            timeout,
+        } => {
+            let client = SkeinClient::load();
+            let proj = client.resolve_project(project.as_deref());
+            match client
+                .wait_for_message(&proj, &sprint, &as_agent, after, timeout)
+                .await?
+            {
+                Some(v) => println!("{}", serde_json::to_string_pretty(&v)?),
+                None => println!("{}", json!({"messages": [], "timed_out": true})),
+            }
+        }
+        Commands::Tasks { action } => {
+            let client = SkeinClient::load();
+            match action {
+                TaskCmd::List {
+                    project,
+                    sprint,
+                    owner,
+                    status,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let mut qs = Vec::new();
+                    if let Some(s) = sprint {
+                        qs.push(format!("sprint={s}"));
+                    }
+                    if let Some(o) = owner {
+                        qs.push(format!("owner={o}"));
+                    }
+                    if let Some(st) = status {
+                        qs.push(format!("status={st}"));
+                    }
+                    let suffix = if qs.is_empty() {
+                        String::new()
+                    } else {
+                        format!("?{}", qs.join("&"))
+                    };
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/tasks{suffix}"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TaskCmd::Upsert {
+                    id,
+                    title,
+                    owner,
+                    project,
+                    sprint,
+                    status,
+                    branch,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/tasks"),
+                            &json!({
+                                "id": id, "sprint": sprint, "owner": owner,
+                                "branch": branch, "title": title, "status": status
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TaskCmd::Claim {
+                    id,
+                    as_agent,
+                    project,
+                    sprint,
+                    branch,
+                    expected_revision,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let owner = as_agent.unwrap_or_else(|| client.cfg.agent_name.clone());
+                    let res = client
+                        .patch_json(
+                            &format!("/api/v1/projects/{proj}/tasks/{id}"),
+                            &json!({
+                                "sprint": sprint,
+                                "owner": owner,
+                                "status": "in_progress",
+                                "branch": branch,
+                                "expected_revision": expected_revision
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                TaskCmd::Update {
+                    id,
+                    project,
+                    sprint,
+                    owner,
+                    status,
+                    branch,
+                    sha,
+                    note,
+                    expected_revision,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .patch_json(
+                            &format!("/api/v1/projects/{proj}/tasks/{id}"),
+                            &json!({
+                                "sprint": sprint, "owner": owner, "status": status,
+                                "branch": branch, "sha": sha, "note": note,
+                                "expected_revision": expected_revision
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Plan { action } => {
+            let client = SkeinClient::load();
+            match action {
+                PlanCmd::Upload {
+                    file,
+                    project,
+                    sprint,
+                    title,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let content = std::fs::read_to_string(&file)?;
+                    let format = if file
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("html"))
+                        .unwrap_or(false)
+                    {
+                        "html"
+                    } else {
+                        "md"
+                    };
+                    let plan_title = title.unwrap_or_else(|| {
+                        file.file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Plan")
+                            .to_string()
+                    });
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/plans"),
+                            &json!({
+                                "sprint": sprint, "title": plan_title,
+                                "format": format, "content": content
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                PlanCmd::List { project, sprint } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let qs = sprint.map(|s| format!("?sprint={s}")).unwrap_or_default();
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/plans{qs}"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                PlanCmd::Toc { plan_id, project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/plans/{plan_id}/toc"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                PlanCmd::Read {
+                    plan_id,
+                    section,
+                    project,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let path = if let Some(slug) = section {
+                        format!("/api/v1/projects/{proj}/plans/{plan_id}/sections/{slug}")
+                    } else {
+                        format!("/api/v1/projects/{proj}/plans/{plan_id}?meta=1")
+                    };
+                    let res = client.get_json(&path).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Scratch { action } => {
+            let client = SkeinClient::load();
+            match action {
+                ScratchCmd::Put {
+                    file,
+                    project,
+                    task,
+                    pin,
+                    ttl,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .upload_scratch(&proj, &file, task.as_deref(), pin, ttl)
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                ScratchCmd::Get {
+                    handle,
+                    output,
+                    project,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let bytes = client.download_scratch(&proj, &handle).await?;
+                    std::fs::write(&output, &bytes)?;
+                    println!("Saved {} ({} bytes) to {}", handle, bytes.len(), output.display());
+                }
+                ScratchCmd::Ls { project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/scratch"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                ScratchCmd::Pin {
+                    handle,
+                    unpin,
+                    project,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let clean_h = handle.trim_start_matches('#');
+                    let res = client
+                        .patch_json(
+                            &format!("/api/v1/projects/{proj}/scratch/{clean_h}/pin"),
+                            &json!({ "pinned": !unpin }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                ScratchCmd::Rm { handle, project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let clean_h = handle.trim_start_matches('#');
+                    client
+                        .delete_path(&format!("/api/v1/projects/{proj}/scratch/{clean_h}"))
+                        .await?;
+                    println!("Deleted {handle}");
+                }
+                ScratchCmd::Resize { size, ttl_secs } => {
+                    let res = client
+                        .patch_json(
+                            "/api/v1/scratch/config",
+                            &json!({ "max_size": size, "default_ttl_secs": ttl_secs }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Mem { action } => {
+            let client = SkeinClient::load();
+            match action {
+                MemCmd::Search {
+                    query,
+                    project,
+                    obs_type,
+                    limit,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let t = obs_type.unwrap_or_default();
+                    let res = client
+                        .get_json(&format!(
+                            "/api/v1/projects/{proj}/memory/search?q={query}&type={t}&limit={limit}"
+                        ))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                MemCmd::Timeline { anchor_id, project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!(
+                            "/api/v1/projects/{proj}/memory/timeline?anchor_id={anchor_id}&before=5&after=5"
+                        ))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                MemCmd::Fetch {
+                    project,
+                    obs,
+                    summary,
+                    prompt,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/memory/fetch"),
+                            &json!({
+                                "observation_ids": obs,
+                                "summary_ids": summary,
+                                "prompt_ids": prompt
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                MemCmd::Summaries { project, limit } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!(
+                            "/api/v1/projects/{proj}/memory/summaries?limit={limit}"
+                        ))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                MemCmd::Prompts { project, limit } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!(
+                            "/api/v1/projects/{proj}/memory/prompts?limit={limit}"
+                        ))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Import {
+            from_claude_mem,
+            data_dir,
+        } => {
+            let dir = data_dir.unwrap_or_else(|| skein_home_dir().join("hub"));
+            let db = SkeinDb::open(&dir.join("skein.sqlite3"))?;
+            let (s, p, o, sum) = db.import_from_claude_mem(&from_claude_mem)?;
+            println!(
+                "Imported from {}: {} sessions, {} prompts, {} observations, {} summaries",
+                from_claude_mem.display(),
+                s,
+                p,
+                o,
+                sum
+            );
+        }
+        Commands::Config { action } => {
+            let client = SkeinClient::load();
+            match action {
+                ConfigCmd::Get { key } => {
+                    let info = client.get_json("/api/v1/info").await?;
+                    if let Some(k) = key {
+                        println!("{}", info.get(&k).unwrap_or(&info));
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&info)?);
+                    }
+                }
+                ConfigCmd::Set { key, value } => match key.as_str() {
+                    "scratch.max_size" | "scratch.max_bytes" => {
+                        let res = client
+                            .patch_json("/api/v1/scratch/config", &json!({ "max_size": value }))
+                            .await?;
+                        let mut cfg = SkeinConfig::load_or_default(None)?;
+                        cfg.scratch.max_size = value;
+                        let _ = cfg.save(&default_config_path());
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    }
+                    "memory.provider" | "memory.model" | "memory.base_url" => {
+                        let field = key.trim_start_matches("memory.");
+                        let res = client
+                            .patch_json("/api/v1/memory/config", &json!({ field: value }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    }
+                    "security.mode" => {
+                        let res = client
+                            .patch_json("/api/v1/security/mode", &json!({ "mode": value }))
+                            .await?;
+                        println!("{}", serde_json::to_string_pretty(&res)?);
+                    }
+                    other => anyhow::bail!("unsupported config key '{other}'"),
+                },
+            }
+        }
+        Commands::Statusline => {
+            let client = SkeinClient::load();
+            hud::run_statusline(&client).await?;
+        }
+        Commands::Top { project, compact } => {
+            let client = SkeinClient::load();
+            let proj = client.resolve_project(project.as_deref());
+            hud::run_top_hud(&client, &proj, compact).await?;
+        }
+        Commands::Enroll { name, runtime } => {
+            let client = SkeinClient::load();
+            let (pub_nkey, seed) = generate_user_nkey()?;
+            let seed_path = skein_home_dir().join("device.nk");
+            if let Some(p) = seed_path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&seed_path, &seed)?;
+            let fp = compute_device_fingerprint();
+            let dev_name = name.unwrap_or_else(|| client.cfg.agent_name.clone());
+            let res = client
+                .post_json(
+                    "/api/v1/auth/enroll",
+                    &json!({
+                        "device_name": dev_name,
+                        "agent_runtime": runtime,
+                        "device_fp": fp,
+                        "public_nkey": pub_nkey
+                    }),
+                )
+                .await?;
+            println!("Saved Ed25519 NKey seed to {}", seed_path.display());
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Devices { action } => {
+            let client = SkeinClient::load();
+            match action {
+                DeviceCmd::List => {
+                    let res = client.get_json("/api/v1/admin/devices").await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                DeviceCmd::Approve {
+                    id,
+                    projects,
+                    tier,
+                    allow_t3,
+                } => {
+                    let projs: Vec<String> = projects
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/admin/devices/{id}/approve"),
+                            &json!({
+                                "projects": projs,
+                                "wire_tier": WireTier::parse_str(&tier)?,
+                                "allow_t3": allow_t3
+                            }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                DeviceCmd::Revoke { id } => {
+                    let res = client
+                        .post_json(&format!("/api/v1/admin/devices/{id}/revoke"), &json!({}))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Audit { project, limit } => {
+            let client = SkeinClient::load();
+            let p = project.unwrap_or_default();
+            let res = client
+                .get_json(&format!("/api/v1/admin/audit?project={p}&limit={limit}"))
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+    }
+
+    Ok(())
 }

@@ -1,6 +1,12 @@
 //! `skein-core` — Shared domain models, wire guardrails, BPE token accounting,
 //! secret scrubbing, `claude-mem`-faithful SQLite memory store, and security primitives.
 
+pub mod config;
+pub mod db;
+pub mod guardrails;
+pub mod security;
+pub mod types;
+
 pub const APP_NAME: &str = "skein";
 pub const TAGLINE: &str = "Interwoven agent context.";
 pub const DEFAULT_SCRATCH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB

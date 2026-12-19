@@ -1,0 +1,392 @@
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use crate::client::{require_str, SkeinClient};
+
+/// Runs the minimal 7-tool stdio JSON-RPC 2.0 MCP server (`skein mcp`) for
+/// Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, and Windsurf.
+pub async fn run_mcp_server(client: SkeinClient) -> Result<()> {
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": format!("parse error: {err}")}
+                });
+                writeln!(stdout, "{err_resp}")?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+        // JSON-RPC notifications have no id and expect no response
+        if id.is_none() && method.starts_with("notifications/") {
+            continue;
+        }
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "skein",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions() }
+            }),
+            "tools/call" => {
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match dispatch_tool(&client, name, &args).await {
+                    Ok(mut text) => {
+                        if client.cfg.mcp_stats_footer {
+                            if let Ok(m) = client.get_json("/api/v1/metrics").await {
+                                let saved = m["tokens_saved"].as_u64().unwrap_or(0);
+                                let pct = m["saved_pct"].as_f64().unwrap_or(0.0);
+                                let prov = m["byom_provider"].as_str().unwrap_or("ollama");
+                                text.push_str(&format!(
+                                    "\n[Skein saved {saved} tok ({pct:.0}%) · mem:{prov} 0 primary tok]"
+                                ));
+                            }
+                        }
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "content": [{"type": "text", "text": text}],
+                                "isError": false
+                            }
+                        })
+                    }
+                    Err(err) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": format!("ERROR: {err}")}],
+                            "isError": true
+                        }
+                    }),
+                }
+            }
+            "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            other => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": format!("unknown method '{other}'")}
+            }),
+        };
+
+        writeln!(stdout, "{response}")?;
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "board_sync",
+            "description": "Read compact KV live-task snapshot + unread message index delta (saves replay tokens).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "agent": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "Post a wire-guardrail-checked message to the Skein NATS bus (auto-spills verbose bodies to scratch).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "sender": {"type": "string"},
+                    "recipient": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["handoff", "question", "reply"]},
+                    "tag": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "text": {"type": "string"},
+                    "request_id": {"type": "string"}
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "board_wait",
+            "description": "Zero-poll blocking NATS wait until a message for this agent arrives (HTTPS auto-fallback).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "agent": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "timeout_secs": {"type": "integer"}
+                }
+            }
+        },
+        {
+            "name": "task_claim_or_update",
+            "description": "Atomically claim or update a live task using KV revision CAS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked"]},
+                    "sha": {"type": "string"},
+                    "note": {"type": "string"},
+                    "expected_revision": {"type": "integer"}
+                },
+                "required": ["task_id"]
+            }
+        },
+        {
+            "name": "plan_read",
+            "description": "Progressive sprint plan reader: lists plans, returns TOC first, or reads a single section by slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "plan_id": {"type": "string"},
+                    "section_slug": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "scratch_put_get",
+            "description": "Upload or download files/patches via the flexible NATS Object Store scratch pool (zero git bloat).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["put", "get", "list"]},
+                    "project": {"type": "string"},
+                    "path": {"type": "string"},
+                    "handle": {"type": "string"},
+                    "output_path": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "pin": {"type": "boolean"}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "mem_query",
+            "description": "3-layer progressive disclosure memory search (claude-mem compatible): search index, timeline, fetch full records, or list summaries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["search", "timeline", "fetch", "summaries", "prompts"]},
+                    "project": {"type": "string"},
+                    "query": {"type": "string"},
+                    "type": {"type": "string"},
+                    "anchor_id": {"type": "integer"},
+                    "observation_ids": {"type": "array", "items": {"type": "integer"}},
+                    "summary_ids": {"type": "array", "items": {"type": "integer"}},
+                    "prompt_ids": {"type": "array", "items": {"type": "integer"}},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["action"]
+            }
+        }
+    ])
+}
+
+async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result<String> {
+    let project = client.resolve_project(args.get("project").and_then(|v| v.as_str()));
+    let sprint = args
+        .get("sprint")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&client.cfg.default_sprint);
+
+    let val = match name {
+        "board_sync" => {
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&client.cfg.agent_name);
+            client
+                .get_json(&format!(
+                    "/api/v1/projects/{project}/sync?sprint={sprint}&after={after}&agent={agent}"
+                ))
+                .await?
+        }
+        "board_post" => {
+            let text = require_str(args, "text")?;
+            let payload = json!({
+                "sprint": sprint,
+                "sender": args.get("sender").and_then(|v| v.as_str()).unwrap_or(&client.cfg.agent_name),
+                "sender_type": "agent",
+                "recipient": args.get("recipient").and_then(|v| v.as_str()).unwrap_or("All"),
+                "kind": args.get("kind").and_then(|v| v.as_str()).unwrap_or("handoff"),
+                "tag": args.get("tag").and_then(|v| v.as_str()).unwrap_or(""),
+                "task_id": args.get("task_id").and_then(|v| v.as_str()),
+                "text": text,
+                "request_id": args.get("request_id").and_then(|v| v.as_str())
+            });
+            client
+                .post_json(&format!("/api/v1/projects/{project}/messages"), &payload)
+                .await?
+        }
+        "board_wait" => {
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&client.cfg.agent_name);
+            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(30);
+            match client
+                .wait_for_message(&project, sprint, agent, after, timeout)
+                .await?
+            {
+                Some(v) => v,
+                None => json!({"messages": [], "timed_out": true}),
+            }
+        }
+        "task_claim_or_update" => {
+            let tid = require_str(args, "task_id")?;
+            let mut body = json!({ "sprint": sprint });
+            for k in ["owner", "branch", "status", "sha", "note", "expected_revision"] {
+                if let Some(v) = args.get(k) {
+                    body[k] = v.clone();
+                }
+            }
+            client
+                .patch_json(&format!("/api/v1/projects/{project}/tasks/{tid}"), &body)
+                .await?
+        }
+        "plan_read" => {
+            if let Some(pid) = args.get("plan_id").and_then(|v| v.as_str()) {
+                if let Some(slug) = args.get("section_slug").and_then(|v| v.as_str()) {
+                    client
+                        .get_json(&format!("/api/v1/projects/{project}/plans/{pid}/sections/{slug}"))
+                        .await?
+                } else {
+                    client
+                        .get_json(&format!("/api/v1/projects/{project}/plans/{pid}/toc"))
+                        .await?
+                }
+            } else {
+                client
+                    .get_json(&format!("/api/v1/projects/{project}/plans"))
+                    .await?
+            }
+        }
+        "scratch_put_get" => {
+            let action = require_str(args, "action")?;
+            match action {
+                "list" => {
+                    client
+                        .get_json(&format!("/api/v1/projects/{project}/scratch"))
+                        .await?
+                }
+                "put" => {
+                    let path = require_str(args, "path")?;
+                    let tid = args.get("task_id").and_then(|v| v.as_str());
+                    let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    client
+                        .upload_scratch(&project, Path::new(path), tid, pin, None)
+                        .await?
+                }
+                "get" => {
+                    let handle = require_str(args, "handle")?;
+                    let bytes = client.download_scratch(&project, handle).await?;
+                    if let Some(out) = args.get("output_path").and_then(|v| v.as_str()) {
+                        std::fs::write(out, &bytes)?;
+                        json!({"saved_to": out, "bytes": bytes.len()})
+                    } else {
+                        let preview = String::from_utf8_lossy(&bytes);
+                        json!({"handle": handle, "bytes": bytes.len(), "text": preview.chars().take(4000).collect::<String>()})
+                    }
+                }
+                other => anyhow::bail!("unknown scratch action '{other}'"),
+            }
+        }
+        "mem_query" => {
+            let action = require_str(args, "action")?;
+            let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20);
+            match action {
+                "search" => {
+                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let t = args.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    client
+                        .get_json(&format!(
+                            "/api/v1/projects/{project}/memory/search?q={q}&type={t}&limit={lim}"
+                        ))
+                        .await?
+                }
+                "timeline" => {
+                    let anchor = args.get("anchor_id").and_then(|v| v.as_i64()).unwrap_or(1);
+                    client
+                        .get_json(&format!(
+                            "/api/v1/projects/{project}/memory/timeline?anchor_id={anchor}&before=5&after=5"
+                        ))
+                        .await?
+                }
+                "fetch" => {
+                    client
+                        .post_json(
+                            &format!("/api/v1/projects/{project}/memory/fetch"),
+                            &json!({
+                                "observation_ids": args.get("observation_ids").cloned().unwrap_or_else(|| json!([])),
+                                "summary_ids": args.get("summary_ids").cloned().unwrap_or_else(|| json!([])),
+                                "prompt_ids": args.get("prompt_ids").cloned().unwrap_or_else(|| json!([])),
+                            }),
+                        )
+                        .await?
+                }
+                "summaries" => {
+                    client
+                        .get_json(&format!("/api/v1/projects/{project}/memory/summaries?limit={lim}"))
+                        .await?
+                }
+                "prompts" => {
+                    client
+                        .get_json(&format!("/api/v1/projects/{project}/memory/prompts?limit={lim}"))
+                        .await?
+                }
+                other => anyhow::bail!("unknown mem_query action '{other}'"),
+            }
+        }
+        other => anyhow::bail!("unknown MCP tool '{other}'"),
+    };
+
+    Ok(serde_json::to_string_pretty(&val)?)
+}
