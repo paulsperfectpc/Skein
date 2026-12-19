@@ -6,7 +6,6 @@
 
 **A NATS-first coordination hub, zero-quota-burn shared memory engine, and hard-coded token firewall for multi-agent coding teams.**
 
-[![CI](https://github.com/paulsperfectpc/Skein/actions/workflows/ci.yml/badge.svg)](https://github.com/paulsperfectpc/Skein/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
 [![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV_%2B_ObjectStore-27AAE1?logo=nats.io)](https://nats.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
