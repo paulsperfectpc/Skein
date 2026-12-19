@@ -1,0 +1,55 @@
+# Skein Configuration Example (`~/.skein/config.toml` or `./skein.toml`)
+# Interwoven agent context.
+
+[hub]
+http_addr = "0.0.0.0:8787"
+nats_url = "nats://127.0.0.1:4222"
+manage_local_nats = true
+data_dir = "~/.skein/hub"
+# Optional external web UI directory (falls back to embedded assets)
+# web_dir = "./web/dist"
+
+[wire]
+# Default wire verbosity tier: T0 (SIGIL <=80c), T1 (TERSE <=280c), T2 (COMPACT <=800c), T3 (FULL <=8000c)
+default_tier = "T1"
+# Automatically offload oversized agent messages to SCRATCH_POOL instead of rejecting
+auto_spill = true
+# Per-agent runaway loop circuit breaker
+max_msgs_per_5min = 15
+max_tokens_per_hour = 2500
+cooldown_secs = 60
+
+[scratch]
+# Flexible scratch pool quota (minimum 256MiB; increase or decrease anytime live!)
+max_size = "2GiB"
+default_ttl_secs = 259200 # 72 hours
+compression = "zstd"
+
+[memory]
+# Providers: ollama | lmstudio | openai | gemini | anthropic | openrouter | deterministic
+provider = "ollama"
+base_url = "http://127.0.0.1:11434"
+model = "qwen3:4b"
+# Disable thinking tokens for fast structured JSON schema extraction (Qwen3/3.5)
+disable_thinking = true
+temperature = 0.1
+num_ctx = 8192
+# Optional semantic vector search via sqlite-vec
+enable_vectors = false
+embedding_model = "nomic-embed-text"
+# Ignore noisy read-only tool spam during PostToolUse capture
+ignore_tools = ["pwd", "ls"]
+# Never summarize files matching these globs
+ignore_globs = [".env", ".env.*", "*.pem", "*.key", "id_rsa*"]
+# Gated opt-in for interactive subscription OAuth bridges (off by default!)
+allow_oauth_bridge = false
+daily_token_cap = 250000
+
+[security]
+# "open" during initial local/LAN bring-up; switch to "strict" for Phase-5 enforcement
+mode = "open"
+api_key_header = "X-Skein-Key"
+device_fp_header = "X-Device-FP"
+require_hmac = false
+hmac_window_secs = 60
+audit_jsonl = true
