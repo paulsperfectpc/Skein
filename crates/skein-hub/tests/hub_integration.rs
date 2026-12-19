@@ -27,10 +27,20 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
     let admin_key = hub.state.admin_key.clone();
     let http = reqwest::Client::new();
 
-    // 1. Health & Info (verify NATS connected + flexible 2 GiB default)
+    // 1. Health & Info (verify NATS connected when nats-server is installed, + flexible 2 GiB default)
     let hz: Value = http.get(format!("{base}/healthz")).send().await.unwrap().json().await.unwrap();
     assert_eq!(hz["ok"], true);
-    assert_eq!(hz["nats"], "connected");
+    let has_nats_bin = std::process::Command::new("nats-server")
+        .arg("-v")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok();
+    if has_nats_bin {
+        assert_eq!(hz["nats"], "connected");
+    } else {
+        assert!(hz["nats"] == "connected" || hz["nats"] == "degraded");
+    }
 
     let info: Value = http.get(format!("{base}/api/v1/info")).send().await.unwrap().json().await.unwrap();
     assert_eq!(info["app"], "skein");
