@@ -32,25 +32,26 @@ pub struct RunningHub {
 /// Starts Skein Hub (optionally spawning a managed local `nats-server` sidecar).
 pub async fn start_hub(cfg: SkeinConfig) -> Result<RunningHub> {
     let data_dir = cfg.resolved_data_dir();
+    let scratch_dir = cfg.resolved_scratch_dir();
     std::fs::create_dir_all(&data_dir)?;
-    let scratch_max = cfg.scratch.max_bytes_clamped();
+    std::fs::create_dir_all(&scratch_dir)?;
 
     let mut sidecar = None;
     let mut nats_url = cfg.hub.nats_url.clone();
 
     // Try connecting to configured NATS first; if unavailable and manage_local_nats=true, launch sidecar.
-    let nats = match NatsBus::connect_and_provision(&nats_url, scratch_max).await {
+    let nats = match NatsBus::connect_and_provision(&nats_url).await {
         Ok(bus) => Some(bus),
         Err(first_err) => {
             if cfg.hub.manage_local_nats {
                 info!("NATS not running at {nats_url} ({first_err}); spawning managed local nats-server");
-                match NatsSidecar::start(&data_dir, &nats_url, scratch_max).await {
+                match NatsSidecar::start(&data_dir, &nats_url).await {
                     Ok(sc) => {
                         nats_url = sc.url.clone();
                         let mut bus = None;
                         let mut last_err = None;
                         for _ in 0..15 {
-                            match NatsBus::connect_and_provision(&nats_url, scratch_max).await {
+                            match NatsBus::connect_and_provision(&nats_url).await {
                                 Ok(b) => {
                                     bus = Some(b);
                                     break;

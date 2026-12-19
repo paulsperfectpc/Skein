@@ -46,7 +46,8 @@ services:
       SKEIN_HTTP_ADDR: "0.0.0.0:8787"
       SKEIN_NATS_URL: "nats://nats:4222"
       SKEIN_DATA_DIR: "/var/lib/skein"
-      # Flexible Scratch Pool quota (default 2GiB; min 256MiB, live-resizable up/down)
+      # Dedicated Scratch Workspace (independent of NATS JetStream file store)
+      SKEIN_SCRATCH_DIR: "/var/lib/skein/scratch"
       SKEIN_SCRATCH_MAX_SIZE: "${SKEIN_SCRATCH_MAX_SIZE:-2GiB}"
       SKEIN_SCRATCH_TTL_SECS: "${SKEIN_SCRATCH_TTL_SECS:-259200}"
       # Hard-coded Wire Guardrails
@@ -63,6 +64,7 @@ services:
       - "host.docker.internal:host-gateway"
     volumes:
       - skein_data:/var/lib/skein
+      - skein_scratch:/var/lib/skein/scratch
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
       interval: 15s
@@ -100,4 +102,5 @@ services:
 volumes:
   nats_data:
   skein_data:
+  skein_scratch:
   ollama_data:

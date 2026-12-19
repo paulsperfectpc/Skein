@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{info, warn};
+use tracing::info;
 
 use skein_core::{
     config::{
@@ -61,6 +61,7 @@ pub struct HubState {
     pub scratch_max_bytes: RwLock<u64>,
     pub scratch_ttl_secs: RwLock<u64>,
     pub data_dir: PathBuf,
+    pub scratch_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub admin_key: String,
     pub events_tx: broadcast::Sender<WsEvent>,
@@ -69,7 +70,8 @@ pub struct HubState {
 impl HubState {
     pub fn new(cfg: SkeinConfig, db: SkeinDb, nats: Option<NatsBus>) -> Result<Arc<Self>> {
         let data_dir = cfg.resolved_data_dir();
-        std::fs::create_dir_all(data_dir.join("scratch"))?;
+        let scratch_dir = cfg.resolved_scratch_dir();
+        std::fs::create_dir_all(&scratch_dir)?;
         std::fs::create_dir_all(data_dir.join("projects"))?;
 
         let admin_key = load_or_create_admin_key(&data_dir)?;
@@ -89,6 +91,7 @@ impl HubState {
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
             data_dir,
+            scratch_dir,
             web_dir,
             admin_key,
             events_tx,
@@ -234,23 +237,35 @@ impl HubState {
             created_at: now.to_rfc3339(),
         };
 
-        // Write to NATS Object Store when connected + local disk mirror for fast fallback
-        let obj_key = scratch_obj_key(&obj.project, &obj.handle);
-        if let Some(nats) = &self.nats {
-            if let Err(err) = nats.put_scratch_obj(&obj_key, &compressed).await {
-                warn!("NATS Object Store put failed ({err}); using local disk mirror");
-            }
-        }
-        let local_path = self.data_dir.join("scratch").join(format!("{}.zst", &obj.handle[1..]));
-        std::fs::write(&local_path, &compressed)?;
+        // Write compressed blob strictly to dedicated Scratch Workspace volume/directory
+        // (zero double-storage in JetStream; NATS broadcasts instant handle notifications!)
+        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
+        std::fs::write(&blob_path, &compressed)?;
 
         self.db.upsert_scratch_meta(&obj)?;
 
-        // Enforce flexible quota cap
+        // Enforce flexible quota cap via LRU eviction of oldest unpinned blobs
         let max_bytes = *self.scratch_max_bytes.read().unwrap();
         let evicted = self.db.evict_scratch_to_fit(max_bytes)?;
         for ev in evicted {
             self.remove_scratch_storage(&ev).await;
+        }
+
+        if let Some(nats) = &self.nats {
+            let _ = nats
+                .publish_sys_event(
+                    project,
+                    "s1",
+                    "scratch_put",
+                    &json!({
+                        "handle": obj.handle,
+                        "filename": obj.filename,
+                        "raw_bytes": obj.raw_bytes,
+                        "uploader": obj.uploader,
+                        "task_id": obj.task_id
+                    }),
+                )
+                .await;
         }
 
         // Credit scratch offload tokens (raw bytes / ~4 chars per token)
@@ -264,43 +279,15 @@ impl HubState {
     }
 
     pub async fn load_scratch_blob(&self, obj: &ScratchObject) -> Result<Vec<u8>> {
-        let key = scratch_obj_key(&obj.project, &obj.handle);
-        let compressed = if let Some(nats) = &self.nats {
-            match nats.get_scratch_obj(&key).await {
-                Ok(b) => b.to_vec(),
-                Err(_) => {
-                    let local_path = self
-                        .data_dir
-                        .join("scratch")
-                        .join(format!("{}.zst", &obj.handle[1..]));
-                    std::fs::read(local_path)?
-                }
-            }
-        } else {
-            let local_path = self
-                .data_dir
-                .join("scratch")
-                .join(format!("{}.zst", &obj.handle[1..]));
-            std::fs::read(local_path)?
-        };
+        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
+        let compressed = std::fs::read(blob_path)?;
         Ok(zstd::decode_all(compressed.as_slice())?)
     }
 
     pub async fn remove_scratch_storage(&self, obj: &ScratchObject) {
-        let key = scratch_obj_key(&obj.project, &obj.handle);
-        if let Some(nats) = &self.nats {
-            let _ = nats.delete_scratch_obj(&key).await;
-        }
-        let local_path = self
-            .data_dir
-            .join("scratch")
-            .join(format!("{}.zst", &obj.handle[1..]));
-        let _ = std::fs::remove_file(local_path);
+        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
+        let _ = std::fs::remove_file(blob_path);
     }
-}
-
-fn scratch_obj_key(project: &str, handle: &str) -> String {
-    format!("scratch/{project}/{}", handle.trim_start_matches('#'))
 }
 
 fn load_or_create_admin_key(data_dir: &std::path::Path) -> Result<String> {
@@ -1249,7 +1236,6 @@ async fn resize_scratch_config(
         *state.scratch_max_bytes.write().unwrap() = mb;
         state.config.write().unwrap().scratch.max_size = format_bytes_human(mb);
         if let Some(nats) = &state.nats {
-            let _ = nats.resize_scratch_pool(mb).await;
             let _ = nats
                 .publish_sys_event("global", "s1", "scratch_resized", &json!({"max_bytes": mb}))
                 .await;
@@ -1446,8 +1432,6 @@ async fn upload_plan(
         .ensure_project(&project, None, state.config.read().unwrap().wire.default_tier, "");
     let (plan, toc) = state.db.insert_plan(&project, &req).map_err(err_500)?;
     if let Some(nats) = &state.nats {
-        let key = format!("plans/{project}/{}/v{}_{}.{}", plan.sprint, plan.version, plan.id, plan.format);
-        let _ = nats.put_scratch_obj(&key, req.content.as_bytes()).await;
         let _ = nats
             .publish_sys_event(&project, &plan.sprint, "plan_updated", &serde_json::to_value(&plan).unwrap_or(json!({})))
             .await;

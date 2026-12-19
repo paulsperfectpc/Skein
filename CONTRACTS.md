@@ -14,6 +14,7 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 | NATS Broker URL | `nats://127.0.0.1:4222` | `SKEIN_NATS_URL` |
 | Local Telemetry WS/HTTP (IDE Widget) | `127.0.0.1:8788` (or Hub `/ws` & `/api/v1/metrics`) | `SKEIN_TELEMETRY_ADDR` |
 | Hub Data Directory | `~/.skein/hub` | `SKEIN_DATA_DIR` |
+| Dedicated Scratch Workspace Dir | `<data_dir>/scratch` (`/var/lib/skein/scratch` in Docker) | `SKEIN_SCRATCH_DIR` |
 | Flexible Scratch Pool Quota | **`2 GiB`** (`2147483648` bytes) | `SKEIN_SCRATCH_MAX_SIZE` |
 | Scratch Pool Floor / Max | Min `256 MiB` (`268435456`) · Max user-defined (e.g. `25 GiB+`) | — |
 | Scratch Default TTL | `72h` (`259200` seconds) | `SKEIN_SCRATCH_TTL_SECS` |
@@ -23,7 +24,7 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 
 ---
 
-## 2. NATS JetStream, KV & Object Store Topology
+## 2. NATS JetStream, KV & Scratch Workspace Topology
 
 ### 2.1 Streams
 - **`SKEIN_BOARD`** (Retention: `Limits`, Storage: `File`, MaxAge: 30 days)
@@ -41,10 +42,9 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 - **`PRESENCE`** (`max_age: 45s`) — Key: `<project>.<agent_id>` (heartbeat every 15s)
 - **`METRICS`** (`history: 5`) — Keys: `savings.global`, `savings.<project>`, `savings.<agent_id>`
 
-### 2.3 Object Store
-- **`SCRATCH_POOL`** (`storage: File`, default `max_bytes: 2_147_483_648` [2 GiB], live-resizable via JetStream stream update without wiping data; JetStream server `max_file_store` sized at `max(4 GiB, scratch_max_bytes + 2 GiB)` and `max_payload: 4MB`).
-  - Scratch blob key: `scratch/<project>/<short_handle>_<filename>` (short handle = first 6–8 hex chars of SHA-256, referenced in wire frames as `#o<handle>`).
-  - Plan blob key: `plans/<project>/<sprint>/v<version>_<filename>`.
+### 2.3 Dedicated Flexible Scratch Workspace (Decoupled from JetStream)
+- Stored strictly in `SKEIN_SCRATCH_DIR` (defaults to `<data_dir>/scratch`; mounted as dedicated `skein_scratch:/var/lib/skein/scratch` volume in Docker/Portainer) — completely independent of NATS JetStream's `max_file_store` so users can scale Scratch from `256 MiB` up to `25 GiB+` / `500 GiB` without touching `nats-server.conf` or double-storing files.
+- Content-addressed (`#o<sha256_prefix>`), `zstd` compressed, default `2 GiB` quota, 72h TTL, LRU eviction of oldest unpinned files when shrunk, and instant NATS `skein.<project>.s1.sys.scratch_put` / `scratch_resized` broadcast events.
 
 ---
 
@@ -222,7 +222,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 
 ### 5.7 Flexible Scratch Pool
 - `GET /api/v1/scratch/config` → `{"max_bytes": 2147483648, "min_bytes": 268435456, "used_bytes": 0, "default_ttl_secs": 259200, "object_count": 0}`
-- `PATCH /api/v1/scratch/config` → `{"max_bytes": 5368709120, "default_ttl_secs": 259200}` (live-resizes NATS Object Store & evicts oldest unpinned blobs if shrunk!) → `200`
+- `PATCH /api/v1/scratch/config` → `{"max_bytes": 5368709120, "default_ttl_secs": 259200}` (live-resizes Scratch Workspace cap & evicts oldest unpinned blobs if shrunk!) → `200`
 - `GET /api/v1/projects/:p/scratch` → `{"objects": [ScratchObject], "used_bytes": 0, "max_bytes": 2147483648}`
 - `POST /api/v1/projects/:p/scratch` → raw bytes or multipart with headers/query `filename`, `task_id`, `uploader`, `ttl_secs`, `pin` → `201 {"object": ScratchObject, "handle": "#o9f2a1c"}`
 - `GET /api/v1/projects/:p/scratch/:handle` → streams decompressed raw bytes (`Content-Disposition`, `X-Skein-Sha256`)
@@ -274,7 +274,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 | `skein wait --as <agent> [--timeout 300]` | Zero-poll blocking NATS wait for next matching message |
 | `skein tasks list\|claim\|update ...` | Manage live tasks with atomic CAS |
 | `skein plan upload\|toc\|read ...` | Upload or progressively read sprint plans |
-| `skein scratch put\|get\|ls\|pin\|rm\|resize ...` | Use & resize the flexible NATS Object Store scratch pool |
+| `skein scratch put\|get\|ls\|pin\|rm\|resize ...` | Use & resize the dedicated flexible Scratch Workspace pool |
 | `skein mem search\|timeline\|fetch\|summaries ...` | Query interwoven project memory |
 | `skein import --from-claude-mem <path>` | Import existing `claude-mem` SQLite database into Skein |
 | `skein config get\|set <key> <value>` | View/update settings (e.g. `skein config set scratch.max_size 25GiB`) |

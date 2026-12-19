@@ -1,10 +1,8 @@
 use anyhow::{Context, Result};
-use async_nats::jetstream::{self, kv, object_store, stream};
+use async_nats::jetstream::{self, kv, stream};
 use async_nats::HeaderMap;
-use bytes::Bytes;
-use tokio::io::AsyncReadExt;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::info;
 
 use skein_core::types::{AuditEvent, Message, PresenceEntry, SavingsMetrics, Task};
 
@@ -14,11 +12,13 @@ pub struct NatsBus {
     pub tasks_kv: kv::Store,
     pub presence_kv: kv::Store,
     pub metrics_kv: kv::Store,
-    pub scratch_store: object_store::ObjectStore,
 }
 
 impl NatsBus {
-    pub async fn connect_and_provision(nats_url: &str, scratch_max_bytes: u64) -> Result<Self> {
+    /// Connects to NATS and provisions Skein's JetStream streams and KV buckets.
+    /// (Scratch workspace blobs live in their own dedicated filesystem/Docker volume,
+    /// keeping JetStream lean and independent of user scratch quotas.)
+    pub async fn connect_and_provision(nats_url: &str) -> Result<Self> {
         let client = async_nats::connect(nats_url)
             .await
             .with_context(|| format!("connecting to NATS at {nats_url}"))?;
@@ -115,25 +115,7 @@ impl NatsBus {
                 .context("creating METRICS KV bucket")?,
         };
 
-        // 5. Flexible Object Store: SCRATCH_POOL (default 2 GiB, live-resizable)
-        let scratch_store = match js.get_object_store("SCRATCH_POOL").await {
-            Ok(os) => os,
-            Err(_) => js
-                .create_object_store(object_store::Config {
-                    bucket: "SCRATCH_POOL".to_string(),
-                    description: Some("Skein flexible agent scratch pool & plans".to_string()),
-                    max_bytes: scratch_max_bytes as i64,
-                    storage: stream::StorageType::File,
-                    ..Default::default()
-                })
-                .await
-                .context("creating SCRATCH_POOL object store")?,
-        };
-
-        info!(
-            "connected to NATS JetStream at {nats_url} (SCRATCH_POOL quota = {} bytes)",
-            scratch_max_bytes
-        );
+        info!("connected to NATS JetStream at {nats_url} (streams + KV ready)");
 
         Ok(Self {
             client,
@@ -141,7 +123,6 @@ impl NatsBus {
             tasks_kv,
             presence_kv,
             metrics_kv,
-            scratch_store,
         })
     }
 
@@ -215,41 +196,6 @@ impl NatsBus {
         self.metrics_kv
             .put(key, serde_json::to_vec(metrics)?.into())
             .await?;
-        Ok(())
-    }
-
-    pub async fn put_scratch_obj(&self, key: &str, data: &[u8]) -> Result<()> {
-        let mut cursor = std::io::Cursor::new(data.to_vec());
-        self.scratch_store.put(key, &mut cursor).await?;
-        Ok(())
-    }
-
-    pub async fn get_scratch_obj(&self, key: &str) -> Result<Bytes> {
-        let mut obj = self.scratch_store.get(key).await?;
-        let mut buf = Vec::new();
-        obj.read_to_end(&mut buf).await?;
-        Ok(Bytes::from(buf))
-    }
-
-    pub async fn delete_scratch_obj(&self, key: &str) -> Result<()> {
-        let _ = self.scratch_store.delete(key).await;
-        Ok(())
-    }
-
-    /// Live-resizes the underlying JetStream `OBJ_SCRATCH_POOL` stream `max_bytes` without wiping blobs.
-    pub async fn resize_scratch_pool(&self, new_max_bytes: u64) -> Result<()> {
-        let stream_name = "OBJ_SCRATCH_POOL";
-        match self.js.get_stream(stream_name).await {
-            Ok(mut s) => {
-                let mut cfg = s.info().await?.config.clone();
-                cfg.max_bytes = new_max_bytes as i64;
-                self.js.update_stream(cfg).await?;
-                info!("live-resized NATS Object Store SCRATCH_POOL to {new_max_bytes} bytes");
-            }
-            Err(err) => {
-                warn!("could not locate OBJ_SCRATCH_POOL for live resize: {err}");
-            }
-        }
         Ok(())
     }
 

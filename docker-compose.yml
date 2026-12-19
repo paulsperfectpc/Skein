@@ -1,0 +1,105 @@
+# Skein — Production & Local Docker Compose Stack (Portainer & Standard Docker)
+# Interwoven agent context.
+#
+# Standard Docker Quickstart:
+#   git clone https://github.com/paulsperfectpc/Skein.git && cd Skein
+#   docker compose up -d
+#
+# Portainer (Stacks -> Add stack -> Git Repository):
+#   Repository URL: https://github.com/paulsperfectpc/Skein
+#   Compose path:   docker-compose.yml  (default)
+#   Set env vars in Portainer UI (e.g., SKEIN_MEMORY_BASE_URL, SKEIN_SCRATCH_MAX_SIZE) -> Deploy!
+#
+# Optional bundled Ollama container:
+#   SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
+#
+# Flexible Scratch Workspace (decoupled from NATS JetStream — resize freely anytime!):
+#   Default quota is 2GiB (min 256MiB, up to any disk budget: 10GiB, 25GiB, 100GiB+).
+#   In Portainer you can also replace `skein_scratch:/var/lib/skein/scratch` with a
+#   host bind mount (e.g., `/mnt/nas/skein-scratch:/var/lib/skein/scratch`).
+
+services:
+  nats:
+    image: nats:2-alpine
+    container_name: skein-nats
+    restart: unless-stopped
+    command: ["-c", "/etc/nats/nats-server.conf"]
+    ports:
+      - "${SKEIN_NATS_PORT:-4222}:4222"
+      - "${SKEIN_NATS_MONITOR_PORT:-8222}:8222"
+      - "${SKEIN_NATS_WS_PORT:-9222}:9222"
+    volumes:
+      - ./deploy/nats-server.conf:/etc/nats/nats-server.conf:ro
+      - nats_data:/data/jetstream
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  skein-hub:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    image: skein-hub:local
+    container_name: skein-hub
+    restart: unless-stopped
+    depends_on:
+      nats:
+        condition: service_healthy
+    ports:
+      - "${SKEIN_HTTP_PORT:-8787}:8787"
+    environment:
+      SKEIN_HTTP_ADDR: "0.0.0.0:8787"
+      SKEIN_NATS_URL: "nats://nats:4222"
+      SKEIN_DATA_DIR: "/var/lib/skein"
+      # Dedicated Scratch Workspace (completely independent of NATS JetStream file store!)
+      SKEIN_SCRATCH_DIR: "/var/lib/skein/scratch"
+      SKEIN_SCRATCH_MAX_SIZE: "${SKEIN_SCRATCH_MAX_SIZE:-2GiB}"
+      SKEIN_SCRATCH_TTL_SECS: "${SKEIN_SCRATCH_TTL_SECS:-259200}"
+      # Hard-coded Wire Guardrails
+      SKEIN_WIRE_TIER: "${SKEIN_WIRE_TIER:-T1}"
+      SKEIN_AUTO_SPILL: "${SKEIN_AUTO_SPILL:-true}"
+      # Security posture: "open" (local/LAN) or "strict" (Phase-5 allowlist + NKeys)
+      SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-open}"
+      # BYOM Memory Worker (0 primary coding-agent quota burn)
+      SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"
+      SKEIN_MEMORY_BASE_URL: "${SKEIN_MEMORY_BASE_URL:-http://host.docker.internal:11434}"
+      SKEIN_MEMORY_MODEL: "${SKEIN_MEMORY_MODEL:-qwen3:4b}"
+      RUST_LOG: "${RUST_LOG:-info,skein_hub=info}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Hub SQLite DB, 4-table claude-mem memory store, audit log, admin key
+      - skein_data:/var/lib/skein
+      # Dedicated flexible Scratch Workspace for agent & user file sharing
+      - skein_scratch:/var/lib/skein/scratch
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Optional local BYOM Ollama container.
+  # Enable with: docker compose --profile ollama up -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: skein-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "${SKEIN_OLLAMA_PORT:-11434}:11434"
+    environment:
+      OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-3m}"
+      OLLAMA_FLASH_ATTENTION: "1"
+      OLLAMA_KV_CACHE_TYPE: "q8_0"
+    volumes:
+      - ollama_data:/root/.ollama
+
+volumes:
+  nats_data:
+  skein_data:
+  skein_scratch:
+  ollama_data:

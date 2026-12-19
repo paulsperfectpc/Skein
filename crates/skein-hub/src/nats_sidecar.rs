@@ -13,17 +13,13 @@ pub struct NatsSidecar {
 }
 
 impl NatsSidecar {
-    /// Spawns a local `nats-server` with JetStream enabled and auto-sized file store headroom.
-    pub async fn start(
-        data_dir: &Path,
-        nats_url: &str,
-        scratch_max_bytes: u64,
-    ) -> Result<Self> {
+    /// Spawns a local `nats-server` with JetStream enabled (dedicated to streams & KV; scratch uses its own filesystem pool).
+    pub async fn start(data_dir: &Path, nats_url: &str) -> Result<Self> {
         let port = parse_port_from_url(nats_url).unwrap_or(4222);
         let store_dir = data_dir.join("nats-jetstream");
         std::fs::create_dir_all(&store_dir)?;
 
-        let max_file_store = jetstream_file_store_bytes(scratch_max_bytes);
+        let max_file_store = jetstream_file_store_bytes();
         let config_path = data_dir.join("nats-server.conf");
         let conf = format!(
             "# Managed by Skein Hub — auto-generated\n\

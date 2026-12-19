@@ -127,6 +127,7 @@ impl Default for WireConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScratchConfig {
+    pub dir: Option<String>,
     pub max_size: String,
     pub default_ttl_secs: u64,
     pub compression: String,
@@ -135,6 +136,7 @@ pub struct ScratchConfig {
 impl Default for ScratchConfig {
     fn default() -> Self {
         Self {
+            dir: None,
             max_size: "2GiB".to_string(),
             default_ttl_secs: 259_200, // 72h
             compression: "zstd".to_string(),
@@ -297,6 +299,9 @@ impl SkeinConfig {
         if let Ok(v) = std::env::var("SKEIN_WEB_DIR") {
             self.hub.web_dir = Some(v);
         }
+        if let Ok(v) = std::env::var("SKEIN_SCRATCH_DIR") {
+            self.scratch.dir = Some(v);
+        }
         if let Ok(v) = std::env::var("SKEIN_SCRATCH_MAX_SIZE") {
             self.scratch.max_size = v;
         }
@@ -333,6 +338,13 @@ impl SkeinConfig {
 
     pub fn resolved_data_dir(&self) -> PathBuf {
         expand_tilde(&self.hub.data_dir)
+    }
+
+    pub fn resolved_scratch_dir(&self) -> PathBuf {
+        match &self.scratch.dir {
+            Some(d) if !d.trim().is_empty() => expand_tilde(d),
+            _ => self.resolved_data_dir().join("scratch"),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -444,11 +456,9 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
-/// Computes JetStream `max_file_store` with headroom above `scratch_max_bytes`.
-pub fn jetstream_file_store_bytes(scratch_max_bytes: u64) -> u64 {
-    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
-    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    scratch_max_bytes.saturating_add(TWO_GIB).max(FOUR_GIB)
+/// Default JetStream `max_file_store` ceiling (dedicated strictly to streams & KV; decoupled from Scratch Pool).
+pub fn jetstream_file_store_bytes() -> u64 {
+    6 * 1024 * 1024 * 1024 // 6 GiB
 }
 
 #[cfg(test)]

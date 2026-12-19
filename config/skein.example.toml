@@ -20,6 +20,8 @@ max_tokens_per_hour = 2500
 cooldown_secs = 60
 
 [scratch]
+# Separate Scratch Workspace directory (defaults to <data_dir>/scratch; independent of NATS JetStream!)
+# dir = "/var/lib/skein/scratch"
 # Flexible scratch pool quota (minimum 256MiB; increase or decrease anytime live!)
 max_size = "2GiB"
 default_ttl_secs = 259200 # 72 hours

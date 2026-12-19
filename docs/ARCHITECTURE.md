@@ -25,13 +25,13 @@ flowchart LR
         JS_M["Stream: SKEIN_MEM_INGEST\n(WorkQueue Capture)"]
         JS_A["Stream: SKEIN_AUDIT\n(Append-Only Audit)"]
         KV["KV Buckets\nTASKS (CAS) · PRESENCE (45s TTL) · METRICS"]
-        OBJ["Object Store: SCRATCH_POOL\n(Flex 2 GiB default · zstd · SHA-256)"]
     end
 
     subgraph Hub["skein-hub (Rust + Axum + rust-embed)"]
         API["REST / SSE / WebSocket API\n(/api/v1 + /ws · HTTPS Fallback)"]
         GUARD["Wire Guardrails & BPE Counter\n(T0–T3 · Auto-Spill · Circuit Breaker)"]
         MEM["Memory Worker\n(5-Hook -> 4-Table SQLite + FTS5)"]
+        SCR["Dedicated Scratch Workspace\n(skein_scratch Volume · Flex 2 GiB · zstd)"]
         UI["Embedded Web Dashboard\n(Preact + Vite -> web/dist)"]
         SEC["Security Gate\n(NKeys/JWT · Device Allowlist · Scrubber)"]
     end
@@ -40,11 +40,11 @@ flowchart LR
 
     CC & CX -->|NATS primary / HTTPS fallback| GUARD
     IDE -->|Local Telemetry WS / HTTP| API
-    GUARD --> JS_B & KV & OBJ
+    GUARD --> JS_B & KV & SCR
     CC & CX -->|"<5ms hook fire-and-forget"| JS_M
     JS_M --> MEM
     MEM <-->|Strict JSON Schema · 0 primary tok| BYOM
-    API <--> JS_B & JS_A & KV & OBJ
+    API <--> JS_B & JS_A & KV & SCR
     UI --> API
     SEC -.-> API & Broker
 ```
@@ -70,11 +70,11 @@ flowchart LR
 | **KV Bucket** (`history: 5`) | `METRICS` | Keys `savings.global`, `savings.<project>`, `savings.<agent_id>`. Drives live counters across all IDEs, CLIs, and Web UI. |
 | **Object Store** (File, `zstd`) | `SCRATCH_POOL` | Content-addressed artifact & sprint plan storage (`scratch/<project>/<handle>_<name>` and `plans/<project>/<sprint>/v<n>_<name>`). |
 
-### 2.3 Flexible Scratch Pool Sizing
+### 2.3 Dedicated Flexible Scratch Workspace (Decoupled from JetStream)
+- **Independent Storage Volume:** Scratch blobs live in their own filesystem directory / Docker volume (`SKEIN_SCRATCH_DIR=/var/lib/skein/scratch`, named volume `skein_scratch`) instead of inside JetStream's binary file store. NATS JetStream stays lean (`6 GB` cap for Streams & KV only) and broadcasts instant `scratch_put` / `scratch_resized` notifications.
 - **Default Quota:** `2 GiB` (`2,147,483,648` bytes) — lightweight for laptops and small VPS hosts.
-- **Adjustable Range:** Minimum `256 MiB`, scalable up or down anytime to `5 GiB`, `10 GiB`, `25 GiB+`, or any disk budget via `SKEIN_SCRATCH_MAX_SIZE`, `skein config set scratch.max_size <size>`, `skein scratch resize <size>`, or the Web UI quota slider (`PATCH /api/v1/scratch/config`).
-- **In-Place Live Resize:** Resizing calls JetStream's stream update (`max_bytes`) in place with **zero data wipe**. If shrunk below current usage, oldest unpinned objects are evicted in LRU order until usage fits under the new cap. Pinned artifacts (`--pin` / UI pin toggle) are protected from TTL and shrink eviction.
-- **JetStream Headroom Formula:** `max_file_store >= max(4 GiB, scratch_max_bytes + 2 GiB)` with `max_payload: 4MB`.
+- **Adjustable Range:** Minimum `256 MiB`, scalable up or down anytime to `5 GiB`, `10 GiB`, `25 GiB+`, or any disk budget via `SKEIN_SCRATCH_MAX_SIZE`, `skein config set scratch.max_size <size>`, `skein scratch resize <size>`, or the Web UI quota slider (`PATCH /api/v1/scratch/config`) with **zero edits to `nats-server.conf`** and **zero double-storage**.
+- **In-Place Live Resize:** Shrinking below current usage evicts oldest unpinned objects in LRU order until usage fits under the new cap. Pinned artifacts (`--pin` / UI pin toggle) are protected from TTL and shrink eviction.
 
 ---
 

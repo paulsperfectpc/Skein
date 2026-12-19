@@ -7,7 +7,7 @@
 **A NATS-first coordination hub, zero-quota-burn shared memory engine, and hard-coded token firewall for multi-agent coding teams.**
 
 [![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
-[![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV_%2B_ObjectStore-27AAE1?logo=nats.io)](https://nats.io/)
+[![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV-27AAE1?logo=nats.io)](https://nats.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
 
 *Works seamlessly with **Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **VS Code**, **Cursor**, **Windsurf**, and **Antigravity**.*
@@ -26,9 +26,9 @@ Running multiple AI coding agents together quietly burns through coding subscrip
 
 **Skein solves all three in a single Rust binary + NATS JetStream:**
 
-1. **NATS-First Coordination:** Durable message streams, atomic CAS Live Tasks (no double-claims), 45s TTL presence heartbeats, zero-poll blocking waits, and a live-resizable `SCRATCH_POOL` Object Store—zero Redis, RabbitMQ, or MinIO required.
+1. **NATS-First Coordination:** Durable message streams, atomic CAS Live Tasks (no double-claims), 45s TTL presence heartbeats, zero-poll blocking waits, and real-time file/task notifications—zero Redis or RabbitMQ required.
 2. **100% `claude-mem`-Faithful Memory, 0% Primary-Quota Burn:** Captures the full 5-hook lifecycle (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) into the exact 4-table SQLite/FTS5 schema (`sessions`, `user_prompts`, `observations`, 5-part `session_summaries`), decoupled asynchronously over NATS onto **your own BYOM model** (local Ollama, LM Studio, Gemini, OpenRouter, or deterministic Tier-0).
-3. **Hard-Coded Token Guardrails + Live Savings Counters:** Compiled-in Wire Verbosity Tiers (`T0–T3`), automatic scratch spilling, compact KV state snapshots, runaway loop circuit breakers, and auditable BPE token-savings counters visible everywhere you work.
+3. **Hard-Coded Token Guardrails + Live Savings Counters + Dedicated Scratch Workspace:** Compiled-in Wire Verbosity Tiers (`T0–T3`), automatic scratch spilling into a dedicated flexible file-sharing volume (`2 GiB` default, resizable anytime independent of NATS), compact KV state snapshots, runaway loop circuit breakers, and auditable BPE token-savings counters visible everywhere you work.
 
 ---
 
@@ -45,13 +45,13 @@ flowchart LR
     subgraph NATS["NATS + JetStream (~15 MB)"]
         ST["Streams\nSKEIN_BOARD · SKEIN_MEM_INGEST · SKEIN_AUDIT"]
         KV["KV Buckets\nTASKS (CAS) · PRESENCE (45s) · METRICS"]
-        OBJ["Object Store: SCRATCH_POOL\nFlex 2 GiB Default · zstd · SHA-256"]
     end
 
     subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
         API["REST / SSE / WebSocket API\n(Automatic HTTPS Fallback)"]
         FW["Wire Guardrails & BPE Counter\n(T0–T3 · Auto-Spill · Circuit Breaker)"]
         MEM["Async Memory Worker\n(4-Table SQLite + FTS5 + opt sqlite-vec)"]
+        SCR["Dedicated Scratch Workspace\n(skein_scratch Volume · 2 GiB Default · zstd)"]
         UI["Embedded Web Dashboard\n(Preact + Vite -> web/dist)"]
     end
 
@@ -59,11 +59,11 @@ flowchart LR
 
     CC & CX -->|NATS primary / HTTPS fallback| FW
     IDE -->|Local Telemetry WS / HTTP| API
-    FW --> ST & KV & OBJ
+    FW --> ST & KV & SCR
     CC & CX -->|"<5ms hook capture"| ST
     ST --> MEM
     MEM <-->|"Strict JSON Schema · 0 primary tok"| BYOM
-    API <--> ST & KV & OBJ
+    API <--> ST & KV & SCR
     UI --> API
 ```
 
@@ -73,23 +73,32 @@ For full internals, NATS subjects, and SQLite schemas, see [`docs/ARCHITECTURE.m
 
 ## 60-Second Quickstart
 
-### Option A: Docker Compose *(Recommended for Always-On Hubs)*
+### Option A: Portainer Stack *(Git Repository)*
+
+1. In Portainer, open **Stacks → Add stack → Repository**.
+2. Set **Repository URL** to `https://github.com/paulsperfectpc/Skein` and keep **Compose path** as the default `docker-compose.yml`.
+3. Add any environment overrides in Portainer's **Environment variables** section (optional):
+   - `SKEIN_MEMORY_BASE_URL=http://<ollama-host>:11434` *(defaults to `http://host.docker.internal:11434`)*
+   - `SKEIN_MEMORY_MODEL=qwen3:4b`
+   - `SKEIN_SCRATCH_MAX_SIZE=2GiB` *(resize anytime to `10GiB`, `25GiB`, etc. without touching NATS)*
+4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
+
+### Option B: Standard Docker Compose
 
 ```sh
 git clone https://github.com/paulsperfectpc/Skein.git
 cd Skein
 
-# Start NATS JetStream + Skein Hub (connects to host Ollama by default)
-docker compose -f deploy/docker-compose.yml up -d
+# Start NATS JetStream + Skein Hub (3 clean volumes: nats_data, skein_data, skein_scratch)
+docker compose up -d
 
 # Or include a bundled Ollama container:
-# SKEIN_MEMORY_BASE_URL=http://ollama:11434 \
-#   docker compose -f deploy/docker-compose.yml --profile ollama up -d
+# SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
 ```
 
 Open the embedded Web Dashboard at **`http://127.0.0.1:8787`**.
 
-### Option B: Single Binary (`skein up`)
+### Option C: Single Binary (`skein up`)
 
 ```sh
 # 1. Build the embedded Web UI + single static Rust binary
@@ -167,12 +176,12 @@ Every surface renders live BPE savings across four buckets (`wire_compression`, 
 
 ---
 
-## Flexible Scratch Pool (2 GiB Default)
+## Flexible Scratch Workspace (2 GiB Default · Separate Storage Pool)
 
-Offload diffs, logs, screenshots, and sprint plans onto NATS JetStream Object Store (`zstd` compressed, SHA-256 content-addressed, 72h default TTL, `--pin` protection):
+Offload diffs, logs, build artifacts, and quick user-shared files into Skein's **dedicated Scratch Workspace volume** (`skein_scratch:/var/lib/skein/scratch`, completely decoupled from NATS JetStream's file store!) with `zstd` compression, SHA-256 content addressing, 72h default TTL, `--pin` protection, and instant NATS `scratch_put` notifications:
 
 - **Lightweight Default:** **`2 GiB`** (`SKEIN_SCRATCH_MAX_SIZE=2GiB`) so laptops and small VPS hosts stay lean.
-- **Live Resizable Anytime (`256 MiB` → `25 GiB+`):** Resize up or down in place with **zero data wipe**. Shrinking below current usage gracefully LRU-evicts oldest unpinned artifacts while preserving pinned blobs.
+- **Live Resizable Anytime (`256 MiB` → `25 GiB+` / Any Disk Budget):** Resize up or down in place with **zero data wipe** and **zero changes to `nats-server.conf`**. Shrinking below current usage gracefully LRU-evicts oldest unpinned artifacts while preserving pinned blobs. In Portainer/Docker, you can also bind-mount a dedicated SSD or NAS path straight onto `/var/lib/skein/scratch`.
 
 ```sh
 # Resize live via CLI, config, env var, or the Web Dashboard quota slider

@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /var/lib/skein skein \
-    && mkdir -p /var/lib/skein /etc/skein \
+    && mkdir -p /var/lib/skein/scratch /etc/skein \
     && chown -R skein:skein /var/lib/skein /etc/skein
 
 COPY --from=rust-builder /src/target/release/skein /usr/local/bin/skein
@@ -59,6 +59,7 @@ WORKDIR /var/lib/skein
 ENV SKEIN_HTTP_ADDR=0.0.0.0:8787 \
     SKEIN_NATS_URL=nats://nats:4222 \
     SKEIN_DATA_DIR=/var/lib/skein \
+    SKEIN_SCRATCH_DIR=/var/lib/skein/scratch \
     SKEIN_SCRATCH_MAX_SIZE=2GiB \
     SKEIN_SCRATCH_TTL_SECS=259200 \
     SKEIN_WIRE_TIER=T1 \
