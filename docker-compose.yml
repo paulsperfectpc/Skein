@@ -23,13 +23,22 @@ services:
     image: nats:2-alpine
     container_name: skein-nats
     restart: unless-stopped
-    command: ["-c", "/etc/nats/nats-server.conf"]
+    # Uses CLI flags + named volume (zero relative host file bind-mounts so Portainer Git & Web Editor stacks deploy cleanly!)
+    # For custom TLS/NKeys configs, see deploy/nats-server.conf.
+    command:
+      - "--server_name"
+      - "skein-nats"
+      - "--port"
+      - "4222"
+      - "--http_port"
+      - "8222"
+      - "--jetstream"
+      - "--store_dir"
+      - "/data/jetstream"
     ports:
       - "${SKEIN_NATS_PORT:-4222}:4222"
       - "${SKEIN_NATS_MONITOR_PORT:-8222}:8222"
-      - "${SKEIN_NATS_WS_PORT:-9222}:9222"
     volumes:
-      - ./deploy/nats-server.conf:/etc/nats/nats-server.conf:ro
       - nats_data:/data/jetstream
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
