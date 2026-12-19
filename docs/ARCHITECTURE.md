@@ -55,10 +55,10 @@ flowchart LR
 
 ### 2.1 Rust Workspace (`crates/`)
 - **`skein-core`**: Shared domain types, wire tier validators (`T0–T3`), `tiktoken-rs` BPE token accounting across 4 auditable buckets, `<private>` & regex/entropy secret scrubbing, SQLite 4-table `claude-mem` schema + FTS5 queries, and Phase-5 security primitives (`ed25519-dalek`, `nkeys`, HMAC-SHA256).
-- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, `async-nats` JetStream/KV/Object Store integration, managed local `nats-server` sidecar lifecycle, async BYOM memory worker, and `rust-embed` static asset serving for `web/dist/`.
+- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, `async-nats` JetStream/KV integration, managed local `nats-server` sidecar lifecycle, dedicated `zstd` Scratch Workspace manager, async BYOM memory worker, and `rust-embed` static asset serving for `web/dist/`.
 - **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing the hub launcher (`skein up`), BYOM wizard (`skein init`), 7-tool stdio MCP server (`skein mcp`), `<5ms` hook runner with offline spool (`skein hook`), Claude Code `statusLine` formatter (`skein statusline`), terminal HUD (`skein top`), and admin/CLI operations.
 
-### 2.2 NATS JetStream, KV & Object Store Layout
+### 2.2 NATS JetStream, KV & Storage Layout
 
 | Primitive | Name | Purpose & Guarantees |
 | :--- | :--- | :--- |
@@ -68,7 +68,7 @@ flowchart LR
 | **KV Bucket** (`history: 10`) | `TASKS` | Key `<project>.<sprint>.<task_id>`. Atomic Compare-And-Swap (CAS) `revision` prevents double-claiming (`409 ERR:REVISION_CONFLICT`). |
 | **KV Bucket** (`max_age: 45s`) | `PRESENCE` | Key `<project>.<agent_id>`. 15s agent heartbeats expire automatically when an agent crashes or disconnects. |
 | **KV Bucket** (`history: 5`) | `METRICS` | Keys `savings.global`, `savings.<project>`, `savings.<agent_id>`. Drives live counters across all IDEs, CLIs, and Web UI. |
-| **Object Store** (File, `zstd`) | `SCRATCH_POOL` | Content-addressed artifact & sprint plan storage (`scratch/<project>/<handle>_<name>` and `plans/<project>/<sprint>/v<n>_<name>`). |
+| **Dedicated Volume** (Disk, `zstd`) | `skein_scratch` (`SKEIN_SCRATCH_DIR`) | Content-addressed Scratch Workspace for agent & user file sharing (`#o<handle>`); completely decoupled from NATS JetStream file store. |
 
 ### 2.3 Dedicated Flexible Scratch Workspace (Decoupled from JetStream)
 - **Independent Storage Volume:** Scratch blobs live in their own filesystem directory / Docker volume (`SKEIN_SCRATCH_DIR=/var/lib/skein/scratch`, named volume `skein_scratch`) instead of inside JetStream's binary file store. NATS JetStream stays lean (`6 GB` cap for Streams & KV only) and broadcasts instant `scratch_put` / `scratch_resized` notifications.
