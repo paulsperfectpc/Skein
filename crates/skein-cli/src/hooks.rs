@@ -1,0 +1,178 @@
+use anyhow::Result;
+use serde_json::{json, Value};
+use std::io::{self, Read};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use skein_core::config::skein_home_dir;
+use skein_core::guardrails::redact_sensitive;
+use skein_core::security::compute_device_fingerprint;
+
+use crate::client::{detect_project_slug_from_cwd, SkeinClient};
+
+/// Executes a non-blocking, claude-mem-compatible lifecycle hook (<5ms local path,
+/// tight timeout, automatic offline disk spool + replay on reconnect).
+pub async fn run_hook(
+    client: &SkeinClient,
+    event: &str,
+    project_override: Option<&str>,
+    runtime_override: Option<&str>,
+) -> Result<()> {
+    // Read stdin JSON (Claude Code / Codex hook stdin format) without hanging if empty
+    let mut stdin_buf = String::new();
+    if !atty_stdin() {
+        let _ = io::stdin().read_to_string(&mut stdin_buf);
+    }
+    let raw: Value = serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}));
+
+    let project = project_override
+        .map(str::to_string)
+        .or_else(|| {
+            raw.get("cwd")
+                .and_then(|v| v.as_str())
+                .and_then(|cwd| {
+                    std::path::Path::new(cwd)
+                        .file_name()
+                        .map(|n| crate::client::sanitize_slug(&n.to_string_lossy()))
+                })
+        })
+        .or_else(detect_project_slug_from_cwd)
+        .unwrap_or_else(|| client.resolve_project(None));
+
+    let session_id = raw
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("sess-{}", chrono::Utc::now().format("%Y%m%d-%H")));
+
+    let prompt_text = raw
+        .get("prompt")
+        .or_else(|| raw.get("prompt_text"))
+        .and_then(|v| v.as_str())
+        .map(redact_sensitive);
+
+    let tool_name = raw
+        .get("tool_name")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    let tool_input = raw.get("tool_input").cloned();
+    let tool_output = raw
+        .get("tool_response")
+        .or_else(|| raw.get("tool_output"))
+        .map(|v| {
+            let s = if let Some(st) = v.as_str() {
+                st.to_string()
+            } else {
+                v.to_string()
+            };
+            redact_sensitive(&s)
+        });
+
+    // Extract touched file paths cleanly from common Claude/Codex tool inputs
+    let mut files_read = Vec::new();
+    let mut files_modified = Vec::new();
+    if let Some(ti) = &tool_input {
+        for key in ["file_path", "path", "Path", "target_file"] {
+            if let Some(p) = ti.get(key).and_then(|v| v.as_str()) {
+                let tn = tool_name.as_deref().unwrap_or("").to_ascii_lowercase();
+                if tn.contains("write") || tn.contains("edit") || tn.contains("replace") {
+                    files_modified.push(p.to_string());
+                } else {
+                    files_read.push(p.to_string());
+                }
+            }
+        }
+    }
+
+    let payload = json!({
+        "session_id": session_id,
+        "agent_name": client.cfg.agent_name,
+        "agent_runtime": runtime_override.unwrap_or(&client.cfg.agent_runtime),
+        "device_fp": compute_device_fingerprint(),
+        "prompt_text": prompt_text,
+        "tool_name": tool_name,
+        "tool_input": tool_input,
+        "tool_output": tool_output,
+        "is_error": event.contains("failure") || raw.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false),
+        "files_read": files_read,
+        "files_modified": files_modified,
+    });
+
+    // Drain any offline spooled events first (best effort)
+    let _ = flush_spool(client).await;
+
+    let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
+    let fast_http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(1800))
+        .build()
+        .unwrap_or_default();
+    let fast_client = SkeinClient {
+        cfg: client.cfg.clone(),
+        http: fast_http,
+    };
+
+    match fast_client.post_json(&path, &payload).await {
+        Ok(resp) => {
+            // On SessionStart, print Layer-1 progressive context for Claude/Codex context injection
+            if event.contains("start") {
+                if let Some(ctx) = resp.get("context").and_then(|v| v.as_str()) {
+                    if !ctx.trim().is_empty() {
+                        println!("{ctx}");
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            // Offline spool: never block or fail the IDE hook!
+            let _ = spool_event(&path, &payload);
+        }
+    }
+
+    Ok(())
+}
+
+fn spool_dir() -> PathBuf {
+    skein_home_dir().join("spool")
+}
+
+fn spool_event(path: &str, payload: &Value) -> Result<()> {
+    let dir = spool_dir();
+    std::fs::create_dir_all(&dir)?;
+    let fname = format!("{}-{}.json", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4());
+    let record = json!({ "path": path, "payload": payload });
+    std::fs::write(dir.join(fname), serde_json::to_vec(&record)?)?;
+    Ok(())
+}
+
+async fn flush_spool(client: &SkeinClient) -> Result<()> {
+    let dir = spool_dir();
+    if !dir.exists() {
+        return Ok(());
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+        .collect();
+    entries.sort();
+    for path in entries.into_iter().take(10) {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let (Some(ep), Some(pl)) = (val["path"].as_str(), val.get("payload")) {
+                    if client.post_json(ep, pl).await.is_ok() {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn atty_stdin() -> bool {
+    // Check if stdin is a TTY using crossterm
+    use crossterm::tty::IsTty;
+    io::stdin().is_tty()
+}

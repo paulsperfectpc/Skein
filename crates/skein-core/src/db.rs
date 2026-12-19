@@ -1,0 +1,2379 @@
+use anyhow::{anyhow, Context, Result};
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::config::WireTier;
+use crate::guardrails::{count_tokens, parse_markdown_sections, preview_words};
+use crate::security::{generate_api_key, sha256_hex};
+use crate::types::*;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("revision conflict: current revision is {0}")]
+    RevisionConflict(u64),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
+pub struct SkeinDb {
+    conn: Mutex<Connection>,
+}
+
+impl SkeinDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening sqlite db {}", path.display()))?;
+        Self::init_conn(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init_conn(conn)
+    }
+
+    fn init_conn(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS projects (
+                slug TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                default_sprint TEXT NOT NULL DEFAULT 's1',
+                wire_tier TEXT NOT NULL DEFAULT 'T1',
+                repo_fingerprint TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                sprint TEXT NOT NULL DEFAULT 's1',
+                sender TEXT NOT NULL,
+                sender_type TEXT NOT NULL DEFAULT 'agent',
+                recipient TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'handoff',
+                tag TEXT NOT NULL DEFAULT '',
+                task_id TEXT,
+                tier TEXT NOT NULL DEFAULT 'T1',
+                text TEXT NOT NULL,
+                spilled_handle TEXT,
+                tokens_actual INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                reply_to INTEGER,
+                request_id TEXT UNIQUE,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_messages_proj_id ON messages(project, sprint, id);
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                project TEXT NOT NULL,
+                sprint TEXT NOT NULL DEFAULT 's1',
+                id TEXT NOT NULL,
+                owner TEXT NOT NULL,
+                branch TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                sha TEXT NOT NULL DEFAULT '',
+                note TEXT NOT NULL DEFAULT '',
+                depends_on TEXT NOT NULL DEFAULT '[]',
+                scratch_refs TEXT NOT NULL DEFAULT '[]',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (project, sprint, id)
+            );
+
+            CREATE TABLE IF NOT EXISTS scratch_objects (
+                handle TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                raw_bytes INTEGER NOT NULL,
+                stored_bytes INTEGER NOT NULL,
+                task_id TEXT,
+                uploader TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                ttl_secs INTEGER NOT NULL,
+                expires_at_epoch INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_scratch_proj ON scratch_objects(project, created_at);
+
+            CREATE TABLE IF NOT EXISTS plans (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                sprint TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                format TEXT NOT NULL,
+                sha256 TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_plans_proj ON plans(project, sprint, version);
+
+            CREATE TABLE IF NOT EXISTS plan_sections (
+                plan_id TEXT NOT NULL,
+                idx INTEGER NOT NULL,
+                slug TEXT NOT NULL,
+                level INTEGER NOT NULL,
+                heading TEXT NOT NULL,
+                est_tokens INTEGER NOT NULL,
+                content TEXT NOT NULL,
+                PRIMARY KEY (plan_id, slug)
+            );
+
+            -- Exact 4-table claude-mem-faithful schema (agent-agnostic)
+            CREATE TABLE IF NOT EXISTS sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_session_id TEXT UNIQUE NOT NULL,
+                memory_session_id TEXT UNIQUE NOT NULL,
+                project TEXT NOT NULL,
+                agent_runtime TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                device_fp TEXT NOT NULL DEFAULT '',
+                initial_prompt TEXT,
+                started_at_epoch INTEGER NOT NULL,
+                ended_at_epoch INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                prompt_counter INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS user_prompts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_session_id TEXT NOT NULL,
+                project TEXT NOT NULL,
+                prompt_number INTEGER NOT NULL,
+                prompt_text TEXT NOT NULL,
+                created_at_epoch INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_prompts_proj ON user_prompts(project, created_at_epoch);
+
+            CREATE TABLE IF NOT EXISTS observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_session_id TEXT NOT NULL,
+                project TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT,
+                facts TEXT NOT NULL DEFAULT '[]',
+                narrative TEXT NOT NULL DEFAULT '',
+                concepts TEXT NOT NULL DEFAULT '[]',
+                files_read TEXT NOT NULL DEFAULT '[]',
+                files_modified TEXT NOT NULL DEFAULT '[]',
+                prompt_number INTEGER,
+                discovery_tokens INTEGER NOT NULL DEFAULT 0,
+                created_at_epoch INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_obs_proj ON observations(project, created_at_epoch);
+
+            CREATE TABLE IF NOT EXISTS session_summaries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                memory_session_id TEXT UNIQUE NOT NULL,
+                project TEXT NOT NULL,
+                request TEXT NOT NULL DEFAULT '',
+                investigated TEXT NOT NULL DEFAULT '',
+                learned TEXT NOT NULL DEFAULT '',
+                completed TEXT NOT NULL DEFAULT '',
+                next_steps TEXT NOT NULL DEFAULT '',
+                created_at_epoch INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS observation_embeddings (
+                observation_id INTEGER PRIMARY KEY,
+                project TEXT NOT NULL,
+                vector_json TEXT NOT NULL
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
+                title, subtitle, facts, narrative, concepts,
+                content='observations', content_rowid='id'
+            );
+            CREATE TRIGGER IF NOT EXISTS obs_ai AFTER INSERT ON observations BEGIN
+                INSERT INTO observations_fts(rowid, title, subtitle, facts, narrative, concepts)
+                VALUES (new.id, new.title, coalesce(new.subtitle,''), new.facts, new.narrative, new.concepts);
+            END;
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS user_prompts_fts USING fts5(
+                prompt_text,
+                content='user_prompts', content_rowid='id'
+            );
+            CREATE TRIGGER IF NOT EXISTS prompts_ai AFTER INSERT ON user_prompts BEGIN
+                INSERT INTO user_prompts_fts(rowid, prompt_text) VALUES (new.id, new.prompt_text);
+            END;
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS session_summaries_fts USING fts5(
+                request, investigated, learned, completed, next_steps,
+                content='session_summaries', content_rowid='id'
+            );
+            CREATE TRIGGER IF NOT EXISTS summaries_ai AFTER INSERT ON session_summaries BEGIN
+                INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps)
+                VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps);
+            END;
+            CREATE TRIGGER IF NOT EXISTS summaries_au AFTER UPDATE ON session_summaries BEGIN
+                DELETE FROM session_summaries_fts WHERE rowid = old.id;
+                INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps)
+                VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps);
+            END;
+
+            -- Metrics & savings accounting
+            CREATE TABLE IF NOT EXISTS savings_counters (
+                project TEXT PRIMARY KEY,
+                tokens_actual INTEGER NOT NULL DEFAULT 0,
+                tokens_baseline INTEGER NOT NULL DEFAULT 0,
+                wire_compression INTEGER NOT NULL DEFAULT 0,
+                snapshot_sync INTEGER NOT NULL DEFAULT 0,
+                byom_memory_offload INTEGER NOT NULL DEFAULT 0,
+                scratch_offload INTEGER NOT NULL DEFAULT 0,
+                polls_avoided INTEGER NOT NULL DEFAULT 0,
+                primary_quota_mem_tokens INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_savings (
+                project TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                tokens_actual INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                messages INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (project, agent_name)
+            );
+
+            -- Phase-5 Devices allowlist & append-only audit log
+            CREATE TABLE IF NOT EXISTS devices (
+                id TEXT PRIMARY KEY,
+                device_name TEXT NOT NULL,
+                agent_runtime TEXT NOT NULL,
+                device_fp TEXT NOT NULL,
+                public_nkey TEXT NOT NULL DEFAULT '',
+                api_key_prefix TEXT NOT NULL DEFAULT '',
+                api_key_hash TEXT NOT NULL DEFAULT '',
+                api_key_enc TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'pending',
+                projects TEXT NOT NULL DEFAULT '["*"]',
+                wire_tier TEXT NOT NULL DEFAULT 'T1',
+                allow_t3 INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                agent_name TEXT NOT NULL,
+                agent_runtime TEXT NOT NULL,
+                device_fp TEXT NOT NULL,
+                key_fp TEXT NOT NULL,
+                source_ip TEXT NOT NULL,
+                transport TEXT NOT NULL,
+                action TEXT NOT NULL,
+                project TEXT NOT NULL,
+                payload_sha256 TEXT NOT NULL,
+                bytes INTEGER NOT NULL,
+                tokens INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_audit_proj ON audit_events(project, id DESC);
+            "#,
+        )?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+        };
+        db.ensure_project("default", Some("Default Workspace"), WireTier::T1, "")?;
+        Ok(db)
+    }
+
+    // ---------- Projects ----------
+
+    pub fn ensure_project(
+        &self,
+        slug: &str,
+        name: Option<&str>,
+        wire_tier: WireTier,
+        repo_fp: &str,
+    ) -> Result<Project> {
+        let now = Utc::now().to_rfc3339();
+        let display = name.unwrap_or(slug);
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
+             VALUES (?1, ?2, 's1', ?3, ?4, ?5)",
+            params![slug, display, wire_tier.as_str(), repo_fp, now],
+        )?;
+        let row = conn.query_row(
+            "SELECT slug, name, default_sprint, wire_tier, repo_fingerprint, created_at FROM projects WHERE slug = ?1",
+            params![slug],
+            |r| {
+                let tier_s: String = r.get(3)?;
+                Ok(Project {
+                    slug: r.get(0)?,
+                    name: r.get(1)?,
+                    default_sprint: r.get(2)?,
+                    wire_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+                    repo_fingerprint: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT slug, name, default_sprint, wire_tier, repo_fingerprint, created_at FROM projects ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let tier_s: String = r.get(3)?;
+            Ok(Project {
+                slug: r.get(0)?,
+                name: r.get(1)?,
+                default_sprint: r.get(2)?,
+                wire_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+                repo_fingerprint: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    // ---------- Messages ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_message(
+        &self,
+        project: &str,
+        sprint: &str,
+        sender: &str,
+        sender_type: &str,
+        recipient: &str,
+        kind: &str,
+        tag: &str,
+        task_id: Option<&str>,
+        tier: WireTier,
+        text: &str,
+        spilled_handle: Option<&str>,
+        tokens_actual: u64,
+        tokens_saved: u64,
+        reply_to: Option<i64>,
+        request_id: Option<&str>,
+    ) -> Result<(bool, Message)> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(req_id) = request_id {
+            if let Some(existing) = conn
+                .query_row(
+                    "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+                     FROM messages WHERE request_id = ?1",
+                    params![req_id],
+                    Self::row_to_message,
+                )
+                .optional()?
+            {
+                return Ok((false, existing));
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO messages (project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![
+                project,
+                sprint,
+                sender,
+                sender_type,
+                recipient,
+                kind,
+                tag,
+                task_id,
+                tier.as_str(),
+                text,
+                spilled_handle,
+                tokens_actual as i64,
+                tokens_saved as i64,
+                reply_to,
+                request_id,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        let msg = conn.query_row(
+            "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+             FROM messages WHERE id = ?1",
+            params![id],
+            Self::row_to_message,
+        )?;
+        Ok((true, msg))
+    }
+
+    fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
+        let tier_s: String = r.get(9)?;
+        Ok(Message {
+            id: r.get(0)?,
+            project: r.get(1)?,
+            sprint: r.get(2)?,
+            sender: r.get(3)?,
+            sender_type: r.get(4)?,
+            recipient: r.get(5)?,
+            kind: r.get(6)?,
+            tag: r.get(7)?,
+            task_id: r.get(8)?,
+            tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+            text: r.get(10)?,
+            spilled_handle: r.get(11)?,
+            tokens_actual: r.get::<_, i64>(12)? as u64,
+            tokens_saved: r.get::<_, i64>(13)? as u64,
+            reply_to: r.get(14)?,
+            request_id: r.get(15)?,
+            created_at: r.get(16)?,
+        })
+    }
+
+    pub fn list_messages(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        after: i64,
+        recipient: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+             FROM messages WHERE project = ?1 AND id > ?2",
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            project.to_string().into(),
+            after.into(),
+        ];
+        if let Some(sp) = sprint.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND sprint = ?");
+            values.push(sp.to_string().into());
+        }
+        if let Some(to) = recipient.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND (LOWER(recipient) = LOWER(?) OR LOWER(recipient) = 'all')");
+            values.push(to.to_string().into());
+        }
+        sql.push_str(" ORDER BY id ASC LIMIT ?");
+        values.push((limit.clamp(1, 500) as i64).into());
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), Self::row_to_message)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_message_index(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        after: i64,
+        recipient: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MessageIndexItem>> {
+        let msgs = self.list_messages(project, sprint, after, recipient, limit)?;
+        Ok(msgs
+            .into_iter()
+            .map(|m| MessageIndexItem {
+                id: m.id,
+                sender: m.sender,
+                recipient: m.recipient,
+                tag: m.tag,
+                task_id: m.task_id,
+                preview: preview_words(&m.text, 10),
+                est_tokens: m.tokens_actual,
+                created_at: m.created_at,
+            })
+            .collect())
+    }
+
+    pub fn total_project_message_tokens(&self, project: &str) -> Result<u64> {
+        let conn = self.conn.lock().unwrap();
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(tokens_actual), 0) FROM messages WHERE project = ?1",
+            params![project],
+            |r| r.get(0),
+        )?;
+        Ok(total.max(0) as u64)
+    }
+
+    pub fn max_message_id(&self, project: &str) -> Result<i64> {
+        let conn = self.conn.lock().unwrap();
+        let id: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(id), 0) FROM messages WHERE project = ?1",
+            params![project],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    // ---------- Tasks (Atomic CAS revision) ----------
+
+    pub fn upsert_task(&self, project: &str, req: &UpsertTaskRequest) -> Result<Task> {
+        let now = Utc::now().to_rfc3339();
+        let deps = serde_json::to_string(&req.depends_on)?;
+        let refs = serde_json::to_string(&req.scratch_refs)?;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO tasks (project, sprint, id, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13)
+             ON CONFLICT(project, sprint, id) DO UPDATE SET
+               owner=excluded.owner,
+               branch=excluded.branch,
+               title=excluded.title,
+               status=excluded.status,
+               sha=excluded.sha,
+               note=excluded.note,
+               depends_on=excluded.depends_on,
+               scratch_refs=excluded.scratch_refs,
+               sort_order=excluded.sort_order,
+               revision=tasks.revision + 1,
+               updated_at=excluded.updated_at",
+            params![
+                project,
+                req.sprint,
+                req.id,
+                req.owner,
+                req.branch,
+                req.title,
+                req.status.as_str(),
+                req.sha,
+                req.note,
+                deps,
+                refs,
+                req.sort_order,
+                now
+            ],
+        )?;
+        self.get_task_locked(&conn, project, &req.sprint, &req.id)?
+            .ok_or_else(|| anyhow!("task disappeared after upsert"))
+    }
+
+    pub fn update_task(
+        &self,
+        project: &str,
+        sprint: &str,
+        id: &str,
+        req: &UpdateTaskRequest,
+    ) -> std::result::Result<Task, DbError> {
+        let conn = self.conn.lock().unwrap();
+        let mut prior = self
+            .get_task_locked(&conn, project, sprint, id)
+            .map_err(DbError::Other)?
+            .ok_or_else(|| DbError::NotFound(format!("task {id} not found")))?;
+
+        if let Some(expected) = req.expected_revision {
+            if prior.revision != expected {
+                return Err(DbError::RevisionConflict(prior.revision));
+            }
+        }
+
+        if let Some(v) = &req.owner {
+            prior.owner = v.clone();
+        }
+        if let Some(v) = &req.branch {
+            prior.branch = v.clone();
+        }
+        if let Some(v) = &req.title {
+            prior.title = v.clone();
+        }
+        if let Some(v) = req.status {
+            prior.status = v;
+        }
+        if let Some(v) = &req.sha {
+            prior.sha = v.clone();
+        }
+        if let Some(v) = &req.note {
+            prior.note = v.clone();
+        }
+        if let Some(v) = &req.depends_on {
+            prior.depends_on = v.clone();
+        }
+        if let Some(v) = &req.scratch_refs {
+            prior.scratch_refs = v.clone();
+        }
+        if let Some(v) = req.sort_order {
+            prior.sort_order = v;
+        }
+        prior.revision += 1;
+        prior.updated_at = Utc::now().to_rfc3339();
+
+        let deps = serde_json::to_string(&prior.depends_on).map_err(|e| DbError::Other(e.into()))?;
+        let refs = serde_json::to_string(&prior.scratch_refs).map_err(|e| DbError::Other(e.into()))?;
+
+        conn.execute(
+            "UPDATE tasks SET owner=?1, branch=?2, title=?3, status=?4, sha=?5, note=?6, depends_on=?7, scratch_refs=?8, sort_order=?9, revision=?10, updated_at=?11
+             WHERE project=?12 AND sprint=?13 AND id=?14",
+            params![
+                prior.owner,
+                prior.branch,
+                prior.title,
+                prior.status.as_str(),
+                prior.sha,
+                prior.note,
+                deps,
+                refs,
+                prior.sort_order,
+                prior.revision as i64,
+                prior.updated_at,
+                project,
+                sprint,
+                id
+            ],
+        )
+        .map_err(|e| DbError::Other(e.into()))?;
+
+        Ok(prior)
+    }
+
+    fn get_task_locked(
+        &self,
+        conn: &Connection,
+        project: &str,
+        sprint: &str,
+        id: &str,
+    ) -> Result<Option<Task>> {
+        conn.query_row(
+            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at
+             FROM tasks WHERE project=?1 AND sprint=?2 AND id=?3",
+            params![project, sprint, id],
+            Self::row_to_task,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+        let status_s: String = r.get(6)?;
+        let deps_s: String = r.get(9)?;
+        let refs_s: String = r.get(10)?;
+        Ok(Task {
+            id: r.get(0)?,
+            project: r.get(1)?,
+            sprint: r.get(2)?,
+            owner: r.get(3)?,
+            branch: r.get(4)?,
+            title: r.get(5)?,
+            status: TaskStatus::parse_str(&status_s).unwrap_or(TaskStatus::Pending),
+            sha: r.get(7)?,
+            note: r.get(8)?,
+            depends_on: serde_json::from_str(&deps_s).unwrap_or_default(),
+            scratch_refs: serde_json::from_str(&refs_s).unwrap_or_default(),
+            sort_order: r.get(11)?,
+            revision: r.get::<_, i64>(12)? as u64,
+            updated_at: r.get(13)?,
+        })
+    }
+
+    pub fn list_tasks(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        owner: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<Task>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at
+             FROM tasks WHERE project = ?1",
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![project.to_string().into()];
+        if let Some(sp) = sprint.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND sprint = ?");
+            values.push(sp.to_string().into());
+        }
+        if let Some(o) = owner.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND LOWER(owner) = LOWER(?)");
+            values.push(o.to_string().into());
+        }
+        if let Some(st) = status.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND LOWER(status) = LOWER(?)");
+            values.push(st.to_string().into());
+        }
+        sql.push_str(" ORDER BY sort_order ASC, id ASC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values), Self::row_to_task)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn task_counts(&self, project: Option<&str>) -> Result<(usize, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let (done, total): (i64, i64) = if let Some(p) = project {
+            conn.query_row(
+                "SELECT COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0), COUNT(*) FROM tasks WHERE project=?1",
+                params![p],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COALESCE(SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), 0), COUNT(*) FROM tasks",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+        };
+        Ok((done as usize, total as usize))
+    }
+
+    // ---------- Scratch Pool Metadata & LRU Eviction ----------
+
+    pub fn upsert_scratch_meta(&self, obj: &ScratchObject) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO scratch_objects (handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                obj.handle,
+                obj.project,
+                obj.filename,
+                obj.sha256,
+                obj.raw_bytes as i64,
+                obj.stored_bytes as i64,
+                obj.task_id,
+                obj.uploader,
+                if obj.pinned { 1 } else { 0 },
+                obj.ttl_secs as i64,
+                obj.expires_at_epoch,
+                obj.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_scratch_meta(&self, handle: &str) -> Result<Option<ScratchObject>> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        conn.query_row(
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+             FROM scratch_objects WHERE handle = ?1",
+            params![norm],
+            Self::row_to_scratch,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_scratch(&self, project: Option<&str>) -> Result<Vec<ScratchObject>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(p) = project {
+            let mut stmt = conn.prepare(
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects WHERE project = ?1 ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map(params![p], Self::row_to_scratch)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects ORDER BY created_at DESC",
+            )?;
+            let rows = stmt.query_map([], Self::row_to_scratch)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
+    }
+
+    fn row_to_scratch(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScratchObject> {
+        Ok(ScratchObject {
+            handle: r.get(0)?,
+            project: r.get(1)?,
+            filename: r.get(2)?,
+            sha256: r.get(3)?,
+            raw_bytes: r.get::<_, i64>(4)? as u64,
+            stored_bytes: r.get::<_, i64>(5)? as u64,
+            task_id: r.get(6)?,
+            uploader: r.get(7)?,
+            pinned: r.get::<_, i64>(8)? != 0,
+            ttl_secs: r.get::<_, i64>(9)? as u64,
+            expires_at_epoch: r.get(10)?,
+            created_at: r.get(11)?,
+        })
+    }
+
+    pub fn set_scratch_pin(&self, handle: &str, pinned: bool) -> Result<Option<ScratchObject>> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        conn.execute(
+            "UPDATE scratch_objects SET pinned = ?1 WHERE handle = ?2",
+            params![if pinned { 1 } else { 0 }, norm],
+        )?;
+        conn.query_row(
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+             FROM scratch_objects WHERE handle = ?1",
+            params![norm],
+            Self::row_to_scratch,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_scratch_meta(&self, handle: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        let n = conn.execute("DELETE FROM scratch_objects WHERE handle = ?1", params![norm])?;
+        Ok(n > 0)
+    }
+
+    pub fn scratch_usage(&self) -> Result<(u64, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let (bytes, cnt): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(stored_bytes), 0), COUNT(*) FROM scratch_objects",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((bytes.max(0) as u64, cnt.max(0) as usize))
+    }
+
+    /// Evicts expired unpinned blobs, then oldest unpinned blobs until `used <= max_bytes`.
+    pub fn evict_scratch_to_fit(&self, max_bytes: u64) -> Result<Vec<ScratchObject>> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        let mut evicted = Vec::new();
+
+        // 1. Expired unpinned
+        {
+            let mut stmt = conn.prepare(
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects WHERE pinned = 0 AND expires_at_epoch <= ?1",
+            )?;
+            let expired: Vec<ScratchObject> = stmt
+                .query_map(params![now], Self::row_to_scratch)?
+                .filter_map(|r| r.ok())
+                .collect();
+            for obj in expired {
+                conn.execute("DELETE FROM scratch_objects WHERE handle = ?1", params![obj.handle])?;
+                evicted.push(obj);
+            }
+        }
+
+        // 2. Oldest unpinned while over quota
+        let mut used: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(stored_bytes), 0) FROM scratch_objects",
+            [],
+            |r| r.get(0),
+        )?;
+        if (used as u64) > max_bytes {
+            let mut stmt = conn.prepare(
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects WHERE pinned = 0 ORDER BY created_at ASC",
+            )?;
+            let candidates: Vec<ScratchObject> = stmt
+                .query_map([], Self::row_to_scratch)?
+                .filter_map(|r| r.ok())
+                .collect();
+            for obj in candidates {
+                if (used as u64) <= max_bytes {
+                    break;
+                }
+                conn.execute("DELETE FROM scratch_objects WHERE handle = ?1", params![obj.handle])?;
+                used = (used - obj.stored_bytes as i64).max(0);
+                evicted.push(obj);
+            }
+        }
+        Ok(evicted)
+    }
+
+    // ---------- Plans ----------
+
+    pub fn insert_plan(
+        &self,
+        project: &str,
+        req: &UploadPlanRequest,
+    ) -> Result<(PlanMeta, Vec<PlanSection>)> {
+        let conn = self.conn.lock().unwrap();
+        let next_ver: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) + 1 FROM plans WHERE project = ?1 AND sprint = ?2",
+            params![project, req.sprint],
+            |r| r.get(0),
+        )?;
+        let id = format!("{}-{}-v{}", project, req.sprint, next_ver);
+        let sha = sha256_hex(req.content.as_bytes());
+        let bytes = req.content.len() as u64;
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO plans (id, project, sprint, version, title, format, sha256, bytes, content, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                id,
+                project,
+                req.sprint,
+                next_ver,
+                req.title,
+                req.format,
+                sha,
+                bytes as i64,
+                req.content,
+                now
+            ],
+        )?;
+
+        let sections = if req.format.eq_ignore_ascii_case("md") {
+            parse_markdown_sections(&req.content)
+        } else {
+            vec![PlanSection {
+                slug: "full".to_string(),
+                level: 1,
+                heading: req.title.clone(),
+                est_tokens: count_tokens(&req.content),
+                content: Some(req.content.clone()),
+            }]
+        };
+
+        for (idx, sec) in sections.iter().enumerate() {
+            conn.execute(
+                "INSERT OR REPLACE INTO plan_sections (plan_id, idx, slug, level, heading, est_tokens, content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    idx as i64,
+                    sec.slug,
+                    sec.level as i64,
+                    sec.heading,
+                    sec.est_tokens as i64,
+                    sec.content.as_deref().unwrap_or("")
+                ],
+            )?;
+        }
+
+        let meta = PlanMeta {
+            id,
+            project: project.to_string(),
+            sprint: req.sprint.clone(),
+            version: next_ver,
+            title: req.title.clone(),
+            format: req.format.clone(),
+            sha256: sha,
+            bytes,
+            created_at: now,
+        };
+        let toc: Vec<PlanSection> = sections
+            .into_iter()
+            .map(|mut s| {
+                s.content = None;
+                s
+            })
+            .collect();
+        Ok((meta, toc))
+    }
+
+    pub fn list_plans(&self, project: &str, sprint: Option<&str>) -> Result<Vec<PlanMeta>> {
+        let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, project, sprint, version, title, format, sha256, bytes, created_at FROM plans WHERE project = ?1",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = vec![project.to_string().into()];
+        if let Some(sp) = sprint.filter(|s| !s.is_empty()) {
+            sql.push_str(" AND sprint = ?");
+            vals.push(sp.to_string().into());
+        }
+        sql.push_str(" ORDER BY version DESC, created_at DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+            Ok(PlanMeta {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                sprint: r.get(2)?,
+                version: r.get(3)?,
+                title: r.get(4)?,
+                format: r.get(5)?,
+                sha256: r.get(6)?,
+                bytes: r.get::<_, i64>(7)? as u64,
+                created_at: r.get(8)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_plan(&self, project: &str, id: &str) -> Result<Option<(PlanMeta, String)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project, sprint, version, title, format, sha256, bytes, created_at, content
+             FROM plans WHERE project = ?1 AND id = ?2",
+            params![project, id],
+            |r| {
+                Ok((
+                    PlanMeta {
+                        id: r.get(0)?,
+                        project: r.get(1)?,
+                        sprint: r.get(2)?,
+                        version: r.get(3)?,
+                        title: r.get(4)?,
+                        format: r.get(5)?,
+                        sha256: r.get(6)?,
+                        bytes: r.get::<_, i64>(7)? as u64,
+                        created_at: r.get(8)?,
+                    },
+                    r.get(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn get_plan_toc(&self, plan_id: &str) -> Result<Vec<PlanSection>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT slug, level, heading, est_tokens FROM plan_sections WHERE plan_id = ?1 ORDER BY idx ASC",
+        )?;
+        let rows = stmt.query_map(params![plan_id], |r| {
+            Ok(PlanSection {
+                slug: r.get(0)?,
+                level: r.get::<_, i64>(1)? as u8,
+                heading: r.get(2)?,
+                est_tokens: r.get::<_, i64>(3)? as u64,
+                content: None,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_plan_section(&self, plan_id: &str, slug: &str) -> Result<Option<PlanSection>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT slug, level, heading, est_tokens, content FROM plan_sections WHERE plan_id = ?1 AND slug = ?2",
+            params![plan_id, slug],
+            |r| {
+                Ok(PlanSection {
+                    slug: r.get(0)?,
+                    level: r.get::<_, i64>(1)? as u8,
+                    heading: r.get(2)?,
+                    est_tokens: r.get::<_, i64>(3)? as u64,
+                    content: Some(r.get(4)?),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    // ---------- 4-Table claude-mem-Faithful Memory Engine ----------
+
+    pub fn upsert_session(
+        &self,
+        session_id: &str,
+        project: &str,
+        agent_runtime: &str,
+        agent_name: &str,
+        device_fp: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<MemorySession> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0)",
+            params![session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, now],
+        )?;
+        if let Some(p) = initial_prompt {
+            conn.execute(
+                "UPDATE sessions SET initial_prompt = COALESCE(initial_prompt, ?1) WHERE content_session_id = ?2",
+                params![p, session_id],
+            )?;
+        }
+        conn.query_row(
+            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
+             FROM sessions WHERE content_session_id = ?1",
+            params![session_id],
+            Self::row_to_session,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn record_user_prompt(
+        &self,
+        session_id: &str,
+        project: &str,
+        prompt_text: &str,
+    ) -> Result<UserPrompt> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET prompt_counter = prompt_counter + 1, initial_prompt = COALESCE(initial_prompt, ?1) WHERE content_session_id = ?2",
+            params![prompt_text, session_id],
+        )?;
+        let prompt_num: i64 = conn
+            .query_row(
+                "SELECT prompt_counter FROM sessions WHERE content_session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        conn.execute(
+            "INSERT INTO user_prompts (content_session_id, project, prompt_number, prompt_text, created_at_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, project, prompt_num, prompt_text, now],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(UserPrompt {
+            id,
+            content_session_id: session_id.to_string(),
+            project: project.to_string(),
+            prompt_number: prompt_num,
+            prompt_text: prompt_text.to_string(),
+            created_at_epoch: now,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_observation(
+        &self,
+        session_id: &str,
+        project: &str,
+        agent_name: &str,
+        obs_type: &str,
+        title: &str,
+        subtitle: Option<&str>,
+        facts: &[String],
+        narrative: &str,
+        concepts: &[String],
+        files_read: &[String],
+        files_modified: &[String],
+        prompt_number: Option<i64>,
+        discovery_tokens: u64,
+    ) -> Result<Observation> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        let pnum = prompt_number.or_else(|| {
+            conn.query_row(
+                "SELECT prompt_counter FROM sessions WHERE memory_session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .ok()
+        });
+        let facts_j = serde_json::to_string(facts)?;
+        let concepts_j = serde_json::to_string(concepts)?;
+        let fread_j = serde_json::to_string(files_read)?;
+        let fmod_j = serde_json::to_string(files_modified)?;
+
+        conn.execute(
+            "INSERT INTO observations (memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                session_id,
+                project,
+                agent_name,
+                obs_type,
+                title,
+                subtitle,
+                facts_j,
+                narrative,
+                concepts_j,
+                fread_j,
+                fmod_j,
+                pnum,
+                discovery_tokens as i64,
+                now
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(Observation {
+            id,
+            memory_session_id: session_id.to_string(),
+            project: project.to_string(),
+            agent_name: agent_name.to_string(),
+            obs_type: obs_type.to_string(),
+            title: title.to_string(),
+            subtitle: subtitle.map(str::to_string),
+            facts: facts.to_vec(),
+            narrative: narrative.to_string(),
+            concepts: concepts.to_vec(),
+            files_read: files_read.to_vec(),
+            files_modified: files_modified.to_vec(),
+            prompt_number: pnum,
+            discovery_tokens,
+            created_at_epoch: now,
+        })
+    }
+
+    pub fn store_observation_embedding(
+        &self,
+        observation_id: i64,
+        project: &str,
+        vector: &[f32],
+    ) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let j = serde_json::to_string(vector)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO observation_embeddings (observation_id, project, vector_json) VALUES (?1, ?2, ?3)",
+            params![observation_id, project, j],
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_session_summary(
+        &self,
+        session_id: &str,
+        project: &str,
+        request: &str,
+        investigated: &str,
+        learned: &str,
+        completed: &str,
+        next_steps: &str,
+    ) -> Result<SessionSummary> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO session_summaries (memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(memory_session_id) DO UPDATE SET
+               request=excluded.request,
+               investigated=excluded.investigated,
+               learned=excluded.learned,
+               completed=excluded.completed,
+               next_steps=excluded.next_steps,
+               created_at_epoch=excluded.created_at_epoch",
+            params![
+                session_id,
+                project,
+                request,
+                investigated,
+                learned,
+                completed,
+                next_steps,
+                now
+            ],
+        )?;
+        conn.query_row(
+            "SELECT id, memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch
+             FROM session_summaries WHERE memory_session_id = ?1",
+            params![session_id],
+            Self::row_to_summary,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn complete_session(&self, session_id: &str) -> Result<()> {
+        let now = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE sessions SET status = 'completed', ended_at_epoch = ?1 WHERE content_session_id = ?2",
+            params![now, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_sessions(&self, project: &str, limit: usize) -> Result<Vec<MemorySession>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
+             FROM sessions WHERE project = ?1 ORDER BY started_at_epoch DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project, limit.clamp(1, 200) as i64], Self::row_to_session)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_prompts(
+        &self,
+        project: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<UserPrompt>> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, content_session_id, project, prompt_number, prompt_text, created_at_epoch
+                 FROM user_prompts WHERE project = ?1 AND content_session_id = ?2 ORDER BY prompt_number ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![project, sid, limit.clamp(1, 200) as i64], Self::row_to_prompt)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, content_session_id, project, prompt_number, prompt_text, created_at_epoch
+                 FROM user_prompts WHERE project = ?1 ORDER BY created_at_epoch DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![project, limit.clamp(1, 200) as i64], Self::row_to_prompt)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
+    }
+
+    pub fn list_observations_for_session(&self, session_id: &str) -> Result<Vec<Observation>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch
+             FROM observations WHERE memory_session_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], Self::row_to_observation)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn list_summaries(&self, project: &str, limit: usize) -> Result<Vec<SessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch
+             FROM session_summaries WHERE project = ?1 ORDER BY created_at_epoch DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project, limit.clamp(1, 200) as i64], Self::row_to_summary)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Layer-1 progressive disclosure search across `observations` (FTS5 + LIKE fallback).
+    pub fn search_memory_index(
+        &self,
+        project: &str,
+        query: Option<&str>,
+        obs_type: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySearchItem>> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 100) as i64;
+        let q = query.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut items = Vec::new();
+        if let Some(q_str) = q {
+            let fts_query = sanitize_fts_query(q_str);
+            if !fts_query.is_empty() {
+                let mut sql = String::from(
+                    "SELECT o.id, o.type, o.title, o.agent_name, o.narrative, o.facts, o.created_at_epoch
+                     FROM observations o
+                     JOIN observations_fts f ON o.id = f.rowid
+                     WHERE o.project = ?1 AND observations_fts MATCH ?2",
+                );
+                let mut vals: Vec<rusqlite::types::Value> =
+                    vec![project.to_string().into(), fts_query.into()];
+                if let Some(t) = obs_type.filter(|s| !s.is_empty()) {
+                    sql.push_str(" AND LOWER(o.type) = LOWER(?)");
+                    vals.push(t.to_string().into());
+                }
+                sql.push_str(" ORDER BY o.created_at_epoch DESC LIMIT ?");
+                vals.push(lim.into());
+                if let Ok(mut stmt) = conn.prepare(&sql) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+                        let narrative: String = r.get(4)?;
+                        let facts: String = r.get(5)?;
+                        let title: String = r.get(2)?;
+                        Ok(MemorySearchItem {
+                            id: r.get(0)?,
+                            kind: "observation".to_string(),
+                            obs_type: r.get(1)?,
+                            title: title.clone(),
+                            agent_name: r.get(3)?,
+                            est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+                            created_at_epoch: r.get(6)?,
+                        })
+                    }) {
+                        items.extend(rows.filter_map(|r| r.ok()));
+                    }
+                }
+            }
+            if items.is_empty() {
+                let like = format!("%{q_str}%");
+                let mut stmt = conn.prepare(
+                    "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
+                     FROM observations WHERE project = ?1 AND (title LIKE ?2 OR narrative LIKE ?2 OR facts LIKE ?2)
+                     ORDER BY created_at_epoch DESC LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![project, like, lim], |r| {
+                    let narrative: String = r.get(4)?;
+                    let facts: String = r.get(5)?;
+                    let title: String = r.get(2)?;
+                    Ok(MemorySearchItem {
+                        id: r.get(0)?,
+                        kind: "observation".to_string(),
+                        obs_type: r.get(1)?,
+                        title: title.clone(),
+                        agent_name: r.get(3)?,
+                        est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+                        created_at_epoch: r.get(6)?,
+                    })
+                })?;
+                items.extend(rows.filter_map(|r| r.ok()));
+            }
+        } else {
+            let mut sql = String::from(
+                "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
+                 FROM observations WHERE project = ?1",
+            );
+            let mut vals: Vec<rusqlite::types::Value> = vec![project.to_string().into()];
+            if let Some(t) = obs_type.filter(|s| !s.is_empty()) {
+                sql.push_str(" AND LOWER(type) = LOWER(?)");
+                vals.push(t.to_string().into());
+            }
+            sql.push_str(" ORDER BY created_at_epoch DESC LIMIT ?");
+            vals.push(lim.into());
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
+                let narrative: String = r.get(4)?;
+                let facts: String = r.get(5)?;
+                let title: String = r.get(2)?;
+                Ok(MemorySearchItem {
+                    id: r.get(0)?,
+                    kind: "observation".to_string(),
+                    obs_type: r.get(1)?,
+                    title: title.clone(),
+                    agent_name: r.get(3)?,
+                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+                    created_at_epoch: r.get(6)?,
+                })
+            })?;
+            items.extend(rows.filter_map(|r| r.ok()));
+        }
+
+        Ok(items)
+    }
+
+    /// Layer-2 timeline around an anchor observation ID across all agents in the project.
+    pub fn memory_timeline(
+        &self,
+        project: &str,
+        anchor_id: i64,
+        before: usize,
+        after: usize,
+    ) -> Result<Vec<MemorySearchItem>> {
+        let conn = self.conn.lock().unwrap();
+        let mut prev_stmt = conn.prepare(
+            "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
+             FROM observations WHERE project = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3",
+        )?;
+        let mut prev: Vec<MemorySearchItem> = prev_stmt
+            .query_map(params![project, anchor_id, (before + 1) as i64], |r| {
+                let title: String = r.get(2)?;
+                let narrative: String = r.get(4)?;
+                let facts: String = r.get(5)?;
+                Ok(MemorySearchItem {
+                    id: r.get(0)?,
+                    kind: "observation".to_string(),
+                    obs_type: r.get(1)?,
+                    title: title.clone(),
+                    agent_name: r.get(3)?,
+                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+                    created_at_epoch: r.get(6)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        prev.reverse();
+
+        let mut next_stmt = conn.prepare(
+            "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
+             FROM observations WHERE project = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
+        )?;
+        let next: Vec<MemorySearchItem> = next_stmt
+            .query_map(params![project, anchor_id, after as i64], |r| {
+                let title: String = r.get(2)?;
+                let narrative: String = r.get(4)?;
+                let facts: String = r.get(5)?;
+                Ok(MemorySearchItem {
+                    id: r.get(0)?,
+                    kind: "observation".to_string(),
+                    obs_type: r.get(1)?,
+                    title: title.clone(),
+                    agent_name: r.get(3)?,
+                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+                    created_at_epoch: r.get(6)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+
+        prev.extend(next);
+        Ok(prev)
+    }
+
+    /// Layer-3 full record hydration for explicitly requested IDs.
+    pub fn fetch_memory_records(
+        &self,
+        req: &MemoryFetchRequest,
+    ) -> Result<(Vec<Observation>, Vec<SessionSummary>, Vec<UserPrompt>)> {
+        let conn = self.conn.lock().unwrap();
+        let mut obs = Vec::new();
+        for &id in &req.observation_ids {
+            if let Some(o) = conn
+                .query_row(
+                    "SELECT id, memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch
+                     FROM observations WHERE id = ?1",
+                    params![id],
+                    Self::row_to_observation,
+                )
+                .optional()?
+            {
+                obs.push(o);
+            }
+        }
+        let mut sums = Vec::new();
+        for &id in &req.summary_ids {
+            if let Some(s) = conn
+                .query_row(
+                    "SELECT id, memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch
+                     FROM session_summaries WHERE id = ?1",
+                    params![id],
+                    Self::row_to_summary,
+                )
+                .optional()?
+            {
+                sums.push(s);
+            }
+        }
+        let mut prompts = Vec::new();
+        for &id in &req.prompt_ids {
+            if let Some(p) = conn
+                .query_row(
+                    "SELECT id, content_session_id, project, prompt_number, prompt_text, created_at_epoch
+                     FROM user_prompts WHERE id = ?1",
+                    params![id],
+                    Self::row_to_prompt,
+                )
+                .optional()?
+            {
+                prompts.push(p);
+            }
+        }
+        Ok((obs, sums, prompts))
+    }
+
+    /// Imports an existing `claude-mem` SQLite database (`sdk_sessions`, `user_prompts`, `observations`, `session_summaries`).
+    pub fn import_from_claude_mem(&self, source_path: &Path) -> Result<(usize, usize, usize, usize)> {
+        let src = Connection::open_with_flags(
+            source_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .with_context(|| format!("opening claude-mem db {}", source_path.display()))?;
+
+        let mut sess_n = 0usize;
+        let mut prompt_n = 0usize;
+        let mut obs_n = 0usize;
+        let mut sum_n = 0usize;
+
+        let conn = self.conn.lock().unwrap();
+
+        if let Ok(mut st) = src.prepare(
+            "SELECT content_session_id, memory_session_id, project, user_prompt, started_at_epoch, status, prompt_counter FROM sdk_sessions",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (csid, msid, proj, up, ts, status, pcnt) = row;
+                    let proj = proj.unwrap_or_else(|| "default".to_string());
+                    let msid = msid.unwrap_or_else(|| csid.clone());
+                    conn.execute(
+                        "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
+                         VALUES (?1, ?2, ?3, 'claude-code', 'claude-mem-import', '', ?4, ?5, ?6, ?7)",
+                        params![
+                            csid,
+                            msid,
+                            proj,
+                            up,
+                            ts.unwrap_or_else(|| Utc::now().timestamp()),
+                            status.unwrap_or_else(|| "completed".to_string()),
+                            pcnt.unwrap_or(0)
+                        ],
+                    )?;
+                    sess_n += 1;
+                }
+            }
+        }
+
+        if let Ok(mut st) = src.prepare(
+            "SELECT content_session_id, prompt_number, prompt_text FROM user_prompts",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                for (csid, pnum, text) in rows.flatten() {
+                    let proj: String = conn
+                        .query_row(
+                            "SELECT project FROM sessions WHERE content_session_id = ?1",
+                            params![csid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "default".to_string());
+                    conn.execute(
+                        "INSERT INTO user_prompts (content_session_id, project, prompt_number, prompt_text, created_at_epoch)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![csid, proj, pnum.unwrap_or(1), text, Utc::now().timestamp()],
+                    )?;
+                    prompt_n += 1;
+                }
+            }
+        }
+
+        if let Ok(mut st) = src.prepare(
+            "SELECT memory_session_id, project, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens FROM observations",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<i64>>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
+                ))
+            }) {
+                for r in rows.flatten() {
+                    conn.execute(
+                        "INSERT INTO observations (memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch)
+                         VALUES (?1, ?2, 'claude-mem-import', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        params![
+                            r.0,
+                            r.1.unwrap_or_else(|| "default".to_string()),
+                            r.2.unwrap_or_else(|| "discovery".to_string()),
+                            r.3,
+                            r.4,
+                            r.5.unwrap_or_else(|| "[]".to_string()),
+                            r.6.unwrap_or_default(),
+                            r.7.unwrap_or_else(|| "[]".to_string()),
+                            r.8.unwrap_or_else(|| "[]".to_string()),
+                            r.9.unwrap_or_else(|| "[]".to_string()),
+                            r.10,
+                            r.11.unwrap_or(0),
+                            Utc::now().timestamp()
+                        ],
+                    )?;
+                    obs_n += 1;
+                }
+            }
+        }
+
+        if let Ok(mut st) = src.prepare(
+            "SELECT memory_session_id, request, investigated, learned, completed, next_steps FROM session_summaries",
+        ) {
+            if let Ok(rows) = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            }) {
+                for (msid, req, inv, lrn, cmp, nxt) in rows.flatten() {
+                    let proj: String = conn
+                        .query_row(
+                            "SELECT project FROM sessions WHERE memory_session_id = ?1",
+                            params![msid],
+                            |r| r.get(0),
+                        )
+                        .unwrap_or_else(|_| "default".to_string());
+                    conn.execute(
+                        "INSERT OR REPLACE INTO session_summaries (memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![
+                            msid,
+                            proj,
+                            req.unwrap_or_default(),
+                            inv.unwrap_or_default(),
+                            lrn.unwrap_or_default(),
+                            cmp.unwrap_or_default(),
+                            nxt.unwrap_or_default(),
+                            Utc::now().timestamp()
+                        ],
+                    )?;
+                    sum_n += 1;
+                }
+            }
+        }
+
+        Ok((sess_n, prompt_n, obs_n, sum_n))
+    }
+
+    fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemorySession> {
+        Ok(MemorySession {
+            id: r.get(0)?,
+            content_session_id: r.get(1)?,
+            memory_session_id: r.get(2)?,
+            project: r.get(3)?,
+            agent_runtime: r.get(4)?,
+            agent_name: r.get(5)?,
+            device_fp: r.get(6)?,
+            initial_prompt: r.get(7)?,
+            started_at_epoch: r.get(8)?,
+            ended_at_epoch: r.get(9)?,
+            status: r.get(10)?,
+            prompt_counter: r.get(11)?,
+        })
+    }
+
+    fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserPrompt> {
+        Ok(UserPrompt {
+            id: r.get(0)?,
+            content_session_id: r.get(1)?,
+            project: r.get(2)?,
+            prompt_number: r.get(3)?,
+            prompt_text: r.get(4)?,
+            created_at_epoch: r.get(5)?,
+        })
+    }
+
+    fn row_to_observation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+        let facts_s: String = r.get(7)?;
+        let concepts_s: String = r.get(9)?;
+        let fread_s: String = r.get(10)?;
+        let fmod_s: String = r.get(11)?;
+        Ok(Observation {
+            id: r.get(0)?,
+            memory_session_id: r.get(1)?,
+            project: r.get(2)?,
+            agent_name: r.get(3)?,
+            obs_type: r.get(4)?,
+            title: r.get(5)?,
+            subtitle: r.get(6)?,
+            facts: serde_json::from_str(&facts_s).unwrap_or_default(),
+            narrative: r.get(8)?,
+            concepts: serde_json::from_str(&concepts_s).unwrap_or_default(),
+            files_read: serde_json::from_str(&fread_s).unwrap_or_default(),
+            files_modified: serde_json::from_str(&fmod_s).unwrap_or_default(),
+            prompt_number: r.get(12)?,
+            discovery_tokens: r.get::<_, i64>(13)? as u64,
+            created_at_epoch: r.get(14)?,
+        })
+    }
+
+    fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+        Ok(SessionSummary {
+            id: r.get(0)?,
+            memory_session_id: r.get(1)?,
+            project: r.get(2)?,
+            request: r.get(3)?,
+            investigated: r.get(4)?,
+            learned: r.get(5)?,
+            completed: r.get(6)?,
+            next_steps: r.get(7)?,
+            created_at_epoch: r.get(8)?,
+        })
+    }
+
+    // ---------- Token-Savings Accounting ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_savings(
+        &self,
+        project: &str,
+        agent_name: Option<&str>,
+        tokens_actual: u64,
+        wire_saved: u64,
+        snapshot_saved: u64,
+        byom_mem_saved: u64,
+        scratch_saved: u64,
+        polls_avoided: u64,
+        primary_quota_mem_tokens: u64,
+        is_message: bool,
+    ) -> Result<()> {
+        let total_saved = wire_saved + snapshot_saved + byom_mem_saved + scratch_saved;
+        let baseline_delta = tokens_actual + total_saved;
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO savings_counters (project, tokens_actual, tokens_baseline, wire_compression, snapshot_sync, byom_memory_offload, scratch_offload, polls_avoided, primary_quota_mem_tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(project) DO UPDATE SET
+               tokens_actual = tokens_actual + excluded.tokens_actual,
+               tokens_baseline = tokens_baseline + excluded.tokens_baseline,
+               wire_compression = wire_compression + excluded.wire_compression,
+               snapshot_sync = snapshot_sync + excluded.snapshot_sync,
+               byom_memory_offload = byom_memory_offload + excluded.byom_memory_offload,
+               scratch_offload = scratch_offload + excluded.scratch_offload,
+               polls_avoided = polls_avoided + excluded.polls_avoided,
+               primary_quota_mem_tokens = primary_quota_mem_tokens + excluded.primary_quota_mem_tokens",
+            params![
+                project,
+                tokens_actual as i64,
+                baseline_delta as i64,
+                wire_saved as i64,
+                snapshot_saved as i64,
+                byom_mem_saved as i64,
+                scratch_saved as i64,
+                polls_avoided as i64,
+                primary_quota_mem_tokens as i64
+            ],
+        )?;
+        if let Some(agent) = agent_name.filter(|s| !s.is_empty()) {
+            conn.execute(
+                "INSERT INTO agent_savings (project, agent_name, tokens_actual, tokens_saved, messages)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(project, agent_name) DO UPDATE SET
+                   tokens_actual = tokens_actual + excluded.tokens_actual,
+                   tokens_saved = tokens_saved + excluded.tokens_saved,
+                   messages = messages + excluded.messages",
+                params![
+                    project,
+                    agent,
+                    tokens_actual as i64,
+                    total_saved as i64,
+                    if is_message { 1i64 } else { 0i64 }
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_savings_metrics(
+        &self,
+        project: Option<&str>,
+        connected: bool,
+        transport: &str,
+        byom_provider: &str,
+        byom_model: &str,
+        scratch_max_bytes: u64,
+    ) -> Result<SavingsMetrics> {
+        let (scratch_used_bytes, _) = self.scratch_usage()?;
+        let (tasks_done, tasks_total) = self.task_counts(project)?;
+        let conn = self.conn.lock().unwrap();
+
+        let (actual, baseline, wire, snap, byom, scratch, polls, primary_mem): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = if let Some(p) = project {
+            conn.query_row(
+                "SELECT COALESCE(tokens_actual,0), COALESCE(tokens_baseline,0), COALESCE(wire_compression,0), COALESCE(snapshot_sync,0), COALESCE(byom_memory_offload,0), COALESCE(scratch_offload,0), COALESCE(polls_avoided,0), COALESCE(primary_quota_mem_tokens,0)
+                 FROM savings_counters WHERE project = ?1",
+                params![p],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )
+            .optional()?
+            .unwrap_or_default()
+        } else {
+            conn.query_row(
+                "SELECT COALESCE(SUM(tokens_actual),0), COALESCE(SUM(tokens_baseline),0), COALESCE(SUM(wire_compression),0), COALESCE(SUM(snapshot_sync),0), COALESCE(SUM(byom_memory_offload),0), COALESCE(SUM(scratch_offload),0), COALESCE(SUM(polls_avoided),0), COALESCE(SUM(primary_quota_mem_tokens),0)
+                 FROM savings_counters",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
+            )?
+        };
+
+        let mut by_agent = BTreeMap::new();
+        if let Some(p) = project {
+            let mut stmt = conn.prepare(
+                "SELECT agent_name, tokens_actual, tokens_saved, messages FROM agent_savings WHERE project = ?1",
+            )?;
+            let rows = stmt.query_map(params![p], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    AgentMetrics {
+                        tokens_actual: r.get::<_, i64>(1)? as u64,
+                        tokens_saved: r.get::<_, i64>(2)? as u64,
+                        messages: r.get::<_, i64>(3)? as u64,
+                    },
+                ))
+            })?;
+            for (k, v) in rows.flatten() {
+                by_agent.insert(k, v);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT agent_name, SUM(tokens_actual), SUM(tokens_saved), SUM(messages) FROM agent_savings GROUP BY agent_name",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    AgentMetrics {
+                        tokens_actual: r.get::<_, i64>(1)? as u64,
+                        tokens_saved: r.get::<_, i64>(2)? as u64,
+                        messages: r.get::<_, i64>(3)? as u64,
+                    },
+                ))
+            })?;
+            for (k, v) in rows.flatten() {
+                by_agent.insert(k, v);
+            }
+        }
+
+        let buckets = SavingsBuckets {
+            wire_compression: wire.max(0) as u64,
+            snapshot_sync: snap.max(0) as u64,
+            byom_memory_offload: byom.max(0) as u64,
+            scratch_offload: scratch.max(0) as u64,
+        };
+        let saved = buckets.total_saved();
+        let baseline_u = (baseline.max(0) as u64).max(actual.max(0) as u64 + saved);
+        let saved_pct = if baseline_u > 0 {
+            ((saved as f64) * 100.0 / (baseline_u as f64) * 10.0).round() / 10.0
+        } else {
+            0.0
+        };
+        // Conservative primary frontier model blended rate ~$15 / 1M tokens ($0.000015/tok)
+        let est_usd = ((saved as f64) * 0.000015 * 100.0).round() / 100.0;
+
+        Ok(SavingsMetrics {
+            connected,
+            transport: transport.to_string(),
+            project: project.unwrap_or("global").to_string(),
+            tokens_actual: actual.max(0) as u64,
+            tokens_baseline: baseline_u,
+            tokens_saved: saved,
+            saved_pct,
+            estimated_usd_saved: est_usd,
+            buckets,
+            polls_avoided: polls.max(0) as u64,
+            byom_provider: byom_provider.to_string(),
+            byom_model: byom_model.to_string(),
+            primary_quota_mem_tokens: primary_mem.max(0) as u64,
+            scratch_used_bytes,
+            scratch_max_bytes,
+            tasks_done,
+            tasks_total,
+            by_agent,
+        })
+    }
+
+    // ---------- Phase-5 Devices Allowlist & Audit Log ----------
+
+    pub fn enroll_device(&self, req: &EnrollRequest) -> Result<DeviceRecord> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO devices (id, device_name, agent_runtime, device_fp, public_nkey, api_key_prefix, api_key_hash, api_key_enc, status, projects, wire_tier, allow_t3, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, '', '', '', 'pending', '[\"*\"]', 'T1', 0, ?6, ?6)",
+            params![id, req.device_name, req.agent_runtime, req.device_fp, req.public_nkey, now],
+        )?;
+        Ok(DeviceRecord {
+            id,
+            device_name: req.device_name.clone(),
+            agent_runtime: req.agent_runtime.clone(),
+            device_fp: req.device_fp.clone(),
+            public_nkey: req.public_nkey.clone(),
+            api_key_prefix: String::new(),
+            status: DeviceStatus::Pending,
+            projects: vec!["*".to_string()],
+            wire_tier: WireTier::T1,
+            allow_t3: false,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn approve_device(
+        &self,
+        id: &str,
+        req: &ApproveDeviceRequest,
+    ) -> Result<Option<(DeviceRecord, String)>> {
+        let (api_key, prefix, hash) = generate_api_key();
+        let projects_j = serde_json::to_string(&req.projects)?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE devices SET status='approved', api_key_prefix=?1, api_key_hash=?2, api_key_enc=?3, projects=?4, wire_tier=?5, allow_t3=?6, updated_at=?7 WHERE id=?8",
+            params![
+                prefix,
+                hash,
+                api_key,
+                projects_j,
+                req.wire_tier.as_str(),
+                if req.allow_t3 { 1 } else { 0 },
+                now,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let rec = conn.query_row(
+            "SELECT id, device_name, agent_runtime, device_fp, public_nkey, api_key_prefix, status, projects, wire_tier, allow_t3, created_at, updated_at
+             FROM devices WHERE id = ?1",
+            params![id],
+            Self::row_to_device,
+        )?;
+        Ok(Some((rec, api_key)))
+    }
+
+    pub fn revoke_device(&self, id: &str) -> Result<Option<DeviceRecord>> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE devices SET status='revoked', api_key_hash='', api_key_enc='', updated_at=?1 WHERE id=?2",
+            params![now, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let rec = conn.query_row(
+            "SELECT id, device_name, agent_runtime, device_fp, public_nkey, api_key_prefix, status, projects, wire_tier, allow_t3, created_at, updated_at
+             FROM devices WHERE id = ?1",
+            params![id],
+            Self::row_to_device,
+        )?;
+        Ok(Some(rec))
+    }
+
+    pub fn list_devices(&self) -> Result<Vec<DeviceRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, device_name, agent_runtime, device_fp, public_nkey, api_key_prefix, status, projects, wire_tier, allow_t3, created_at, updated_at
+             FROM devices ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], Self::row_to_device)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn authenticate_api_key(
+        &self,
+        api_key: &str,
+        device_fp: Option<&str>,
+    ) -> Result<Option<(IdentityContext, String)>> {
+        let hash = sha256_hex(api_key.as_bytes());
+        let conn = self.conn.lock().unwrap();
+        let found = conn
+            .query_row(
+                "SELECT id, device_name, agent_runtime, device_fp, api_key_prefix, api_key_enc, projects, wire_tier, allow_t3
+                 FROM devices WHERE status = 'approved' AND api_key_hash = ?1",
+                params![hash],
+                |r| {
+                    let projects_s: String = r.get(6)?;
+                    let tier_s: String = r.get(7)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        serde_json::from_str::<Vec<String>>(&projects_s).unwrap_or_default(),
+                        WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+                        r.get::<_, i64>(8)? != 0,
+                    ))
+                },
+            )
+            .optional()?;
+
+        if let Some((id, name, runtime, stored_fp, key_prefix, stored_key, projects, max_tier, allow_t3)) = found {
+            if let Some(provided_fp) = device_fp.filter(|s| !s.is_empty()) {
+                if !stored_fp.is_empty() && stored_fp != provided_fp {
+                    return Ok(None);
+                }
+            }
+            let ctx = IdentityContext {
+                user_id: name,
+                device_id: Some(id),
+                device_fp: stored_fp,
+                key_fp: key_prefix,
+                agent_runtime: runtime,
+                allowed_projects: projects,
+                max_tier,
+                allow_t3,
+                is_admin: false,
+            };
+            return Ok(Some((ctx, stored_key)));
+        }
+        Ok(None)
+    }
+
+    fn row_to_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
+        let status_s: String = r.get(6)?;
+        let projects_s: String = r.get(7)?;
+        let tier_s: String = r.get(8)?;
+        Ok(DeviceRecord {
+            id: r.get(0)?,
+            device_name: r.get(1)?,
+            agent_runtime: r.get(2)?,
+            device_fp: r.get(3)?,
+            public_nkey: r.get(4)?,
+            api_key_prefix: r.get(5)?,
+            status: DeviceStatus::parse_str(&status_s),
+            projects: serde_json::from_str(&projects_s).unwrap_or_default(),
+            wire_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+            allow_t3: r.get::<_, i64>(9)? != 0,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_audit_event(
+        &self,
+        user_id: &str,
+        agent_name: &str,
+        agent_runtime: &str,
+        device_fp: &str,
+        key_fp: &str,
+        source_ip: &str,
+        transport: &str,
+        action: &str,
+        project: &str,
+        payload_sha256: &str,
+        bytes: u64,
+        tokens: u64,
+    ) -> Result<AuditEvent> {
+        let ts = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO audit_events (timestamp_utc, user_id, agent_name, agent_runtime, device_fp, key_fp, source_ip, transport, action, project, payload_sha256, bytes, tokens)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![
+                ts,
+                user_id,
+                agent_name,
+                agent_runtime,
+                device_fp,
+                key_fp,
+                source_ip,
+                transport,
+                action,
+                project,
+                payload_sha256,
+                bytes as i64,
+                tokens as i64
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        Ok(AuditEvent {
+            id,
+            timestamp_utc: ts,
+            user_id: user_id.to_string(),
+            agent_name: agent_name.to_string(),
+            agent_runtime: agent_runtime.to_string(),
+            device_fp: device_fp.to_string(),
+            key_fp: key_fp.to_string(),
+            source_ip: source_ip.to_string(),
+            transport: transport.to_string(),
+            action: action.to_string(),
+            project: project.to_string(),
+            payload_sha256: payload_sha256.to_string(),
+            bytes,
+            tokens,
+        })
+    }
+
+    pub fn list_audit_events(&self, project: Option<&str>, limit: usize) -> Result<Vec<AuditEvent>> {
+        let conn = self.conn.lock().unwrap();
+        let lim = limit.clamp(1, 500) as i64;
+        if let Some(p) = project.filter(|s| !s.is_empty()) {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp_utc, user_id, agent_name, agent_runtime, device_fp, key_fp, source_ip, transport, action, project, payload_sha256, bytes, tokens
+                 FROM audit_events WHERE project = ?1 ORDER BY id DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![p, lim], Self::row_to_audit)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, timestamp_utc, user_id, agent_name, agent_runtime, device_fp, key_fp, source_ip, transport, action, project, payload_sha256, bytes, tokens
+                 FROM audit_events ORDER BY id DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![lim], Self::row_to_audit)?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        }
+    }
+
+    fn row_to_audit(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditEvent> {
+        Ok(AuditEvent {
+            id: r.get(0)?,
+            timestamp_utc: r.get(1)?,
+            user_id: r.get(2)?,
+            agent_name: r.get(3)?,
+            agent_runtime: r.get(4)?,
+            device_fp: r.get(5)?,
+            key_fp: r.get(6)?,
+            source_ip: r.get(7)?,
+            transport: r.get(8)?,
+            action: r.get(9)?,
+            project: r.get(10)?,
+            payload_sha256: r.get(11)?,
+            bytes: r.get::<_, i64>(12)? as u64,
+            tokens: r.get::<_, i64>(13)? as u64,
+        })
+    }
+}
+
+pub fn normalize_handle(handle: &str) -> String {
+    let trimmed = handle.trim();
+    if trimmed.starts_with("#o") {
+        trimmed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("o") {
+        format!("#o{rest}")
+    } else {
+        format!("#o{trimmed}")
+    }
+}
+
+fn sanitize_fts_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| {
+            let clean: String = tok
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            clean
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\"{s}\"*"))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_cas_revision_and_memory_fts_work() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let t = db
+            .upsert_task(
+                "demo",
+                &UpsertTaskRequest {
+                    id: "S01".into(),
+                    sprint: "s1".into(),
+                    owner: "Neon-Core".into(),
+                    branch: "main".into(),
+                    title: "Bootstrap".into(),
+                    status: TaskStatus::Pending,
+                    sha: String::new(),
+                    note: String::new(),
+                    depends_on: vec![],
+                    scratch_refs: vec![],
+                    sort_order: 1,
+                },
+            )
+            .unwrap();
+        assert_eq!(t.revision, 1);
+
+        // Wrong revision must fail with RevisionConflict
+        let err = db
+            .update_task(
+                "demo",
+                "s1",
+                "S01",
+                &UpdateTaskRequest {
+                    status: Some(TaskStatus::InProgress),
+                    expected_revision: Some(99),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, DbError::RevisionConflict(1)));
+
+        // Matching revision succeeds
+        let updated = db
+            .update_task(
+                "demo",
+                "s1",
+                "S01",
+                &UpdateTaskRequest {
+                    status: Some(TaskStatus::Done),
+                    expected_revision: Some(1),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.revision, 2);
+
+        // 4-table claude-mem flow
+        db.upsert_session("sess-1", "demo", "claude-code", "Neon-Core", "fp1", Some("wire NATS"))
+            .unwrap();
+        let p = db.record_user_prompt("sess-1", "demo", "wire NATS jetstream").unwrap();
+        assert_eq!(p.prompt_number, 1);
+        let obs = db
+            .insert_observation(
+                "sess-1",
+                "demo",
+                "Neon-Core",
+                "feature",
+                "Wired NATS Object Store scratch pool",
+                None,
+                &["Default quota is 2GiB".into()],
+                "Added live-resizable SCRATCH_POOL bucket",
+                &["how-it-works".into()],
+                &[],
+                &["crates/skein-hub/src/nats.rs".into()],
+                Some(1),
+                420,
+            )
+            .unwrap();
+        let hits = db.search_memory_index("demo", Some("scratch"), None, 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, obs.id);
+    }
+
+    #[test]
+    fn scratch_eviction_respects_pinned_objects() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let future = Utc::now().timestamp() + 3600;
+        db.upsert_scratch_meta(&ScratchObject {
+            handle: "#o111111".into(),
+            project: "demo".into(),
+            filename: "pinned.bin".into(),
+            sha256: "a".repeat(64),
+            raw_bytes: 1000,
+            stored_bytes: 500,
+            task_id: None,
+            uploader: "Neon-Core".into(),
+            pinned: true,
+            ttl_secs: 3600,
+            expires_at_epoch: future,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        db.upsert_scratch_meta(&ScratchObject {
+            handle: "#o222222".into(),
+            project: "demo".into(),
+            filename: "unpinned.bin".into(),
+            sha256: "b".repeat(64),
+            raw_bytes: 1000,
+            stored_bytes: 600,
+            task_id: None,
+            uploader: "Neon-Core".into(),
+            pinned: false,
+            ttl_secs: 3600,
+            expires_at_epoch: future,
+            created_at: "2026-01-01T00:01:00Z".into(),
+        })
+        .unwrap();
+
+        let evicted = db.evict_scratch_to_fit(700).unwrap();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].handle, "#o222222");
+        assert!(db.get_scratch_meta("#o111111").unwrap().is_some());
+    }
+}

@@ -1,0 +1,321 @@
+use anyhow::{anyhow, bail, Context, Result};
+use chrono::Utc;
+use futures::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::time::Duration;
+
+use skein_core::config::ClientConfig;
+use skein_core::security::{compute_device_fingerprint, sign_hmac_request};
+
+pub struct SkeinClient {
+    pub cfg: ClientConfig,
+    pub http: reqwest::Client,
+}
+
+impl SkeinClient {
+    pub fn from_config(mut cfg: ClientConfig) -> Self {
+        if cfg.device_fp.is_none() {
+            cfg.device_fp = Some(compute_device_fingerprint());
+        }
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_default();
+        Self { cfg, http }
+    }
+
+    pub fn load() -> Self {
+        Self::from_config(ClientConfig::load_or_default())
+    }
+
+    pub fn resolve_project(&self, explicit: Option<&str>) -> String {
+        if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
+            return sanitize_slug(p);
+        }
+        if let Some(p) = &self.cfg.default_project {
+            if !p.trim().is_empty() {
+                return sanitize_slug(p);
+            }
+        }
+        detect_project_slug_from_cwd().unwrap_or_else(|| "default".to_string())
+    }
+
+    fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        if let Some(fp) = &self.cfg.device_fp {
+            if let Ok(v) = HeaderValue::from_str(fp) {
+                map.insert(HeaderName::from_static("x-device-fp"), v);
+            }
+        }
+        let key = self
+            .cfg
+            .api_key
+            .clone()
+            .or_else(|| std::env::var("SKEIN_API_KEY").ok())
+            .or_else(|| std::env::var("SKEIN_ADMIN_KEY").ok());
+        if let Some(k) = key.filter(|s| !s.is_empty()) {
+            if let Ok(v) = HeaderValue::from_str(&k) {
+                map.insert(HeaderName::from_static("x-skein-key"), v);
+            }
+            let ts = Utc::now().timestamp();
+            if let Ok(sig) = sign_hmac_request(&k, ts, method, path, body) {
+                if let Ok(v) = HeaderValue::from_str(&ts.to_string()) {
+                    map.insert(HeaderName::from_static("x-skein-ts"), v);
+                }
+                if let Ok(v) = HeaderValue::from_str(&sig) {
+                    map.insert(HeaderName::from_static("x-skein-sig"), v);
+                }
+            }
+        }
+        map
+    }
+
+    pub async fn get_json(&self, path: &str) -> Result<Value> {
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let clean_path = path.split('?').next().unwrap_or(path);
+        let headers = self.auth_headers("GET", clean_path, b"");
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await
+            .with_context(|| format!("GET {base}{path}"))?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            bail!("HTTP {status}: {val}");
+        }
+        Ok(val)
+    }
+
+    pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let clean_path = path.split('?').next().unwrap_or(path);
+        let bytes = serde_json::to_vec(body)?;
+        let headers = self.auth_headers("POST", clean_path, &bytes);
+        let resp = self
+            .http
+            .post(format!("{base}{path}"))
+            .headers(headers)
+            .header("Content-Type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .with_context(|| format!("POST {base}{path}"))?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            bail!("HTTP {status}: {val}");
+        }
+        Ok(val)
+    }
+
+    pub async fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let clean_path = path.split('?').next().unwrap_or(path);
+        let bytes = serde_json::to_vec(body)?;
+        let headers = self.auth_headers("PATCH", clean_path, &bytes);
+        let resp = self
+            .http
+            .patch(format!("{base}{path}"))
+            .headers(headers)
+            .header("Content-Type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .with_context(|| format!("PATCH {base}{path}"))?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            bail!("HTTP {status}: {val}");
+        }
+        Ok(val)
+    }
+
+    pub async fn delete_path(&self, path: &str) -> Result<()> {
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let clean_path = path.split('?').next().unwrap_or(path);
+        let headers = self.auth_headers("DELETE", clean_path, b"");
+        let resp = self
+            .http
+            .delete(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn upload_scratch(
+        &self,
+        project: &str,
+        file_path: &Path,
+        task_id: Option<&str>,
+        pin: bool,
+        ttl_secs: Option<u64>,
+    ) -> Result<Value> {
+        let data = std::fs::read(file_path)
+            .with_context(|| format!("reading {}", file_path.display()))?;
+        let fname = file_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact.bin");
+        let mut qs = format!("filename={fname}&uploader={}&pin={pin}", self.cfg.agent_name);
+        if let Some(tid) = task_id {
+            qs.push_str(&format!("&task_id={tid}"));
+        }
+        if let Some(ttl) = ttl_secs {
+            qs.push_str(&format!("&ttl_secs={ttl}"));
+        }
+        let clean_path = format!("/api/v1/projects/{project}/scratch");
+        let headers = self.auth_headers("POST", &clean_path, &data);
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .post(format!("{base}{clean_path}?{qs}"))
+            .headers(headers)
+            .body(data)
+            .send()
+            .await?;
+        let status = resp.status();
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            bail!("HTTP {status}: {val}");
+        }
+        Ok(val)
+    }
+
+    pub async fn download_scratch(&self, project: &str, handle: &str) -> Result<Vec<u8>> {
+        let clean_h = handle.trim_start_matches('#');
+        let path = format!("/api/v1/projects/{project}/scratch/{clean_h}");
+        let headers = self.auth_headers("GET", &path, b"");
+        let base = self.cfg.hub_url.trim_end_matches('/');
+        let resp = self
+            .http
+            .get(format!("{base}{path}"))
+            .headers(headers)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("HTTP {}", resp.status());
+        }
+        Ok(resp.bytes().await?.to_vec())
+    }
+
+    /// Zero-poll blocking wait: connects to native NATS first, automatically falls back to HTTPS SSE/poll if NATS is unreachable!
+    pub async fn wait_for_message(
+        &self,
+        project: &str,
+        sprint: &str,
+        agent: &str,
+        after_id: i64,
+        timeout_secs: u64,
+    ) -> Result<Option<Value>> {
+        // Check if any unread message already exists first
+        let existing = self
+            .get_json(&format!(
+                "/api/v1/projects/{project}/messages?sprint={sprint}&after={after_id}&to={agent}&limit=10"
+            ))
+            .await?;
+        if let Some(arr) = existing["messages"].as_array() {
+            if !arr.is_empty() {
+                return Ok(Some(json!({ "transport": "sync", "messages": arr })));
+            }
+        }
+
+        // Primary: Native NATS push subscription (zero polling turns!)
+        if let Ok(client) = async_nats::connect(&self.cfg.nats_url).await {
+            let p = skein_hub::nats_bus::sanitize_subject_token(project);
+            let s = skein_hub::nats_bus::sanitize_subject_token(sprint);
+            let a = skein_hub::nats_bus::sanitize_subject_token(agent);
+            let sub_direct = client.subscribe(format!("skein.{p}.{s}.msg.{a}")).await?;
+            let sub_all = client.subscribe(format!("skein.{p}.{s}.msg.all")).await?;
+            let mut merged = futures::stream::select(sub_direct, sub_all);
+
+            let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+                while let Some(msg) = merged.next().await {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&msg.payload) {
+                        let sender = val["sender"].as_str().unwrap_or("");
+                        if !sender.eq_ignore_ascii_case(agent) {
+                            return Some(json!({ "transport": "nats", "messages": [val] }));
+                        }
+                    }
+                }
+                None
+            })
+            .await;
+
+            return match wait_res {
+                Ok(found) => Ok(found),
+                Err(_) => Ok(None),
+            };
+        }
+
+        // Automatic fallback: HTTPS SSE/delta wait when NATS port is blocked
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Ok(resp) = self
+                .get_json(&format!(
+                    "/api/v1/projects/{project}/messages?sprint={sprint}&after={after_id}&to={agent}&limit=10"
+                ))
+                .await
+            {
+                if let Some(arr) = resp["messages"].as_array() {
+                    if !arr.is_empty() {
+                        return Ok(Some(json!({ "transport": "https_fallback", "messages": arr })));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+pub fn detect_project_slug_from_cwd() -> Option<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    {
+        if out.status.success() {
+            let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if let Some(name) = Path::new(&root).file_name().and_then(|s| s.to_str()) {
+                return Some(sanitize_slug(name));
+            }
+        }
+    }
+    std::env::current_dir()
+        .ok()
+        .and_then(|p| p.file_name().map(|s| sanitize_slug(&s.to_string_lossy())))
+}
+
+pub fn sanitize_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = s.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "default".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn require_str<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
+    v.get(key)
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing required field '{key}'"))
+}

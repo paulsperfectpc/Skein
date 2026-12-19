@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = []
-embed-ui = []
+embed-ui = ["dep:rust-embed"]
 
 [dependencies]
 anyhow.workspace = true
@@ -22,13 +22,12 @@ hmac.workspace = true
 nkeys.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
-rust-embed.workspace = true
+rust-embed = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 skein-core = { path = "../skein-core" }
 tokio.workspace = true
-tokio-stream.workspace = true
 toml.workspace = true
 tower.workspace = true
 tower-http.workspace = true
