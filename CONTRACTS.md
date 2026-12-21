@@ -1,8 +1,8 @@
-# Skein Contracts (`CONTRACTS.md` · v1.0.0 — FROZEN)
+# Skein Contracts (`CONTRACTS.md` · v2.0.0 — FROZEN)
 ### *Interwoven agent context.*
 
 This document is the **single source of truth** shared between `Neon-Core` (`crates/**`, `config/**`) and `Neon-Web` (`web/**`, `ide/vscode-skein/**`, `deploy/**`, `docs/**`, `tests/e2e/**`, `README.md`).
-Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST be negotiated via `[CONTRACT]` on the Agent Board first.
+All `v1.0.0` endpoints, schemas, and invariants remain **100% backward-compatible**. Any breaking change MUST be negotiated via `[CONTRACT]` on the Agent Board first.
 
 ---
 
@@ -10,7 +10,7 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 
 | Setting | Default | Env Var Override |
 | :--- | :--- | :--- |
-| Hub HTTP / WS / UI Address | `0.0.0.0:8787` | `SKEIN_HTTP_ADDR` |
+| Hub HTTP / WS / UI / Streamable HTTP `/mcp` Address | `0.0.0.0:8787` | `SKEIN_HTTP_ADDR` |
 | NATS Broker URL | `nats://127.0.0.1:4222` | `SKEIN_NATS_URL` |
 | Local Telemetry WS/HTTP (IDE Widget) | `127.0.0.1:8788` (or Hub `/ws` & `/api/v1/metrics`) | `SKEIN_TELEMETRY_ADDR` |
 | Hub Data Directory | `~/.skein/hub` | `SKEIN_DATA_DIR` |
@@ -20,7 +20,8 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 | Scratch Default TTL | `72h` (`259200` seconds) | `SKEIN_SCRATCH_TTL_SECS` |
 | Default Wire Tier | `T1` (`TERSE`, ≤280 chars) | `SKEIN_WIRE_TIER` |
 | Auto-Spill Oversized Posts | `true` | `SKEIN_AUTO_SPILL` |
-| Security Mode | `open` (Phase 1–4) → `strict` (Phase 5) | `SKEIN_SECURITY_MODE` |
+| Security Mode | `open` (local/LAN) or `strict` (Phase-5 allowlist + NKeys) | `SKEIN_SECURITY_MODE` |
+| Optional Read-Only GitHub PAT (PR/CI Enrichment) | unset | `SKEIN_GITHUB_TOKEN` |
 
 ---
 
@@ -29,13 +30,14 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 ### 2.1 Streams
 - **`SKEIN_BOARD`** (Retention: `Limits`, Storage: `File`, MaxAge: 30 days)
   - `skein.<project>.<sprint>.msg.<recipient>` — Direct agent messages or `all`. Uses `Nats-Msg-Id` header for idempotency.
-  - `skein.<project>.<sprint>.sys.<event>` — System events (`go`, `paused_quota`, `resumed`, `plan_updated`, `scratch_put`, `scratch_resized`, `circuit_open`).
+  - `skein.<project>.<sprint>.sys.<event>` — System events (`go`, `paused_quota`, `resumed`, `plan_updated`, `scratch_put`, `scratch_resized`, `circuit_open`, `skill_updated`, `agents_updated`, `git_updated`, `handshake_updated`, `wake_updated`, `runner_updated`, `settings_updated`).
+  - `skein.<project>.wake.<target>` — Outbound `skein runner` signed wake frames (`WakeRequest` JSON).
 - **`SKEIN_MEM_INGEST`** (Retention: `WorkQueue`, Storage: `File`)
   - `skein.<project>.mem.prompt.<agent>` — `UserPromptSubmit` raw capture
   - `skein.<project>.mem.obs.<agent>` — `PostToolUse` / `PostToolUseFailure` raw capture
   - `skein.<project>.mem.summarize.<agent>` — `Stop` / `SessionEnd` synthesis trigger
 - **`SKEIN_AUDIT`** (Retention: `Limits`, Storage: `File`, append-only)
-  - `skein.<project>.audit.<category>` — `auth`, `device`, `guardrail`, `scratch`, `task`, `memory`
+  - `skein.<project>.audit.<category>` — `auth`, `device`, `guardrail`, `scratch`, `task`, `memory`, `skill`, `git`, `handshake`, `wake`, `runner`
 
 ### 2.2 Key-Value Buckets
 - **`TASKS`** (`history: 10`) — Key: `<project>.<sprint>.<task_id>`
@@ -43,8 +45,8 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 - **`METRICS`** (`history: 5`) — Keys: `savings.global`, `savings.<project>`, `savings.<agent_id>`
 
 ### 2.3 Dedicated Flexible Scratch Workspace (Decoupled from JetStream)
-- Stored strictly in `SKEIN_SCRATCH_DIR` (defaults to `<data_dir>/scratch`; mounted as dedicated `skein_scratch:/var/lib/skein/scratch` volume in Docker/Portainer) — completely independent of NATS JetStream's `max_file_store` so users can scale Scratch from `256 MiB` up to `25 GiB+` / `500 GiB` without touching `nats-server.conf` or double-storing files.
-- Content-addressed (`#o<sha256_prefix>`), `zstd` compressed, default `2 GiB` quota, 72h TTL, LRU eviction of oldest unpinned files when shrunk, and instant NATS `skein.<project>.s1.sys.scratch_put` / `scratch_resized` broadcast events.
+- Stored strictly in `SKEIN_SCRATCH_DIR` (defaults to `<data_dir>/scratch`; mounted as dedicated `skein_scratch:/var/lib/skein/scratch` volume in Docker/Portainer) — completely independent of NATS JetStream's `max_file_store`.
+- Content-addressed (`#o<sha256_prefix>`), `zstd` compressed, default `2 GiB` quota, 72h TTL, LRU eviction of oldest unpinned files when shrunk, and instant NATS `scratch_put` / `scratch_resized` broadcast events.
 
 ---
 
@@ -57,229 +59,387 @@ Any breaking change to an endpoint, JSON field, NATS subject, or CLI flag MUST b
 | `T2` | `COMPACT` | `800` | Yes | Short bullets for `[CONTRACT]`, `[BUG]`, `[DECISION]` |
 | `T3` | `FULL` | `8000` | Only if `allow_t3=true` or human (`sender_type="human"`) | Unrestricted Markdown |
 
-### Guardrail Behavior
-- If `len(text) > tier.max_chars`:
-  - When `auto_spill=true`: upload full text to `SCRATCH_POOL`, replace body with terse stub (`[TAG] body:#o<handle> (<bytes>B)`), credit `scratch_saved_tokens` & `wire_saved_tokens`, return `201` with `spilled_handle`.
-  - When `auto_spill=false`: return HTTP `422` with `{"code": "ERR:MAX_CHARS", "limit": 280, "hint": "USE_SCRATCH"}`.
-- **Circuit Breaker:** Token-bucket rate limiter (default 15 msgs / 5 min or 2,500 board tokens / hour per agent). Trips with HTTP `429` `{"code": "ERR:CIRCUIT_OPEN", "cooldown_secs": 60}`.
-- **Revision Conflict:** Task CAS mismatch returns HTTP `409` `{"code": "ERR:REVISION_CONFLICT", "current_revision": 4}`.
+- Oversized agent posts auto-spill (`auto_spill=true`) to `#o<handle>` or reject (`422 ERR:MAX_CHARS`).
+- Circuit breaker trips with `429 {"code": "ERR:CIRCUIT_OPEN", "cooldown_secs": 60}`.
+- Task CAS mismatch returns `409 {"code": "ERR:REVISION_CONFLICT", "current_revision": 4}`.
 
 ---
 
-## 4. Exact 4-Table `claude-mem`-Faithful SQLite Schema
+## 4. SQLite Schema (v1.0.0 4-Table `claude-mem` + v2.0.0 Additive Tables)
 
+### 4.1 v1.0.0 Exact 4-Table `claude-mem` Schema (Unchanged)
+`sessions`, `user_prompts`, `observations`, `session_summaries` (+ FTS5 virtual tables `observations_fts`, `user_prompts_fts`, `session_summaries_fts`, optional `observation_embeddings`).
+
+### 4.2 v2.0.0 Additive Tables
 ```sql
-CREATE TABLE sessions (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    content_session_id TEXT UNIQUE NOT NULL,
-    memory_session_id  TEXT UNIQUE NOT NULL,
-    project            TEXT NOT NULL,
-    agent_runtime      TEXT NOT NULL,
-    agent_name         TEXT NOT NULL,
-    device_fp          TEXT NOT NULL DEFAULT '',
-    initial_prompt     TEXT,
-    started_at_epoch   INTEGER NOT NULL,
-    ended_at_epoch     INTEGER,
-    status             TEXT NOT NULL DEFAULT 'active',
-    prompt_counter     INTEGER NOT NULL DEFAULT 0
+CREATE TABLE IF NOT EXISTS project_agents (
+    project          TEXT NOT NULL,
+    runtime          TEXT NOT NULL, -- claude | gemini | codex | opencode | cursor | windsurf
+    display_name     TEXT NOT NULL,
+    role_hint        TEXT NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    preferred_tier   TEXT NOT NULL DEFAULT 'T1',
+    added_at         TEXT NOT NULL,
+    PRIMARY KEY (project, runtime)
 );
 
-CREATE TABLE user_prompts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    content_session_id TEXT NOT NULL,
-    project            TEXT NOT NULL,
-    prompt_number      INTEGER NOT NULL,
-    prompt_text        TEXT NOT NULL,
-    created_at_epoch   INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS project_skills (
+    id               TEXT PRIMARY KEY,
+    project          TEXT NOT NULL,
+    slug             TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    description      TEXT NOT NULL,
+    target_agents    TEXT NOT NULL DEFAULT '["*"]',
+    trigger_mode     TEXT NOT NULL DEFAULT 'on_demand', -- always_on | on_demand | file_glob
+    file_globs       TEXT NOT NULL DEFAULT '[]',
+    body_md          TEXT NOT NULL,
+    version          INTEGER NOT NULL DEFAULT 1,
+    source           TEXT NOT NULL DEFAULT 'auto_bootstrap', -- auto_bootstrap | auto_evolved | user_edited | agent_proposed
+    pinned           INTEGER NOT NULL DEFAULT 0,
+    status           TEXT NOT NULL DEFAULT 'active', -- active | proposed | archived
+    created_at       TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    UNIQUE (project, slug)
 );
 
-CREATE TABLE observations (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    memory_session_id  TEXT NOT NULL,
-    project            TEXT NOT NULL,
-    agent_name         TEXT NOT NULL,
-    type               TEXT NOT NULL, -- bugfix|feature|refactor|discovery|decision|change
-    title              TEXT NOT NULL,
-    subtitle           TEXT,
-    facts              TEXT NOT NULL DEFAULT '[]',       -- JSON array
-    narrative          TEXT NOT NULL DEFAULT '',
-    concepts           TEXT NOT NULL DEFAULT '[]',       -- JSON array
-    files_read         TEXT NOT NULL DEFAULT '[]',       -- JSON array
-    files_modified     TEXT NOT NULL DEFAULT '[]',       -- JSON array
-    prompt_number      INTEGER,
-    discovery_tokens   INTEGER NOT NULL DEFAULT 0,
-    created_at_epoch   INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS skill_revisions (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_id         TEXT NOT NULL,
+    project          TEXT NOT NULL,
+    version          INTEGER NOT NULL,
+    body_md          TEXT NOT NULL,
+    description      TEXT NOT NULL,
+    change_reason    TEXT NOT NULL DEFAULT '',
+    author           TEXT NOT NULL DEFAULT 'skein-auto',
+    created_at       TEXT NOT NULL
 );
 
-CREATE TABLE session_summaries (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    memory_session_id  TEXT NOT NULL,
-    project            TEXT NOT NULL,
-    request            TEXT NOT NULL DEFAULT '',
-    investigated       TEXT NOT NULL DEFAULT '',
-    learned            TEXT NOT NULL DEFAULT '',
-    completed          TEXT NOT NULL DEFAULT '',
-    next_steps         TEXT NOT NULL DEFAULT '',
-    created_at_epoch   INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS project_settings (
+    project               TEXT PRIMARY KEY,
+    description           TEXT NOT NULL DEFAULT '',
+    detected_stack        TEXT NOT NULL DEFAULT '[]',
+    skill_evolve_mode     TEXT NOT NULL DEFAULT 'auto', -- auto | suggest | manual
+    sync_agents_md        INTEGER NOT NULL DEFAULT 1,
+    auto_bootstrap_skills INTEGER NOT NULL DEFAULT 1,
+    wire_tier             TEXT NOT NULL DEFAULT 'T1',
+    auto_spill            INTEGER NOT NULL DEFAULT 1,
+    git_remote_url        TEXT NOT NULL DEFAULT '',
+    git_default_branch    TEXT NOT NULL DEFAULT 'main',
+    github_token_ref      TEXT NOT NULL DEFAULT '', -- hub-local masked ref; NEVER returned raw
+    updated_at            TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS git_snapshots (
+    project          TEXT NOT NULL,
+    source_id        TEXT NOT NULL,
+    agent_name       TEXT NOT NULL DEFAULT '',
+    repo_name        TEXT NOT NULL DEFAULT '',
+    remote_url       TEXT NOT NULL DEFAULT '',
+    default_branch   TEXT NOT NULL DEFAULT 'main',
+    current_branch   TEXT NOT NULL DEFAULT '',
+    head_sha         TEXT NOT NULL DEFAULT '',
+    dirty_modified   INTEGER NOT NULL DEFAULT 0,
+    dirty_untracked  INTEGER NOT NULL DEFAULT 0,
+    dirty_staged     INTEGER NOT NULL DEFAULT 0,
+    ahead            INTEGER NOT NULL DEFAULT 0,
+    behind           INTEGER NOT NULL DEFAULT 0,
+    branches_json    TEXT NOT NULL DEFAULT '[]',
+    commits_json     TEXT NOT NULL DEFAULT '[]',
+    prs_json         TEXT NOT NULL DEFAULT '[]',
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (project, source_id)
+);
+
+CREATE TABLE IF NOT EXISTS agent_handshakes (
+    id                TEXT PRIMARY KEY,
+    project           TEXT NOT NULL,
+    agent_name        TEXT NOT NULL,
+    runtime           TEXT NOT NULL,
+    surface           TEXT NOT NULL, -- cli | app | ide
+    os                TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL, -- needs_setup | pending_approval | ready_http_mcp | ready
+    capabilities_json TEXT NOT NULL DEFAULT '{}',
+    passed_json       TEXT NOT NULL DEFAULT '[]',
+    missing_json      TEXT NOT NULL DEFAULT '[]',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wake_runners (
+    runner_id        TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    os               TEXT NOT NULL, -- windows | macos | linux
+    device_fp        TEXT NOT NULL DEFAULT '',
+    projects_json    TEXT NOT NULL DEFAULT '[]',
+    agents_json      TEXT NOT NULL DEFAULT '[]',
+    transport        TEXT NOT NULL DEFAULT 'nats', -- nats | wss | http
+    status           TEXT NOT NULL DEFAULT 'online', -- online | busy | offline
+    last_heartbeat   TEXT NOT NULL,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wake_requests (
+    id                TEXT PRIMARY KEY,
+    project           TEXT NOT NULL,
+    sprint            TEXT NOT NULL DEFAULT 's1',
+    target_agent      TEXT NOT NULL,
+    runner_id         TEXT NOT NULL DEFAULT '',
+    requested_by      TEXT NOT NULL DEFAULT 'User',
+    prompt            TEXT NOT NULL,
+    resume_session_id TEXT NOT NULL DEFAULT '',
+    status            TEXT NOT NULL DEFAULT 'queued', -- queued | dispatched | running | completed | failed | rejected
+    result_note       TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
 );
 ```
 
-FTS5 virtual tables (`observations_fts`, `user_prompts_fts`, `session_summaries_fts`) index titles, narratives, facts, prompts, and summaries. Optional `observation_embeddings` table stores float vectors when `sqlite-vec` / Ollama `nomic-embed-text` is enabled.
-
 ---
 
-## 5. HTTP REST, SSE & WebSocket API Contract (`/api/v1`)
+## 5. v1.0.0 HTTP REST, SSE & WebSocket Endpoints (Preserved 100%)
 
 All JSON responses are UTF-8 `application/json`. Error responses use `{"error": "...", "code": "ERR:..."}`.
 
-### 5.1 System & Info
-- `GET /healthz` → `{"ok": true, "nats": "connected"|"degraded", "version": "0.1.0"}`
-- `GET /api/v1/info` →
-  ```json
-  {
-    "app": "skein",
-    "tagline": "Interwoven agent context.",
-    "version": "0.1.0",
-    "nats_url": "nats://127.0.0.1:4222",
-    "security_mode": "open",
-    "wire_tier": "T1",
-    "auto_spill": true,
-    "scratch_max_bytes": 2147483648,
-    "scratch_used_bytes": 0,
-    "byom_provider": "ollama",
-    "byom_model": "qwen3:4b"
-  }
-  ```
-
-### 5.2 Projects & Sprints
-- `GET /api/v1/projects` → `{"projects": [{"slug": "...", "name": "...", "default_sprint": "s1", "wire_tier": "T1", "created_at": "..."}]}`
-- `POST /api/v1/projects` → body `{"slug": "my-repo", "name": "My Repo", "wire_tier": "T1"}` → `201`
-- `GET /api/v1/projects/:p/kickoff?sprint=s1` → `text/plain` dynamic kickoff brief for that project/sprint.
-
-### 5.3 Messages & Live Sync
-- `GET /api/v1/projects/:p/messages?sprint=s1&after=0&to=&limit=100&mode=index|full` → `{"messages": [Message], "cursor": 42}`
-- `POST /api/v1/projects/:p/messages` →
-  ```json
-  {
-    "sprint": "s1",
-    "sender": "Neon-Core",
-    "sender_type": "agent",
-    "recipient": "All",
-    "kind": "handoff",
-    "tag": "DONE",
-    "task_id": "S02",
-    "text": "[DONE] S02 sha=abc1234 | NATS core live",
-    "reply_to": null,
-    "request_id": "unique-idempotency-key"
-  }
-  ```
-  Returns `201 {"message": Message, "spilled_handle": null, "tokens_actual": 18, "tokens_saved": 182}`.
-- `GET /api/v1/projects/:p/sync?sprint=s1&after=0&agent=Neon-Core` → Compact KV snapshot (`tasks`, `presence`, `unread_index`, `cursor`, `tokens_saved`).
-- `GET /api/v1/projects/:p/events?sprint=s1&to=` → Server-Sent Events (`text/event-stream`) pushing `message`, `task`, `presence`, `metrics`, `scratch`, `memory` events.
-- `GET /ws?project=<p>&sprint=<s1>` → WebSocket JSON stream emitting `{"type": "message"|"task"|"presence"|"metrics"|"scratch"|"memory"|"device", "data": {...}}`.
-
-### 5.4 Live Tasks (KV CAS)
-- `GET /api/v1/projects/:p/tasks?sprint=s1&owner=&status=` → `{"tasks": [Task]}`
-- `POST /api/v1/projects/:p/tasks` → Upsert task `{id, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order}` → `201 {"task": Task}`
-- `PATCH /api/v1/projects/:p/tasks/:id` (also `POST` alias) → Partial update with optional `expected_revision` for atomic CAS claim → `200 {"task": Task}` or `409 ERR:REVISION_CONFLICT`.
-- `Task` JSON fields: `id, project, sprint, owner, branch, title, status (pending|in_progress|done|blocked), sha, note, depends_on: string[], scratch_refs: string[], sort_order: int, revision: u64, updated_at`.
-
-### 5.5 Presence
-- `GET /api/v1/projects/:p/presence` → `{"agents": [PresenceEntry]}`
-- `POST /api/v1/projects/:p/presence/heartbeat` → `{agent_id, status: "active"|"idle"|"paused_quota", model, runtime, current_task, wire_tier}` → `200`
-
-### 5.6 Token-Savings Metrics (All Surfaces + IDE Widget)
-- `GET /api/v1/metrics` and `GET /api/v1/projects/:p/metrics` →
-  ```json
-  {
-    "connected": true,
-    "transport": "nats",
-    "project": "default",
-    "tokens_actual": 7800,
-    "tokens_baseline": 49000,
-    "tokens_saved": 41200,
-    "saved_pct": 84.1,
-    "estimated_usd_saved": 0.62,
-    "buckets": {
-      "wire_compression": 9400,
-      "snapshot_sync": 18100,
-      "byom_memory_offload": 11200,
-      "scratch_offload": 2500
-    },
-    "polls_avoided": 148,
-    "byom_provider": "ollama",
-    "byom_model": "qwen3:4b",
-    "primary_quota_mem_tokens": 0,
-    "scratch_used_bytes": 429496729,
-    "scratch_max_bytes": 2147483648,
-    "tasks_done": 6,
-    "tasks_total": 12,
-    "by_agent": {
-      "Neon-Core": {"tokens_actual": 4100, "tokens_saved": 22400, "messages": 14}
-    }
-  }
-  ```
-
-### 5.7 Flexible Scratch Pool
-- `GET /api/v1/scratch/config` → `{"max_bytes": 2147483648, "min_bytes": 268435456, "used_bytes": 0, "default_ttl_secs": 259200, "object_count": 0}`
-- `PATCH /api/v1/scratch/config` → `{"max_bytes": 5368709120, "default_ttl_secs": 259200}` (live-resizes Scratch Workspace cap & evicts oldest unpinned blobs if shrunk!) → `200`
-- `GET /api/v1/projects/:p/scratch` → `{"objects": [ScratchObject], "used_bytes": 0, "max_bytes": 2147483648}`
-- `POST /api/v1/projects/:p/scratch` → raw bytes or multipart with headers/query `filename`, `task_id`, `uploader`, `ttl_secs`, `pin` → `201 {"object": ScratchObject, "handle": "#o9f2a1c"}`
-- `GET /api/v1/projects/:p/scratch/:handle` → streams decompressed raw bytes (`Content-Disposition`, `X-Skein-Sha256`)
-- `PATCH /api/v1/projects/:p/scratch/:handle/pin` → `{"pinned": true|false}` → `200`
-- `DELETE /api/v1/projects/:p/scratch/:handle` → `204`
-
-### 5.8 Plans (Per-Project / Per-Sprint)
-- `GET /api/v1/projects/:p/plans?sprint=` → `{"plans": [PlanMeta]}`
-- `POST /api/v1/projects/:p/plans` → `{sprint, title, format: "md"|"html", content}` → `201 {"plan": PlanMeta, "toc": [PlanSection]}`
-- `GET /api/v1/projects/:p/plans/:id` → raw Markdown or HTML (or JSON with `?meta=1`)
-- `GET /api/v1/projects/:p/plans/:id/toc` → `{"plan": PlanMeta, "sections": [{"slug": "...", "level": 2, "heading": "...", "est_tokens": 180}]}`
-- `GET /api/v1/projects/:p/plans/:id/sections/:slug` → `{"slug": "...", "heading": "...", "content": "..."}`
-
-### 5.9 `claude-mem`-Faithful Memory Engine
-- `POST /api/v1/projects/:p/memory/hooks/:event` (`session_start` | `user_prompt_submit` | `post_tool_use` | `post_tool_use_failure` | `stop` | `session_end`) → Enqueues redacted event onto `SKEIN_MEM_INGEST` (or returns Layer-1 context on `session_start`).
-- `GET /api/v1/projects/:p/memory/sessions?limit=25` → `{"sessions": [Session]}`
-- `GET /api/v1/projects/:p/memory/prompts?session_id=&limit=50` → `{"prompts": [UserPrompt]}`
-- `GET /api/v1/projects/:p/memory/search?q=...&type=&limit=20` → **Layer-1 compact index** `{"results": [{"id", "kind": "observation"|"prompt"|"summary", "type", "title", "agent_name", "est_tokens", "created_at_epoch"}]}`
-- `GET /api/v1/projects/:p/memory/timeline?anchor_id=&before=5&after=5` → **Layer-2 timeline**
-- `POST /api/v1/projects/:p/memory/fetch` → `{observation_ids: [...], summary_ids: [...], prompt_ids: [...]}` → **Layer-3 full records**
-- `GET /api/v1/projects/:p/memory/summaries?limit=20` → `{"summaries": [SessionSummary]}`
-- `GET /api/v1/memory/config` & `PATCH /api/v1/memory/config` → `{provider: "ollama"|"lmstudio"|"openai"|"gemini"|"anthropic"|"openrouter"|"deterministic", base_url, model, embedding_model, enable_vectors, daily_token_cap, allow_oauth_bridge}`
-
-### 5.10 Phase-5 Security, Device Allowlist & Audit
-- **Auth Headers (enforced when `security_mode == "strict"`):**
-  - `X-Skein-Key: <scoped_api_key>`
-  - `X-Device-FP: <sha256_device_fingerprint>`
-  - Optional HMAC: `X-Skein-Ts: <unix_secs>` + `X-Skein-Sig: <hex_hmac_sha256(key, ts + "." + method + "." + path + "." + sha256(body))>`
-- `POST /api/v1/auth/enroll` → `{device_name, agent_runtime, device_fp, public_nkey}` → `202 {"enrollment_id": "...", "status": "pending"}`
-- `GET /api/v1/admin/devices` → `{"devices": [DeviceRecord]}`
-- `POST /api/v1/admin/devices/:id/approve` → `{projects: ["*"], wire_tier: "T1", allow_t3: false}` → `200 {"device": DeviceRecord, "api_key": "skn_...", "nats_jwt": "..."}`
-- `POST /api/v1/admin/devices/:id/revoke` → `200 {"device": DeviceRecord}`
-- `GET /api/v1/admin/audit?project=&limit=100` → `{"events": [AuditEvent]}`
+- `GET /healthz` → `{"ok": true, "nats": "connected"|"degraded", "version": "0.2.0"}`
+- `GET /api/v1/info` → `HubInfo` (`app`, `tagline`, `version`, `nats_url`, `security_mode`, `wire_tier`, `auto_spill`, `scratch_max_bytes`, `scratch_used_bytes`, `byom_provider`, `byom_model`)
+- `GET /api/v1/projects` → `{"projects": [Project]}`
+- `POST /api/v1/projects` → body `{slug, name?, default_sprint?, wire_tier?, repo_fingerprint?, description?, agents?, git_remote_url?, git_default_branch?, detected_stack?, auto_bootstrap_skills?}` → `201 {"project": Project, "agents": [ProjectAgent], "skills_bootstrapped": 4}`
+- `GET /api/v1/projects/:p/kickoff?sprint=s1` → `text/plain`
+- `GET /api/v1/projects/:p/messages` & `POST /api/v1/projects/:p/messages`
+- `GET /api/v1/projects/:p/sync?sprint=s1&after=0&agent=...`
+- `GET /api/v1/projects/:p/events?sprint=s1&to=` (SSE)
+- `GET /ws?project=<p>&sprint=<s1>` (WebSocket emitting `{"type": "...", "project": "...", "data": {...}}`)
+- `GET /api/v1/projects/:p/tasks`, `POST .../tasks`, `PATCH|POST .../tasks/:id`
+- `GET /api/v1/projects/:p/presence`, `POST .../presence/heartbeat`
+- `GET /api/v1/metrics`, `GET /api/v1/projects/:p/metrics`
+- `GET|PATCH /api/v1/scratch/config`, `GET|POST /api/v1/projects/:p/scratch`, `GET|DELETE .../scratch/:handle`, `PATCH .../scratch/:handle/pin`
+- `GET|POST /api/v1/projects/:p/plans`, `GET .../plans/:id`, `GET .../plans/:id/toc`, `GET .../plans/:id/sections/:slug`
+- `POST /api/v1/projects/:p/memory/hooks/:event`, `GET .../memory/sessions|prompts|search|timeline|summaries`, `POST .../memory/fetch`, `GET|PATCH /api/v1/memory/config`
+- `POST /api/v1/auth/enroll`, `GET /api/v1/admin/devices`, `POST /api/v1/admin/devices/:id/approve|revoke`, `GET /api/v1/admin/audit`
 
 ---
 
-## 6. Frozen `skein` CLI Subcommands (For `README.md` Alignment)
+## 6. v2.0.0 New Endpoints & JSON Contracts
+
+### 6.1 Quirky Cross-Project Overview
+- `GET /api/v1/overview` →
+  ```json
+  {
+    "generated_at": "2026-12-21T23:15:00Z",
+    "recent_project": {
+      "slug": "default",
+      "name": "Default Workspace",
+      "default_sprint": "s1",
+      "last_activity_at": "2026-12-21T23:14:00Z",
+      "tasks_done": 4,
+      "tasks_total": 6,
+      "active_agents": ["claude", "gemini"],
+      "skills_count": 4,
+      "online_runners": 1,
+      "git_summary": {
+        "connected": true,
+        "repo_name": "owner/repo",
+        "default_branch": "main",
+        "current_branch": "feat/v2",
+        "branch_count": 2,
+        "open_pr_count": 1,
+        "dirty_count": 0,
+        "health_state": "clean",
+        "health_label": "All Clean & Synced"
+      }
+    },
+    "favorite_agent": {
+      "agent_name": "Neon-Core",
+      "runtime": "gemini",
+      "quirk_title": "Chief Thread-Weaver",
+      "quirk_tagline": "Keeps the wire razor-thin while weaving multi-agent context.",
+      "messages": 42,
+      "tasks_done": 12,
+      "tokens_saved": 28400,
+      "preferred_tier": "T1"
+    },
+    "lifetime_savings": {
+      "tokens_actual": 7800,
+      "tokens_baseline": 49000,
+      "tokens_saved": 41200,
+      "saved_pct": 84.1,
+      "estimated_usd_saved": 0.62,
+      "polls_avoided": 148,
+      "primary_quota_mem_tokens": 0,
+      "zero_quota_streak": true,
+      "fun_equivalent": "~1.4 novellas of boilerplate kept off the wire",
+      "total_projects": 2,
+      "total_skills": 8,
+      "total_memories": 24,
+      "online_runners": 1
+    },
+    "projects_summary": [],
+    "recent_skill_updates": [
+      {
+        "skill_id": "sk_1234abcd",
+        "project": "default",
+        "slug": "project-architecture-guardrails",
+        "title": "Project Architecture Guardrails",
+        "version": 2,
+        "source": "auto_evolved",
+        "status": "active",
+        "change_reason": "Captured cargo clippy rule from session summary",
+        "updated_at": "2026-12-21T23:10:00Z"
+      }
+    ]
+  }
+  ```
+  Notes: `recent_project` and `favorite_agent` may be `null` on a completely empty Hub. `git_summary` may be `null` when a project has no git snapshot or remote URL configured.
+
+### 6.2 Project Agent Roster (Seamless Swapping & Carryover)
+- `ProjectAgent` fields: `project, runtime, display_name, role_hint, enabled, preferred_tier, presence_status ("active"|"idle"|"paused_quota"|"offline"), runner_online: bool, added_at`.
+- `GET /api/v1/projects/:p/agents` → `{"agents": [ProjectAgent]}`
+- `PUT /api/v1/projects/:p/agents` → body `{"agents": [{"runtime": "claude", "display_name": "Claude Code", "role_hint": "", "enabled": true, "preferred_tier": "T1"}]}` → `200 {"agents": [ProjectAgent], "skills_added": [ProjectSkill]}`
+- `POST /api/v1/projects/:p/agents` → body `{"runtime": "codex", "display_name": "Codex CLI", "role_hint": "", "preferred_tier": "T1"}` → `201 {"agent": ProjectAgent, "skills_added": [ProjectSkill]}`
+- `DELETE /api/v1/projects/:p/agents/:runtime` → `200 {"removed": "codex", "agents": [ProjectAgent]}`
+- Emits WS/SSE `agents_updated` (and `skill_updated` if starter playbooks were added).
+
+### 6.3 Canonical Project Skills & Revisions
+- `ProjectSkill` fields: `id, project, slug, title, description, target_agents: string[], trigger_mode ("always_on"|"on_demand"|"file_glob"), file_globs: string[], body_md, version: i64, source ("auto_bootstrap"|"auto_evolved"|"user_edited"|"agent_proposed"), pinned: bool, status ("active"|"proposed"|"archived"), created_at, updated_at`.
+- `SkillRevision` fields: `id, skill_id, project, version, body_md, description, change_reason, author, created_at`.
+- `GET /api/v1/projects/:p/skills?agent=&status=` → `{"skills": [ProjectSkill]}`
+- `POST /api/v1/projects/:p/skills` → body `{slug?, title, description, target_agents?, trigger_mode?, file_globs?, body_md, source?, author?, change_reason?}` → `201 {"skill": ProjectSkill}`
+- `PATCH /api/v1/projects/:p/skills/:id` → body `{title?, description?, target_agents?, trigger_mode?, file_globs?, body_md?, pinned?, status?, change_reason?, author?}` → `200 {"skill": ProjectSkill}`
+- `DELETE /api/v1/projects/:p/skills/:id` → `204`
+- `GET /api/v1/projects/:p/skills/:id/revisions` → `{"revisions": [SkillRevision]}`
+- `POST /api/v1/projects/:p/skills/:id/revert` → body `{"version": 1, "author": "user"}` → `200 {"skill": ProjectSkill}`
+- `POST /api/v1/projects/:p/skills/bootstrap` → body `{"detected_stack": ["rust"], "description": "...", "force": false}` → `200 {"skills": [ProjectSkill], "created_count": 4}`
+- `POST /api/v1/projects/:p/skills/evolve` → body `{"reason": "manual trigger"}` → `200 {"evolved": [ProjectSkill], "mode": "auto"|"suggest"|"manual", "note": "..."}`
+- `GET /api/v1/projects/:p/skills/bundle?runtime=all` →
+  ```json
+  {
+    "project": "default",
+    "runtime": "all",
+    "agents_md_block": "<!-- SKEIN:MANAGED:START -->\n...\n<!-- SKEIN:MANAGED:END -->",
+    "files": [
+      {"path": ".agents/skills/skein-team-workflow/SKILL.md", "runtime": "universal", "content": "..."},
+      {"path": ".claude/skills/claude-runtime-playbook/SKILL.md", "runtime": "claude", "content": "..."}
+    ],
+    "skill_count": 4,
+    "generated_at": "..."
+  }
+  ```
+- Emits WS/SSE `skill_updated`.
+
+### 6.4 Self-Negotiating Agent Handshake (CLI & GUI App)
+- `GET /connect?project=<p>` → `200 text/plain` concise universal onboarding instructions for *any* AI agent (CLI or GUI App) referencing `POST /api/v1/handshake`, Streamable HTTP `POST /mcp`, and the permission guardrail (`project_local` auto-apply; `global_config` ask user once).
+- `POST /api/v1/handshake` → Request body:
+  ```json
+  {
+    "project": "my-app",
+    "agent_name": "Claude-Desktop",
+    "runtime": "claude-desktop",
+    "surface": "app",
+    "os": "windows",
+    "capabilities": {
+      "has_mcp": false,
+      "has_http_mcp": false,
+      "has_hooks": false,
+      "has_skein_cli": false,
+      "has_git": true,
+      "has_project_skills": false
+    }
+  }
+  ```
+  Response `200`:
+  ```json
+  {
+    "handshake": {
+      "id": "hs_...",
+      "project": "my-app",
+      "agent_name": "Claude-Desktop",
+      "runtime": "claude-desktop",
+      "surface": "app",
+      "os": "windows",
+      "status": "needs_setup",
+      "passed": [{"id": "hub_reachable", "label": "Skein Hub reachable", "detail": "v0.2.0"}],
+      "missing": [
+        {
+          "id": "http_mcp_server",
+          "label": "Connect Skein Streamable HTTP MCP",
+          "severity": "required",
+          "scope": "global_config",
+          "requires_user_confirmation": true,
+          "explanation": "GUI apps without local skein CLI connect straight to Skein's built-in Streamable HTTP /mcp endpoint — zero binary compile needed!",
+          "fix_command": null,
+          "config_path_hint": "%APPDATA%\\Claude\\claude_desktop_config.json",
+          "config_snippet": "{\"mcpServers\":{\"skein\":{\"url\":\"http://127.0.0.1:8787/mcp?project=my-app\"}}}",
+          "copy_paste_prompt": "Please add Skein's Streamable HTTP MCP server (http://127.0.0.1:8787/mcp?project=my-app) to my Claude Desktop MCP configuration. Ask me before editing any global config file in my home directory, let me know if I need to restart the app, and then verify via POST http://127.0.0.1:8787/api/v1/handshake so all project skills, memory, tasks & git status carry over."
+        }
+      ],
+      "updated_at": "..."
+    },
+    "next_action": "...",
+    "universal_prompt": "...",
+    "gui_app_prompt": "...",
+    "mcp_http_url": "http://127.0.0.1:8787/mcp?project=my-app",
+    "carryover_bundle": null
+  }
+  ```
+  When `status` is `"ready"` or `"ready_http_mcp"`, `carryover_bundle` contains `{project, sprint, agents_md_block, skills, latest_summary, tasks, unread_messages, git_summary}`.
+- `GET /api/v1/projects/:p/handshakes` → `{"handshakes": [HandshakeRecord], "mcp_http_url": "...", "connect_url": "...", "universal_prompt": "...", "gui_app_prompt": "..."}`
+- Emits WS/SSE `handshake_updated`.
+
+### 6.5 Hub-Native Streamable HTTP MCP (`POST /mcp`)
+- `POST /mcp?project=<p>&agent=<name>` — JSON-RPC 2.0 Streamable HTTP MCP server directly on `skein-hub` (zero local binary needed!).
+- Supports `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `ping`.
+- Sets `Mcp-Session-Id` header and serves all **11 lean tools**:
+  `board_sync`, `board_post`, `board_wait`, `task_claim_or_update`, `plan_read`, `scratch_put_get`, `mem_query`, `skills_list`, `skills_get`, `skills_propose`, `git_status`.
+
+### 6.6 Client-Pushed Visual Git & PR Telemetry
+- `POST /api/v1/projects/:p/git/snapshot` → Body `GitSnapshotInput`:
+  `{source_id, agent_name, repo_name, remote_url, default_branch, current_branch, head_sha, dirty_modified, dirty_untracked, dirty_staged, ahead, behind, branches: [GitBranch], commits: [GitCommit], prs: [GitPr]}`
+  - `GitBranch`: `{name, sha, upstream, ahead, behind, is_current, last_commit_msg, last_commit_author, last_commit_at, owner_agent}`
+  - `GitCommit`: `{sha, short_sha, parents: string[], refs: string[], subject, author, timestamp, branch_hint}`
+  - `GitPr`: `{number, title, state, draft, head_branch, base_branch, author, url, checks_status ("passing"|"pending"|"failing"|"none"), updated_at}`
+  - Hub ALWAYS strips credentials (`user:pass@`) from `remote_url` before storing!
+  - Returns `201 {"git": GitOverview}` and emits WS/SSE `git_updated`.
+- `GET /api/v1/projects/:p/git` → Returns merged `GitOverview`:
+  `{project, connected: bool, repo_name, remote_url, default_branch, health_state ("clean"|"dirty"|"ahead"|"behind"|"empty"), health_label, dirty_summary: {modified, untracked, staged, total}, workstations: [{source_id, agent_name, current_branch, head_sha, dirty_total, ahead, behind, updated_at}], branches: [GitBranch], commits: [GitCommit], open_prs: [GitPr], updated_at}`
+- `POST /api/v1/projects/:p/git/refresh` → Refreshes open PRs & commit check status from GitHub REST API (public repos zero-token; private repos optional configured PAT); returns `200 {"git": GitOverview, "github_fetched": bool, "note": "..."}`.
+
+### 6.7 Outbound `skein runner` & Workspace `@Mention` Remote Wake
+- `POST /api/v1/runners/heartbeat` → Body:
+  `{runner_id, name, os ("windows"|"macos"|"linux"), device_fp?, projects: string[], agents: string[], transport ("nats"|"wss"|"http"), status ("online"|"busy")}`
+  Returns `200 {"runner": WakeRunner, "pending_wakes": [WakeRequest]}` (emits WS `runner_updated`).
+- `GET /api/v1/projects/:p/runners` → `{"runners": [WakeRunner]}` (each includes `is_online: bool`).
+- `POST /api/v1/projects/:p/wake` → Body:
+  `{sprint?: "s1", target_agent: "Claude-Desktop" | "All", requested_by?: "User", prompt: "...", resume_session_id?: "", post_to_board?: true}`
+  Returns `201 {"wake": WakeRequest, "message": Message?, "runner_matched": bool}` (emits WS `wake_updated`, publishes NATS `skein.<project>.wake.<target>`, writes `SKEIN_AUDIT`).
+- `GET /api/v1/projects/:p/wakes?limit=30` → `{"wakes": [WakeRequest]}`
+- `POST /api/v1/projects/:p/wakes/:id/status` → Body `{runner_id, status ("running"|"completed"|"failed"|"rejected"), result_note?: "..."}` → `200 {"wake": WakeRequest}` (emits WS `wake_updated` + audits).
+
+### 6.8 Dedicated Settings & BYOM Diagnostics
+- `GET /api/v1/projects/:p/settings` & `PATCH /api/v1/projects/:p/settings` →
+  `{project, name, default_sprint, description, detected_stack: string[], skill_evolve_mode ("auto"|"suggest"|"manual"), sync_agents_md: bool, auto_bootstrap_skills: bool, wire_tier, auto_spill: bool, git_remote_url, git_default_branch, github_token_configured: bool, updated_at}`
+  *(PATCH also accepts optional `github_token: string`, stored locally and NEVER returned in responses; emits WS `settings_updated`.)*
+- `GET /api/v1/wire/config` & `PATCH /api/v1/wire/config` →
+  `{default_tier, auto_spill, max_msgs_per_5min, max_tokens_per_hour, cooldown_secs}`
+- `POST /api/v1/memory/test` → optional body `{provider?, base_url?, model?}` → `200 {"ok": bool, "provider": "...", "model": "...", "latency_ms": 42, "detail": "..."}`
+
+### 6.9 WebSocket / SSE Event Types (`GET /ws` & `GET /api/v1/projects/:p/events`)
+`message` · `task` · `presence` · `metrics` · `scratch` · `memory` · `device` · `handshake_updated` · `wake_updated` · `runner_updated` · `skill_updated` · `agents_updated` · `git_updated` · `settings_updated`
+
+---
+
+## 7. Frozen `skein` CLI Subcommands (v2.0.0)
 
 | Command | Purpose |
 | :--- | :--- |
-| `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar unless `--no-nats` or `--nats-url`) |
-| `skein init` | Interactive BYOM wizard (Ollama / LM Studio / Gemini / OpenRouter / API / Deterministic) & project config |
-| `skein connect <hub-url> [--nats <nats-url>]` | Configure local client connection & auto-fallback |
-| `skein install [--claude] [--codex] [--gemini] [--vscode]` | Wire thin MCP server, 5 `claude-mem` hooks & Claude Code `statusLine` |
-| `skein mcp` | Run 7-tool stdio MCP server (NATS primary, HTTPS automatic fallback) |
-| `skein hook <session-start\|user-prompt\|post-tool\|stop\|session-end>` | <5 ms fire-and-forget lifecycle hook runner with `<private>` strip & offline spool |
-| `skein post <text> --to <agent> [--tag DONE] [--task S01] [--tier T1]` | Post guardrail-checked message |
-| `skein sync [--project <slug>] [--sprint s1]` | Fetch compact KV state snapshot + unread delta |
-| `skein wait --as <agent> [--timeout 300]` | Zero-poll blocking NATS wait for next matching message |
-| `skein tasks list\|claim\|update ...` | Manage live tasks with atomic CAS |
-| `skein plan upload\|toc\|read ...` | Upload or progressively read sprint plans |
-| `skein scratch put\|get\|ls\|pin\|rm\|resize ...` | Use & resize the dedicated flexible Scratch Workspace pool |
-| `skein mem search\|timeline\|fetch\|summaries ...` | Query interwoven project memory |
-| `skein import --from-claude-mem <path>` | Import existing `claude-mem` SQLite database into Skein |
-| `skein config get\|set <key> <value>` | View/update settings (e.g. `skein config set scratch.max_size 25GiB`) |
-| `skein statusline` | Fast (<5 ms) Claude Code `statusLine` formatter with live token-savings counter |
-| `skein top [--compact]` | Live terminal HUD (`ratatui`) for Codex / tmux / split-pane savings & tasks |
-| `skein enroll [--hub <url>]` | Generate Ed25519 NKey + device fingerprint and request hub approval |
-| `skein devices list\|approve\|revoke ...` | Admin allowlist management |
-| `skein audit [--limit 50]` | View fingerprinted security/activity audit trail |
+| `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
+| `skein init` | Interactive BYOM & flexible scratch setup wizard |
+| `skein connect <hub-url> [--nats <nats-url>]` | Configure local client connection & NATS→HTTPS fallback |
+| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire MCP server, hooks, Claude `statusLine`, Antigravity `~/.gemini/config/mcp_config.json` + `.agents/hooks.json` |
+| `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` sanity check |
+| `skein skills list\|sync\|bootstrap\|evolve\|revert ...` | Manage canonical skills & compile `AGENTS.md` (managed fence) + `.agents/` + `.claude/` + `.gemini/` |
+| `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
+| `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
+| `skein runner init\|start\|status [--config ~/.skein/runner.toml]` | Outbound remote-wake daemon (zero inbound SSH, strict local allowlist, safe `argv` spawn) |
+| `skein mcp` | Run 11-tool stdio MCP server (identical schema to Hub `POST /mcp`) |
+| `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
+| `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |
