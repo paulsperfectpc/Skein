@@ -108,7 +108,7 @@ export function WorkspacePage({
   // Agent Comms + @Mention Wake Composer
   const [filterText, setFilterText] = useState('');
   const [targetAgent, setTargetAgent] = useState('All');
-  const [senderName, setSenderName] = useState('Paul');
+  const [senderName, setSenderName] = useState('Human');
   const [tag, setTag] = useState('HANDOFF');
   const [taskId, setTaskId] = useState('');
   const [tier, setTier] = useState<WireTier>(defaultTier);

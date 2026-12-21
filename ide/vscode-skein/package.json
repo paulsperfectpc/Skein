@@ -2,7 +2,7 @@
   "name": "skein-status",
   "displayName": "Skein — Live Token-Savings Status Bar",
   "description": "Thin status-bar pill for VS Code, Cursor, Windsurf, and Antigravity displaying live Skein Token-Savings, 4-bucket breakdown, and one-click dashboard launch.",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "publisher": "skein",
   "license": "MIT",
   "repository": {
