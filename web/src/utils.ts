@@ -1,4 +1,4 @@
-import type { TaskStatus, WireTier } from './types';
+import type { AgentRuntime, TaskStatus, WireTier } from './types';
 
 export const TIER_LIMITS: Record<WireTier, { name: string; maxChars: number; color: string }> = {
   T0: { name: 'SIGIL', maxChars: 80, color: 'tier-t0' },
@@ -6,6 +6,102 @@ export const TIER_LIMITS: Record<WireTier, { name: string; maxChars: number; col
   T2: { name: 'COMPACT', maxChars: 800, color: 'tier-t2' },
   T3: { name: 'FULL', maxChars: 8000, color: 'tier-t3' },
 };
+
+export interface RuntimeCatalogItem {
+  id: AgentRuntime;
+  label: string;
+  short: string;
+  color: string;
+  surfaceHint: string;
+  tagline: string;
+}
+
+export const AGENT_CATALOG: RuntimeCatalogItem[] = [
+  {
+    id: 'claude',
+    label: 'Claude Code / Desktop',
+    short: 'Claude',
+    color: '#e69f5c',
+    surfaceHint: 'CLI + GUI App',
+    tagline: 'Hooks + statusLine + .claude/skills/',
+  },
+  {
+    id: 'gemini',
+    label: 'Gemini / Antigravity',
+    short: 'Gemini',
+    color: '#60a5fa',
+    surfaceHint: 'CLI + App + IDE',
+    tagline: 'Antigravity MCP + .gemini/skills/',
+  },
+  {
+    id: 'codex',
+    label: 'Codex CLI / App',
+    short: 'Codex',
+    color: '#34d399',
+    surfaceHint: 'CLI + GUI App',
+    tagline: 'AGENTS.md + Streamable HTTP /mcp',
+  },
+  {
+    id: 'opencode',
+    label: 'OpenCode',
+    short: 'OpenCode',
+    color: '#c084fc',
+    surfaceHint: 'CLI + TUI',
+    tagline: 'Native AGENTS.md + .agents/skills/',
+  },
+  {
+    id: 'cursor',
+    label: 'Cursor',
+    short: 'Cursor',
+    color: '#38bdf8',
+    surfaceHint: 'IDE',
+    tagline: 'HTTP /mcp + IDE status-bar pill',
+  },
+  {
+    id: 'windsurf',
+    label: 'Windsurf',
+    short: 'Windsurf',
+    color: '#2dd4bf',
+    surfaceHint: 'IDE',
+    tagline: 'HTTP /mcp + IDE status-bar pill',
+  },
+];
+
+export const STACK_PRESETS = [
+  'Rust',
+  'TypeScript',
+  'Python',
+  'Go',
+  'React / Preact',
+  'Docker',
+  'SQLite',
+  'PostgreSQL',
+  'NATS',
+];
+
+export function runtimeMeta(runtime: string): RuntimeCatalogItem {
+  const lower = (runtime || '').toLowerCase();
+  const found = AGENT_CATALOG.find(
+    (c) => lower === c.id || lower.startsWith(c.id) || lower.includes(c.id)
+  );
+  if (found) return found;
+  return {
+    id: runtime || 'agent',
+    label: runtime || 'Custom Agent',
+    short: runtime || 'Agent',
+    color: '#94a3b8',
+    surfaceHint: 'MCP',
+    tagline: 'Universal AGENTS.md + MCP',
+  };
+}
+
+export function slugify(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-_]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
 
 export const TASK_CYCLE: TaskStatus[] = ['pending', 'in_progress', 'done', 'blocked'];
 
@@ -107,6 +203,13 @@ export function extractScratchHandles(text: string): string[] {
   return Array.from(new Set(matches));
 }
 
+export function buildHubOrigin(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return 'http://127.0.0.1:8787';
+}
+
 export async function copyText(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard?.writeText) {
@@ -141,7 +244,57 @@ export function escapeHtml(str: string): string {
 }
 
 /**
- * Lightweight, XSS-safe Markdown renderer for sprint plan sections.
+ * Simple line-level diff for Skill version history comparisons.
+ */
+export interface DiffLine {
+  kind: 'same' | 'add' | 'del';
+  text: string;
+}
+
+export function computeLineDiff(before: string, after: string): DiffLine[] {
+  const a = before.replace(/\r\n/g, '\n').split('\n');
+  const b = after.replace(/\r\n/g, '\n').split('\n');
+  const n = a.length;
+  const m = b.length;
+
+  // Guard huge strings with straightforward fallback
+  if (n * m > 80_000) {
+    return [
+      ...a.map((text): DiffLine => ({ kind: 'del', text })),
+      ...b.map((text): DiffLine => ({ kind: 'add', text })),
+    ];
+  }
+
+  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+    }
+  }
+
+  const out: DiffLine[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      out.push({ kind: 'same', text: a[i] });
+      i++;
+      j++;
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      out.push({ kind: 'del', text: a[i] });
+      i++;
+    } else {
+      out.push({ kind: 'add', text: b[j] });
+      j++;
+    }
+  }
+  while (i < n) out.push({ kind: 'del', text: a[i++] });
+  while (j < m) out.push({ kind: 'add', text: b[j++] });
+  return out;
+}
+
+/**
+ * Lightweight, XSS-safe Markdown renderer for sprint plans & skills.
  */
 export function renderMarkdownSafe(md: string): string {
   const lines = md.replace(/\r\n/g, '\n').split('\n');
