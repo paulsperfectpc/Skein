@@ -4,7 +4,7 @@ use async_nats::HeaderMap;
 use std::time::Duration;
 use tracing::info;
 
-use skein_core::types::{AuditEvent, Message, PresenceEntry, SavingsMetrics, Task};
+use skein_core::types::{AuditEvent, Message, PresenceEntry, SavingsMetrics, Task, WakeRequest};
 
 pub struct NatsBus {
     pub client: async_nats::Client,
@@ -24,22 +24,33 @@ impl NatsBus {
             .with_context(|| format!("connecting to NATS at {nats_url}"))?;
         let js = jetstream::new(client.clone());
 
-        // 1. Durable Board Events Stream
-        let _ = js
-            .get_or_create_stream(stream::Config {
-                name: "SKEIN_BOARD".to_string(),
-                subjects: vec![
-                    "skein.*.*.msg.*".to_string(),
-                    "skein.*.*.sys.*".to_string(),
-                ],
-                retention: stream::RetentionPolicy::Limits,
-                storage: stream::StorageType::File,
-                max_age: Duration::from_secs(30 * 86_400),
-                duplicate_window: Duration::from_secs(300),
-                ..Default::default()
-            })
+        // 1. Durable Board Events + Outbound Wake Stream
+        let board_cfg = stream::Config {
+            name: "SKEIN_BOARD".to_string(),
+            subjects: vec![
+                "skein.*.*.msg.*".to_string(),
+                "skein.*.*.sys.*".to_string(),
+                "skein.*.wake.*".to_string(),
+            ],
+            retention: stream::RetentionPolicy::Limits,
+            storage: stream::StorageType::File,
+            max_age: Duration::from_secs(30 * 86_400),
+            duplicate_window: Duration::from_secs(300),
+            ..Default::default()
+        };
+        let board_stream = js
+            .get_or_create_stream(board_cfg.clone())
             .await
             .context("provisioning SKEIN_BOARD stream")?;
+        if !board_stream
+            .cached_info()
+            .config
+            .subjects
+            .iter()
+            .any(|s| s == "skein.*.wake.*")
+        {
+            let _ = js.update_stream(board_cfg).await;
+        }
 
         // 2. WorkQueue Memory Ingest Stream (disjoint from SKEIN_BOARD's .msg/.sys 4th token)
         let _ = js
@@ -234,6 +245,20 @@ impl NatsBus {
             .publish(subject, serde_json::to_vec(event)?.into())
             .await?
             .await?;
+        Ok(())
+    }
+
+    pub async fn publish_wake_request(&self, wake: &WakeRequest) -> Result<()> {
+        let subject = format!(
+            "skein.{}.wake.{}",
+            sanitize_subject_token(&wake.project),
+            sanitize_subject_token(&wake.target_agent)
+        );
+        let payload = serde_json::to_vec(wake)?;
+        if self.js.publish(subject.clone(), payload.clone().into()).await.is_err() {
+            // Core NATS publish fallback if JetStream stream wasn't migrated yet
+            let _ = self.client.publish(subject, payload.into()).await;
+        }
         Ok(())
     }
 }

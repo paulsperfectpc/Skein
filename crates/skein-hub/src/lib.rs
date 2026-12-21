@@ -2,9 +2,11 @@
 //! BYOM `claude-mem` memory worker, and Phase-5 security enforcement.
 
 pub mod byom;
+pub mod mcp_http;
 pub mod nats_bus;
 pub mod nats_sidecar;
 pub mod server;
+pub mod v2_routes;
 
 use anyhow::Result;
 use std::net::SocketAddr;

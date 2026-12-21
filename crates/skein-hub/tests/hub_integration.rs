@@ -450,3 +450,315 @@ async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
     hub.server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
+    let tmp = std::env::temp_dir().join(format!("skein_v2_it_{}", uuid::Uuid::new_v4()));
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.memory.provider = "deterministic".to_string();
+
+    let hub = start_hub(cfg).await.unwrap();
+    let base = format!("http://{}", hub.addr);
+    let http = reqwest::Client::new();
+
+    // 1. Create project with agent picker -> auto-bootstraps universal + per-agent skills
+    let proj_resp: Value = http
+        .post(format!("{base}/api/v1/projects"))
+        .json(&json!({
+            "slug": "alpha",
+            "name": "Alpha App",
+            "description": "Rust + Preact test app",
+            "agents": ["claude", "gemini"],
+            "detected_stack": ["rust", "preact"],
+            "git_remote_url": "https://user:secret@github.com/paulsperfectpc/Skein.git"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(proj_resp["project"]["slug"], "alpha");
+    assert!(proj_resp["skills_bootstrapped"].as_u64().unwrap() >= 4);
+
+    // 2. Swap in Codex mid-project -> carries over & adds codex playbook
+    let add_agent: Value = http
+        .post(format!("{base}/api/v1/projects/alpha/agents"))
+        .json(&json!({"runtime": "codex", "display_name": "Codex CLI"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(add_agent["agent"]["runtime"], "codex");
+    assert_eq!(add_agent["skills_added"].as_array().unwrap().len(), 1);
+
+    // 3. Compiled universal AGENTS.md + per-runtime bundle
+    let bundle: Value = http
+        .get(format!("{base}/api/v1/projects/alpha/skills/bundle?runtime=all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bundle["agents_md_block"]
+        .as_str()
+        .unwrap()
+        .contains("<!-- SKEIN:MANAGED:START -->"));
+    assert!(bundle["files"].as_array().unwrap().len() >= 4);
+
+    // 4. GET /connect + POST /api/v1/handshake (GUI App lacking CLI -> HTTP /mcp + copy-paste prompt!)
+    let connect_txt = http
+        .get(format!("{base}/connect?project=alpha"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(connect_txt.contains("/api/v1/handshake"));
+    assert!(connect_txt.contains("/mcp?project=alpha"));
+
+    let hs1: Value = http
+        .post(format!("{base}/api/v1/handshake"))
+        .json(&json!({
+            "project": "alpha",
+            "agent_name": "Claude-Desktop",
+            "runtime": "claude-desktop",
+            "surface": "app",
+            "os": "windows",
+            "capabilities": {
+                "has_mcp": false,
+                "has_http_mcp": false,
+                "has_skein_cli": false,
+                "has_git": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hs1["handshake"]["status"], "needs_setup");
+    assert!(hs1["carryover_bundle"].is_null());
+    let missing = hs1["handshake"]["missing"].as_array().unwrap();
+    let http_gap = missing.iter().find(|m| m["id"] == "http_mcp_server").unwrap();
+    assert_eq!(http_gap["requires_user_confirmation"], true);
+    assert!(http_gap["copy_paste_prompt"]
+        .as_str()
+        .unwrap()
+        .contains("/mcp?project=alpha"));
+
+    // Re-call handshake once Streamable HTTP /mcp is wired -> ready_http_mcp + full carryover_bundle!
+    let hs2: Value = http
+        .post(format!("{base}/api/v1/handshake"))
+        .json(&json!({
+            "project": "alpha",
+            "agent_name": "Claude-Desktop",
+            "runtime": "claude-desktop",
+            "surface": "app",
+            "os": "windows",
+            "capabilities": {
+                "has_mcp": true,
+                "has_http_mcp": true,
+                "has_skein_cli": false,
+                "has_git": true,
+                "has_project_skills": true
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hs2["handshake"]["status"], "ready_http_mcp");
+    assert!(hs2["carryover_bundle"]["skills"].as_array().unwrap().len() >= 3);
+
+    // 5. Hub-native Streamable HTTP POST /mcp (11 tools, zero binary required!)
+    let mcp_init = http
+        .post(format!("{base}/mcp?project=alpha&agent=Claude-Desktop"))
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_init.status(), 200);
+    assert!(mcp_init.headers().contains_key("mcp-session-id"));
+
+    let mcp_list: Value = http
+        .post(format!("{base}/mcp?project=alpha"))
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_list["result"]["tools"].as_array().unwrap().len(), 11);
+
+    let mcp_skills: Value = http
+        .post(format!("{base}/mcp?project=alpha"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "skills_list", "arguments": {"agent": "claude"}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_skills["result"]["isError"], false);
+    assert!(mcp_skills["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("claude-runtime-playbook"));
+
+    // 6. Client-pushed Visual Git snapshot (scrubs credentials) + Overview
+    let git_snap: Value = http
+        .post(format!("{base}/api/v1/projects/alpha/git/snapshot"))
+        .json(&json!({
+            "source_id": "win-desktop",
+            "agent_name": "Claude-Desktop",
+            "repo_name": "paulsperfectpc/Skein",
+            "remote_url": "https://user:ghp_leaked@github.com/paulsperfectpc/Skein.git",
+            "default_branch": "main",
+            "current_branch": "feat/ui",
+            "head_sha": "abc1234",
+            "dirty_modified": 1,
+            "ahead": 2,
+            "branches": [{"name": "feat/ui", "sha": "abc1234", "is_current": true, "ahead": 2}],
+            "commits": [{"sha": "abc1234", "short_sha": "abc1234", "parents": ["0000000"], "refs": ["HEAD -> feat/ui"], "subject": "feat: clean workspace", "author": "Claude", "timestamp": "2026-12-21T23:20:00Z", "branch_hint": "feat/ui"}],
+            "prs": [{"number": 9, "title": "Minimalist UI", "state": "open", "head_branch": "feat/ui", "base_branch": "main", "checks_status": "passing"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!git_snap["git"]["remote_url"]
+        .as_str()
+        .unwrap()
+        .contains("ghp_leaked"));
+    assert_eq!(git_snap["git"]["health_state"], "dirty");
+    assert_eq!(git_snap["git"]["open_prs"].as_array().unwrap().len(), 1);
+
+    // 7. Outbound `skein runner` heartbeat + Workspace @Mention Wake dispatch + completion
+    let hb: Value = http
+        .post(format!("{base}/api/v1/runners/heartbeat"))
+        .json(&json!({
+            "runner_id": "runner-win11",
+            "name": "Paul-Desktop",
+            "os": "windows",
+            "projects": ["alpha"],
+            "agents": ["claude", "gemini"],
+            "transport": "nats",
+            "status": "online"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb["runner"]["is_online"], true);
+
+    let wake_resp: Value = http
+        .post(format!("{base}/api/v1/projects/alpha/wake"))
+        .json(&json!({
+            "sprint": "s1",
+            "target_agent": "claude",
+            "requested_by": "Paul",
+            "prompt": "Check why the Vite build warned on Settings"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wake_resp["runner_matched"], true);
+    assert_eq!(wake_resp["wake"]["status"], "dispatched");
+    let wake_id = wake_resp["wake"]["id"].as_str().unwrap();
+
+    let wake_done: Value = http
+        .post(format!("{base}/api/v1/projects/alpha/wakes/{wake_id}/status"))
+        .json(&json!({
+            "runner_id": "runner-win11",
+            "status": "completed",
+            "result_note": "Fixed CSS warning in SettingsPanel"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(wake_done["wake"]["status"], "completed");
+
+    // 8. Stop hook triggers deterministic auto-skill evolution + Overview & BYOM Test Connection
+    let _ = http
+        .post(format!("{base}/api/v1/projects/alpha/memory/hooks/post_tool_use"))
+        .json(&json!({
+            "session_id": "sess-v2",
+            "agent_name": "Claude-Desktop",
+            "agent_runtime": "claude",
+            "tool_name": "run_command",
+            "tool_output": "error: clippy warning in v2_routes",
+            "is_error": true,
+            "files_modified": ["crates/skein-hub/src/v2_routes.rs"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let stop_resp: Value = http
+        .post(format!("{base}/api/v1/projects/alpha/memory/hooks/stop"))
+        .json(&json!({
+            "session_id": "sess-v2",
+            "agent_name": "Claude-Desktop",
+            "agent_runtime": "claude"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stop_resp["skills_evolved"].as_u64().unwrap() >= 1);
+
+    let mem_test: Value = http
+        .post(format!("{base}/api/v1/memory/test"))
+        .json(&json!({"provider": "deterministic"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_test["ok"], true);
+
+    let overview: Value = http
+        .get(format!("{base}/api/v1/overview"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(overview["lifetime_savings"]["total_projects"].as_u64().unwrap() >= 2);
+    assert_eq!(overview["lifetime_savings"]["online_runners"], 1);
+    assert!(!overview["recent_skill_updates"].as_array().unwrap().is_empty());
+
+    hub.server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
