@@ -224,6 +224,59 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["action"]
             }
+        },
+        {
+            "name": "skills_list",
+            "description": "Layer-1 compact index of active project & per-agent skills (progressive disclosure).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "agent": {"type": "string"},
+                    "status": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "skills_get",
+            "description": "Fetch full skill markdown by slug, or the compiled universal AGENTS.md + per-runtime bundle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "runtime": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "skills_propose",
+            "description": "Create or refine a project skill from a newly discovered gotcha/pattern (honors auto vs suggest & pinned locks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "body_md": {"type": "string"},
+                    "target_agents": {"type": "array", "items": {"type": "string"}},
+                    "reason": {"type": "string"},
+                    "author": {"type": "string"}
+                },
+                "required": ["title", "body_md"]
+            }
+        },
+        {
+            "name": "git_status",
+            "description": "Sync local Git snapshot (if in a git repo) and return the merged multi-workstation visual Git overview & open PRs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "push_local": {"type": "boolean"}
+                }
+            }
         }
     ])
 }
@@ -384,6 +437,114 @@ async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result
                 }
                 other => anyhow::bail!("unknown mem_query action '{other}'"),
             }
+        }
+        "skills_list" => {
+            let agent = args.get("agent").and_then(|v| v.as_str()).unwrap_or("");
+            let status = args.get("status").and_then(|v| v.as_str()).unwrap_or("active");
+            client
+                .get_json(&format!(
+                    "/api/v1/projects/{project}/skills?agent={agent}&status={status}"
+                ))
+                .await?
+        }
+        "skills_get" => {
+            if let Some(slug) = args.get("slug").and_then(|v| v.as_str()) {
+                let all = client
+                    .get_json(&format!("/api/v1/projects/{project}/skills"))
+                    .await?;
+                let found = all["skills"]
+                    .as_array()
+                    .and_then(|arr| {
+                        arr.iter()
+                            .find(|s| s["slug"] == slug || s["id"] == slug)
+                            .cloned()
+                    })
+                    .ok_or_else(|| anyhow::anyhow!("skill '{slug}' not found"))?;
+                found
+            } else {
+                let rt = args.get("runtime").and_then(|v| v.as_str()).unwrap_or("all");
+                client
+                    .get_json(&format!(
+                        "/api/v1/projects/{project}/skills/bundle?runtime={rt}"
+                    ))
+                    .await?
+            }
+        }
+        "skills_propose" => {
+            let title = require_str(args, "title")?;
+            let body_md = require_str(args, "body_md")?;
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or(title);
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Agent-proposed refinement");
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&client.cfg.agent_name);
+            if let Some(slug) = args.get("slug").and_then(|v| v.as_str()) {
+                let patch_res = client
+                    .patch_json(
+                        &format!("/api/v1/projects/{project}/skills/{slug}"),
+                        &json!({
+                            "title": title,
+                            "description": desc,
+                            "body_md": body_md,
+                            "target_agents": args.get("target_agents"),
+                            "change_reason": reason,
+                            "author": author
+                        }),
+                    )
+                    .await;
+                match patch_res {
+                    Ok(v) => v,
+                    Err(_) => {
+                        client
+                            .post_json(
+                                &format!("/api/v1/projects/{project}/skills"),
+                                &json!({
+                                    "slug": slug,
+                                    "title": title,
+                                    "description": desc,
+                                    "body_md": body_md,
+                                    "target_agents": args.get("target_agents").cloned().unwrap_or_else(|| json!(["*"])),
+                                    "source": "agent_proposed",
+                                    "author": author,
+                                    "change_reason": reason
+                                }),
+                            )
+                            .await?
+                    }
+                }
+            } else {
+                client
+                    .post_json(
+                        &format!("/api/v1/projects/{project}/skills"),
+                        &json!({
+                            "title": title,
+                            "description": desc,
+                            "body_md": body_md,
+                            "target_agents": args.get("target_agents").cloned().unwrap_or_else(|| json!(["*"])),
+                            "source": "agent_proposed",
+                            "author": author,
+                            "change_reason": reason
+                        }),
+                    )
+                    .await?
+            }
+        }
+        "git_status" => {
+            if args.get("push_local").and_then(|v| v.as_bool()).unwrap_or(true) {
+                if let Ok(cwd) = std::env::current_dir() {
+                    let _ = crate::git_sync::push_git_snapshot(client, &project, &cwd).await;
+                }
+            }
+            client
+                .get_json(&format!("/api/v1/projects/{project}/git"))
+                .await?
         }
         other => anyhow::bail!("unknown MCP tool '{other}'"),
     };

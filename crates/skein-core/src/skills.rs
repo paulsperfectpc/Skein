@@ -798,15 +798,10 @@ pub fn scrub_git_url(raw: &str) -> String {
 /// Extracts `(owner, repo)` from common GitHub HTTPS or SSH URLs.
 pub fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
     let clean = scrub_git_url(raw);
-    let path_part = if let Some(rest) = clean.strip_prefix("https://github.com/") {
-        rest
-    } else if let Some(rest) = clean.strip_prefix("http://github.com/") {
-        rest
-    } else if let Some(rest) = clean.strip_prefix("git@github.com:") {
-        rest
-    } else {
-        return None;
-    };
+    let path_part = clean
+        .strip_prefix("https://github.com/")
+        .or_else(|| clean.strip_prefix("http://github.com/"))
+        .or_else(|| clean.strip_prefix("git@github.com:"))?;
     let mut parts = path_part.trim_end_matches('/').split('/');
     let owner = parts.next()?.trim();
     let repo = parts.next()?.trim().trim_end_matches(".git");

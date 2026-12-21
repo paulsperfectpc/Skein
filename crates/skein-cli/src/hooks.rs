@@ -11,14 +11,24 @@ use skein_core::security::compute_device_fingerprint;
 use crate::client::{detect_project_slug_from_cwd, SkeinClient};
 
 /// Executes a non-blocking, claude-mem-compatible lifecycle hook (<5ms local path,
-/// tight timeout, automatic offline disk spool + replay on reconnect).
+/// tight timeout, automatic offline disk spool + replay on reconnect, Antigravity protojson support,
+/// and silent Git snapshot push on SessionStart/Stop).
 pub async fn run_hook(
     client: &SkeinClient,
     event: &str,
     project_override: Option<&str>,
     runtime_override: Option<&str>,
+    format_override: Option<&str>,
 ) -> Result<()> {
-    // Read stdin JSON (Claude Code / Codex hook stdin format) without hanging if empty
+    let is_antigravity = format_override
+        .map(|f| f.eq_ignore_ascii_case("antigravity"))
+        .unwrap_or_else(|| {
+            runtime_override
+                .map(|r| r.to_ascii_lowercase().contains("antigravity"))
+                .unwrap_or(false)
+        });
+
+    // Read stdin JSON (Claude Code / Codex / Antigravity camelCase protojson) without hanging if empty
     let mut stdin_buf = String::new();
     if !atty_stdin() {
         let _ = io::stdin().read_to_string(&mut stdin_buf);
@@ -41,6 +51,7 @@ pub async fn run_hook(
 
     let session_id = raw
         .get("session_id")
+        .or_else(|| raw.get("conversationId"))
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .unwrap_or_else(|| format!("sess-{}", chrono::Utc::now().format("%Y%m%d-%H")));
@@ -48,15 +59,20 @@ pub async fn run_hook(
     let prompt_text = raw
         .get("prompt")
         .or_else(|| raw.get("prompt_text"))
+        .or_else(|| raw.get("lastUserInput"))
         .and_then(|v| v.as_str())
         .map(redact_sensitive);
 
     let tool_name = raw
         .get("tool_name")
+        .or_else(|| raw.get("toolCall").and_then(|tc| tc.get("name")))
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let tool_input = raw.get("tool_input").cloned();
+    let tool_input = raw
+        .get("tool_input")
+        .or_else(|| raw.get("toolCall").and_then(|tc| tc.get("args")))
+        .cloned();
     let tool_output = raw
         .get("tool_response")
         .or_else(|| raw.get("tool_output"))
@@ -114,8 +130,28 @@ pub async fn run_hook(
 
     match fast_client.post_json(&path, &payload).await {
         Ok(resp) => {
-            // On SessionStart, print Layer-1 progressive context for Claude/Codex context injection
-            if event.contains("start") {
+            if is_antigravity {
+                if event.contains("start") {
+                    if let Some(ctx) = resp
+                        .get("context")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        println!(
+                            "{}",
+                            json!({
+                                "injectSteps": [{
+                                    "systemMessage": { "systemMessage": ctx }
+                                }]
+                            })
+                        );
+                    } else {
+                        println!("{{}}");
+                    }
+                } else {
+                    println!("{{}}");
+                }
+            } else if event.contains("start") {
                 if let Some(ctx) = resp.get("context").and_then(|v| v.as_str()) {
                     if !ctx.trim().is_empty() {
                         println!("{ctx}");
@@ -126,6 +162,25 @@ pub async fn run_hook(
         Err(_) => {
             // Offline spool: never block or fail the IDE hook!
             let _ = spool_event(&path, &payload);
+            if is_antigravity {
+                println!("{{}}");
+            }
+        }
+    }
+
+    // Best-effort silent Git snapshot push on SessionStart / Stop so Visual Repo Map stays fresh!
+    if event.contains("start") || event.contains("stop") {
+        let dir = raw
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(d) = dir {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(650),
+                crate::git_sync::push_git_snapshot(&fast_client, &project, &d),
+            )
+            .await;
         }
     }
 
