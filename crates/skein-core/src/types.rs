@@ -39,6 +39,18 @@ pub struct CreateProjectRequest {
     pub wire_tier: Option<WireTier>,
     #[serde(default)]
     pub repo_fingerprint: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub git_remote_url: Option<String>,
+    #[serde(default)]
+    pub git_default_branch: Option<String>,
+    #[serde(default)]
+    pub detected_stack: Option<Vec<String>>,
+    #[serde(default)]
+    pub auto_bootstrap_skills: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -625,4 +637,692 @@ pub struct WsEvent {
     pub event_type: String,
     pub project: String,
     pub data: serde_json::Value,
+}
+
+// =========================================================================
+// v2.0.0 Domain Types: Auto-Skills, Handshake, Visual Git, Runner Wake, Overview & Settings
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAgent {
+    pub project: String,
+    pub runtime: String, // claude | gemini | codex | opencode | cursor | windsurf
+    pub display_name: String,
+    pub role_hint: String,
+    pub enabled: bool,
+    pub preferred_tier: WireTier,
+    #[serde(default = "default_offline_status")]
+    pub presence_status: String,
+    #[serde(default)]
+    pub runner_online: bool,
+    pub added_at: String,
+}
+
+fn default_offline_status() -> String {
+    "offline".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectAgentInput {
+    pub runtime: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default)]
+    pub role_hint: Option<String>,
+    #[serde(default = "default_true_v2")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preferred_tier: Option<WireTier>,
+}
+
+fn default_true_v2() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplaceProjectAgentsRequest {
+    pub agents: Vec<ProjectAgentInput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSkill {
+    pub id: String,
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub description: String,
+    pub target_agents: Vec<String>,
+    pub trigger_mode: String, // always_on | on_demand | file_glob
+    pub file_globs: Vec<String>,
+    pub body_md: String,
+    pub version: i64,
+    pub source: String, // auto_bootstrap | auto_evolved | user_edited | agent_proposed
+    pub pinned: bool,
+    pub status: String, // active | proposed | archived
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSkillRequest {
+    #[serde(default)]
+    pub slug: Option<String>,
+    pub title: String,
+    pub description: String,
+    #[serde(default = "default_all_targets")]
+    pub target_agents: Vec<String>,
+    #[serde(default = "default_trigger_mode")]
+    pub trigger_mode: String,
+    #[serde(default)]
+    pub file_globs: Vec<String>,
+    pub body_md: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub change_reason: Option<String>,
+}
+
+fn default_all_targets() -> Vec<String> {
+    vec!["*".to_string()]
+}
+fn default_trigger_mode() -> String {
+    "on_demand".to_string()
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSkillRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub target_agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub trigger_mode: Option<String>,
+    #[serde(default)]
+    pub file_globs: Option<Vec<String>>,
+    #[serde(default)]
+    pub body_md: Option<String>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub change_reason: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRevision {
+    pub id: i64,
+    pub skill_id: String,
+    pub project: String,
+    pub version: i64,
+    pub body_md: String,
+    pub description: String,
+    pub change_reason: String,
+    pub author: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertSkillRequest {
+    pub version: i64,
+    #[serde(default)]
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BootstrapSkillsRequest {
+    #[serde(default)]
+    pub detected_stack: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EvolveSkillsRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledSkillFile {
+    pub path: String,
+    pub runtime: String,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillBundle {
+    pub project: String,
+    pub runtime: String,
+    pub agents_md_block: String,
+    pub files: Vec<CompiledSkillFile>,
+    pub skill_count: usize,
+    pub generated_at: String,
+}
+
+// --- Per-Project Settings & Global Wire Config ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub project: String,
+    pub name: String,
+    pub default_sprint: String,
+    pub description: String,
+    pub detected_stack: Vec<String>,
+    pub skill_evolve_mode: String, // auto | suggest | manual
+    pub sync_agents_md: bool,
+    pub auto_bootstrap_skills: bool,
+    pub wire_tier: WireTier,
+    pub auto_spill: bool,
+    pub git_remote_url: String,
+    pub git_default_branch: String,
+    pub github_token_configured: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateProjectSettingsRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub default_sprint: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub detected_stack: Option<Vec<String>>,
+    #[serde(default)]
+    pub skill_evolve_mode: Option<String>,
+    #[serde(default)]
+    pub sync_agents_md: Option<bool>,
+    #[serde(default)]
+    pub auto_bootstrap_skills: Option<bool>,
+    #[serde(default)]
+    pub wire_tier: Option<WireTier>,
+    #[serde(default)]
+    pub auto_spill: Option<bool>,
+    #[serde(default)]
+    pub git_remote_url: Option<String>,
+    #[serde(default)]
+    pub git_default_branch: Option<String>,
+    #[serde(default)]
+    pub github_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireConfigResponse {
+    pub default_tier: WireTier,
+    pub auto_spill: bool,
+    pub max_msgs_per_5min: u32,
+    pub max_tokens_per_hour: u64,
+    pub cooldown_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateWireConfigRequest {
+    #[serde(default)]
+    pub default_tier: Option<WireTier>,
+    #[serde(default)]
+    pub auto_spill: Option<bool>,
+    #[serde(default)]
+    pub max_msgs_per_5min: Option<u32>,
+    #[serde(default)]
+    pub max_tokens_per_hour: Option<u64>,
+    #[serde(default)]
+    pub cooldown_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryTestRequest {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryTestResponse {
+    pub ok: bool,
+    pub provider: String,
+    pub model: String,
+    pub latency_ms: u64,
+    pub detail: String,
+}
+
+// --- Client-Pushed Visual Git & PR Telemetry ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitBranch {
+    pub name: String,
+    pub sha: String,
+    #[serde(default)]
+    pub upstream: String,
+    #[serde(default)]
+    pub ahead: i64,
+    #[serde(default)]
+    pub behind: i64,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub last_commit_msg: String,
+    #[serde(default)]
+    pub last_commit_author: String,
+    #[serde(default)]
+    pub last_commit_at: String,
+    #[serde(default)]
+    pub owner_agent: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommit {
+    pub sha: String,
+    pub short_sha: String,
+    #[serde(default)]
+    pub parents: Vec<String>,
+    #[serde(default)]
+    pub refs: Vec<String>,
+    pub subject: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub timestamp: String,
+    #[serde(default)]
+    pub branch_hint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitPr {
+    pub number: u64,
+    pub title: String,
+    #[serde(default = "default_pr_state")]
+    pub state: String,
+    #[serde(default)]
+    pub draft: bool,
+    pub head_branch: String,
+    #[serde(default = "default_main_branch")]
+    pub base_branch: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_checks_status")]
+    pub checks_status: String, // passing | pending | failing | none
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn default_pr_state() -> String {
+    "open".to_string()
+}
+fn default_main_branch() -> String {
+    "main".to_string()
+}
+fn default_checks_status() -> String {
+    "none".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitSnapshotInput {
+    pub source_id: String,
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub repo_name: String,
+    #[serde(default)]
+    pub remote_url: String,
+    #[serde(default = "default_main_branch")]
+    pub default_branch: String,
+    #[serde(default)]
+    pub current_branch: String,
+    #[serde(default)]
+    pub head_sha: String,
+    #[serde(default)]
+    pub dirty_modified: i64,
+    #[serde(default)]
+    pub dirty_untracked: i64,
+    #[serde(default)]
+    pub dirty_staged: i64,
+    #[serde(default)]
+    pub ahead: i64,
+    #[serde(default)]
+    pub behind: i64,
+    #[serde(default)]
+    pub branches: Vec<GitBranch>,
+    #[serde(default)]
+    pub commits: Vec<GitCommit>,
+    #[serde(default)]
+    pub prs: Vec<GitPr>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitSnapshotRecord {
+    pub project: String,
+    pub source_id: String,
+    pub agent_name: String,
+    pub repo_name: String,
+    pub remote_url: String,
+    pub default_branch: String,
+    pub current_branch: String,
+    pub head_sha: String,
+    pub dirty_modified: i64,
+    pub dirty_untracked: i64,
+    pub dirty_staged: i64,
+    pub ahead: i64,
+    pub behind: i64,
+    pub branches: Vec<GitBranch>,
+    pub commits: Vec<GitCommit>,
+    pub prs: Vec<GitPr>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GitDirtySummary {
+    pub modified: i64,
+    pub untracked: i64,
+    pub staged: i64,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitWorkstation {
+    pub source_id: String,
+    pub agent_name: String,
+    pub current_branch: String,
+    pub head_sha: String,
+    pub dirty_total: i64,
+    pub ahead: i64,
+    pub behind: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitOverview {
+    pub project: String,
+    pub connected: bool,
+    pub repo_name: String,
+    pub remote_url: String,
+    pub default_branch: String,
+    pub health_state: String, // clean | dirty | ahead | behind | empty
+    pub health_label: String,
+    pub dirty_summary: GitDirtySummary,
+    pub workstations: Vec<GitWorkstation>,
+    pub branches: Vec<GitBranch>,
+    pub commits: Vec<GitCommit>,
+    pub open_prs: Vec<GitPr>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitSummaryCard {
+    pub connected: bool,
+    pub repo_name: String,
+    pub default_branch: String,
+    pub current_branch: String,
+    pub branch_count: usize,
+    pub open_pr_count: usize,
+    pub dirty_count: i64,
+    pub health_state: String,
+    pub health_label: String,
+}
+
+// --- Self-Negotiating Agent Handshake (CLI & GUI App) ---
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HandshakeCapabilities {
+    #[serde(default)]
+    pub has_mcp: bool,
+    #[serde(default)]
+    pub has_http_mcp: bool,
+    #[serde(default)]
+    pub has_hooks: bool,
+    #[serde(default)]
+    pub has_skein_cli: bool,
+    #[serde(default)]
+    pub has_git: bool,
+    #[serde(default)]
+    pub has_project_skills: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeRequest {
+    #[serde(default = "default_project_slug")]
+    pub project: String,
+    pub agent_name: String,
+    pub runtime: String,
+    #[serde(default = "default_surface")]
+    pub surface: String, // cli | app | ide
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub capabilities: HandshakeCapabilities,
+}
+
+fn default_project_slug() -> String {
+    "default".to_string()
+}
+fn default_surface() -> String {
+    "cli".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeCheckPassed {
+    pub id: String,
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeMissingItem {
+    pub id: String,
+    pub label: String,
+    pub severity: String, // required | recommended | optional
+    pub scope: String,    // project_local | global_config | human_ui
+    pub requires_user_confirmation: bool,
+    pub explanation: String,
+    pub fix_command: Option<String>,
+    pub config_path_hint: Option<String>,
+    pub config_snippet: Option<String>,
+    pub copy_paste_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeRecord {
+    pub id: String,
+    pub project: String,
+    pub agent_name: String,
+    pub runtime: String,
+    pub surface: String,
+    pub os: String,
+    pub status: String, // needs_setup | pending_approval | ready_http_mcp | ready
+    pub passed: Vec<HandshakeCheckPassed>,
+    pub missing: Vec<HandshakeMissingItem>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CarryoverBundle {
+    pub project: String,
+    pub sprint: String,
+    pub agents_md_block: String,
+    pub skills: Vec<ProjectSkill>,
+    pub latest_summary: Option<SessionSummary>,
+    pub tasks: Vec<Task>,
+    pub unread_messages: Vec<MessageIndexItem>,
+    pub git_summary: Option<GitSummaryCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandshakeResponse {
+    pub handshake: HandshakeRecord,
+    pub next_action: String,
+    pub universal_prompt: String,
+    pub gui_app_prompt: String,
+    pub mcp_http_url: String,
+    pub carryover_bundle: Option<CarryoverBundle>,
+}
+
+// --- Outbound `skein runner` & Workspace @Mention Remote Wake ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerHeartbeatRequest {
+    pub runner_id: String,
+    pub name: String,
+    #[serde(default = "default_os_name")]
+    pub os: String, // windows | macos | linux
+    #[serde(default)]
+    pub device_fp: String,
+    #[serde(default)]
+    pub projects: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    #[serde(default = "default_runner_transport")]
+    pub transport: String, // nats | wss | http
+    #[serde(default = "default_online_status")]
+    pub status: String, // online | busy
+}
+
+fn default_os_name() -> String {
+    std::env::consts::OS.to_string()
+}
+fn default_runner_transport() -> String {
+    "nats".to_string()
+}
+fn default_online_status() -> String {
+    "online".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeRunner {
+    pub runner_id: String,
+    pub name: String,
+    pub os: String,
+    pub device_fp: String,
+    pub projects: Vec<String>,
+    pub agents: Vec<String>,
+    pub transport: String,
+    pub status: String,
+    pub is_online: bool,
+    pub last_heartbeat: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateWakeRequest {
+    #[serde(default = "default_sprint")]
+    pub sprint: String,
+    pub target_agent: String,
+    #[serde(default = "default_requester")]
+    pub requested_by: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub resume_session_id: String,
+    #[serde(default = "default_true_v2")]
+    pub post_to_board: bool,
+}
+
+fn default_requester() -> String {
+    "User".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeRequest {
+    pub id: String,
+    pub project: String,
+    pub sprint: String,
+    pub target_agent: String,
+    pub runner_id: String,
+    pub requested_by: String,
+    pub prompt: String,
+    pub resume_session_id: String,
+    pub status: String, // queued | dispatched | running | completed | failed | rejected
+    pub result_note: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateWakeStatusRequest {
+    pub runner_id: String,
+    pub status: String, // running | completed | failed | rejected
+    #[serde(default)]
+    pub result_note: String,
+}
+
+// --- Quirky Cross-Project Overview ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectOverviewCard {
+    pub slug: String,
+    pub name: String,
+    pub default_sprint: String,
+    pub last_activity_at: String,
+    pub tasks_done: usize,
+    pub tasks_total: usize,
+    pub active_agents: Vec<String>,
+    pub skills_count: usize,
+    pub online_runners: usize,
+    pub git_summary: Option<GitSummaryCard>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FavoriteAgentCard {
+    pub agent_name: String,
+    pub runtime: String,
+    pub quirk_title: String,
+    pub quirk_tagline: String,
+    pub messages: u64,
+    pub tasks_done: usize,
+    pub tokens_saved: u64,
+    pub preferred_tier: WireTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LifetimeSavingsCard {
+    pub tokens_actual: u64,
+    pub tokens_baseline: u64,
+    pub tokens_saved: u64,
+    pub saved_pct: f64,
+    pub estimated_usd_saved: f64,
+    pub polls_avoided: u64,
+    pub primary_quota_mem_tokens: u64,
+    pub zero_quota_streak: bool,
+    pub fun_equivalent: String,
+    pub total_projects: usize,
+    pub total_skills: usize,
+    pub total_memories: usize,
+    pub online_runners: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentSkillUpdate {
+    pub skill_id: String,
+    pub project: String,
+    pub slug: String,
+    pub title: String,
+    pub version: i64,
+    pub source: String,
+    pub status: String,
+    pub change_reason: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewResponse {
+    pub generated_at: String,
+    pub recent_project: Option<ProjectOverviewCard>,
+    pub favorite_agent: Option<FavoriteAgentCard>,
+    pub lifetime_savings: LifetimeSavingsCard,
+    pub projects_summary: Vec<ProjectOverviewCard>,
+    pub recent_skill_updates: Vec<RecentSkillUpdate>,
 }
