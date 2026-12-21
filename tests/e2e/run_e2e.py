@@ -910,6 +910,577 @@ def test_phase5_strict_security(strict_url: str) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Test 8 (v2): Self-Negotiating Agent Handshake & Hub-Native Streamable HTTP /mcp
+# ---------------------------------------------------------------------------
+def test_v2_handshake_and_http_mcp(base_url: str) -> str:
+    project = "e2e-v2"
+    st_p, created = http_json(
+        base_url,
+        "POST",
+        "/api/v1/projects",
+        {
+            "slug": project,
+            "name": "E2E v2 Workspace",
+            "default_sprint": "s1",
+            "wire_tier": "T1",
+            "description": "Sprint 2 E2E verification project",
+            "detected_stack": ["Rust", "TypeScript"],
+            "auto_bootstrap_skills": True,
+            "agents": ["claude", "gemini"],
+        },
+    )
+    assert st_p in (200, 201, 409), f"v2 project create failed: {st_p} {created}"
+
+    # 1. GET /connect?project=<p> plain-text onboarding instructions
+    st_c, _, conn_raw = http_req(base_url, "GET", f"/connect?project={project}")
+    conn_txt = conn_raw.decode("utf-8", errors="replace")
+    assert st_c == 200 and "/api/v1/handshake" in conn_txt and "/mcp" in conn_txt, (
+        f"/connect invalid: HTTP {st_c} ({conn_txt[:200]})"
+    )
+
+    # 2. GUI App handshake (no local binary) -> needs_setup + ask-once global config prompt
+    st_h1, hs1 = http_json(
+        base_url,
+        "POST",
+        "/api/v1/handshake",
+        {
+            "project": project,
+            "agent_name": "Claude-Desktop-E2E",
+            "runtime": "claude-desktop",
+            "surface": "app",
+            "os": "windows",
+            "capabilities": {
+                "has_mcp": False,
+                "has_http_mcp": False,
+                "has_hooks": False,
+                "has_skein_cli": False,
+                "has_git": True,
+                "has_project_skills": False,
+            },
+        },
+    )
+    assert st_h1 == 200, f"handshake round 1 failed: {st_h1} {hs1}"
+    rec1 = hs1.get("handshake", {})
+    assert rec1.get("status") == "needs_setup", f"expected needs_setup: {hs1}"
+    missing = rec1.get("missing", [])
+    assert len(missing) >= 1, f"expected missing setup steps: {hs1}"
+    assert any(
+        m.get("scope") == "global_config" and m.get("requires_user_confirmation") is True
+        for m in missing
+    ), f"missing global_config ask-once guardrail: {missing}"
+    assert any(m.get("copy_paste_prompt") for m in missing), f"missing copy_paste_prompt: {missing}"
+    assert "/mcp" in str(hs1.get("mcp_http_url", "")), f"missing mcp_http_url: {hs1}"
+
+    # 3. Follow-up GUI App handshake after connecting Streamable HTTP /mcp -> ready_http_mcp + carryover_bundle
+    st_h2, hs2 = http_json(
+        base_url,
+        "POST",
+        "/api/v1/handshake",
+        {
+            "project": project,
+            "agent_name": "Claude-Desktop-E2E",
+            "runtime": "claude-desktop",
+            "surface": "app",
+            "os": "windows",
+            "capabilities": {
+                "has_mcp": True,
+                "has_http_mcp": True,
+                "has_hooks": False,
+                "has_skein_cli": False,
+                "has_git": True,
+                "has_project_skills": True,
+            },
+        },
+    )
+    assert st_h2 == 200, f"handshake round 2 failed: {st_h2} {hs2}"
+    rec2 = hs2.get("handshake", {})
+    assert rec2.get("status") in ("ready", "ready_http_mcp"), f"expected ready status: {hs2}"
+    assert hs2.get("carryover_bundle") is not None, f"expected carryover_bundle when ready: {hs2}"
+
+    # 4. GET /api/v1/projects/:p/handshakes returns persisted checklist & prompts
+    st_hl, hl = http_json(base_url, "GET", f"/api/v1/projects/{project}/handshakes")
+    assert st_hl == 200 and len(hl.get("handshakes", [])) >= 1, f"handshakes list failed: {st_hl} {hl}"
+    assert hl.get("universal_prompt") and hl.get("gui_app_prompt"), f"missing UI prompts: {hl}"
+
+    # 5. Hub-native Streamable HTTP POST /mcp (zero local binary!)
+    mcp_path = f"/mcp?project={project}&agent=Claude-Desktop-E2E"
+    st_init, hdr_init, raw_init = http_req(
+        base_url,
+        "POST",
+        mcp_path,
+        body={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "clientInfo": {"name": "e2e-gui-client", "version": "1.0.0"},
+                "capabilities": {},
+            },
+        },
+    )
+    assert st_init == 200, f"MCP initialize failed: {st_init} {raw_init!r}"
+    init_json = json.loads(raw_init.decode("utf-8"))
+    assert "result" in init_json, f"bad MCP initialize JSON-RPC response: {init_json}"
+    sess_hdr = hdr_init.get("Mcp-Session-Id") or hdr_init.get("mcp-session-id")
+    assert sess_hdr, f"missing Mcp-Session-Id header: {hdr_init}"
+
+    st_list, tools_res = http_json(
+        base_url,
+        "POST",
+        mcp_path,
+        body={"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        headers={"Mcp-Session-Id": sess_hdr},
+    )
+    assert st_list == 200, f"MCP tools/list failed: {st_list} {tools_res}"
+    tool_names = {t["name"] for t in tools_res.get("result", {}).get("tools", [])}
+    expected_tools = {
+        "board_sync",
+        "board_post",
+        "board_wait",
+        "task_claim_or_update",
+        "plan_read",
+        "scratch_put_get",
+        "mem_query",
+        "skills_list",
+        "skills_get",
+        "skills_propose",
+        "git_status",
+    }
+    missing_tools = expected_tools - tool_names
+    assert not missing_tools, f"POST /mcp missing tools {missing_tools}; got {sorted(tool_names)}"
+
+    # Execute skills_list and git_status over Streamable HTTP /mcp
+    for call_id, tname in [(3, "skills_list"), (4, "git_status"), (5, "board_sync")]:
+        st_call, call_res = http_json(
+            base_url,
+            "POST",
+            mcp_path,
+            body={
+                "jsonrpc": "2.0",
+                "id": call_id,
+                "method": "tools/call",
+                "params": {"name": tname, "arguments": {"project": project}},
+            },
+            headers={"Mcp-Session-Id": sess_hdr},
+        )
+        assert st_call == 200 and "result" in call_res and not call_res["result"].get("isError"), (
+            f"MCP tools/call {tname} failed: {st_call} {call_res}"
+        )
+
+    return f"/connect + handshake ({rec1['status']}->{rec2['status']}) + POST /mcp ({len(tool_names)} tools) OK"
+
+
+# ---------------------------------------------------------------------------
+# Test 9 (v2): Outbound skein runner Wake Lifecycle, Allowlist Rejection & Audit
+# ---------------------------------------------------------------------------
+def test_v2_runner_wake_and_audit(base_url: str) -> str:
+    project = "e2e-v2"
+
+    # 1. Register outbound runner via heartbeat
+    st_hb, hb = http_json(
+        base_url,
+        "POST",
+        "/api/v1/runners/heartbeat",
+        {
+            "runner_id": "runner-e2e-win11",
+            "name": "E2E-Windows-Desktop",
+            "os": "windows",
+            "device_fp": "e2e_fp_runner_01",
+            "projects": [project],
+            "agents": ["claude", "codex"],
+            "transport": "nats",
+            "status": "online",
+        },
+    )
+    assert st_hb in (200, 201), f"runner heartbeat failed: {st_hb} {hb}"
+
+    st_rl, rl = http_json(base_url, "GET", f"/api/v1/projects/{project}/runners")
+    assert st_rl == 200 and any(r["runner_id"] == "runner-e2e-win11" for r in rl.get("runners", [])), (
+        f"runner not listed: {st_rl} {rl}"
+    )
+
+    # 2. Dispatch allowed wake (@claude) -> runner_matched=true + board message
+    st_w1, w1 = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/wake",
+        {
+            "sprint": "s1",
+            "target_agent": "claude",
+            "requested_by": "E2E-User",
+            "prompt": "Verify build and post summary",
+            "post_to_board": True,
+        },
+    )
+    assert st_w1 in (200, 201), f"wake dispatch failed: {st_w1} {w1}"
+    assert w1.get("runner_matched") is True, f"expected runner_matched=true: {w1}"
+    wake_ok_id = w1["wake"]["id"]
+
+    # Runner reports running -> completed
+    st_s1, s1 = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/wakes/{wake_ok_id}/status",
+        {"runner_id": "runner-e2e-win11", "status": "running", "result_note": "spawned pid 4242"},
+    )
+    assert st_s1 == 200 and s1["wake"]["status"] == "running", f"wake running update failed: {st_s1} {s1}"
+
+    st_s2, s2 = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/wakes/{wake_ok_id}/status",
+        {"runner_id": "runner-e2e-win11", "status": "completed", "result_note": "build green"},
+    )
+    assert st_s2 == 200 and s2["wake"]["status"] == "completed", f"wake completed update failed: {st_s2} {s2}"
+
+    # 3. Dispatch disallowed wake -> runner rejects via local allowlist (status="rejected")
+    st_w2, w2 = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/wake",
+        {
+            "sprint": "s1",
+            "target_agent": "unlisted-binary",
+            "requested_by": "E2E-User",
+            "prompt": "attempt non-allowlisted target",
+            "post_to_board": False,
+        },
+    )
+    assert st_w2 in (200, 201), f"disallowed wake create failed: {st_w2} {w2}"
+    wake_rej_id = w2["wake"]["id"]
+    st_sr, sr = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/wakes/{wake_rej_id}/status",
+        {
+            "runner_id": "runner-e2e-win11",
+            "status": "rejected",
+            "result_note": "Rejected by local runner.toml allowlist",
+        },
+    )
+    assert st_sr == 200 and sr["wake"]["status"] == "rejected", f"wake rejected update failed: {st_sr} {sr}"
+
+    # 4. List wakes & verify SKEIN_AUDIT contains wake trail
+    st_wl, wl = http_json(base_url, "GET", f"/api/v1/projects/{project}/wakes?limit=20")
+    assert st_wl == 200
+    statuses = {w["id"]: w["status"] for w in wl.get("wakes", [])}
+    assert statuses.get(wake_ok_id) == "completed" and statuses.get(wake_rej_id) == "rejected", (
+        f"unexpected wake list statuses: {statuses}"
+    )
+
+    st_aud, aud = http_json(base_url, "GET", f"/api/v1/admin/audit?project={project}&limit=50")
+    assert st_aud == 200
+    wake_audit = [e for e in aud.get("events", []) if "wake" in str(e.get("action", "")).lower()]
+    assert len(wake_audit) >= 1, f"expected wake audit entries, got {aud.get('events', [])[:5]}"
+    return f"runner online + wake completed + allowlist rejected + {len(wake_audit)} audit entries OK"
+
+
+# ---------------------------------------------------------------------------
+# Test 10 (v2): Canonical Auto-Skills, Agent Swap Carryover, Fence & 1-Click Revert
+# ---------------------------------------------------------------------------
+def test_v2_skills_and_agent_swap(base_url: str) -> str:
+    project = "e2e-v2"
+
+    # 1. Verify starter skills exist & add a swapped agent (codex)
+    st_sl, sl = http_json(base_url, "GET", f"/api/v1/projects/{project}/skills")
+    assert st_sl == 200 and len(sl.get("skills", [])) >= 2, f"starter skills missing: {st_sl} {sl}"
+
+    st_add, added = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/agents",
+        {"runtime": "codex", "display_name": "Codex CLI", "role_hint": "QA", "preferred_tier": "T1"},
+    )
+    assert st_add in (200, 201), f"agent swap add failed: {st_add} {added}"
+
+    # Verify PUT /agents exact UI swap payload + skills/bootstrap
+    st_put, put_res = http_json(
+        base_url,
+        "PUT",
+        f"/api/v1/projects/{project}/agents",
+        {
+            "agents": [
+                {
+                    "runtime": "claude",
+                    "display_name": "Claude Code",
+                    "role_hint": "",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+                {
+                    "runtime": "gemini",
+                    "display_name": "Gemini CLI",
+                    "role_hint": "",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+                {
+                    "runtime": "codex",
+                    "display_name": "Codex CLI",
+                    "role_hint": "QA",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+            ]
+        },
+    )
+    assert st_put == 200 and len(put_res.get("agents", [])) >= 3, f"PUT /agents failed: {st_put} {put_res}"
+
+    st_bs, bs_res = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/skills/bootstrap",
+        {"force": False},
+    )
+    assert st_bs == 200 and "skills" in bs_res, f"skills/bootstrap failed: {st_bs} {bs_res}"
+
+    # 2. Create custom skill v1 -> edit to v2 -> pin -> evolve -> verify revisions -> revert to v1
+    st_cs, cs = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/skills",
+        {
+            "slug": "e2e-guardrail",
+            "title": "E2E Guardrail Skill",
+            "description": "Verify revision history and 1-click revert",
+            "target_agents": ["*"],
+            "trigger_mode": "always_on",
+            "body_md": "# E2E Guardrail v1\n- Original rule A",
+            "author": "e2e",
+            "change_reason": "initial v1",
+        },
+    )
+    assert st_cs in (200, 201), f"skill create failed: {st_cs} {cs}"
+    skill_id = cs["skill"]["id"]
+
+    st_ps, ps = http_json(
+        base_url,
+        "PATCH",
+        f"/api/v1/projects/{project}/skills/{skill_id}",
+        {
+            "body_md": "# E2E Guardrail v2\n- Updated rule B",
+            "pinned": True,
+            "change_reason": "bump to v2 and pin",
+            "author": "e2e",
+        },
+    )
+    assert st_ps == 200 and ps["skill"]["version"] >= 2 and ps["skill"]["pinned"] is True, (
+        f"skill patch failed: {st_ps} {ps}"
+    )
+
+    # Trigger evolve (must not overwrite pinned skill)
+    st_ev, ev = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/skills/evolve",
+        {"reason": "e2e verification"},
+    )
+    assert st_ev == 200, f"skills evolve failed: {st_ev} {ev}"
+
+    # Revisions & 1-click revert back to v1
+    st_rv, rv = http_json(base_url, "GET", f"/api/v1/projects/{project}/skills/{skill_id}/revisions")
+    assert st_rv == 200 and len(rv.get("revisions", [])) >= 1, f"revisions empty: {st_rv} {rv}"
+
+    st_rev, reverted = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/skills/{skill_id}/revert",
+        {"version": 1, "author": "e2e"},
+    )
+    assert st_rev == 200 and "Original rule A" in reverted["skill"]["body_md"], (
+        f"skill revert failed: {st_rev} {reverted}"
+    )
+
+    # 3. Compiled bundle must contain SKEIN:MANAGED fences & native skill files
+    st_b, bundle = http_json(base_url, "GET", f"/api/v1/projects/{project}/skills/bundle?runtime=all")
+    assert st_b == 200, f"bundle failed: {st_b} {bundle}"
+    block = bundle.get("agents_md_block", "")
+    assert "<!-- SKEIN:MANAGED:START -->" in block and "<!-- SKEIN:MANAGED:END -->" in block, (
+        f"missing managed fence markers in AGENTS.md bundle: {block[:200]}"
+    )
+    assert len(bundle.get("files", [])) >= 1, f"no compiled native skill files: {bundle}"
+    return f"starter pack + codex swap + v1->v2->revert + managed AGENTS.md ({len(bundle['files'])} files) OK"
+
+
+# ---------------------------------------------------------------------------
+# Test 11 (v2): Multi-Machine Visual Git Snapshots & Credential URL Scrubbing
+# ---------------------------------------------------------------------------
+def test_v2_visual_git_snapshots_and_scrubbing(base_url: str) -> str:
+    project = "e2e-v2"
+    secret_url_token = "GH_PAT_DO_NOT_LEAK_999"
+
+    snap_mac = {
+        "source_id": "macbook-neon",
+        "agent_name": "Neon-Web",
+        "repo_name": "example/skein-demo",
+        "remote_url": f"https://demo:{secret_url_token}@github.com/example/skein-demo.git",
+        "default_branch": "main",
+        "current_branch": "feat/ui-metro",
+        "head_sha": "abcdef1234567890abcdef1234567890abcdef12",
+        "dirty_modified": 2,
+        "dirty_untracked": 1,
+        "dirty_staged": 0,
+        "ahead": 2,
+        "behind": 0,
+        "branches": [
+            {
+                "name": "main",
+                "sha": "1111111234567890abcdef1234567890abcdef12",
+                "upstream": "origin/main",
+                "ahead": 0,
+                "behind": 0,
+                "is_current": False,
+                "last_commit_msg": "chore: release v1.0.0",
+                "last_commit_author": "Neon-Core",
+                "last_commit_at": "2026-12-21T20:00:00Z",
+                "owner_agent": "Neon-Core",
+            },
+            {
+                "name": "feat/ui-metro",
+                "sha": "abcdef1234567890abcdef1234567890abcdef12",
+                "upstream": "origin/feat/ui-metro",
+                "ahead": 2,
+                "behind": 0,
+                "is_current": True,
+                "last_commit_msg": "feat(web): add interactive SVG branch metro-map",
+                "last_commit_author": "Neon-Web",
+                "last_commit_at": "2026-12-21T23:20:00Z",
+                "owner_agent": "Neon-Web",
+            },
+        ],
+        "commits": [
+            {
+                "sha": "abcdef1234567890abcdef1234567890abcdef12",
+                "short_sha": "abcdef1",
+                "parents": ["1111111234567890abcdef1234567890abcdef12"],
+                "refs": ["HEAD -> feat/ui-metro"],
+                "subject": "feat(web): add interactive SVG branch metro-map",
+                "author": "Neon-Web",
+                "timestamp": "2026-12-21T23:20:00Z",
+                "branch_hint": "feat/ui-metro",
+            },
+            {
+                "sha": "1111111234567890abcdef1234567890abcdef12",
+                "short_sha": "1111111",
+                "parents": [],
+                "refs": ["main", "origin/main"],
+                "subject": "chore: release v1.0.0",
+                "author": "Neon-Core",
+                "timestamp": "2026-12-21T20:00:00Z",
+                "branch_hint": "main",
+            },
+        ],
+        "prs": [
+            {
+                "number": 42,
+                "title": "Skein v2 Minimalist UI & SVG Metro-Map",
+                "state": "open",
+                "draft": False,
+                "head_branch": "feat/ui-metro",
+                "base_branch": "main",
+                "author": "Neon-Web",
+                "url": "https://github.com/example/skein-demo/pull/42",
+                "checks_status": "passing",
+                "updated_at": "2026-12-21T23:21:00Z",
+            }
+        ],
+    }
+
+    snap_win = {
+        "source_id": "win11-desktop",
+        "agent_name": "Claude-Desktop",
+        "repo_name": "example/skein-demo",
+        "remote_url": "https://github.com/example/skein-demo.git",
+        "default_branch": "main",
+        "current_branch": "main",
+        "head_sha": "1111111234567890abcdef1234567890abcdef12",
+        "dirty_modified": 0,
+        "dirty_untracked": 0,
+        "dirty_staged": 0,
+        "ahead": 0,
+        "behind": 0,
+        "branches": [],
+        "commits": [],
+        "prs": [],
+    }
+
+    st1, r1 = http_json(base_url, "POST", f"/api/v1/projects/{project}/git/snapshot", snap_mac)
+    assert st1 in (200, 201), f"git snapshot 1 failed: {st1} {r1}"
+    st2, r2 = http_json(base_url, "POST", f"/api/v1/projects/{project}/git/snapshot", snap_win)
+    assert st2 in (200, 201), f"git snapshot 2 failed: {st2} {r2}"
+
+    st_g, git = http_json(base_url, "GET", f"/api/v1/projects/{project}/git")
+    assert st_g == 200 and git.get("connected") is True, f"git overview failed: {st_g} {git}"
+    assert secret_url_token not in json.dumps(git), "Credentials in git remote_url were NOT scrubbed!"
+    assert len(git.get("workstations", [])) >= 2, f"expected 2 merged workstations: {git}"
+    assert len(git.get("branches", [])) >= 2 and len(git.get("commits", [])) >= 2, f"missing branches/commits: {git}"
+    assert len(git.get("open_prs", [])) >= 1, f"missing open PRs: {git}"
+    return (
+        f"2 workstations merged, credentials scrubbed, health={git.get('health_state')} "
+        f"({len(git['branches'])} branches, {len(git['commits'])} commits, {len(git['open_prs'])} PR)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Test 12 (v2): Quirky Overview, Dedicated Settings (Masked PAT) & BYOM Test
+# ---------------------------------------------------------------------------
+def test_v2_overview_settings_and_byom_test(base_url: str, byom_url: str) -> str:
+    project = "e2e-v2"
+    fake_pat = "github_pat_SUPER_SECRET_READONLY_123456"
+
+    # 1. PATCH & GET project settings (verify github_token is masked & never returned)
+    st_ps, ps = http_json(
+        base_url,
+        "PATCH",
+        f"/api/v1/projects/{project}/settings",
+        {
+            "skill_evolve_mode": "suggest",
+            "git_default_branch": "main",
+            "github_token": fake_pat,
+        },
+    )
+    assert st_ps == 200, f"settings PATCH failed: {st_ps} {ps}"
+    assert fake_pat not in json.dumps(ps), "GitHub PAT leaked in PATCH settings response!"
+    assert ps.get("github_token_configured") is True, f"github_token_configured not true: {ps}"
+
+    st_gs, gs = http_json(base_url, "GET", f"/api/v1/projects/{project}/settings")
+    assert st_gs == 200 and gs.get("skill_evolve_mode") == "suggest", f"settings GET failed: {st_gs} {gs}"
+    assert fake_pat not in json.dumps(gs), "GitHub PAT leaked in GET settings response!"
+
+    # 2. Wire Guardrails config endpoint
+    st_wc, wc = http_json(base_url, "GET", "/api/v1/wire/config")
+    assert st_wc == 200 and "default_tier" in wc, f"wire config GET failed: {st_wc} {wc}"
+    st_wp, wp = http_json(
+        base_url,
+        "PATCH",
+        "/api/v1/wire/config",
+        {"cooldown_secs": 45},
+    )
+    assert st_wp == 200 and wp.get("cooldown_secs") == 45, f"wire config PATCH failed: {st_wp} {wp}"
+
+    # 3. Live BYOM Test Connection
+    st_mt, mt = http_json(
+        base_url,
+        "POST",
+        "/api/v1/memory/test",
+        {"provider": "ollama", "base_url": byom_url, "model": "qwen3:4b"},
+    )
+    assert st_mt == 200 and mt.get("ok") is True, f"BYOM test connection failed: {st_mt} {mt}"
+
+    # 4. Quirky Cross-Project Overview
+    st_ov, ov = http_json(base_url, "GET", "/api/v1/overview")
+    assert st_ov == 200, f"overview failed: {st_ov} {ov}"
+    ls = ov.get("lifetime_savings", {})
+    assert ls.get("primary_quota_mem_tokens") == 0, f"overview primary quota non-zero: {ls}"
+    assert len(ov.get("projects_summary", [])) >= 1, f"overview projects_summary empty: {ov}"
+    return (
+        f"settings PAT masked, wire cooldown=45s, BYOM test ok ({mt.get('latency_ms', 0)}ms), "
+        f"overview ({len(ov['projects_summary'])} projects, 0 primary tok)"
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Skein Cross-Seam E2E QA Suite")
     parser.add_argument(
@@ -973,6 +1544,11 @@ def main() -> int:
         runner.run_check("4. 111-msg verbose replay benchmark (>=75% T1 savings)", lambda: test_replay_benchmark_t1_savings(open_url, runner))
         runner.run_check("5. 5-hook + 4-table claude-mem BYOM pipeline (0 primary tok)", lambda: test_five_hook_memory_pipeline(open_url, byom_url, mock_ollama))
         runner.run_check("6. HTTPS fallback parity, Plans TOC & Embedded Web UI", lambda: test_https_fallback_plans_and_ui(open_url))
+        runner.run_check("8. [v2] Self-negotiating Handshake & Streamable HTTP POST /mcp (11 tools)", lambda: test_v2_handshake_and_http_mcp(open_url))
+        runner.run_check("9. [v2] Outbound skein runner Wake, Allowlist rejection & SKEIN_AUDIT", lambda: test_v2_runner_wake_and_audit(open_url))
+        runner.run_check("10. [v2] Auto-Skills IR, Agent Swap, Managed AGENTS.md & 1-Click Revert", lambda: test_v2_skills_and_agent_swap(open_url))
+        runner.run_check("11. [v2] Multi-Machine Visual Git Snapshots & Credential URL Scrubbing", lambda: test_v2_visual_git_snapshots_and_scrubbing(open_url))
+        runner.run_check("12. [v2] Quirky Overview, Dedicated Settings (PAT Mask) & BYOM Test", lambda: test_v2_overview_settings_and_byom_test(open_url, byom_url))
 
         if not args.skip_strict:
             strict_admin_key = "skn_e2e_bootstrap_admin_token"

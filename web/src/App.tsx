@@ -1,27 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, LiveStreamClient, type LiveTransportState, api } from './api';
-import { HeaderBar } from './components/HeaderBar';
-import { MemoryPanel } from './components/MemoryPanel';
-import { MessageFeed } from './components/MessageFeed';
-import { MetricsPanel } from './components/MetricsPanel';
-import { PlansPanel } from './components/PlansPanel';
-import { ScratchPanel } from './components/ScratchPanel';
-import { SecurityPanel } from './components/SecurityPanel';
-import { TasksPanel } from './components/TasksPanel';
+import { ConnectAgentModal } from './components/ConnectAgentModal';
+import { GitExplorerPage } from './components/GitExplorerPage';
+import { MemoryPage } from './components/MemoryPage';
+import { NewProjectWizard } from './components/NewProjectWizard';
+import { OverviewPage } from './components/OverviewPage';
+import { PlansPage } from './components/PlansPage';
+import { SettingsPage } from './components/SettingsPage';
+import { Sidebar } from './components/Sidebar';
+import { SkillsStudioPage } from './components/SkillsStudioPage';
+import { WorkspacePage } from './components/WorkspacePage';
 import type {
-  ActiveTab,
+  ActiveView,
+  CreateProjectPayload,
+  GitOverview,
+  HandshakeRecord,
   HubInfo,
   Message,
   MetricsSnapshot,
+  OverviewResponse,
   PlanMeta,
   PostMessagePayload,
   PresenceEntry,
   Project,
+  ProjectAgent,
+  ProjectHandshakesResponse,
+  ProjectSkill,
   ScratchConfig,
   ScratchObject,
+  SettingsSection,
   Task,
   TaskStatus,
-  WireTier,
+  WakeRequest,
+  WakeRunner,
   WsEnvelope,
 } from './types';
 import { copyText, displayHandle } from './utils';
@@ -49,8 +60,34 @@ export function App() {
     }
   });
 
-  const [tab, setTab] = useState<ActiveTab>('overview');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('skein_sidebar_collapsed') === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  const [view, setView] = useState<ActiveView>(() => {
+    const v = getInitialParam('view', 'overview') as ActiveView;
+    const allowed: ActiveView[] = [
+      'overview',
+      'workspace',
+      'git',
+      'memory',
+      'skills',
+      'plans',
+      'settings',
+    ];
+    return allowed.includes(v) ? v : 'overview';
+  });
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+
   const [info, setInfo] = useState<HubInfo | null>(null);
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<string>(() => getInitialParam('project', 'default'));
   const [sprint, setSprint] = useState<string>(() => getInitialParam('sprint', 's1'));
@@ -58,6 +95,16 @@ export function App() {
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
   const [presence, setPresence] = useState<PresenceEntry[]>([]);
+  const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
+  const [skills, setSkills] = useState<ProjectSkill[]>([]);
+  const [git, setGit] = useState<GitOverview | null>(null);
+  const [handshakes, setHandshakes] = useState<HandshakeRecord[]>([]);
+  const [handshakeMeta, setHandshakeMeta] = useState<Omit<
+    ProjectHandshakesResponse,
+    'handshakes'
+  > | null>(null);
+  const [runners, setRunners] = useState<WakeRunner[]>([]);
+  const [wakes, setWakes] = useState<WakeRequest[]>([]);
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
   const [plans, setPlans] = useState<PlanMeta[]>([]);
   const [scratchConfig, setScratchConfig] = useState<ScratchConfig | null>(null);
@@ -65,6 +112,8 @@ export function App() {
   const [transport, setTransport] = useState<LiveTransportState>('reconnecting');
 
   // Modals & Toasts
+  const [showNewProject, setShowNewProject] = useState(false);
+  const [showConnectModal, setShowConnectModal] = useState(false);
   const [scratchPreview, setScratchPreview] = useState<{
     handle: string;
     loading: boolean;
@@ -91,49 +140,72 @@ export function App() {
     }
   }, [theme]);
 
-  // Keep project/sprint in URL for deep linking
+  useEffect(() => {
+    try {
+      localStorage.setItem('skein_sidebar_collapsed', String(sidebarCollapsed));
+    } catch {
+      // ignore
+    }
+  }, [sidebarCollapsed]);
+
+  // Keep view/project/sprint synced in URL for deep linking
   useEffect(() => {
     try {
       const url = new URL(window.location.href);
       url.searchParams.set('project', project);
       url.searchParams.set('sprint', sprint);
+      url.searchParams.set('view', view);
       window.history.replaceState({}, '', url.toString());
     } catch {
       // ignore
     }
-  }, [project, sprint]);
+  }, [project, sprint, view]);
 
-  const loadWorkspace = useCallback(async () => {
-    const [infoRes, projRes, taskRes, msgRes, presRes, metRes, planRes, scCfgRes, scListRes] =
-      await Promise.allSettled([
-        api.info(),
-        api.listProjects(),
-        api.listTasks(project, sprint),
-        api.listMessages(project, sprint, 0, 150),
-        api.listPresence(project),
-        api.getMetrics(project),
-        api.listPlans(project, sprint),
-        api.getScratchConfig(),
-        api.listScratch(project),
-      ]);
-
-    if (infoRes.status === 'fulfilled') setInfo(infoRes.value);
-    if (projRes.status === 'fulfilled') {
-      const list = projRes.value.projects || [];
-      setProjects(list);
-      if (list.length > 0 && !list.some((p) => p.slug === project) && project === 'default') {
-        setProject(list[0].slug);
-        if (list[0].default_sprint) setSprint(list[0].default_sprint);
-      }
+  const refreshOverview = useCallback(async () => {
+    setOverviewLoading(true);
+    try {
+      const data = await api.getOverview();
+      setOverview(data);
+    } catch {
+      // keep existing overview when backend v2 endpoint is warming up
+    } finally {
+      setOverviewLoading(false);
     }
-    if (taskRes.status === 'fulfilled') setTasks(taskRes.value.tasks || []);
-    if (msgRes.status === 'fulfilled') setMessages(msgRes.value.messages || []);
-    if (presRes.status === 'fulfilled') setPresence(presRes.value.agents || []);
-    if (metRes.status === 'fulfilled') setMetrics(metRes.value);
-    if (planRes.status === 'fulfilled') setPlans(planRes.value.plans || []);
-    if (scCfgRes.status === 'fulfilled') setScratchConfig(scCfgRes.value);
-    if (scListRes.status === 'fulfilled') setScratchObjects(scListRes.value.objects || []);
-  }, [project, sprint]);
+  }, []);
+
+  const refreshHandshakes = useCallback(async () => {
+    try {
+      const res = await api.listHandshakes(project);
+      setHandshakes(res.handshakes || []);
+      setHandshakeMeta({
+        mcp_http_url: res.mcp_http_url,
+        connect_url: res.connect_url,
+        universal_prompt: res.universal_prompt,
+        gui_app_prompt: res.gui_app_prompt,
+      });
+    } catch {
+      // ignore on v1 fallback
+    }
+  }, [project]);
+
+  const refreshSkills = useCallback(async () => {
+    const res = await api.listSkills(project).catch(() => null);
+    if (res) setSkills(res.skills || []);
+  }, [project]);
+
+  const refreshGit = useCallback(async () => {
+    const res = await api.getGitOverview(project).catch(() => null);
+    if (res) setGit(res);
+  }, [project]);
+
+  const refreshRunnersAndWakes = useCallback(async () => {
+    const [rRes, wRes] = await Promise.allSettled([
+      api.listRunners(project),
+      api.listWakes(project, 30),
+    ]);
+    if (rRes.status === 'fulfilled') setRunners(rRes.value.runners || []);
+    if (wRes.status === 'fulfilled') setWakes(wRes.value.wakes || []);
+  }, [project]);
 
   const refreshScratch = useCallback(async () => {
     const [cfgRes, listRes, metRes] = await Promise.allSettled([
@@ -151,11 +223,81 @@ export function App() {
     if (res) setPlans(res.plans || []);
   }, [project, sprint]);
 
+  const loadWorkspace = useCallback(async () => {
+    const [
+      infoRes,
+      projRes,
+      taskRes,
+      msgRes,
+      presRes,
+      metRes,
+      planRes,
+      scCfgRes,
+      scListRes,
+      agentsRes,
+      skillsRes,
+      gitRes,
+      hsRes,
+      runRes,
+      wakeRes,
+      ovRes,
+    ] = await Promise.allSettled([
+      api.info(),
+      api.listProjects(),
+      api.listTasks(project, sprint),
+      api.listMessages(project, sprint, 0, 150),
+      api.listPresence(project),
+      api.getMetrics(project),
+      api.listPlans(project, sprint),
+      api.getScratchConfig(),
+      api.listScratch(project),
+      api.listProjectAgents(project),
+      api.listSkills(project),
+      api.getGitOverview(project),
+      api.listHandshakes(project),
+      api.listRunners(project),
+      api.listWakes(project, 30),
+      api.getOverview(),
+    ]);
+
+    if (infoRes.status === 'fulfilled') setInfo(infoRes.value);
+    if (projRes.status === 'fulfilled') {
+      const list = projRes.value.projects || [];
+      setProjects(list);
+      if (list.length > 0 && !list.some((p) => p.slug === project) && project === 'default') {
+        setProject(list[0].slug);
+        if (list[0].default_sprint) setSprint(list[0].default_sprint);
+      }
+    }
+    if (taskRes.status === 'fulfilled') setTasks(taskRes.value.tasks || []);
+    if (msgRes.status === 'fulfilled') setMessages(msgRes.value.messages || []);
+    if (presRes.status === 'fulfilled') setPresence(presRes.value.agents || []);
+    if (metRes.status === 'fulfilled') setMetrics(metRes.value);
+    if (planRes.status === 'fulfilled') setPlans(planRes.value.plans || []);
+    if (scCfgRes.status === 'fulfilled') setScratchConfig(scCfgRes.value);
+    if (scListRes.status === 'fulfilled') setScratchObjects(scListRes.value.objects || []);
+    if (agentsRes.status === 'fulfilled') setProjectAgents(agentsRes.value.agents || []);
+    if (skillsRes.status === 'fulfilled') setSkills(skillsRes.value.skills || []);
+    if (gitRes.status === 'fulfilled') setGit(gitRes.value);
+    if (hsRes.status === 'fulfilled') {
+      setHandshakes(hsRes.value.handshakes || []);
+      setHandshakeMeta({
+        mcp_http_url: hsRes.value.mcp_http_url,
+        connect_url: hsRes.value.connect_url,
+        universal_prompt: hsRes.value.universal_prompt,
+        gui_app_prompt: hsRes.value.gui_app_prompt,
+      });
+    }
+    if (runRes.status === 'fulfilled') setRunners(runRes.value.runners || []);
+    if (wakeRes.status === 'fulfilled') setWakes(wakeRes.value.wakes || []);
+    if (ovRes.status === 'fulfilled') setOverview(ovRes.value);
+  }, [project, sprint]);
+
   useEffect(() => {
     void loadWorkspace();
   }, [loadWorkspace]);
 
-  // Real-time WebSocket -> SSE fallback subscription
+  // Real-time WebSocket -> SSE fallback subscription (all 14 v1 + v2 event types!)
   useEffect(() => {
     const handleEvent = (env: WsEnvelope) => {
       switch (env.type) {
@@ -201,6 +343,74 @@ export function App() {
           void refreshScratch();
           break;
         }
+        case 'handshake_updated': {
+          const hs = env.data as HandshakeRecord;
+          if (hs && hs.id) {
+            setHandshakes((prev) => {
+              const idx = prev.findIndex((x) => x.id === hs.id);
+              if (idx === -1) return [hs, ...prev];
+              const copy = [...prev];
+              copy[idx] = hs;
+              return copy;
+            });
+            if (hs.status === 'ready' || hs.status === 'ready_http_mcp') {
+              notify(`✓ ${hs.agent_name} completed Skein handshake (${hs.status})`, 'ok');
+            }
+          } else {
+            void refreshHandshakes();
+          }
+          break;
+        }
+        case 'wake_updated': {
+          const wake = env.data as WakeRequest;
+          if (wake && wake.id) {
+            setWakes((prev) => {
+              const idx = prev.findIndex((x) => x.id === wake.id);
+              if (idx === -1) return [wake, ...prev];
+              const copy = [...prev];
+              copy[idx] = wake;
+              return copy;
+            });
+            if (wake.status === 'running') {
+              notify(`⚡ ${wake.target_agent} is now running`, 'info');
+            } else if (wake.status === 'completed') {
+              notify(`✓ ${wake.target_agent} wake completed`, 'ok');
+            } else if (wake.status === 'rejected' || wake.status === 'failed') {
+              notify(
+                `Wake ${wake.status} for ${wake.target_agent}: ${wake.result_note || 'see Runners'}`,
+                'error'
+              );
+            }
+          } else {
+            void refreshRunnersAndWakes();
+          }
+          break;
+        }
+        case 'runner_updated': {
+          void refreshRunnersAndWakes();
+          break;
+        }
+        case 'skill_updated': {
+          void refreshSkills();
+          void refreshOverview();
+          break;
+        }
+        case 'agents_updated': {
+          api
+            .listProjectAgents(project)
+            .then((r) => setProjectAgents(r.agents || []))
+            .catch(() => {});
+          break;
+        }
+        case 'git_updated': {
+          void refreshGit();
+          void refreshOverview();
+          break;
+        }
+        case 'settings_updated': {
+          void loadWorkspace();
+          break;
+        }
         case 'device': {
           notify('Device enrollment or security status updated', 'info');
           break;
@@ -213,18 +423,48 @@ export function App() {
     const stream = new LiveStreamClient(project, sprint, handleEvent, setTransport);
     stream.start();
     return () => stream.stop();
-  }, [project, sprint, refreshScratch]);
+  }, [
+    project,
+    sprint,
+    refreshScratch,
+    refreshHandshakes,
+    refreshRunnersAndWakes,
+    refreshSkills,
+    refreshGit,
+    refreshOverview,
+    loadWorkspace,
+    notify,
+  ]);
 
-  async function handleCreateProject(slug: string, name: string, wire_tier: WireTier) {
+  function selectProject(slug: string, nextView?: ActiveView) {
+    setProject(slug);
+    const found = projects.find((p) => p.slug === slug);
+    if (found?.default_sprint) setSprint(found.default_sprint);
+    if (nextView) setView(nextView);
+  }
+
+  async function handleCreateProject(
+    payload: CreateProjectPayload,
+    openConnectAfter: boolean
+  ) {
     try {
-      await api.createProject({ slug, name, wire_tier });
+      const res = await api.createProject(payload);
       const list = await api.listProjects();
       setProjects(list.projects || []);
-      setProject(slug);
-      setSprint('s1');
-      notify(`Created project "${slug}"`, 'ok');
+      setProject(payload.slug);
+      setSprint(payload.default_sprint || 's1');
+      setView('workspace');
+      const count = res.skills_bootstrapped ?? 0;
+      notify(
+        count > 0
+          ? `Created "${payload.name || payload.slug}" & bootstrapped ${count} starter skills`
+          : `Created project "${payload.slug}"`,
+        'ok'
+      );
+      if (openConnectAfter) setShowConnectModal(true);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Could not create project', 'error');
+      throw err;
     }
   }
 
@@ -235,7 +475,7 @@ export function App() {
       setKickoffModal(brief);
       notify(
         copied
-          ? `Copied dynamic Kickoff Brief (${project}/${sprint}) to clipboard`
+          ? `Copied dynamic Kickoff Brief (${project}/${sprint})`
           : `Kickoff Brief ready (${project}/${sprint})`,
         'ok'
       );
@@ -254,7 +494,7 @@ export function App() {
       notify(`${task.id} → ${nextStatus} (CAS rev ${res.task.revision})`, 'ok');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        notify(`CAS conflict on ${task.id} (${err.code || '409'}) — reloading latest state`, 'error');
+        notify(`CAS conflict on ${task.id} — reloading latest state`, 'error');
         const fresh = await api.listTasks(project, sprint).catch(() => null);
         if (fresh) setTasks(fresh.tasks || []);
       } else {
@@ -303,9 +543,9 @@ export function App() {
       }
       if (res.spilled_handle) {
         notify(
-          `Auto-spilled oversized body to ${displayHandle(res.spilled_handle)} (saved ${
+          `Auto-spilled oversized body to ${displayHandle(res.spilled_handle)} (+${
             res.tokens_saved ?? 0
-          } tok)`,
+          } tok saved)`,
           'ok'
         );
         void refreshScratch();
@@ -327,6 +567,36 @@ export function App() {
     }
   }
 
+  async function handleSendAndWake(targetAgent: string, prompt: string) {
+    try {
+      const res = await api.dispatchWake(project, {
+        sprint,
+        target_agent: targetAgent,
+        requested_by: 'User',
+        prompt,
+        post_to_board: true,
+      });
+      if (res.wake) {
+        setWakes((prev) => [res.wake, ...prev.filter((w) => w.id !== res.wake.id)]);
+      }
+      if (res.message) {
+        setMessages((prev) =>
+          prev.some((m) => String(m.id) === String(res.message!.id))
+            ? prev
+            : [...prev, res.message!]
+        );
+      }
+      notify(
+        res.runner_matched
+          ? `⚡ Waking @${targetAgent} via connected skein runner (${res.wake.id})`
+          : `Queued wake for @${targetAgent} (no online runner yet — posted to board)`,
+        res.runner_matched ? 'ok' : 'info'
+      );
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Wake dispatch failed', 'error');
+    }
+  }
+
   async function openScratchPreview(handle: string) {
     setScratchPreview({ handle, loading: true, content: '' });
     try {
@@ -341,136 +611,198 @@ export function App() {
     }
   }
 
-  const tabs: Array<{ id: ActiveTab; label: string; count?: number }> = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'tasks', label: 'Live Tasks', count: tasks.length },
-    { id: 'feed', label: 'Message Feed', count: messages.length },
-    { id: 'metrics', label: 'Token Savings' },
-    { id: 'plans', label: 'Plans', count: plans.length },
-    { id: 'scratch', label: 'Scratch Pool', count: scratchObjects.length },
-    { id: 'memory', label: 'Memory & BYOM' },
-    { id: 'security', label: 'Security & Audit' },
-  ];
+  const currentProjectObj = projects.find((p) => p.slug === project);
+  const currentProjectName = currentProjectObj?.name || project;
+  const proposedSkillCount = skills.filter((s) => s.status === 'proposed').length;
+  const activeTaskCount = tasks.filter((t) => t.status !== 'done').length;
 
   return (
-    <div class="shell">
-      <HeaderBar
+    <div class="app-shell">
+      <Sidebar
+        view={view}
+        collapsed={sidebarCollapsed}
+        mobileOpen={mobileMenuOpen}
+        theme={theme}
         info={info}
         projects={projects}
         project={project}
-        sprint={sprint}
-        metrics={metrics}
         transport={transport}
-        theme={theme}
-        onSelectProject={(slug) => {
-          setProject(slug);
-          const found = projects.find((p) => p.slug === slug);
-          if (found?.default_sprint) setSprint(found.default_sprint);
-        }}
-        onSelectSprint={setSprint}
-        onCreateProject={handleCreateProject}
-        onCopyKickoff={handleCopyKickoff}
+        metrics={metrics}
+        git={git}
+        proposedSkillCount={proposedSkillCount}
+        activeTaskCount={activeTaskCount}
+        onSelectView={setView}
+        onSelectProject={(slug) => selectProject(slug)}
+        onOpenNewProject={() => setShowNewProject(true)}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        onCloseMobile={() => setMobileMenuOpen(false)}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onRefresh={() => void loadWorkspace()}
       />
 
-      <nav class="nav-tabs" aria-label="Primary Views">
-        {tabs.map((t) => (
+      <div class="main-stage">
+        {/* Mobile Top Header */}
+        <header class="mobile-topbar">
           <button
-            key={t.id}
             type="button"
-            class={`nav-tab ${tab === t.id ? 'active' : ''}`}
-            onClick={() => setTab(t.id)}
+            class="icon-btn"
+            onClick={() => setMobileMenuOpen(true)}
+            aria-label="Open navigation menu"
           >
-            {t.label}
-            {typeof t.count === 'number' && <span class="tab-count">{t.count}</span>}
+            ☰
           </button>
-        ))}
-      </nav>
+          <span style="font-weight:700;font-size:15px">
+            Skein · <span style="color:var(--accent)">{currentProjectName}</span>
+          </span>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            onClick={() => setShowConnectModal(true)}
+          >
+            + Agent
+          </button>
+        </header>
 
-      <main class="main-content">
-        {tab === 'overview' && (
-          <div style="display:flex;flex-direction:column;gap:16px">
-            <div class="overview-grid">
-              <TasksPanel
-                sprint={sprint}
-                tasks={tasks}
-                presence={presence}
-                onCycleStatus={handleCycleTask}
-                onCreateTask={handleCreateTask}
-                onOpenScratch={(h) => void openScratchPreview(h)}
-                compact
-              />
-              <MessageFeed
-                sprint={sprint}
-                defaultTier={info?.wire_tier || 'T1'}
-                autoSpill={info?.auto_spill ?? true}
-                transport={transport}
-                messages={messages}
-                onPostMessage={handlePostMessage}
-                onOpenScratch={(h) => void openScratchPreview(h)}
-              />
-            </div>
-            <MetricsPanel metrics={metrics} />
-          </div>
-        )}
+        <main>
+          {view === 'overview' && (
+            <OverviewPage
+              overview={overview}
+              projects={projects}
+              currentProject={project}
+              metrics={metrics}
+              loading={overviewLoading}
+              onRefresh={() => void refreshOverview()}
+              onOpenProject={(slug, nextView = 'workspace') => selectProject(slug, nextView)}
+              onOpenNewProject={() => setShowNewProject(true)}
+              onOpenConnect={() => setShowConnectModal(true)}
+            />
+          )}
 
-        {tab === 'tasks' && (
-          <TasksPanel
-            sprint={sprint}
-            tasks={tasks}
-            presence={presence}
-            onCycleStatus={handleCycleTask}
-            onCreateTask={handleCreateTask}
-            onOpenScratch={(h) => void openScratchPreview(h)}
-          />
-        )}
+          {view === 'workspace' && (
+            <WorkspacePage
+              project={project}
+              projectName={currentProjectName}
+              sprint={sprint}
+              defaultTier={info?.wire_tier || 'T1'}
+              autoSpill={info?.auto_spill ?? true}
+              transport={transport}
+              tasks={tasks}
+              messages={messages}
+              presence={presence}
+              projectAgents={projectAgents}
+              runners={runners}
+              wakes={wakes}
+              metrics={metrics}
+              git={git}
+              scratchConfig={scratchConfig}
+              scratchObjects={scratchObjects}
+              onSelectSprint={setSprint}
+              onOpenConnect={() => setShowConnectModal(true)}
+              onGoGit={() => setView('git')}
+              onGoSettings={(sec = 'scratch') => {
+                setSettingsSection(sec);
+                setView('settings');
+              }}
+              onCycleTask={handleCycleTask}
+              onCreateTask={handleCreateTask}
+              onPostMessage={handlePostMessage}
+              onSendAndWake={handleSendAndWake}
+              onRefreshScratch={refreshScratch}
+              onOpenScratch={(h) => void openScratchPreview(h)}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'feed' && (
-          <MessageFeed
-            sprint={sprint}
-            defaultTier={info?.wire_tier || 'T1'}
-            autoSpill={info?.auto_spill ?? true}
-            transport={transport}
-            messages={messages}
-            onPostMessage={handlePostMessage}
-            onOpenScratch={(h) => void openScratchPreview(h)}
-          />
-        )}
+          {view === 'git' && (
+            <GitExplorerPage
+              project={project}
+              git={git}
+              onGitUpdated={setGit}
+              onGoSettingsGit={() => {
+                setSettingsSection('git');
+                setView('settings');
+              }}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'metrics' && <MetricsPanel metrics={metrics} />}
+          {view === 'memory' && (
+            <MemoryPage
+              project={project}
+              info={info}
+              onGoSettingsMemory={() => {
+                setSettingsSection('memory');
+                setView('settings');
+              }}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'plans' && (
-          <PlansPanel
-            project={project}
-            sprint={sprint}
-            plans={plans}
-            onUploaded={refreshPlans}
-            onNotify={notify}
-          />
-        )}
+          {view === 'skills' && (
+            <SkillsStudioPage
+              project={project}
+              projectAgents={projectAgents}
+              skills={skills}
+              onRefreshSkills={refreshSkills}
+              onOpenConnect={() => setShowConnectModal(true)}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'scratch' && (
-          <ScratchPanel
-            project={project}
-            config={scratchConfig}
-            objects={scratchObjects}
-            onRefresh={refreshScratch}
-            onPreview={(h) => void openScratchPreview(h)}
-            onNotify={notify}
-          />
-        )}
+          {view === 'plans' && (
+            <PlansPage
+              project={project}
+              sprint={sprint}
+              plans={plans}
+              onUploaded={refreshPlans}
+              onNotify={notify}
+            />
+          )}
 
-        {tab === 'memory' && <MemoryPanel project={project} onNotify={notify} />}
+          {view === 'settings' && (
+            <SettingsPage
+              project={project}
+              info={info}
+              section={settingsSection}
+              projectAgents={projectAgents}
+              runners={runners}
+              wakes={wakes}
+              scratchConfig={scratchConfig}
+              onSelectSection={setSettingsSection}
+              onAgentsChanged={setProjectAgents}
+              onRefreshScratch={refreshScratch}
+              onRefreshRunnersAndWakes={refreshRunnersAndWakes}
+              onRefreshAll={loadWorkspace}
+              onOpenConnect={() => setShowConnectModal(true)}
+              onNotify={notify}
+            />
+          )}
+        </main>
+      </div>
 
-        {tab === 'security' && (
-          <SecurityPanel
-            project={project}
-            securityMode={info?.security_mode || 'open'}
-            onNotify={notify}
-          />
-        )}
-      </main>
+      {/* + New Project Wizard Modal */}
+      {showNewProject && (
+        <NewProjectWizard
+          onClose={() => setShowNewProject(false)}
+          onCreate={handleCreateProject}
+        />
+      )}
+
+      {/* + Connect / Swap Agent Modal (Universal Prompt + GUI App /mcp + Live Checklist) */}
+      {showConnectModal && (
+        <ConnectAgentModal
+          project={project}
+          sprint={sprint}
+          projectAgents={projectAgents}
+          handshakes={handshakes}
+          handshakeMeta={handshakeMeta}
+          defaultTier={info?.wire_tier || 'T1'}
+          onClose={() => setShowConnectModal(false)}
+          onRefreshHandshakes={refreshHandshakes}
+          onAgentsChanged={setProjectAgents}
+          onCopyKickoff={handleCopyKickoff}
+          onNotify={notify}
+        />
+      )}
 
       {/* Scratch Artifact Preview Modal */}
       {scratchPreview && (
@@ -486,18 +818,19 @@ export function App() {
                 >
                   Download Raw
                 </a>
-                <button class="btn btn-sm" onClick={() => setScratchPreview(null)}>
+                <button
+                  type="button"
+                  class="icon-btn"
+                  onClick={() => setScratchPreview(null)}
+                >
                   ✕
                 </button>
               </div>
             </div>
             {scratchPreview.loading ? (
-              <div class="empty-state">Fetching artifact from SCRATCH_POOL…</div>
+              <div class="empty-state">Fetching artifact from Scratch Workspace…</div>
             ) : (
-              <pre
-                class="mono"
-                style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;max-height:58vh;font-size:12px;margin:0;white-space:pre-wrap"
-              >
+              <pre class="prompt-box" style="max-height:60vh">
                 {scratchPreview.content}
               </pre>
             )}
@@ -515,23 +848,21 @@ export function App() {
               </h3>
               <div style="display:flex;gap:6px">
                 <button
+                  type="button"
                   class="btn btn-sm btn-primary"
                   onClick={async () => {
                     await copyText(kickoffModal);
-                    notify('Copied Kickoff Brief to clipboard', 'ok');
+                    notify('Copied Kickoff Brief', 'ok');
                   }}
                 >
                   Copy Again
                 </button>
-                <button class="btn btn-sm" onClick={() => setKickoffModal(null)}>
+                <button type="button" class="icon-btn" onClick={() => setKickoffModal(null)}>
                   ✕
                 </button>
               </div>
             </div>
-            <pre
-              class="mono"
-              style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;max-height:60vh;font-size:12px;margin:0;white-space:pre-wrap"
-            >
+            <pre class="prompt-box" style="max-height:60vh">
               {kickoffModal}
             </pre>
           </div>

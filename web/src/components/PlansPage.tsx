@@ -3,7 +3,7 @@ import { api } from '../api';
 import type { PlanMeta, PlanSection, PlanSectionContent } from '../types';
 import { formatTimeAgo, renderMarkdownSafe } from '../utils';
 
-interface PlansPanelProps {
+interface PlansPageProps {
   project: string;
   sprint: string;
   plans: PlanMeta[];
@@ -11,22 +11,21 @@ interface PlansPanelProps {
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
-export function PlansPanel({
+export function PlansPage({
   project,
   sprint,
   plans,
   onUploaded,
   onNotify,
-}: PlansPanelProps) {
-  const [selectedPlanId, setSelectedPlanId] = useState<string>('');
+}: PlansPageProps) {
+  const [selectedPlanId, setSelectedPlanId] = useState('');
   const [toc, setToc] = useState<PlanSection[]>([]);
-  const [selectedSlug, setSelectedSlug] = useState<string>('');
+  const [selectedSlug, setSelectedSlug] = useState('');
   const [section, setSection] = useState<PlanSectionContent | null>(null);
-  const [rawContent, setRawContent] = useState<string>('');
+  const [rawContent, setRawContent] = useState('');
   const [viewMode, setViewMode] = useState<'section' | 'full'>('section');
   const [loadingPlan, setLoadingPlan] = useState(false);
 
-  // Upload state
   const [dragging, setDragging] = useState(false);
   const [uploadTitle, setUploadTitle] = useState('');
   const [uploadSprint, setUploadSprint] = useState(sprint);
@@ -64,20 +63,16 @@ export function PlansPanel({
       if (tocRes.status === 'fulfilled') {
         const secs = tocRes.value.sections || [];
         setToc(secs);
-        if (secs.length > 0) {
-          setSelectedSlug(secs[0].slug);
-        } else {
+        if (secs.length > 0) setSelectedSlug(secs[0].slug);
+        else {
           setSelectedSlug('');
           setSection(null);
         }
       } else {
         setToc([]);
       }
-      if (rawRes.status === 'fulfilled') {
-        setRawContent(rawRes.value);
-      } else {
-        setRawContent('');
-      }
+      if (rawRes.status === 'fulfilled') setRawContent(rawRes.value);
+      else setRawContent('');
       setLoadingPlan(false);
     });
     return () => {
@@ -105,14 +100,12 @@ export function PlansPanel({
   }, [project, selectedPlanId, selectedSlug]);
 
   async function ingestFile(file: File) {
-    const ext = file.name.toLowerCase().endsWith('.html') || file.name.toLowerCase().endsWith('.htm')
-      ? 'html'
-      : 'md';
+    const ext =
+      file.name.toLowerCase().endsWith('.html') || file.name.toLowerCase().endsWith('.htm')
+        ? 'html'
+        : 'md';
     const text = await file.text();
     const title = file.name.replace(/\.(md|markdown|html|htm)$/i, '');
-    setUploadTitle(title);
-    setUploadFormat(ext);
-    setUploadContent(text);
     setUploading(true);
     try {
       const res = await api.uploadPlan(project, {
@@ -156,65 +149,82 @@ export function PlansPanel({
   }
 
   return (
-    <div style="display:flex;flex-direction:column;gap:16px">
-      {/* Drag-and-Drop Plan Uploader */}
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Sprint Plans &amp; Progressive Section Viewer</h2>
-            <p class="card-subtitle">
-              Drop `.md` or `.html` sprint plans — indexed into Object Store + SQLite heading TOC so
-              agents read only the sections they need.
-            </p>
-          </div>
-          <button class="btn btn-sm" type="button" onClick={() => setShowEditor(!showEditor)}>
-            {showEditor ? 'Hide Editor' : '+ Paste Plan'}
+    <div class="page-wrap">
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">
+            ▤ Plans
+            <span class="badge">{plans.length}</span>
+          </h1>
+          <p class="page-subtitle">
+            Drop <code class="mono">.md</code> or <code class="mono">.html</code> sprint plans —
+            indexed by heading TOC so agents load only the sections they need.
+          </p>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button
+            type="button"
+            class="btn"
+            onClick={() => document.getElementById('plan-file-input-v2')?.click()}
+          >
+            Upload File
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            onClick={() => setShowEditor((s) => !s)}
+          >
+            {showEditor ? 'Close Editor' : '+ Paste Plan'}
           </button>
         </div>
+      </div>
 
-        <div
-          class={`dropzone ${dragging ? 'dragging' : ''}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setDragging(false);
-            const file = e.dataTransfer?.files?.[0];
+      {/* Compact Drag-and-Drop Strip */}
+      <div
+        class={`dropzone ${dragging ? 'dragging' : ''}`}
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={() => setDragging(false)}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+          const file = e.dataTransfer?.files?.[0];
+          if (file) void ingestFile(file);
+        }}
+        onClick={() => document.getElementById('plan-file-input-v2')?.click()}
+      >
+        <input
+          id="plan-file-input-v2"
+          type="file"
+          accept=".md,.markdown,.html,.htm,text/markdown,text/html"
+          style="display:none"
+          onChange={(e) => {
+            const file = (e.target as HTMLInputElement).files?.[0];
             if (file) void ingestFile(file);
+            (e.target as HTMLInputElement).value = '';
           }}
-          onClick={() => document.getElementById('plan-file-input')?.click()}
-        >
-          <input
-            id="plan-file-input"
-            type="file"
-            accept=".md,.markdown,.html,.htm,text/markdown,text/html"
-            style="display:none"
-            onChange={(e) => {
-              const file = (e.target as HTMLInputElement).files?.[0];
-              if (file) void ingestFile(file);
-              (e.target as HTMLInputElement).value = '';
-            }}
-          />
-          <div style="font-weight:700;margin-bottom:4px">
-            {uploading ? 'Uploading & indexing TOC…' : 'Drop a .md or .html Sprint Plan here'}
-          </div>
-          <div style="font-size:12px;color:var(--text-muted)">
-            or click to browse · Target: <span class="mono">{project}/{uploadSprint}</span>
-          </div>
+        />
+        <div style="font-weight:650">
+          {uploading ? 'Indexing plan TOC…' : 'Drop a .md or .html sprint plan here'}
         </div>
+        <div style="font-size:12px;color:var(--text-muted)">
+          Target: <span class="mono">{project}/{uploadSprint}</span>
+        </div>
+      </div>
 
-        {showEditor && (
-          <form onSubmit={handleManualUpload} style="margin-top:12px;display:flex;flex-direction:column;gap:10px">
+      {showEditor && (
+        <section class="card">
+          <form onSubmit={handleManualUpload} style="display:flex;flex-direction:column;gap:10px">
             <div class="form-grid">
               <div class="field">
                 <label>Plan Title</label>
                 <input
                   class="input"
                   required
-                  placeholder="Sprint 1 Master Architecture Plan"
+                  placeholder="Sprint 2 Master Plan"
                   value={uploadTitle}
                   onInput={(e) => setUploadTitle((e.target as HTMLInputElement).value)}
                 />
@@ -250,39 +260,42 @@ export function PlansPanel({
               onInput={(e) => setUploadContent((e.target as HTMLTextAreaElement).value)}
             />
             <div style="display:flex;justify-content:flex-end;gap:8px">
-              <button class="btn btn-sm" type="button" onClick={() => setShowEditor(false)}>
+              <button type="button" class="btn btn-sm" onClick={() => setShowEditor(false)}>
                 Cancel
               </button>
-              <button class="btn btn-sm btn-primary" type="submit" disabled={uploading}>
-                {uploading ? 'Indexing…' : 'Upload & Index Plan'}
+              <button type="submit" class="btn btn-sm btn-primary" disabled={uploading}>
+                {uploading ? 'Indexing…' : 'Upload & Index'}
               </button>
             </div>
           </form>
-        )}
-      </section>
+        </section>
+      )}
 
-      {/* Plan Browser + Progressive Section TOC Viewer */}
-      <div class="two-col">
+      {/* Clean TOC Sidebar + Section Reader */}
+      <div class="two-col-sidebar">
         <aside class="card">
           <div class="card-header">
-            <h3 class="card-title">Plans ({plans.length})</h3>
+            <h2 class="card-title">Plans ({plans.length})</h2>
           </div>
           {plans.length === 0 ? (
-            <div class="empty-state">No plans uploaded yet.</div>
+            <div class="empty-state" style="padding:16px 8px">
+              No plans uploaded yet.
+            </div>
           ) : (
-            <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:14px">
+            <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">
               {plans.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  class={`btn ${selectedPlanId === p.id ? 'btn-primary' : ''}`}
-                  style="justify-content:space-between;text-align:left;width:100%"
+                  class={`settings-nav-btn ${selectedPlanId === p.id ? 'active' : ''}`}
+                  style="justify-content:space-between;width:100%"
                   onClick={() => setSelectedPlanId(p.id)}
                 >
-                  <span style="overflow:hidden;text-overflow:ellipsis">{p.title}</span>
-                  <span class="mono" style="font-size:10.5px;opacity:0.85">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
+                    {p.title}
+                  </span>
+                  <span class="mono" style="font-size:10.5px;color:var(--text-dim)">
                     {p.format.toUpperCase()}
-                    {p.version ? ` v${p.version}` : ''}
                   </span>
                 </button>
               ))}
@@ -291,22 +304,22 @@ export function PlansPanel({
 
           {toc.length > 0 && (
             <>
-              <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin:8px 0">
-                Indexed TOC Sections
+              <div style="font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase;margin:8px 0 6px">
+                Sections
               </div>
-              <div style="display:flex;flex-direction:column;gap:4px">
+              <div style="display:flex;flex-direction:column;gap:3px">
                 {toc.map((s) => (
                   <button
                     key={s.slug}
                     type="button"
-                    class={`filter-pill ${
+                    class={`settings-nav-btn ${
                       viewMode === 'section' && selectedSlug === s.slug ? 'active' : ''
                     }`}
                     style={{
                       justifyContent: 'space-between',
-                      width: '100%',
-                      borderRadius: '7px',
+                      padding: '6px 8px',
                       paddingLeft: `${8 + Math.max(0, s.level - 1) * 10}px`,
+                      fontSize: '12px',
                     }}
                     onClick={() => {
                       setViewMode('section');
@@ -316,7 +329,7 @@ export function PlansPanel({
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                       {s.heading}
                     </span>
-                    <span class="mono" style="font-size:10.5px;opacity:0.75">
+                    <span class="mono" style="font-size:10px;color:var(--text-dim)">
                       ~{s.est_tokens}t
                     </span>
                   </button>
@@ -329,12 +342,10 @@ export function PlansPanel({
         <section class="card">
           <div class="card-header">
             <div>
-              <h3 class="card-title">
-                {activePlan ? activePlan.title : 'Select or upload a plan'}
-              </h3>
+              <h2 class="card-title">{activePlan ? activePlan.title : 'Select a plan'}</h2>
               {activePlan && (
                 <p class="card-subtitle">
-                  sprint:{activePlan.sprint} · format:{activePlan.format.toUpperCase()} ·{' '}
+                  sprint:{activePlan.sprint} · {activePlan.format.toUpperCase()} ·{' '}
                   {formatTimeAgo(activePlan.created_at)}
                 </p>
               )}
@@ -363,7 +374,7 @@ export function PlansPanel({
           {loadingPlan ? (
             <div class="empty-state">Loading plan…</div>
           ) : !activePlan ? (
-            <div class="empty-state">Upload a Markdown or HTML sprint plan to inspect it here.</div>
+            <div class="empty-state">Upload a Markdown or HTML sprint plan to browse it here.</div>
           ) : activePlan.format === 'html' && viewMode === 'full' ? (
             <iframe
               title={activePlan.title}

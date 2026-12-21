@@ -1,12 +1,16 @@
-# Skein Architecture
+# Skein Architecture (`v2.0.0`)
 
 ### *Interwoven agent context.*
 
-Skein is a **NATS-first coordination hub, shared memory engine, and token-burn firewall** for multi-agent coding workflows (Claude Code, Codex, Gemini CLI, OpenCode, Cursor, Windsurf, and VS Code). It eliminates three compounding sources of wasted AI quota:
+Skein is a **NATS-first coordination hub, zero-quota-burn shared memory engine, auto-evolving universal skills harness, outbound remote-wake router, and token-burn firewall** for multi-agent coding teams (Claude Code, Claude Desktop, Gemini CLI, Antigravity App/IDE, Codex CLI/App, OpenCode, Cursor, Windsurf, and VS Code).
+
+It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS JetStream:
 
 1. **Verbose board chatter & full-history replays** — replaced with hard-coded wire tiers (`T0–T3`), automatic scratch spilling, and compact NATS KV snapshots.
-2. **Polling churn** — replaced with zero-poll JetStream push subscriptions and native WebSockets/SSE.
-3. **Background memory compression burning primary coding quota** — replaced with a `claude-mem`-faithful 5-hook + 4-table SQLite pipeline decoupled over a NATS `WorkQueue` onto a user-chosen **BYOM** (Bring Your Own Model) worker such as local Ollama (`0` primary coding tokens spent).
+2. **Polling churn** — replaced with zero-poll JetStream push subscriptions, WebSockets/SSE, and outbound wake frames.
+3. **Background memory compression burning primary coding quota** — replaced with a `claude-mem`-faithful 5-hook + 4-table SQLite pipeline decoupled over a NATS `WorkQueue` onto a user-chosen **BYOM** worker such as local Ollama (`0` primary coding tokens spent).
+4. **Fragmented agent setup & lock-in** — solved via **Canonical Auto-Skills** (compiled into safe `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` + native `.agents/`, `.claude/`, `.gemini/` folders), a **Self-Negotiating Onboarding Handshake** (`GET /connect` + `POST /api/v1/handshake`), and a **Hub-Native Streamable HTTP `POST /mcp`** server requiring zero local binary install for GUI apps.
+5. **Waking idle agents & visualizing multi-machine Git state** — solved via an **outbound `skein runner` daemon** (zero inbound SSH, strict local allowlist, safe `argv` spawn) and **client-pushed `git_snapshots`** powering a read-only interactive SVG Branch Metro-Map.
 
 ---
 
@@ -14,37 +18,40 @@ Skein is a **NATS-first coordination hub, shared memory engine, and token-burn f
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Thin Agent Clients (Single `skein` Binary)"]
-        CC["Claude Code\n(MCP + 5 Hooks + statusLine)"]
-        CX["Codex / Gemini / OpenCode\n(MCP + Hooks + skein top)"]
-        IDE["IDE Extension\n(VS Code / Cursor / Windsurf)"]
+    subgraph Clients["Coding Agents, GUI Apps & Workstations"]
+        CLI["CLI Agents\n(Claude Code · Codex · Gemini · OpenCode)\n11-Tool stdio MCP + 5 Hooks + git sync"]
+        GUI["GUI Apps & IDEs\n(Claude Desktop · Antigravity · Cursor · Windsurf)\nZero-Binary Streamable HTTP POST /mcp"]
+        RUN["Outbound skein runner\n(macOS · Windows 11/Server · Linux)\nLocal Allowlist · Safe argv Spawn · Zero SSH"]
     end
 
     subgraph Broker["NATS Server + JetStream (~15 MB)"]
-        JS_B["Stream: SKEIN_BOARD\n(Messages & Sys Events)"]
-        JS_M["Stream: SKEIN_MEM_INGEST\n(WorkQueue Capture)"]
-        JS_A["Stream: SKEIN_AUDIT\n(Append-Only Audit)"]
+        JS_B["Stream: SKEIN_BOARD\nMessages · Sys Events · Wake Frames"]
+        JS_M["Stream: SKEIN_MEM_INGEST\nWorkQueue Memory Capture"]
+        JS_A["Stream: SKEIN_AUDIT\nAppend-Only Fingerprinted Audit"]
         KV["KV Buckets\nTASKS (CAS) · PRESENCE (45s TTL) · METRICS"]
     end
 
-    subgraph Hub["skein-hub (Rust + Axum + rust-embed)"]
-        API["REST / SSE / WebSocket API\n(/api/v1 + /ws · HTTPS Fallback)"]
+    subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
+        API["REST / SSE / WS /connect /handshake\n+ Native Streamable HTTP POST /mcp (11 Tools)"]
         GUARD["Wire Guardrails & BPE Counter\n(T0–T3 · Auto-Spill · Circuit Breaker)"]
-        MEM["Memory Worker\n(5-Hook -> 4-Table SQLite + FTS5)"]
+        SKILLS["Canonical Skills IR & Evolver\n(AGENTS.md Managed Fences · Revert · Pin)"]
+        GIT["Visual Git Aggregator & PR Poller\n(Client Snapshots · URL Scrub · GitHub API)"]
+        MEM["Async Memory Worker\n(5-Hook -> 4-Table SQLite + FTS5)"]
         SCR["Dedicated Scratch Workspace\n(skein_scratch Volume · Flex 2 GiB · zstd)"]
-        UI["Embedded Web Dashboard\n(Preact + Vite -> web/dist)"]
+        UI["Embedded Minimalist Web UI\n(Preact + Vite -> web/dist)"]
         SEC["Security Gate\n(NKeys/JWT · Device Allowlist · Scrubber)"]
     end
 
-    BYOM["BYOM Summarizer\n(Ollama qwen3:4b / LM Studio /\nGemini / OpenRouter / Deterministic)"]
+    BYOM["BYOM Worker\n(Ollama qwen3:4b · LM Studio · API · Tier-0)"]
 
-    CC & CX -->|NATS primary / HTTPS fallback| GUARD
-    IDE -->|Local Telemetry WS / HTTP| API
+    CLI -->|NATS primary / HTTPS fallback| GUARD
+    GUI -->|Zero-binary Streamable HTTP| API
+    RUN <-->|Outbound NATS / HTTP-SSE ONLY| JS_B
     GUARD --> JS_B & KV & SCR
-    CC & CX -->|"<5ms hook fire-and-forget"| JS_M
+    CLI -->|"<5ms hook fire-and-forget"| JS_M
     JS_M --> MEM
-    MEM <-->|Strict JSON Schema · 0 primary tok| BYOM
-    API <--> JS_B & JS_A & KV & SCR
+    MEM & SKILLS <-->|"Strict JSON Schema · 0 primary tok"| BYOM
+    API <--> JS_B & JS_A & KV & SCR & SKILLS & GIT
     UI --> API
     SEC -.-> API & Broker
 ```
@@ -54,121 +61,63 @@ flowchart LR
 ## 2. Core Components
 
 ### 2.1 Rust Workspace (`crates/`)
-- **`skein-core`**: Shared domain types, wire tier validators (`T0–T3`), `tiktoken-rs` BPE token accounting across 4 auditable buckets, `<private>` & regex/entropy secret scrubbing, SQLite 4-table `claude-mem` schema + FTS5 queries, and Phase-5 security primitives (`ed25519-dalek`, `nkeys`, HMAC-SHA256).
-- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, `async-nats` JetStream/KV integration, managed local `nats-server` sidecar lifecycle, dedicated `zstd` Scratch Workspace manager, async BYOM memory worker, and `rust-embed` static asset serving for `web/dist/`.
-- **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing the hub launcher (`skein up`), BYOM wizard (`skein init`), 7-tool stdio MCP server (`skein mcp`), `<5ms` hook runner with offline spool (`skein hook`), Claude Code `statusLine` formatter (`skein statusline`), terminal HUD (`skein top`), and admin/CLI operations.
+- **`skein-core`**: Shared domain types, wire tier validators (`T0–T3`), `tiktoken-rs` BPE token accounting across 4 auditable buckets, `<private>` & regex/entropy secret scrubbing, SQLite `claude-mem` 4-table schema + v2.0.0 additive tables (`project_agents`, `project_skills`, `skill_revisions`, `project_settings`, `git_snapshots`, `agent_handshakes`, `wake_runners`, `wake_requests`), Starter Skill Packs, Adapter Compiler, Runtime Capability Matrix, Git Snapshot Merger, and Phase-5 security primitives (`ed25519-dalek`, `nkeys`, HMAC-SHA256).
+- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, **Hub-Native Streamable HTTP `POST /mcp`** (all 11 lean MCP tools), `GET /connect` + `POST /api/v1/handshake`, `/runners*` + `/wake*` NATS dispatch & audit logging, `/overview`, `/agents`, `/skills*`, `/git` (+ GitHub REST PR poller), `/settings`, `/wire/config`, `POST /api/v1/memory/test`, `async-nats` JetStream/KV integration, managed `nats-server` sidecar, dedicated `zstd` Scratch Workspace manager, async BYOM memory & skill evolver worker, and `rust-embed` static asset serving for `web/dist/`.
+- **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing `skein up`, `skein init`, `skein connect`, `skein install` (including native `--antigravity`), `skein doctor`, `skein skills`, `skein agents`, `skein git sync|status`, **outbound `skein runner init|start|status`**, 11-tool stdio `skein mcp`, `<5ms` `skein hook`, `skein statusline`, and `skein top`.
 
 ### 2.2 NATS JetStream, KV & Storage Layout
 
 | Primitive | Name | Purpose & Guarantees |
 | :--- | :--- | :--- |
-| **Stream** (`Limits`, File, 30d) | `SKEIN_BOARD` | Ordered, durable messages (`skein.<project>.<sprint>.msg.<recipient>`) with `Nats-Msg-Id` deduplication and system events (`skein.<project>.<sprint>.sys.<event>`). |
-| **Stream** (`WorkQueue`, File) | `SKEIN_MEM_INGEST` | Exactly-once processing queue for raw `prompt`, `obs`, and `summarize` hook captures; acknowledged and deleted after SQLite persistence. |
-| **Stream** (`Limits`, File) | `SKEIN_AUDIT` | Append-only security and activity audit stream (`skein.<project>.audit.<category>`). |
-| **KV Bucket** (`history: 10`) | `TASKS` | Key `<project>.<sprint>.<task_id>`. Atomic Compare-And-Swap (CAS) `revision` prevents double-claiming (`409 ERR:REVISION_CONFLICT`). |
-| **KV Bucket** (`max_age: 45s`) | `PRESENCE` | Key `<project>.<agent_id>`. 15s agent heartbeats expire automatically when an agent crashes or disconnects. |
-| **KV Bucket** (`history: 5`) | `METRICS` | Keys `savings.global`, `savings.<project>`, `savings.<agent_id>`. Drives live counters across all IDEs, CLIs, and Web UI. |
-| **Dedicated Volume** (Disk, `zstd`) | `skein_scratch` (`SKEIN_SCRATCH_DIR`) | Content-addressed Scratch Workspace for agent & user file sharing (`#o<handle>`); completely decoupled from NATS JetStream file store. |
-
-### 2.3 Dedicated Flexible Scratch Workspace (Decoupled from JetStream)
-- **Independent Storage Volume:** Scratch blobs live in their own filesystem directory / Docker volume (`SKEIN_SCRATCH_DIR=/var/lib/skein/scratch`, named volume `skein_scratch`) instead of inside JetStream's binary file store. NATS JetStream stays lean (`6 GB` cap for Streams & KV only) and broadcasts instant `scratch_put` / `scratch_resized` notifications.
-- **Default Quota:** `2 GiB` (`2,147,483,648` bytes) — lightweight for laptops and small VPS hosts.
-- **Adjustable Range:** Minimum `256 MiB`, scalable up or down anytime to `5 GiB`, `10 GiB`, `25 GiB+`, or any disk budget via `SKEIN_SCRATCH_MAX_SIZE`, `skein config set scratch.max_size <size>`, `skein scratch resize <size>`, or the Web UI quota slider (`PATCH /api/v1/scratch/config`) with **zero edits to `nats-server.conf`** and **zero double-storage**.
-- **In-Place Live Resize:** Shrinking below current usage evicts oldest unpinned objects in LRU order until usage fits under the new cap. Pinned artifacts (`--pin` / UI pin toggle) are protected from TTL and shrink eviction.
+| **Stream** (`Limits`, File, 30d) | `SKEIN_BOARD` | Ordered messages (`skein.<project>.<sprint>.msg.<recipient>`), system events (`...sys.<event>`), and signed outbound wake frames (`skein.<project>.wake.<target>`). |
+| **Stream** (`WorkQueue`, File) | `SKEIN_MEM_INGEST` | Exactly-once processing queue for raw `prompt`, `obs`, and `summarize` hook captures. |
+| **Stream** (`Limits`, File) | `SKEIN_AUDIT` | Append-only fingerprinted audit stream (`auth`, `device`, `guardrail`, `scratch`, `task`, `memory`, `skill`, `git`, `handshake`, `wake`, `runner`). |
+| **KV Bucket** (`history: 10`) | `TASKS` | Key `<project>.<sprint>.<task_id>`. Atomic CAS `revision` prevents double-claiming (`409 ERR:REVISION_CONFLICT`). |
+| **KV Bucket** (`max_age: 45s`) | `PRESENCE` | Key `<project>.<agent_id>`. 15s heartbeats expire automatically when an agent goes offline. |
+| **KV Bucket** (`history: 5`) | `METRICS` | Keys `savings.global`, `savings.<project>`, `savings.<agent_id>`. Drives live token-savings counters. |
+| **Dedicated Volume** (Disk, `zstd`) | `skein_scratch` (`SKEIN_SCRATCH_DIR`) | Content-addressed Scratch Workspace (`#o<handle>`); default `2 GiB`, resizable live (`256 MiB`–`64 GiB+`), decoupled from JetStream. |
 
 ---
 
-## 3. Hard-Coded Token-Burn Guardrails
+## 3. Sprint 2 (`v2.0.0`) Architectural Pillars
 
-Compiled into both client and hub boundaries so verbose prose cannot silently eat agent context windows:
+### 3.1 Canonical Auto-Skills & Managed `AGENTS.md` Fences
+- Every project stores canonical skills in `project_skills` with full version history in `skill_revisions`.
+- Swapping or adding an agent (`PUT/POST /api/v1/projects/:p/agents`) immediately attaches tailored starter playbooks while carrying over 100% of tasks, comms, memory, scratch, and git context.
+- `skein skills sync` writes `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` strictly inside `<!-- SKEIN:MANAGED:START --> ... <!-- SKEIN:MANAGED:END -->` fences so custom user instructions are never overwritten, alongside `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`.
+- Async skill evolution runs via BYOM (or deterministic heuristics) on `Stop`/`SessionEnd` with `0` primary-quota burn, respecting `pinned=true` locks and `auto | suggest | manual` modes with 1-click **Revert**.
 
-| Tier | Mode | Hard Cap | Typical Tokens | Intended Use |
-| :--- | :--- | :--- | :--- | :--- |
-| **`T0`** | `SIGIL` | `≤ 80` chars | 8–20 | High-frequency swarm heartbeats & status handoffs |
-| **`T1`** | `TERSE` *(Default)* | `≤ 280` chars | 25–70 | Standard multi-agent coordination (~75–85% token reduction) |
-| **`T2`** | `COMPACT` | `≤ 800` chars | 80–200 | Structured `[CONTRACT]`, `[BUG]`, and `[DECISION]` handoffs |
-| **`T3`** | `FULL` | `≤ 8,000` chars | Uncapped | Human posts & plans (blocked for agents unless `allow_t3=true`) |
+### 3.2 Self-Negotiating Agent Handshake & Hub-Native Streamable HTTP `/mcp`
+- `GET /connect?project=<p>` serves a concise universal onboarding prompt for *any* CLI or GUI coding agent.
+- `POST /api/v1/handshake` evaluates a **Runtime Capability Matrix**, broadcasts `handshake_updated` to the Web UI live checklist, and returns gap fixes with explicit permission boundaries (`project_local` auto-sync vs. `global_config` ask-once) plus copy-paste "have your agent do it" prompts.
+- Once verified (`ready` or `ready_http_mcp`), the Hub returns a compact `carryover_bundle` (skills, latest summary, active tasks, unread comms, git summary).
+- **Zero-Binary Streamable HTTP `POST /mcp`:** Exposes all 11 lean MCP tools (`board_sync`, `board_post`, `board_wait`, `task_claim_or_update`, `plan_read`, `scratch_put_get`, `mem_query`, `skills_list`, `skills_get`, `skills_propose`, `git_status`) directly from `skein-hub` for GUI apps and beginners.
 
-- **Auto-Spill Gate (`auto_spill=true`):** Oversized agent posts are transparently compressed (`zstd`) into `SCRATCH_POOL` and replaced on the wire by a ~15-token stub referencing `#o<handle>`. With `auto_spill=false`, the hub rejects oversized posts with HTTP `422 ERR:MAX_CHARS`.
-- **KV State Snapshot (`board_sync`):** Resuming agents fetch a compact ~300-token snapshot of active tasks, presence, and unread index rather than replaying full history (`after=0`).
-- **Zero-Poll Blocking (`board_wait`):** Subscribes natively to NATS subjects (with SSE fallback), eliminating recurring 25-second poll loops.
-- **Runaway Loop Circuit Breaker:** Per-agent sliding-window token bucket (default `15 msgs / 5 min` or `2,500 tokens / hr`) trips with `429 ERR:CIRCUIT_OPEN` (`cooldown_secs: 60`) and emits a `circuit_open` alert on the board.
+### 3.3 Outbound `skein runner` Remote Wake (Zero Inbound SSH)
+- Workstations run `skein runner start` locally and maintain an **outbound** connection to Skein Hub over NATS (with authenticated HTTP fallback).
+- Clicking **`⚡ Send & Wake`** in the Workspace composer persists the board message, logs `SKEIN_AUDIT`, creates a `wake_requests` record, and dispatches a signed frame to `skein.<project>.wake.<target>`.
+- The runner enforces `~/.skein/runner.toml` (local project directory & agent binary allowlist), executes allowlisted agents using safe `argv`-only spawning (zero `sh -c`/`cmd /c`), and streams status transitions (`running` → `completed` | `failed` | `rejected`) back to the Hub (`wake_updated`).
+- Full OS service templates (macOS, Windows 11 & Windows Server, Linux) and Tailscale/NetBird/WireGuard guides live in [`docs/REMOTE_WAKE_SECURITY.md`](./REMOTE_WAKE_SECURITY.md).
 
-### 4-Bucket Auditable BPE Token Accounting
-Every operation computes actual vs. baseline tokens locally using `tiktoken-rs` and credits four transparent buckets into `METRICS` KV:
-1. **`wire_compression`** — Wire tier enforcement vs. historical verbose coordination baseline.
-2. **`snapshot_sync`** — Compact KV snapshot vs. full transcript replay.
-3. **`byom_memory_offload`** — Memory extraction & summarization offloaded to BYOM instead of primary coding quota (*Anti-49% Meter*).
-4. **`scratch_offload`** — Diffs, logs, and oversized payloads offloaded to `SCRATCH_POOL` instead of inlined in chat turns.
-
----
-
-## 4. `claude-mem`-Faithful Memory Engine
-
-```mermaid
-sequenceDiagram
-    participant Agent as Coding Agent (Claude / Codex / Gemini)
-    participant Hook as skein hook (<5ms)
-    participant NATS as SKEIN_MEM_INGEST (WorkQueue)
-    participant Worker as skein-hub Memory Worker
-    participant BYOM as BYOM LLM (e.g. Ollama qwen3:4b)
-    participant DB as SQLite + FTS5 (+ opt sqlite-vec)
-
-    Agent->>Hook: SessionStart
-    Hook->>DB: Fetch Layer-1 index (latest summary + recent obs costs)
-    Hook-->>Agent: Compact progressive context
-
-    Agent->>Hook: UserPromptSubmit
-    Hook->>Hook: Strip <private> & scrub secrets
-    Hook->>NATS: Publish raw prompt (fire-and-forget)
-    NATS->>Worker: Deliver prompt
-    Worker->>DB: INSERT user_prompts (verbatim, incrementing prompt_number)
-
-    Agent->>Hook: PostToolUse / PostToolUseFailure
-    Hook->>NATS: Publish scrubbed tool event
-    NATS->>Worker: Deliver tool event
-    Worker->>BYOM: Extract structured observation (JSON schema, think=false)
-    BYOM-->>Worker: Typed observation JSON (0 primary quota tokens)
-    Worker->>DB: INSERT observations + FTS5 index
-
-    Agent->>Hook: Stop / SessionEnd
-    Hook->>NATS: Publish summarize trigger
-    NATS->>Worker: Synthesize session turn
-    Worker->>BYOM: Generate 5-part summary JSON
-    BYOM-->>Worker: {request, investigated, learned, completed, next_steps}
-    Worker->>DB: INSERT session_summaries + mark session completed + credit METRICS
-```
-
-### Exact 4-Table SQLite Schema
-1. **`sessions`** — Session lifecycle, project slug, agent runtime/name, device fingerprint, initial prompt, status, prompt counter.
-2. **`user_prompts`** — Verbatim redacted user prompts indexed by `prompt_number` and `user_prompts_fts`.
-3. **`observations`** — Structured typed observations (`bugfix | feature | refactor | discovery | decision | change`), `facts`, `narrative`, `concepts`, `files_read`, `files_modified`, `discovery_tokens`, indexed by `observations_fts` and optional `observation_embeddings` (`sqlite-vec`).
-4. **`session_summaries`** — Structured 5-part summaries (`request`, `investigated`, `learned`, `completed`, `next_steps`) indexed by `session_summaries_fts`.
-
-### 3-Layer Progressive Recall
-Agents never dump entire memory databases into context:
-1. **Layer 1 (`mem_search`):** Compact index (`id`, `kind`, `type`, `title`, `agent_name`, `est_tokens`).
-2. **Layer 2 (`mem_timeline`):** Chronological neighborhood around a selected anchor ID across all agents.
-3. **Layer 3 (`mem_fetch`):** Full records fetched strictly for the chosen IDs.
+### 3.4 Multi-Machine Visual Git & Repo Explorer
+- `skein git sync` (and automatic silent hooks, `<25 ms`) reads local git refs, branch ahead/behind counts, recent commit DAG, dirty working tree stats, and optional `gh pr list`, scrubs all embedded credentials from remote URLs, and posts a ~2 KB `GitSnapshot` to `POST /api/v1/projects/:p/git/snapshot`.
+- `GET /api/v1/projects/:p/git` merges snapshots across all workstations into a read-only `GitOverview` rendered as an **interactive SVG Branch Metro-Map**, plain-English repo health bar, active branch cards, and Open PR cards (with optional GitHub REST API PR/CI refresh via `POST /git/refresh`).
 
 ---
 
-## 5. Multi-Surface Presentation Layer
+## 4. Minimalist Embedded Web Dashboard (`web/` → `web/dist/`)
 
-- **Embedded Web Dashboard (`web/` → `web/dist/`):** Preact + TypeScript + Vite SPA compiled into static assets and embedded directly into the `skein` binary via `rust-embed` (`--features skein-hub/embed-ui`). Supports live WebSocket + SSE updates, dark/light themes, multi-project/sprint switcher, Live Tasks, Message Feed, Token-Savings Odometer & charts, Plan uploader/viewer, Flexible Scratch Pool quota slider, Memory Explorer, BYOM settings, and Phase-5 Security admin views.
-- **Thin IDE Extension (`ide/vscode-skein/`):** Minimal TypeScript status-bar extension for VS Code, Cursor, Windsurf, and Antigravity displaying live savings (`⚡ Skein: Saved X tok · N/M tasks`), hover bucket breakdown, and one-click dashboard launch.
-- **Terminal Surfaces:** `skein statusline` (<5ms Claude Code bottom bar) and `skein top --compact` (`ratatui` live mini-HUD).
+Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly into the `skein` binary via `rust-embed`:
+
+- **Collapsible Left Sidebar:** Project dropdown + `+ New Project` wizard, clean nav (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`), live status pill, bottom `Settings` dock, and dark/light themes.
+- **`Overview`:** Most Recent Project card w/ clickable Git pill, MVP Agent quirk badge, Token-Savings Trophy Case (`0 Primary Quota Burned` streak), Projects Grid, and Recent Auto-Skill Tweaks.
+- **`Workspace`:** Distraction-free 2-column canvas — NATS Agent Comms with `@All`/`@Agent` target picker (`Awake` / `Runner Ready` / `Queued`), `⚡ Send & Wake` button, collapsible CAS Live Tasks, Scratch Work Area (dropzone + quick-paste note creator), compact savings strip, and `+ Connect / Swap Agent` modal (zero config sliders!).
+- **`Repo / Git`, `Skills`, `Memory`, `Plans`:** Single-purpose, read-only/search-first views with zero cluttered config forms.
+- **`Settings` (Dedicated 8-Section Hub):** General & Agents, Remote Wake & Runners (w/ OS setup helper), Skills & Harness, Git & Repos (masked PAT), Scratch Storage (live quota slider + TTL), Wire Guardrails, Memory & BYOM (+ live `Test Connection`), and Security & Audit.
 
 ---
 
-## 6. Security & Privacy Architecture
+## 5. Security & Privacy Invariants
 
-- **Day-1 Hygiene (Active in both `open` and `strict` modes):**
-  - `<private>...</private>` blocks are stripped on the client before transmission.
-  - Built-in Rust regex + entropy `SecretScrubber` masks API tokens, bearer headers, private keys, and credentials before persistence or NATS publish.
-  - Configurable `ignore_globs` (`.env*`, `*.pem`, `*.key`, `id_rsa*`) prevent sensitive files from entering memory extraction.
-- **Phase-5 Strict Trust Mode (`SKEIN_SECURITY_MODE=strict`):**
-  - **NATS TLS 1.3 + Ed25519 NKeys / Decentralized JWTs** enforcing per-project subject ACLs.
-  - **Device & Agent Allowlist:** Clients run `skein enroll` to generate a local Ed25519 keypair + SHA-256 device fingerprint; hub admins approve, scope (`projects`, `wire_tier`, `allow_t3`), or instantly revoke devices from the Web UI or `skein devices`.
-  - **Custom-Header HTTPS Auth:** `X-Skein-Key` + `X-Device-FP` with optional `X-Skein-Ts` / `X-Skein-Sig` HMAC-SHA256 replay protection (`60s` window).
-  - **Fingerprinted Audit Log:** Every auth, enrollment, guardrail trip, task mutation, scratch operation, and memory event is recorded with `device_fp`, `key_fp`, `source_ip`, `transport`, `payload_sha256`, `bytes`, and `tokens` in SQLite, `SKEIN_AUDIT`, and optional JSONL output.
+- **Day-1 Hygiene:** `<private>...</private>` blocks stripped locally; compiled Rust `SecretScrubber` masks API keys/tokens; git remote URLs always stripped of embedded credentials; stored GitHub PATs are never returned via API.
+- **Phase-5 Strict Trust Mode (`SKEIN_SECURITY_MODE=strict`):** TLS 1.3 + Ed25519 NKeys/JWTs, pending device/runner enrollment queue, `X-Skein-Key` + `X-Device-FP` (+ optional HMAC-SHA256 replay window), and append-only fingerprinted `SKEIN_AUDIT` trail.

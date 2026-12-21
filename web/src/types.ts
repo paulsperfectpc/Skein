@@ -9,6 +9,34 @@ export type ObservationType =
   | 'decision'
   | 'change';
 
+export type AgentRuntime =
+  | 'claude'
+  | 'gemini'
+  | 'codex'
+  | 'opencode'
+  | 'cursor'
+  | 'windsurf'
+  | string;
+
+export type ActiveView =
+  | 'overview'
+  | 'workspace'
+  | 'git'
+  | 'memory'
+  | 'skills'
+  | 'plans'
+  | 'settings';
+
+export type SettingsSection =
+  | 'general'
+  | 'wake'
+  | 'skills'
+  | 'git'
+  | 'scratch'
+  | 'wire'
+  | 'memory'
+  | 'security';
+
 export interface HealthResponse {
   ok: boolean;
   nats: 'connected' | 'degraded' | string;
@@ -35,6 +63,19 @@ export interface Project {
   default_sprint: string;
   wire_tier: WireTier;
   created_at: string;
+}
+
+export interface CreateProjectPayload {
+  slug: string;
+  name?: string;
+  default_sprint?: string;
+  wire_tier?: WireTier;
+  description?: string;
+  agents?: AgentRuntime[];
+  git_remote_url?: string;
+  git_default_branch?: string;
+  detected_stack?: string[];
+  auto_bootstrap_skills?: boolean;
 }
 
 export interface Message {
@@ -274,6 +315,14 @@ export interface MemoryConfig {
   allow_oauth_bridge: boolean;
 }
 
+export interface MemoryTestResponse {
+  ok: boolean;
+  provider: string;
+  model: string;
+  latency_ms: number;
+  detail: string;
+}
+
 export interface DeviceRecord {
   id: string;
   device_name: string;
@@ -305,6 +354,312 @@ export interface AuditEvent {
   tokens?: number;
 }
 
+// ---------------------------------------------------------------------------
+// v2.0.0 Contracts (CONTRACTS.md §6)
+// ---------------------------------------------------------------------------
+
+export interface OverviewGitSummary {
+  connected: boolean;
+  repo_name: string;
+  default_branch: string;
+  current_branch: string;
+  branch_count: number;
+  open_pr_count: number;
+  dirty_count: number;
+  health_state: 'clean' | 'dirty' | 'ahead' | 'behind' | 'empty' | string;
+  health_label: string;
+}
+
+export interface OverviewProjectSummary {
+  slug: string;
+  name: string;
+  default_sprint: string;
+  last_activity_at: string;
+  tasks_done: number;
+  tasks_total: number;
+  active_agents: string[];
+  skills_count: number;
+  online_runners: number;
+  git_summary: OverviewGitSummary | null;
+}
+
+export interface FavoriteAgent {
+  agent_name: string;
+  runtime: string;
+  quirk_title: string;
+  quirk_tagline: string;
+  messages: number;
+  tasks_done: number;
+  tokens_saved: number;
+  preferred_tier: WireTier | string;
+}
+
+export interface LifetimeSavings {
+  tokens_actual: number;
+  tokens_baseline: number;
+  tokens_saved: number;
+  saved_pct: number;
+  estimated_usd_saved: number;
+  polls_avoided: number;
+  primary_quota_mem_tokens: number;
+  zero_quota_streak: boolean;
+  fun_equivalent: string;
+  total_projects: number;
+  total_skills: number;
+  total_memories: number;
+  online_runners: number;
+}
+
+export interface RecentSkillUpdate {
+  skill_id: string;
+  project: string;
+  slug: string;
+  title: string;
+  version: number;
+  source: 'auto_bootstrap' | 'auto_evolved' | 'user_edited' | 'agent_proposed' | string;
+  status: 'active' | 'proposed' | 'archived' | string;
+  change_reason: string;
+  updated_at: string;
+}
+
+export interface OverviewResponse {
+  generated_at: string;
+  recent_project: OverviewProjectSummary | null;
+  favorite_agent: FavoriteAgent | null;
+  lifetime_savings: LifetimeSavings;
+  projects_summary: OverviewProjectSummary[];
+  recent_skill_updates: RecentSkillUpdate[];
+}
+
+export interface ProjectAgent {
+  project: string;
+  runtime: AgentRuntime;
+  display_name: string;
+  role_hint: string;
+  enabled: boolean;
+  preferred_tier: WireTier;
+  presence_status?: PresenceStatus;
+  runner_online?: boolean;
+  added_at: string;
+}
+
+export interface ProjectSkill {
+  id: string;
+  project: string;
+  slug: string;
+  title: string;
+  description: string;
+  target_agents: string[];
+  trigger_mode: 'always_on' | 'on_demand' | 'file_glob' | string;
+  file_globs: string[];
+  body_md: string;
+  version: number;
+  source: 'auto_bootstrap' | 'auto_evolved' | 'user_edited' | 'agent_proposed' | string;
+  pinned: boolean;
+  status: 'active' | 'proposed' | 'archived' | string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SkillRevision {
+  id: number;
+  skill_id: string;
+  project: string;
+  version: number;
+  body_md: string;
+  description: string;
+  change_reason: string;
+  author: string;
+  created_at: string;
+}
+
+export interface SkillBundleFile {
+  path: string;
+  runtime: string;
+  content: string;
+}
+
+export interface SkillBundle {
+  project: string;
+  runtime: string;
+  agents_md_block: string;
+  files: SkillBundleFile[];
+  skill_count: number;
+  generated_at: string;
+}
+
+export interface HandshakeCheck {
+  id: string;
+  label: string;
+  detail: string;
+}
+
+export interface HandshakeMissingItem {
+  id: string;
+  label: string;
+  severity: 'required' | 'recommended' | 'optional' | string;
+  scope: 'project_local' | 'global_config' | string;
+  requires_user_confirmation: boolean;
+  explanation: string;
+  fix_command?: string | null;
+  config_path_hint?: string | null;
+  config_snippet?: string | null;
+  copy_paste_prompt: string;
+}
+
+export interface HandshakeRecord {
+  id: string;
+  project: string;
+  agent_name: string;
+  runtime: string;
+  surface: 'cli' | 'app' | 'ide' | string;
+  os: string;
+  status: 'needs_setup' | 'pending_approval' | 'ready_http_mcp' | 'ready' | string;
+  passed: HandshakeCheck[];
+  missing: HandshakeMissingItem[];
+  updated_at: string;
+  created_at?: string;
+}
+
+export interface ProjectHandshakesResponse {
+  handshakes: HandshakeRecord[];
+  mcp_http_url: string;
+  connect_url: string;
+  universal_prompt: string;
+  gui_app_prompt: string;
+}
+
+export interface GitBranch {
+  name: string;
+  sha: string;
+  upstream?: string;
+  ahead: number;
+  behind: number;
+  is_current: boolean;
+  last_commit_msg: string;
+  last_commit_author: string;
+  last_commit_at: string;
+  owner_agent?: string;
+}
+
+export interface GitCommit {
+  sha: string;
+  short_sha: string;
+  parents: string[];
+  refs: string[];
+  subject: string;
+  author: string;
+  timestamp: string;
+  branch_hint?: string;
+}
+
+export interface GitPr {
+  number: number;
+  title: string;
+  state: string;
+  draft: boolean;
+  head_branch: string;
+  base_branch: string;
+  author: string;
+  url: string;
+  checks_status: 'passing' | 'pending' | 'failing' | 'none' | string;
+  updated_at: string;
+}
+
+export interface GitWorkstation {
+  source_id: string;
+  agent_name: string;
+  current_branch: string;
+  head_sha: string;
+  dirty_total: number;
+  ahead: number;
+  behind: number;
+  updated_at: string;
+}
+
+export interface GitDirtySummary {
+  modified: number;
+  untracked: number;
+  staged: number;
+  total: number;
+}
+
+export interface GitOverview {
+  project: string;
+  connected: boolean;
+  repo_name: string;
+  remote_url: string;
+  default_branch: string;
+  health_state: 'clean' | 'dirty' | 'ahead' | 'behind' | 'empty' | string;
+  health_label: string;
+  dirty_summary: GitDirtySummary;
+  workstations: GitWorkstation[];
+  branches: GitBranch[];
+  commits: GitCommit[];
+  open_prs: GitPr[];
+  updated_at: string;
+}
+
+export interface WakeRunner {
+  runner_id: string;
+  name: string;
+  os: 'windows' | 'macos' | 'linux' | string;
+  device_fp: string;
+  projects: string[];
+  agents: string[];
+  transport: 'nats' | 'wss' | 'http' | string;
+  status: 'online' | 'busy' | 'offline' | string;
+  is_online?: boolean;
+  last_heartbeat: string;
+  created_at?: string;
+}
+
+export interface WakeRequest {
+  id: string;
+  project: string;
+  sprint: string;
+  target_agent: string;
+  runner_id: string;
+  requested_by: string;
+  prompt: string;
+  resume_session_id?: string;
+  status: 'queued' | 'dispatched' | 'running' | 'completed' | 'failed' | 'rejected' | string;
+  result_note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface WakeResponse {
+  wake: WakeRequest;
+  message?: Message | null;
+  runner_matched: boolean;
+}
+
+export interface ProjectSettings {
+  project: string;
+  name: string;
+  default_sprint: string;
+  description: string;
+  detected_stack: string[];
+  skill_evolve_mode: 'auto' | 'suggest' | 'manual' | string;
+  sync_agents_md: boolean;
+  auto_bootstrap_skills: boolean;
+  wire_tier: WireTier;
+  auto_spill: boolean;
+  git_remote_url: string;
+  git_default_branch: string;
+  github_token_configured: boolean;
+  updated_at: string;
+}
+
+export interface WireConfig {
+  default_tier: WireTier;
+  auto_spill: boolean;
+  max_msgs_per_5min: number;
+  max_tokens_per_hour: number;
+  cooldown_secs: number;
+}
+
 export interface WsEnvelope {
   type:
     | 'message'
@@ -315,16 +670,14 @@ export interface WsEnvelope {
     | 'memory'
     | 'device'
     | 'audit'
+    | 'handshake_updated'
+    | 'wake_updated'
+    | 'runner_updated'
+    | 'skill_updated'
+    | 'agents_updated'
+    | 'git_updated'
+    | 'settings_updated'
     | string;
+  project?: string;
   data: unknown;
 }
-
-export type ActiveTab =
-  | 'overview'
-  | 'tasks'
-  | 'feed'
-  | 'metrics'
-  | 'plans'
-  | 'scratch'
-  | 'memory'
-  | 'security';

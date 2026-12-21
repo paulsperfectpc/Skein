@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import type {
-  MemoryConfig,
+  HubInfo,
   MemorySearchResult,
   MemorySession,
   Observation,
@@ -10,29 +10,28 @@ import type {
 } from '../types';
 import { formatEpoch, parseJsonArray } from '../utils';
 
-interface MemoryPanelProps {
+interface MemoryPageProps {
   project: string;
+  info: HubInfo | null;
+  onGoSettingsMemory: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
-type MemorySubTab = 'recall' | 'sessions' | 'prompts' | 'observations' | 'summaries' | 'byom';
+type MemorySubTab = 'recall' | 'sessions' | 'prompts' | 'observations' | 'summaries';
 
-const OLLAMA_PRESETS = [
-  { model: 'qwen3:4b', note: '8 GB VRAM sweet spot' },
-  { model: 'qwen2.5-coder:7b', note: 'Code-heavy 8 GB' },
-  { model: 'qwen3:8b', note: '12–16 GB VRAM' },
-  { model: 'qwen3:1.7b', note: 'CPU / shared laptop' },
-];
-
-export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
+export function MemoryPage({
+  project,
+  info,
+  onGoSettingsMemory,
+  onNotify,
+}: MemoryPageProps) {
   const [subTab, setSubTab] = useState<MemorySubTab>('recall');
   const [sessions, setSessions] = useState<MemorySession[]>([]);
   const [prompts, setPrompts] = useState<UserPrompt[]>([]);
   const [summaries, setSummaries] = useState<SessionSummary[]>([]);
   const [observations, setObservations] = useState<Observation[]>([]);
-  const [selectedSessionFilter, setSelectedSessionFilter] = useState<string>('');
+  const [selectedSessionFilter, setSelectedSessionFilter] = useState('');
 
-  // Layer 1 -> 2 -> 3 Progressive Recall
   const [query, setQuery] = useState('');
   const [obsType, setObsType] = useState('');
   const [searchResults, setSearchResults] = useState<MemorySearchResult[]>([]);
@@ -42,25 +41,12 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
   const [fetchedSummaries, setFetchedSummaries] = useState<SessionSummary[]>([]);
   const [searching, setSearching] = useState(false);
 
-  // BYOM Config
-  const [memConfig, setMemConfig] = useState<MemoryConfig>({
-    provider: 'ollama',
-    base_url: 'http://127.0.0.1:11434',
-    model: 'qwen3:4b',
-    embedding_model: 'nomic-embed-text',
-    enable_vectors: false,
-    daily_token_cap: 250000,
-    allow_oauth_bridge: false,
-  });
-  const [savingConfig, setSavingConfig] = useState(false);
-
   async function loadAll() {
-    const [sessRes, promptRes, sumRes, searchRes, cfgRes] = await Promise.allSettled([
+    const [sessRes, promptRes, sumRes, searchRes] = await Promise.allSettled([
       api.listSessions(project, 30),
       api.listPrompts(project, selectedSessionFilter, 60),
       api.listSummaries(project, 25),
       api.searchMemory(project, query, obsType, 40),
-      api.getMemoryConfig(),
     ]);
 
     if (sessRes.status === 'fulfilled') setSessions(sessRes.value.sessions || []);
@@ -69,7 +55,6 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
     if (searchRes.status === 'fulfilled') {
       const results = searchRes.value.results || [];
       setSearchResults(results);
-      // Hydrate full observations tab from Layer-1 observation IDs
       const obsIds = results.filter((r) => r.kind === 'observation').map((r) => r.id);
       if (obsIds.length > 0) {
         api
@@ -80,7 +65,6 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
         setObservations([]);
       }
     }
-    if (cfgRes.status === 'fulfilled') setMemConfig(cfgRes.value);
   }
 
   useEffect(() => {
@@ -93,6 +77,7 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
     try {
       const res = await api.searchMemory(project, query.trim(), obsType, 40);
       setSearchResults(res.results || []);
+      setSubTab('recall');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Memory search failed', 'error');
     } finally {
@@ -123,43 +108,63 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
     }
   }
 
-  async function saveByomConfig(e: Event) {
-    e.preventDefault();
-    setSavingConfig(true);
-    try {
-      const updated = await api.updateMemoryConfig(memConfig);
-      setMemConfig(updated);
-      onNotify(`Updated BYOM worker: ${updated.provider} (${updated.model})`, 'ok');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save BYOM config', 'error');
-    } finally {
-      setSavingConfig(false);
-    }
-  }
-
   return (
-    <div style="display:flex;flex-direction:column;gap:16px">
-      <section class="card">
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">
-              Memory Explorer (`claude-mem` 4-Table Engine)
-              <span class="badge badge-green">
-                BYOM: {memConfig.provider} · {memConfig.model}
-              </span>
-            </h2>
-            <p class="card-subtitle">
-              Exact 5-hook capture pipeline (`sessions`, `user_prompts`, `observations`, 5-part
-              `session_summaries`) with 3-layer progressive disclosure and 0 primary coding-quota
-              burn.
-            </p>
-          </div>
-          <button class="btn btn-sm" type="button" onClick={() => void loadAll()}>
-            ↻ Refresh Memory
-          </button>
+    <div class="page-wrap">
+      {/* Header */}
+      <div class="page-header">
+        <div>
+          <h1 class="page-title">
+            ◈ Memory
+            <span class="badge badge-green">
+              BYOM: {info?.byom_provider || 'ollama'} · {info?.byom_model || 'qwen3:4b'} (0 primary
+              tok)
+            </span>
+          </h1>
+          <p class="page-subtitle">
+            Search-first 3-layer progressive recall across sessions, prompts, observations &amp;
+            5-part summaries.
+          </p>
         </div>
 
-        <div class="pill-row" style="margin-bottom:0">
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button type="button" class="btn" onClick={() => void loadAll()}>
+            ↻ Refresh
+          </button>
+          <button type="button" class="btn btn-ghost" onClick={onGoSettingsMemory}>
+            ⚙ Configure BYOM →
+          </button>
+        </div>
+      </div>
+
+      {/* Prominent Search-First Bar (ZERO BYOM Config Forms!) */}
+      <section class="card" style="display:flex;flex-direction:column;gap:12px">
+        <form onSubmit={runSearch} style="display:flex;gap:8px;flex-wrap:wrap">
+          <input
+            class="input"
+            style="flex:1;min-width:220px;font-size:14px;padding:9px 13px"
+            placeholder="Search project memory (FTS5 across observations, prompts & summaries)…"
+            value={query}
+            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+          />
+          <select
+            class="select"
+            value={obsType}
+            onChange={(e) => setObsType((e.target as HTMLSelectElement).value)}
+          >
+            <option value="">All types</option>
+            <option value="bugfix">bugfix</option>
+            <option value="feature">feature</option>
+            <option value="refactor">refactor</option>
+            <option value="discovery">discovery</option>
+            <option value="decision">decision</option>
+            <option value="change">change</option>
+          </select>
+          <button type="submit" class="btn btn-primary" disabled={searching}>
+            {searching ? 'Searching…' : 'Search Memory'}
+          </button>
+        </form>
+
+        <div class="pill-row">
           {(
             [
               ['recall', `Progressive Recall (${searchResults.length})`],
@@ -167,7 +172,6 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
               ['prompts', `User Prompts (${prompts.length})`],
               ['observations', `Observations (${observations.length})`],
               ['summaries', `5-Part Summaries (${summaries.length})`],
-              ['byom', 'BYOM Provider Settings'],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -184,37 +188,12 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
 
       {/* 1. Progressive 3-Layer Recall */}
       {subTab === 'recall' && (
-        <div class="overview-grid">
+        <div class="grid-2">
           <section class="card">
             <div class="card-header">
-              <h3 class="card-title">Layer 1 — Compact Search Index (`mem_search`)</h3>
+              <h2 class="card-title">Layer 1 — Compact Index</h2>
+              <span class="badge">{searchResults.length} hits</span>
             </div>
-            <form onSubmit={runSearch} class="composer-row" style="margin-bottom:12px">
-              <input
-                class="input"
-                style="flex:1"
-                placeholder="FTS5 search across observations, prompts & summaries…"
-                value={query}
-                onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-              />
-              <select
-                class="select"
-                value={obsType}
-                onChange={(e) => setObsType((e.target as HTMLSelectElement).value)}
-              >
-                <option value="">All types</option>
-                <option value="bugfix">bugfix</option>
-                <option value="feature">feature</option>
-                <option value="refactor">refactor</option>
-                <option value="discovery">discovery</option>
-                <option value="decision">decision</option>
-                <option value="change">change</option>
-              </select>
-              <button class="btn btn-primary" type="submit" disabled={searching}>
-                {searching ? 'Searching…' : 'Search'}
-              </button>
-            </form>
-
             {searchResults.length === 0 ? (
               <div class="empty-state">No memory records matched yet.</div>
             ) : (
@@ -228,7 +207,7 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
                     onClick={() => void inspectItem(r)}
                   >
                     <span class="badge badge-accent">{r.type || r.kind}</span>
-                    <div>
+                    <div style="min-width:0">
                       <div style="font-weight:600">{r.title}</div>
                       <div class="task-meta">
                         <span class="mono">#{r.id}</span>
@@ -245,14 +224,14 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
 
           <section class="card">
             <div class="card-header">
-              <h3 class="card-title">Layer 2 &amp; 3 — Timeline &amp; Full Record (`mem_fetch`)</h3>
+              <h2 class="card-title">Layer 2 &amp; 3 — Timeline &amp; Full Record</h2>
             </div>
             {fetchedObs.length === 0 &&
             fetchedPrompts.length === 0 &&
             fetchedSummaries.length === 0 ? (
               <div class="empty-state">
-                Click any Layer-1 index entry on the left to inspect its chronological timeline and
-                full record.
+                Click any Layer-1 search hit on the left to inspect its chronological timeline and
+                full observation or summary.
               </div>
             ) : (
               <div style="display:flex;flex-direction:column;gap:12px">
@@ -263,13 +242,13 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
                       <span class="badge badge-accent">{o.type}</span>
                     </div>
                     {o.subtitle && (
-                      <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">
+                      <div style="font-size:12px;color:var(--text-muted);margin-bottom:5px">
                         {o.subtitle}
                       </div>
                     )}
                     {o.narrative && <p class="msg-body">{o.narrative}</p>}
                     {parseJsonArray(o.facts).length > 0 && (
-                      <ul style="margin:8px 0 0 16px;padding:0;font-size:12.5px">
+                      <ul style="margin:8px 0 0 18px;padding:0;font-size:12.5px">
                         {parseJsonArray(o.facts).map((f, idx) => (
                           <li key={idx}>{f}</li>
                         ))}
@@ -305,7 +284,7 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
                 {fetchedSummaries.map((s) => (
                   <div class="msg-item" key={`sm-${s.id}`}>
                     <div class="msg-head">
-                      <span style="font-weight:700">5-Part Session Summary #{s.id}</span>
+                      <span style="font-weight:700">5-Part Summary #{s.id}</span>
                       <span class="mono" style="font-size:11px">
                         {s.memory_session_id}
                       </span>
@@ -337,12 +316,12 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
 
                 {timeline.length > 0 && (
                   <div>
-                    <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">
-                      Chronological Neighborhood (`mem_timeline`)
+                    <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">
+                      Chronological Neighborhood
                     </div>
                     <div class="task-list">
                       {timeline.map((t) => (
-                        <div class="msg-item" key={`tl-${t.kind}-${t.id}`} style="padding:7px 10px">
+                        <div class="card-subtle" key={`tl-${t.kind}-${t.id}`} style="padding:7px 10px">
                           <span class="badge">{t.type || t.kind}</span>{' '}
                           <span style="font-size:12.5px">{t.title}</span>
                         </div>
@@ -356,11 +335,11 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
         </div>
       )}
 
-      {/* 2. Sessions Table */}
+      {/* 2. Sessions */}
       {subTab === 'sessions' && (
         <section class="card">
           <div class="card-header">
-            <h3 class="card-title">Captured Sessions (`sessions`)</h3>
+            <h2 class="card-title">Captured Sessions ({sessions.length})</h2>
           </div>
           {sessions.length === 0 ? (
             <div class="empty-state">No sessions captured for `{project}` yet.</div>
@@ -402,7 +381,9 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
                       </td>
                       <td>
                         <span
-                          class={`badge ${s.status === 'completed' ? 'badge-green' : 'badge-accent'}`}
+                          class={`badge ${
+                            s.status === 'completed' ? 'badge-green' : 'badge-accent'
+                          }`}
                         >
                           {s.status}
                         </span>
@@ -425,18 +406,18 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
       {subTab === 'prompts' && (
         <section class="card">
           <div class="card-header">
-            <h3 class="card-title">
-              User Prompts (`user_prompts`)
+            <h2 class="card-title">
+              User Prompts ({prompts.length})
               {selectedSessionFilter && (
                 <button
-                  class="btn btn-sm"
                   type="button"
+                  class="btn btn-sm"
                   onClick={() => setSelectedSessionFilter('')}
                 >
                   Clear filter: {selectedSessionFilter} ✕
                 </button>
               )}
-            </h3>
+            </h2>
           </div>
           {prompts.length === 0 ? (
             <div class="empty-state">No user prompts recorded yet.</div>
@@ -462,7 +443,7 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
       {subTab === 'observations' && (
         <section class="card">
           <div class="card-header">
-            <h3 class="card-title">Structured Tool Observations (`observations`)</h3>
+            <h2 class="card-title">Structured Observations ({observations.length})</h2>
           </div>
           {observations.length === 0 ? (
             <div class="empty-state">No structured observations extracted yet.</div>
@@ -504,11 +485,6 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
                         mod: {f}
                       </span>
                     ))}
-                    {parseJsonArray(o.files_read).map((f) => (
-                      <span class="badge" key={`r-${f}`}>
-                        read: {f}
-                      </span>
-                    ))}
                   </div>
                 </div>
               ))}
@@ -521,12 +497,12 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
       {subTab === 'summaries' && (
         <section class="card">
           <div class="card-header">
-            <h3 class="card-title">5-Part Session Summaries (`session_summaries`)</h3>
+            <h2 class="card-title">5-Part Session Summaries ({summaries.length})</h2>
           </div>
           {summaries.length === 0 ? (
             <div class="empty-state">
-              No 5-part session summaries yet — synthesized automatically on `Stop` / `SessionEnd`
-              by your BYOM worker.
+              No 5-part session summaries yet — synthesized automatically on Stop / SessionEnd by
+              your BYOM worker.
             </div>
           ) : (
             <div class="task-list">
@@ -564,176 +540,6 @@ export function MemoryPanel({ project, onNotify }: MemoryPanelProps) {
               ))}
             </div>
           )}
-        </section>
-      )}
-
-      {/* 6. BYOM Provider Settings */}
-      {subTab === 'byom' && (
-        <section class="card">
-          <div class="card-header">
-            <div>
-              <h3 class="card-title">BYOM Memory Summarizer Settings</h3>
-              <p class="card-subtitle">
-                Configure the backend LLM consuming `SKEIN_MEM_INGEST`. Zero coding-agent quota is
-                spent when using Ollama, LM Studio, external APIs, or Deterministic mode.
-              </p>
-            </div>
-          </div>
-
-          <form onSubmit={saveByomConfig} style="display:flex;flex-direction:column;gap:14px">
-            <div class="form-grid">
-              <div class="field">
-                <label>Provider</label>
-                <select
-                  class="select"
-                  value={memConfig.provider}
-                  onChange={(e) => {
-                    const provider = (e.target as HTMLSelectElement).value;
-                    const defaultUrl =
-                      provider === 'ollama'
-                        ? 'http://127.0.0.1:11434'
-                        : provider === 'lmstudio'
-                        ? 'http://127.0.0.1:1234/v1'
-                        : provider === 'openrouter'
-                        ? 'https://openrouter.ai/api/v1'
-                        : provider === 'openai'
-                        ? 'https://api.openai.com/v1'
-                        : provider === 'gemini'
-                        ? 'https://generativelanguage.googleapis.com'
-                        : provider === 'anthropic'
-                        ? 'https://api.anthropic.com'
-                        : '';
-                    setMemConfig({ ...memConfig, provider, base_url: defaultUrl });
-                  }}
-                >
-                  <option value="ollama">Ollama (Local · Recommended)</option>
-                  <option value="lmstudio">LM Studio (Local OpenAI-compatible)</option>
-                  <option value="gemini">Google Gemini API</option>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="openai">OpenAI API</option>
-                  <option value="anthropic">Anthropic API (Separate Key)</option>
-                  <option value="deterministic">Deterministic (Tier-0 · Zero LLM)</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <label>Base URL</label>
-                <input
-                  class="input mono"
-                  value={memConfig.base_url}
-                  placeholder="http://127.0.0.1:11434"
-                  onInput={(e) =>
-                    setMemConfig({ ...memConfig, base_url: (e.target as HTMLInputElement).value })
-                  }
-                />
-              </div>
-
-              <div class="field">
-                <label>Model</label>
-                <input
-                  class="input mono"
-                  value={memConfig.model}
-                  placeholder="qwen3:4b"
-                  onInput={(e) =>
-                    setMemConfig({ ...memConfig, model: (e.target as HTMLInputElement).value })
-                  }
-                />
-              </div>
-
-              <div class="field">
-                <label>Daily Token Cap</label>
-                <input
-                  class="input mono"
-                  type="number"
-                  min="0"
-                  step="10000"
-                  value={memConfig.daily_token_cap}
-                  onInput={(e) =>
-                    setMemConfig({
-                      ...memConfig,
-                      daily_token_cap: Number((e.target as HTMLInputElement).value) || 0,
-                    })
-                  }
-                />
-              </div>
-            </div>
-
-            {memConfig.provider === 'ollama' && (
-              <div>
-                <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px">
-                  Recommended Ollama models (`"think": false` + strict JSON schema enabled
-                  automatically):
-                </div>
-                <div class="pill-row" style="margin-bottom:0">
-                  {OLLAMA_PRESETS.map((p) => (
-                    <button
-                      key={p.model}
-                      type="button"
-                      class={`filter-pill ${memConfig.model === p.model ? 'active' : ''}`}
-                      onClick={() => setMemConfig({ ...memConfig, model: p.model })}
-                    >
-                      <span class="mono">{p.model}</span> · {p.note}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div class="form-grid">
-              <div class="field">
-                <label>Optional Embedding Model (`sqlite-vec`)</label>
-                <input
-                  class="input mono"
-                  value={memConfig.embedding_model}
-                  placeholder="nomic-embed-text"
-                  onInput={(e) =>
-                    setMemConfig({
-                      ...memConfig,
-                      embedding_model: (e.target as HTMLInputElement).value,
-                    })
-                  }
-                />
-              </div>
-              <div class="field" style="justify-content:flex-end">
-                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;color:var(--text)">
-                  <input
-                    type="checkbox"
-                    checked={memConfig.enable_vectors}
-                    onChange={(e) =>
-                      setMemConfig({
-                        ...memConfig,
-                        enable_vectors: (e.target as HTMLInputElement).checked,
-                      })
-                    }
-                  />
-                  Enable semantic vector search (`sqlite-vec` + `nomic-embed-text`)
-                </label>
-              </div>
-            </div>
-
-            <div class="warning-banner">
-              <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
-                <input
-                  type="checkbox"
-                  checked={memConfig.allow_oauth_bridge}
-                  onChange={(e) =>
-                    setMemConfig({
-                      ...memConfig,
-                      allow_oauth_bridge: (e.target as HTMLInputElement).checked,
-                    })
-                  }
-                />
-                Allow interactive OAuth CLI bridge (OFF by default — burns primary coding
-                subscription quota!)
-              </label>
-            </div>
-
-            <div style="display:flex;justify-content:flex-end">
-              <button class="btn btn-primary" type="submit" disabled={savingConfig}>
-                {savingConfig ? 'Saving BYOM config…' : 'Save BYOM Provider Settings'}
-              </button>
-            </div>
-          </form>
         </section>
       )}
     </div>

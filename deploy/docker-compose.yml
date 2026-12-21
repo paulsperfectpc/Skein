@@ -65,6 +65,8 @@ services:
       SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"
       SKEIN_MEMORY_BASE_URL: "${SKEIN_MEMORY_BASE_URL:-http://host.docker.internal:11434}"
       SKEIN_MEMORY_MODEL: "${SKEIN_MEMORY_MODEL:-qwen3:4b}"
+      # Optional read-only GitHub PAT for private PR/CI refresh in Visual Git Explorer
+      SKEIN_GITHUB_TOKEN: "${SKEIN_GITHUB_TOKEN:-}"
       RUST_LOG: "${RUST_LOG:-info,skein_hub=info}"
     extra_hosts:
       - "host.docker.internal:host-gateway"

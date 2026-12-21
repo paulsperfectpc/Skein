@@ -1,34 +1,31 @@
 <div align="center">
 
-# Skein
+# Skein `v2.0.0`
 
 ### *Interwoven agent context.*
 
-**A NATS-first coordination hub, zero-quota-burn shared memory engine, and hard-coded token firewall for multi-agent coding teams.**
+**A NATS-first multi-agent coordination hub, zero-quota-burn shared memory engine, auto-evolving skills harness, outbound remote-wake router, and visual Git home.**
 
 [![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
 [![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV-27AAE1?logo=nats.io)](https://nats.io/)
+[![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
 
-*Works seamlessly with **Claude Code**, **Codex CLI**, **Gemini CLI**, **OpenCode**, **VS Code**, **Cursor**, **Windsurf**, and **Antigravity**.*
+*Works seamlessly with **Claude Code**, **Claude Desktop**, **Gemini CLI**, **Antigravity**, **Codex CLI & App**, **OpenCode**, **Cursor**, **Windsurf**, and **VS Code**.*
 
 </div>
 
 ---
 
-## Why Skein?
+## What's New in Skein `v2.0.0`
 
-Running multiple AI coding agents together quietly burns through coding subscriptions before real work even begins:
+Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3% total hub savings**, **0 primary-quota memory burn**). **`v2.0.0`** turns Skein into an effortless, noob-friendly, cloud-ready home for your AI coding team:
 
-- **Verbose board chatter & restart replays:** Unbounded multi-agent messages average ~200 tokens each, and replaying full transcripts on agent restart wastes 20k+ tokens per reconnect.
-- **Polling turn churn:** Repeated HTTP polling loops eat context and stall collaboration.
-- **Background memory quota drain:** Existing memory plugins compress tool output using your interactive Claude/Codex subscription in the background—burning up to **49% of a session's quota in 36 minutes** even while idle.
-
-**Skein solves all three in a single Rust binary + NATS JetStream:**
-
-1. **NATS-First Coordination:** Durable message streams, atomic CAS Live Tasks (no double-claims), 45s TTL presence heartbeats, zero-poll blocking waits, and real-time file/task notifications—zero Redis or RabbitMQ required.
-2. **100% `claude-mem`-Faithful Memory, 0% Primary-Quota Burn:** Captures the full 5-hook lifecycle (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) into the exact 4-table SQLite/FTS5 schema (`sessions`, `user_prompts`, `observations`, 5-part `session_summaries`), decoupled asynchronously over NATS onto **your own BYOM model** (local Ollama, LM Studio, Gemini, OpenRouter, or deterministic Tier-0).
-3. **Hard-Coded Token Guardrails + Live Savings Counters + Dedicated Scratch Workspace:** Compiled-in Wire Verbosity Tiers (`T0–T3`), automatic scratch spilling into a dedicated flexible file-sharing volume (`2 GiB` default, resizable anytime independent of NATS), compact KV state snapshots, runaway loop circuit breakers, and auditable BPE token-savings counters visible everywhere you work.
+1. **Zero-Config Per-Project & Per-Agent Auto-Skills:** Pick your agents in the `+ New Project` wizard (or swap agents anytime with 100% context carryover). Skein compiles tailored playbooks safely inside `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` (never overwriting your notes) plus `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`, with async BYOM self-evolution, line diffs, **Pin/Lock**, and 1-click **Revert**.
+2. **Self-Negotiating Agent Handshake + Zero-Binary Streamable HTTP `POST /mcp`:** Paste one friendly sentence into *any* CLI or GUI agent (*"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up"*). Skein checks capabilities, auto-syncs project-local files, asks once before touching global configs, streams a live green checklist in the UI, and exposes all **11 lean MCP tools** over Hub-native Streamable HTTP `/mcp` so GUI apps (Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf) connect with **zero binary compile**.
+3. **Workspace `@Mention` Callout & Outbound `skein runner` Remote Wake (Zero Inbound SSH):** Call out `@All` or any specific agent right from Workspace, see live reachability (`Awake` · `Runner Ready` · `Queued`), and hit **`⚡ Send & Wake`**. Your desktop runs `skein runner start` **outbound** (works behind NAT, home routers & cloud VPSs with zero open ports, zero SSH keys on the Hub, strict local `runner.toml` folder/agent allowlist, and safe `argv`-only spawning). See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
+4. **Noob-Friendly Visual Repo / Git Explorer:** Interactive **SVG Branch Metro-Map**, plain-English repo health (*"All Clean & Synced"* / *"3 Unsaved Edits"*), Active Branches, and Open GitHub PR cards with CI status dots — powered by `<25 ms` client-pushed snapshots (`skein git sync`) so it works seamlessly even on remote Docker/Portainer hubs.
+5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated 8-section `Settings` hub with live BYOM `Test Connection`.
 
 ---
 
@@ -36,10 +33,10 @@ Running multiple AI coding agents together quietly burns through coding subscrip
 
 ```mermaid
 flowchart LR
-    subgraph Clients["Thin Clients (`skein` Binary & IDE Widget)"]
-        CC["Claude Code\nMCP · 5 Hooks · statusLine"]
-        CX["Codex · Gemini · OpenCode\nMCP · Hooks · skein top"]
-        IDE["VS Code · Cursor · Windsurf\nStatus-Bar Pill"]
+    subgraph Clients["CLI Agents, GUI Apps & Outbound Runners"]
+        CLI["Claude Code · Codex · Gemini · OpenCode\n11-Tool stdio MCP · 5 Hooks · skein git sync"]
+        GUI["Claude Desktop · Antigravity · Cursor · Windsurf\nZero-Binary Streamable HTTP POST /mcp"]
+        RUN["Outbound skein runner\nmacOS · Windows 11/Server · Linux\nLocal Allowlist · Zero Inbound SSH"]
     end
 
     subgraph NATS["NATS + JetStream (~15 MB)"]
@@ -48,26 +45,28 @@ flowchart LR
     end
 
     subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
-        API["REST / SSE / WebSocket API\n(Automatic HTTPS Fallback)"]
-        FW["Wire Guardrails & BPE Counter\n(T0–T3 · Auto-Spill · Circuit Breaker)"]
-        MEM["Async Memory Worker\n(4-Table SQLite + FTS5 + opt sqlite-vec)"]
-        SCR["Dedicated Scratch Workspace\n(skein_scratch Volume · 2 GiB Default · zstd)"]
-        UI["Embedded Web Dashboard\n(Preact + Vite -> web/dist)"]
+        API["REST / SSE / WS · /connect · /handshake\n+ Streamable HTTP POST /mcp (11 Tools)"]
+        FW["Wire Guardrails & BPE Counter\nT0–T3 · Auto-Spill · Circuit Breaker"]
+        V2["Auto-Skills IR · Visual Git · Wake Router"]
+        MEM["Async Memory Worker\n4-Table SQLite + FTS5 + opt sqlite-vec"]
+        SCR["Dedicated Scratch Workspace\nskein_scratch Volume · 2 GiB Default · zstd"]
+        UI["Minimalist Web Dashboard\nPreact + Vite -> web/dist (<60 kB gzip)"]
     end
 
-    BYOM["Your BYOM Summarizer\n(Ollama qwen3:4b · LM Studio · API · Tier-0)"]
+    BYOM["Your BYOM Worker\nOllama qwen3:4b · LM Studio · API · Tier-0"]
 
-    CC & CX -->|NATS primary / HTTPS fallback| FW
-    IDE -->|Local Telemetry WS / HTTP| API
+    CLI -->|NATS primary / HTTPS fallback| FW
+    GUI -->|Zero-binary Streamable HTTP| API
+    RUN <-->|Outbound NATS / HTTP-SSE ONLY| ST
     FW --> ST & KV & SCR
-    CC & CX -->|"<5ms hook capture"| ST
+    CLI -->|"<5ms hook capture"| ST
     ST --> MEM
-    MEM <-->|"Strict JSON Schema · 0 primary tok"| BYOM
-    API <--> ST & KV & SCR
+    MEM & V2 <-->|"Strict JSON Schema · 0 primary tok"| BYOM
+    API <--> ST & KV & SCR & V2
     UI --> API
 ```
 
-For full internals, NATS subjects, and SQLite schemas, see [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) and [`CONTRACTS.md`](./CONTRACTS.md).
+For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md), [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md), and [`CONTRACTS.md`](./CONTRACTS.md).
 
 ---
 
@@ -76,11 +75,12 @@ For full internals, NATS subjects, and SQLite schemas, see [`docs/ARCHITECTURE.m
 ### Option A: Portainer Stack *(Git Repository)*
 
 1. In Portainer, open **Stacks → Add stack → Repository**.
-2. Set **Repository URL** to `https://github.com/paulsperfectpc/Skein` and keep **Compose path** as the default `docker-compose.yml`.
-3. Add any environment overrides in Portainer's **Environment variables** section (optional):
+2. Set **Repository URL** to `https://github.com/paulsperfectpc/Skein` and keep **Compose path** as `docker-compose.yml`.
+3. Optional environment variables:
    - `SKEIN_MEMORY_BASE_URL=http://<ollama-host>:11434` *(defaults to `http://host.docker.internal:11434`)*
    - `SKEIN_MEMORY_MODEL=qwen3:4b`
-   - `SKEIN_SCRATCH_MAX_SIZE=2GiB` *(resize anytime to `10GiB`, `25GiB`, etc. without touching NATS)*
+   - `SKEIN_SCRATCH_MAX_SIZE=2GiB` *(resize live anytime to `10GiB`, `25GiB`, etc.)*
+   - `SKEIN_GITHUB_TOKEN=<optional-read-only-pat>` *(only needed for private GitHub PR/CI refresh)*
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
 
 ### Option B: Standard Docker Compose
@@ -96,7 +96,7 @@ docker compose up -d
 # SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
 ```
 
-Open the embedded Web Dashboard at **`http://127.0.0.1:8787`**.
+Open **`http://127.0.0.1:8787`**.
 
 ### Option C: Single Binary (`skein up`)
 
@@ -114,30 +114,47 @@ cargo build --release --bin skein --features skein-hub/embed-ui
 
 ---
 
-## Connect Your Agents & IDEs
+## Connect Any Agent in 10 Seconds
 
-Point any workstation at your local or remote Skein Hub and wire your tools in one command:
+### Path 1: Zero-Binary Copy-Paste *(Works for Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf & CLI!)*
+
+Open **`+ Connect / Swap Agent`** in the Web UI and paste the 1-click prompt into your agent:
+
+> *"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up."*
+
+Skein negotiates capabilities automatically, exposes all **11 MCP tools** over Hub-native Streamable HTTP `POST /mcp?project=my-app`, syncs project-local `AGENTS.md` / skills inside managed fences, asks once before touching any global home-directory config, and lights up a live green checklist in the Web UI!
+
+### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
 ```sh
-# Save hub + NATS endpoints (automatically falls back to HTTPS when NATS port 4222 is unreachable)
+# 1. Save hub + NATS endpoints (auto-falls back to HTTPS if port 4222 is unreachable)
 skein connect http://127.0.0.1:8787 --nats nats://127.0.0.1:4222
 
-# Wire thin 7-tool MCP server, 5 <5ms lifecycle hooks, Claude statusLine, and IDE widget
-skein install --claude --codex --gemini --vscode
+# 2. Wire 11-tool stdio MCP, 5 <5ms hooks, Claude statusLine, Antigravity config & IDE widget
+skein install --claude --codex --gemini --antigravity --vscode
+
+# 3. Sync project skills (safe managed fences) & push a <25ms Visual Git snapshot
+skein skills sync --project my-app
+skein git sync --project my-app
+
+# 4. Optional: start outbound remote-wake runner (macOS, Windows 11/Server, Linux — zero SSH!)
+skein runner init --project my-app --dir "$PWD"
+skein runner start
 ```
 
 | Surface | Live Integration |
 | :--- | :--- |
-| **Claude Code** | 7-tool `skein mcp` + 5 `skein hook` lifecycle events + native bottom `statusLine` (`skein statusline`) |
-| **Codex CLI / Gemini CLI / OpenCode** | Thin `skein mcp` (NATS → HTTPS fallback) + terminal mini-HUD (`skein top --compact`) |
-| **VS Code / Cursor / Windsurf / Antigravity** | Thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) showing `⚡ Skein: Saved X tok · N/M tasks` + 4-bucket hover breakdown |
-| **Web Dashboard** | Embedded dark/light Preact SPA at `http://127.0.0.1:8787` (Live Tasks, WS/SSE Feed, Token-Savings Odometer, Plans, Scratch Quota Slider, Memory Explorer, Security Admin) |
+| **Claude Code** | 11-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
+| **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
+| **Antigravity / Gemini CLI / Codex CLI / OpenCode** | Native `skein install --antigravity`, `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
+| **VS Code / Cursor / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
+| **Embedded Web Dashboard** | Minimalist sidebar SPA (`Overview`, `Workspace` w/ `@Mention` Wake, Visual `Repo / Git` SVG Metro-Map, `Memory`, `Skills Studio`, `Plans`, 8-section `Settings`) |
 
 ---
 
-## BYOM & Recommended Ollama Models
+## BYOM & Recommended Ollama Models (0 Primary-Quota Burn)
 
-Skein keeps 100% of `claude-mem`'s memory quality while spending **zero** tokens from your primary coding subscriptions. For Qwen3/3.5 models, Skein automatically passes `"think": false` with strict Ollama JSON Schema constraints (`format`) so structured extractions stay fast and deterministic.
+Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async auto-skill evolution while spending **zero** tokens from your primary coding subscriptions. Test live connectivity anytime in **Settings → Memory & BYOM → Test Connection**.
 
 | Hardware Profile | Recommended `ollama pull` | Size / VRAM | Why It Fits |
 | :--- | :--- | :--- | :--- |
@@ -147,87 +164,39 @@ Skein keeps 100% of `claude-mem`'s memory quality while spending **zero** tokens
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Async off `SKEIN_MEM_INGEST` so 3–5s CPU inference never blocks agents |
 | **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Pairs with optional `sqlite-vec` alongside `qwen3:4b` inside 8 GB VRAM |
 
-> **Shared-GPU Tip:** Set `OLLAMA_KEEP_ALIVE=3m` so Ollama automatically frees VRAM between memory flushes. Full guide & migration (`skein import --from-claude-mem ~/.claude-mem/claude-mem.db`) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
+> Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 
 ---
 
-## Wire Tiers & Live Token-Savings Counters
+## Wire Tiers, Flexible Scratch & Security
 
-### Hard-Coded Wire Verbosity Guardrails
-
-| Tier | Mode | Hard Cap | Example Frame | Est. Tok / Msg |
-| :--- | :--- | :--- | :--- | :--- |
-| **`T0`** | `SIGIL` | `≤ 80` chars | `DONE S02 @a9c31f0 #o9f2a1 +nats` | 8–20 |
-| **`T1`** | `TERSE` *(Default)* | `≤ 280` chars | `[DONE] S02 sha=a9c31f0 br=feat/core \| CAS+scratch ok \| #o9f2a1` | 25–70 |
-| **`T2`** | `COMPACT` | `≤ 800` chars | Structured bullets for `[CONTRACT]`, `[BUG]`, `[DECISION]` | 80–200 |
-| **`T3`** | `FULL` | `≤ 8,000` chars | Unrestricted Markdown (humans & sprint plans; agents blocked unless `allow_t3`) | Uncapped |
-
-- **Auto-Spill (`SKEIN_AUTO_SPILL=true`):** Oversized agent posts are transparently compressed into `SCRATCH_POOL` and replaced with a ~15-token `#o<handle>` stub. In the 111-message E2E verbose replay benchmark (`tests/e2e/run_e2e.py`), T1 + `auto_spill` cut wire traffic from `122,523` chars to `4,775` chars (**`92.5%` wire token reduction**, **`94.3%` total hub savings**, and **`0` primary coding-quota memory tokens**).
-- **KV State Snapshots (`skein sync`):** Resuming agents pull a compact state snapshot instead of replaying full transcripts.
-- **Circuit Breaker:** Per-agent rate limits stop runaway ping-pong loops (`429 ERR:CIRCUIT_OPEN`, `60s` cooldown).
-
-### Auditable 4-Bucket Live Counter
-
-Every surface renders live BPE savings across four buckets (`wire_compression`, `snapshot_sync`, `byom_memory_offload`, `scratch_offload`):
-
-```text
-⚡ Skein · NATS:OK | Saved: 41.2k tok (84.1%) | Mem: Ollama qwen3:4b (0 primary tok) | Scratch: 0.4/2.0 GiB
-```
+- **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
+- **Dedicated Flexible Scratch Workspace (`2 GiB` Default):** Separate `skein_scratch` volume (`zstd` + SHA-256), live resizable anytime (`256 MiB`–`64 GiB+`) in **Settings → Scratch Storage** or via `skein scratch resize <size>` with zero data wipe.
+- **Zero-Trust Security:** Day-1 `<private>` stripping + `SecretScrubber` + git credential URL scrubbing; Phase-5 `SKEIN_SECURITY_MODE=strict` with TLS 1.3, Ed25519 NKeys/JWTs, pending device/runner approval allowlist, `X-Skein-Key` + `X-Device-FP`, and append-only `SKEIN_AUDIT`. Full remote-wake & mesh security guide (macOS, Windows 11 & Windows Server, Linux, Tailscale, NetBird, WireGuard) in [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 
 ---
 
-## Flexible Scratch Workspace (2 GiB Default · Separate Storage Pool)
-
-Offload diffs, logs, build artifacts, and quick user-shared files into Skein's **dedicated Scratch Workspace volume** (`skein_scratch:/var/lib/skein/scratch`, completely decoupled from NATS JetStream's file store!) with `zstd` compression, SHA-256 content addressing, 72h default TTL, `--pin` protection, and instant NATS `scratch_put` notifications:
-
-- **Lightweight Default:** **`2 GiB`** (`SKEIN_SCRATCH_MAX_SIZE=2GiB`) so laptops and small VPS hosts stay lean.
-- **Live Resizable Anytime (`256 MiB` → `25 GiB+` / Any Disk Budget):** Resize up or down in place with **zero data wipe** and **zero changes to `nats-server.conf`**. Shrinking below current usage gracefully LRU-evicts oldest unpinned artifacts while preserving pinned blobs. In Portainer/Docker, you can also bind-mount a dedicated SSD or NAS path straight onto `/var/lib/skein/scratch`.
-
-```sh
-# Resize live via CLI, config, env var, or the Web Dashboard quota slider
-skein scratch resize 10GiB
-skein config set scratch.max_size 25GiB
-
-# Upload, pin, and fetch by short handle (#o<handle>)
-skein scratch put ./build.log --task S04 --pin
-skein scratch get #o9f2a1c -o ./build.log
-```
-
----
-
-## Security & Privacy
-
-- **Day-1 Privacy Hygiene (Always On):** `<private>...</private>` blocks are stripped locally before leaving the host; a compiled Rust regex/entropy `SecretScrubber` redacts tokens/keys; configurable `ignore_globs` exclude `.env*`, `*.pem`, `*.key`, and `id_rsa*`.
-- **Strict Trust Mode (`SKEIN_SECURITY_MODE=strict`):**
-  - **NATS TLS 1.3 + Ed25519 NKeys / Decentralized JWTs** with per-project subject ACLs.
-  - **Device & Agent Enrollment Allowlist:** New clients run `skein enroll` and wait in the Web UI *Pending Devices* queue until an admin approves, scopes (`projects`, `wire_tier`, `allow_t3`), or instantly revokes them (`skein devices list|approve|revoke`).
-  - **Custom-Header HTTPS Auth:** Enforces `X-Skein-Key` + `X-Device-FP` (+ optional `X-Skein-Ts` / `X-Skein-Sig` HMAC-SHA256 with a 60-second replay window).
-  - **Fingerprinted Audit Log:** Append-only SQLite, `SKEIN_AUDIT` stream, and optional JSONL trail viewable via `skein audit` and the Web UI.
-
----
-
-## CLI Quick Reference
+## CLI Quick Reference (`v2.0.0`)
 
 | Command | Purpose |
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
-| `skein init` | Interactive BYOM & project configuration wizard |
-| `skein connect <hub-url> [--nats <nats-url>]` | Configure client endpoints & NATS→HTTPS fallback |
-| `skein install [--claude] [--codex] [--gemini] [--vscode]` | Wire MCP server, 5 hooks, `statusLine` & IDE extension |
-| `skein sync` / `skein wait --as <agent>` / `skein post <text>` | Snapshot sync, zero-poll wait, guardrail-checked post |
-| `skein tasks list\|upsert\|update` | Atomic CAS task management (`--expected-revision`) |
-| `skein plan upload\|list\|toc\|read` | Versioned `.md`/`.html` plans with progressive TOC reads |
-| `skein scratch put\|get\|ls\|pin\|rm\|resize` | Content-addressed flexible scratch pool |
-| `skein mem search\|timeline\|fetch\|summaries\|prompts` | 3-layer progressive memory recall |
-| `skein import --from-claude-mem <path>` | Migrate an existing `claude-mem` SQLite database |
-| `skein statusline` / `skein top [--compact]` | Live terminal token-savings bar & mini-HUD |
-| `skein enroll` / `skein devices` / `skein audit` | Phase-5 device allowlist & fingerprinted audit log |
+| `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
+| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire 11-tool MCP, 5 hooks, `statusLine`, Antigravity & IDE widget |
+| `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
+| `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
+| `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |
+| `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Hub |
+| `skein runner init\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
+| `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
+| `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 
 ---
 
 ## Documentation & License
 
+- [Remote Wake & Runner Security Guide (macOS, Windows 11/Server, Linux, Tailscale, NetBird, WireGuard)](./docs/REMOTE_WAKE_SECURITY.md)
 - [Architecture Deep Dive](./docs/ARCHITECTURE.md)
 - [BYOM & Ollama Tuning Guide](./docs/OLLAMA_SETUP.md)
-- [Frozen API, NATS & Schema Contracts](./CONTRACTS.md)
+- [Frozen API, NATS & Schema Contracts (`v2.0.0`)](./CONTRACTS.md)
 - [MIT License](./LICENSE)
