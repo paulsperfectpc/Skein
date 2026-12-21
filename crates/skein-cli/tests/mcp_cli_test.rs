@@ -42,7 +42,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
 
     let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 11);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "board_sync",
@@ -52,6 +52,10 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
         "plan_read",
         "scratch_put_get",
         "mem_query",
+        "skills_list",
+        "skills_get",
+        "skills_propose",
+        "git_status",
     ] {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }

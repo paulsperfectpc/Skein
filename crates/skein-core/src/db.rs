@@ -23,7 +23,7 @@ pub enum DbError {
 }
 
 pub struct SkeinDb {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl SkeinDb {
@@ -294,6 +294,7 @@ impl SkeinDb {
         let db = Self {
             conn: Mutex::new(conn),
         };
+        db.init_v2_schema()?;
         db.ensure_project("default", Some("Default Workspace"), WireTier::T1, "")?;
         Ok(db)
     }

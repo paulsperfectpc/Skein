@@ -1,0 +1,858 @@
+//! Hub-Native Streamable HTTP MCP Endpoint (`POST /mcp` & `GET /mcp`).
+//! Serves all 11 lean Skein MCP tools directly from `skein-hub` over HTTP JSON-RPC 2.0
+//! so GUI Desktop Apps (Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf)
+//! and beginners can integrate with ZERO local binary compile!
+
+use axum::{
+    extract::{Query, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+use skein_core::{
+    guardrails::{build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, GuardrailOutcome},
+    skills::compile_skill_bundle,
+    types::*,
+};
+
+use crate::server::{authorize, HubState};
+
+#[derive(Deserialize)]
+pub struct McpQuery {
+    pub project: Option<String>,
+    pub sprint: Option<String>,
+    pub agent: Option<String>,
+}
+
+pub async fn get_mcp_info(Query(q): Query<McpQuery>) -> impl IntoResponse {
+    let project = q.project.unwrap_or_else(|| "default".to_string());
+    Json(json!({
+        "name": "skein",
+        "transport": "streamable-http",
+        "protocolVersion": "2025-03-26",
+        "version": env!("CARGO_PKG_VERSION"),
+        "project": project,
+        "tools_count": 11,
+        "hint": "Send JSON-RPC 2.0 POST requests to this endpoint (initialize, tools/list, tools/call, ping)."
+    }))
+}
+
+pub async fn post_mcp(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(q): Query<McpQuery>,
+    body: axum::body::Bytes,
+) -> Response {
+    let default_project = q.project.clone().unwrap_or_else(|| "default".to_string());
+    let default_sprint = q.sprint.clone().unwrap_or_else(|| "s1".to_string());
+    let default_agent = q.agent.clone().unwrap_or_else(|| "http-mcp-agent".to_string());
+
+    let ctx = match authorize(
+        &state,
+        &headers,
+        &Method::POST,
+        "/mcp",
+        &body,
+        Some(&default_project),
+        false,
+    ) {
+        Ok(c) => c,
+        Err((status, err_json)) => return (status, err_json).into_response(),
+    };
+
+    let session_id = headers
+        .get("Mcp-Session-Id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("skein-mcp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]));
+
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return make_mcp_response(
+                StatusCode::BAD_REQUEST,
+                &session_id,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": {"code": -32700, "message": format!("parse error: {err}")}
+                }),
+            );
+        }
+    };
+
+    let id = req.get("id").cloned();
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+
+    // Notifications expect 202 Accepted with empty body per Streamable HTTP spec
+    if id.is_none() && method.starts_with("notifications/") {
+        let mut resp = StatusCode::ACCEPTED.into_response();
+        if let Ok(hv) = HeaderValue::from_str(&session_id) {
+            resp.headers_mut().insert("Mcp-Session-Id", hv);
+        }
+        return resp;
+    }
+
+    let payload = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "skein",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }
+        }),
+        "tools/list" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "tools": tool_definitions() }
+        }),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_hub_tool(
+                &state,
+                &ctx,
+                &default_project,
+                &default_sprint,
+                &default_agent,
+                name,
+                &args,
+            )
+            .await
+            {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": false
+                    }
+                }),
+                Err(err) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": format!("ERROR: {err}")}],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("unknown method '{other}'")}
+        }),
+    };
+
+    make_mcp_response(StatusCode::OK, &session_id, payload)
+}
+
+fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Response {
+    let mut resp = (status, Json(body)).into_response();
+    if let Ok(hv) = HeaderValue::from_str(session_id) {
+        resp.headers_mut().insert("Mcp-Session-Id", hv);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    resp
+}
+
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "board_sync",
+            "description": "Read compact KV live-task snapshot + unread message index delta (saves replay tokens).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "agent": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "board_post",
+            "description": "Post a wire-guardrail-checked message to the Skein NATS bus (auto-spills verbose bodies to scratch).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "sender": {"type": "string"},
+                    "recipient": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["handoff", "question", "reply"]},
+                    "tag": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "text": {"type": "string"},
+                    "request_id": {"type": "string"}
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "board_wait",
+            "description": "Zero-poll blocking wait until a message for this agent arrives.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "agent": {"type": "string"},
+                    "after": {"type": "integer"},
+                    "timeout_secs": {"type": "integer"}
+                }
+            }
+        },
+        {
+            "name": "task_claim_or_update",
+            "description": "Atomically claim or update a live task using KV revision CAS.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "sprint": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "owner": {"type": "string"},
+                    "branch": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "done", "blocked"]},
+                    "sha": {"type": "string"},
+                    "note": {"type": "string"},
+                    "expected_revision": {"type": "integer"}
+                },
+                "required": ["task_id"]
+            }
+        },
+        {
+            "name": "plan_read",
+            "description": "Progressive sprint plan reader: lists plans, returns TOC first, or reads a single section by slug.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "plan_id": {"type": "string"},
+                    "section_slug": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "scratch_put_get",
+            "description": "Upload, list, or read text artifacts in the flexible Scratch Workspace pool.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["put", "get", "list"]},
+                    "project": {"type": "string"},
+                    "filename": {"type": "string"},
+                    "content": {"type": "string"},
+                    "handle": {"type": "string"},
+                    "task_id": {"type": "string"},
+                    "pin": {"type": "boolean"}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "mem_query",
+            "description": "3-layer progressive disclosure memory search (claude-mem compatible): search index, timeline, fetch full records, or list summaries/prompts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["search", "timeline", "fetch", "summaries", "prompts"]},
+                    "project": {"type": "string"},
+                    "query": {"type": "string"},
+                    "type": {"type": "string"},
+                    "anchor_id": {"type": "integer"},
+                    "observation_ids": {"type": "array", "items": {"type": "integer"}},
+                    "summary_ids": {"type": "array", "items": {"type": "integer"}},
+                    "prompt_ids": {"type": "array", "items": {"type": "integer"}},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "skills_list",
+            "description": "Layer-1 compact index of active project & agent-specific skills (progressive disclosure).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "agent": {"type": "string"},
+                    "status": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "skills_get",
+            "description": "Read the full markdown body of a skill by slug/id, or fetch the compiled universal AGENTS.md bundle.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "runtime": {"type": "string"}
+                }
+            }
+        },
+        {
+            "name": "skills_propose",
+            "description": "Create or refine a project skill from a newly discovered gotcha/pattern (honors auto vs suggest mode & pinned locks).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "body_md": {"type": "string"},
+                    "target_agents": {"type": "array", "items": {"type": "string"}},
+                    "reason": {"type": "string"},
+                    "author": {"type": "string"}
+                },
+                "required": ["title", "body_md"]
+            }
+        },
+        {
+            "name": "git_status",
+            "description": "Read the merged multi-workstation Git overview (branches, plain-English health, recent commits, open PRs).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string"}
+                }
+            }
+        }
+    ])
+}
+
+async fn dispatch_hub_tool(
+    state: &HubState,
+    ctx: &IdentityContext,
+    default_project: &str,
+    default_sprint: &str,
+    default_agent: &str,
+    name: &str,
+    args: &Value,
+) -> anyhow::Result<String> {
+    let project = args
+        .get("project")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_project)
+        .to_string();
+    let sprint = args
+        .get("sprint")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_sprint)
+        .to_string();
+
+    let val = match name {
+        "board_sync" => {
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_agent);
+            let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
+            let unread = state
+                .db
+                .list_message_index(&project, Some(&sprint), after, Some(agent), 50)?;
+            let cursor = state.db.max_message_id(&project)?;
+            let presence: Vec<PresenceEntry> = state
+                .presence
+                .read()
+                .unwrap()
+                .values()
+                .filter(|p| p.project == project)
+                .cloned()
+                .collect();
+            let snap_json = serde_json::to_string(&json!({
+                "tasks": tasks, "unread_index": unread, "presence": presence
+            }))?;
+            let actual = count_tokens(&snap_json);
+            let full_replay = state.db.total_project_message_tokens(&project)?;
+            let saved = full_replay.saturating_sub(actual);
+            let _ = state.db.record_savings(&project, Some(agent), actual, 0, saved, 0, 0, 0, 0, false);
+            json!({
+                "project": project,
+                "sprint": sprint,
+                "tasks": tasks,
+                "presence": presence,
+                "unread_index": unread,
+                "cursor": cursor,
+                "tokens_actual": actual,
+                "tokens_saved": saved
+            })
+        }
+        "board_post" => {
+            let text = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required argument `text`"))?;
+            let sender = args
+                .get("sender")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_agent);
+            let recipient = args
+                .get("recipient")
+                .and_then(|v| v.as_str())
+                .unwrap_or("All");
+            let kind = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("handoff");
+            let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+            let task_id = args.get("task_id").and_then(|v| v.as_str());
+            let request_id = args.get("request_id").and_then(|v| v.as_str());
+
+            let clean = redact_sensitive(text);
+            let raw_tok = count_tokens(&clean);
+            if let Err(cooldown) = state.breaker.check_and_record(sender, raw_tok) {
+                anyhow::bail!("ERR:CIRCUIT_OPEN (cooldown {cooldown}s)");
+            }
+            let wire_cfg = state.config.read().unwrap().wire.clone();
+            let tier = wire_cfg.default_tier;
+            let (final_text, spilled_handle) = match evaluate_wire_guardrail(
+                &clean,
+                tier,
+                "agent",
+                ctx.allow_t3,
+                wire_cfg.auto_spill,
+                tag,
+                task_id,
+            ) {
+                GuardrailOutcome::Allow { text, .. } => (text, None),
+                GuardrailOutcome::SpillToScratch {
+                    stub_prefix,
+                    full_body,
+                    ..
+                } => {
+                    let obj = state
+                        .store_scratch_blob(
+                            &project,
+                            &format!("spill-{sender}.txt"),
+                            full_body.as_bytes(),
+                            task_id.map(str::to_string),
+                            sender,
+                            None,
+                            false,
+                        )
+                        .await?;
+                    let stub = build_spill_stub(&stub_prefix, &obj.handle, full_body.len(), tier);
+                    (stub, Some(obj.handle))
+                }
+                GuardrailOutcome::Reject { code, message, .. } => {
+                    anyhow::bail!("{code}: {message}");
+                }
+            };
+            let actual_tok = count_tokens(&final_text);
+            let baseline = raw_tok.max(200);
+            let saved_tok = baseline.saturating_sub(actual_tok);
+            let (_is_new, msg) = state.db.insert_message(
+                &project,
+                &sprint,
+                sender,
+                "agent",
+                recipient,
+                kind,
+                tag,
+                task_id,
+                tier,
+                &final_text,
+                spilled_handle.as_deref(),
+                actual_tok,
+                saved_tok,
+                None,
+                request_id,
+            )?;
+            let _ = state.db.record_savings(
+                &project,
+                Some(sender),
+                actual_tok,
+                saved_tok,
+                0,
+                0,
+                0,
+                0,
+                0,
+                true,
+            );
+            if let Some(nats) = &state.nats {
+                let _ = nats.publish_board_msg(&msg).await;
+            }
+            state.emit_event("message", &project, serde_json::to_value(&msg)?);
+            state.sync_metrics_kv(&project).await;
+            json!({
+                "message": msg,
+                "spilled_handle": spilled_handle,
+                "tokens_actual": actual_tok,
+                "tokens_saved": saved_tok
+            })
+        }
+        "board_wait" => {
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_agent)
+                .to_string();
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(20)
+                .min(60);
+
+            let existing = state
+                .db
+                .list_messages(&project, Some(&sprint), after, Some(&agent), 20)?;
+            if !existing.is_empty() {
+                json!({"messages": existing, "timed_out": false})
+            } else {
+                let mut rx = state.events_tx.subscribe();
+                let wait_fut = async {
+                    loop {
+                        if let Ok(ev) = rx.recv().await {
+                            if ev.event_type == "message" && ev.project == project {
+                                let rec = ev.data["recipient"].as_str().unwrap_or("");
+                                if rec.eq_ignore_ascii_case(&agent) || rec.eq_ignore_ascii_case("all") {
+                                    return Some(ev.data);
+                                }
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                };
+                match tokio::time::timeout(Duration::from_secs(timeout_secs), wait_fut).await {
+                    Ok(Some(m)) => json!({"messages": [m], "timed_out": false}),
+                    _ => json!({"messages": [], "timed_out": true}),
+                }
+            }
+        }
+        "task_claim_or_update" => {
+            let tid = args
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `task_id`"))?;
+            let status_opt = args
+                .get("status")
+                .and_then(|v| v.as_str())
+                .map(TaskStatus::parse_str)
+                .transpose()?;
+            let update_req = UpdateTaskRequest {
+                sprint: Some(sprint.clone()),
+                owner: args.get("owner").and_then(|v| v.as_str()).map(str::to_string),
+                branch: args.get("branch").and_then(|v| v.as_str()).map(str::to_string),
+                title: args.get("title").and_then(|v| v.as_str()).map(str::to_string),
+                status: status_opt,
+                sha: args.get("sha").and_then(|v| v.as_str()).map(str::to_string),
+                note: args.get("note").and_then(|v| v.as_str()).map(str::to_string),
+                expected_revision: args.get("expected_revision").and_then(|v| v.as_u64()),
+                ..Default::default()
+            };
+            let task = match state.db.update_task(&project, &sprint, tid, &update_req) {
+                Ok(t) => t,
+                Err(skein_core::db::DbError::NotFound(_)) => state.db.upsert_task(
+                    &project,
+                    &UpsertTaskRequest {
+                        id: tid.to_string(),
+                        sprint: sprint.clone(),
+                        owner: update_req.owner.unwrap_or_else(|| default_agent.to_string()),
+                        branch: update_req.branch.unwrap_or_default(),
+                        title: update_req.title.unwrap_or_else(|| tid.to_string()),
+                        status: update_req.status.unwrap_or(TaskStatus::InProgress),
+                        sha: update_req.sha.unwrap_or_default(),
+                        note: update_req.note.unwrap_or_default(),
+                        depends_on: vec![],
+                        scratch_refs: vec![],
+                        sort_order: 0,
+                    },
+                )?,
+                Err(e) => anyhow::bail!("{e}"),
+            };
+            if let Some(nats) = &state.nats {
+                let _ = nats.put_task_kv(&task).await;
+            }
+            state.emit_event("task", &project, serde_json::to_value(&task)?);
+            json!({"task": task})
+        }
+        "plan_read" => {
+            if let Some(plan_id) = args.get("plan_id").and_then(|v| v.as_str()) {
+                if let Some(slug) = args.get("section_slug").and_then(|v| v.as_str()) {
+                    let sec = state
+                        .db
+                        .get_plan_section(plan_id, slug)?
+                        .ok_or_else(|| anyhow::anyhow!("section `{slug}` not found"))?;
+                    serde_json::to_value(sec)?
+                } else {
+                    let toc = state.db.get_plan_toc(plan_id)?;
+                    json!({"plan_id": plan_id, "sections": toc})
+                }
+            } else {
+                let plans = state.db.list_plans(&project, None)?;
+                json!({"plans": plans})
+            }
+        }
+        "scratch_put_get" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            match action {
+                "list" => {
+                    let objs = state.db.list_scratch(Some(&project))?;
+                    json!({"objects": objs})
+                }
+                "put" => {
+                    let content = args
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("missing `content` for scratch put"))?;
+                    let filename = args
+                        .get("filename")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("snippet.txt");
+                    let task_id = args.get("task_id").and_then(|v| v.as_str()).map(str::to_string);
+                    let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let obj = state
+                        .store_scratch_blob(
+                            &project,
+                            filename,
+                            content.as_bytes(),
+                            task_id,
+                            default_agent,
+                            None,
+                            pin,
+                        )
+                        .await?;
+                    json!({"object": obj, "handle": obj.handle})
+                }
+                "get" => {
+                    let handle = args
+                        .get("handle")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| anyhow::anyhow!("missing `handle` for scratch get"))?;
+                    let obj = state
+                        .db
+                        .get_scratch_meta(handle)?
+                        .ok_or_else(|| anyhow::anyhow!("scratch handle `{handle}` not found"))?;
+                    let raw = state.load_scratch_blob(&obj).await?;
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    json!({"handle": obj.handle, "filename": obj.filename, "content": text})
+                }
+                other => anyhow::bail!("unknown scratch action `{other}`"),
+            }
+        }
+        "mem_query" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("search");
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            match action {
+                "search" => {
+                    let q = args.get("query").and_then(|v| v.as_str());
+                    let ty = args.get("type").and_then(|v| v.as_str());
+                    let results = state.db.search_memory_index(&project, q, ty, limit)?;
+                    json!({"results": results})
+                }
+                "timeline" => {
+                    let anchor = args
+                        .get("anchor_id")
+                        .and_then(|v| v.as_i64())
+                        .ok_or_else(|| anyhow::anyhow!("missing `anchor_id`"))?;
+                    let items = state.db.memory_timeline(&project, anchor, 5, 5)?;
+                    json!({"timeline": items})
+                }
+                "fetch" => {
+                    let req = MemoryFetchRequest {
+                        observation_ids: json_i64_vec(args.get("observation_ids")),
+                        summary_ids: json_i64_vec(args.get("summary_ids")),
+                        prompt_ids: json_i64_vec(args.get("prompt_ids")),
+                    };
+                    let (obs, sums, prompts) = state.db.fetch_memory_records(&req)?;
+                    json!({"observations": obs, "summaries": sums, "prompts": prompts})
+                }
+                "summaries" => {
+                    let sums = state.db.list_summaries(&project, limit)?;
+                    json!({"summaries": sums})
+                }
+                "prompts" => {
+                    let prompts = state.db.list_prompts(&project, None, limit)?;
+                    json!({"prompts": prompts})
+                }
+                other => anyhow::bail!("unknown mem_query action `{other}`"),
+            }
+        }
+        "skills_list" => {
+            let agent = args.get("agent").and_then(|v| v.as_str());
+            let status = args.get("status").and_then(|v| v.as_str()).or(Some("active"));
+            let skills = state.db.list_skills(&project, agent, status)?;
+            let compact: Vec<Value> = skills
+                .iter()
+                .map(|s| {
+                    json!({
+                        "id": s.id,
+                        "slug": s.slug,
+                        "title": s.title,
+                        "description": s.description,
+                        "target_agents": s.target_agents,
+                        "trigger_mode": s.trigger_mode,
+                        "version": s.version,
+                        "pinned": s.pinned,
+                        "status": s.status
+                    })
+                })
+                .collect();
+            json!({"project": project, "skills": compact})
+        }
+        "skills_get" => {
+            if let Some(slug) = args.get("slug").and_then(|v| v.as_str()) {
+                let sk = state
+                    .db
+                    .get_skill(&project, slug)?
+                    .ok_or_else(|| anyhow::anyhow!("skill `{slug}` not found"))?;
+                serde_json::to_value(sk)?
+            } else {
+                let rt = args.get("runtime").and_then(|v| v.as_str()).unwrap_or("all");
+                let settings = state.db.get_project_settings(&project)?;
+                let agents = state.db.list_project_agents(&project)?;
+                let skills = state.db.list_skills(&project, None, Some("active"))?;
+                let bundle = compile_skill_bundle(&project, &settings, &agents, &skills, rt);
+                serde_json::to_value(bundle)?
+            }
+        }
+        "skills_propose" => {
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `title`"))?;
+            let body_md = args
+                .get("body_md")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `body_md`"))?;
+            let slug = args.get("slug").and_then(|v| v.as_str());
+            let desc = args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or(title);
+            let reason = args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Agent-proposed refinement via MCP");
+            let author = args
+                .get("author")
+                .and_then(|v| v.as_str())
+                .unwrap_or(default_agent);
+            let targets: Vec<String> = args
+                .get("target_agents")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["*".to_string()]);
+
+            let settings = state.db.get_project_settings(&project)?;
+            if settings.skill_evolve_mode == "manual" {
+                anyhow::bail!("project `{project}` has skill_evolve_mode=manual");
+            }
+            let target_status = if settings.skill_evolve_mode == "suggest" {
+                "proposed"
+            } else {
+                "active"
+            };
+
+            let saved = if let Some(existing_slug) = slug {
+                if let Some(existing) = state.db.get_skill(&project, existing_slug)? {
+                    if existing.pinned {
+                        anyhow::bail!("skill `{existing_slug}` is pinned and locked from edits");
+                    }
+                    state.db.update_skill(
+                        &project,
+                        &existing.id,
+                        &UpdateSkillRequest {
+                            title: Some(title.to_string()),
+                            description: Some(desc.to_string()),
+                            body_md: Some(body_md.to_string()),
+                            target_agents: Some(targets),
+                            status: Some(target_status.to_string()),
+                            change_reason: Some(reason.to_string()),
+                            author: Some(author.to_string()),
+                            ..Default::default()
+                        },
+                    )?
+                } else {
+                    state.db.create_skill(
+                        &project,
+                        &CreateSkillRequest {
+                            slug: Some(existing_slug.to_string()),
+                            title: title.to_string(),
+                            description: desc.to_string(),
+                            target_agents: targets,
+                            trigger_mode: "on_demand".to_string(),
+                            file_globs: vec![],
+                            body_md: body_md.to_string(),
+                            source: Some("agent_proposed".to_string()),
+                            status: Some(target_status.to_string()),
+                            author: Some(author.to_string()),
+                            change_reason: Some(reason.to_string()),
+                        },
+                    )?
+                }
+            } else {
+                state.db.create_skill(
+                    &project,
+                    &CreateSkillRequest {
+                        slug: None,
+                        title: title.to_string(),
+                        description: desc.to_string(),
+                        target_agents: targets,
+                        trigger_mode: "on_demand".to_string(),
+                        file_globs: vec![],
+                        body_md: body_md.to_string(),
+                        source: Some("agent_proposed".to_string()),
+                        status: Some(target_status.to_string()),
+                        author: Some(author.to_string()),
+                        change_reason: Some(reason.to_string()),
+                    },
+                )?
+            };
+            state.emit_event("skill_updated", &project, serde_json::to_value(&saved)?);
+            json!({"skill": saved, "mode": settings.skill_evolve_mode})
+        }
+        "git_status" => {
+            let ov = state.db.get_git_overview(&project)?;
+            serde_json::to_value(ov)?
+        }
+        other => anyhow::bail!("unknown tool `{other}`"),
+    };
+
+    Ok(serde_json::to_string_pretty(&val)?)
+}
+
+fn json_i64_vec(v: Option<&Value>) -> Vec<i64> {
+    v.and_then(|x| x.as_array())
+        .map(|arr| arr.iter().filter_map(|i| i.as_i64()).collect())
+        .unwrap_or_default()
+}

@@ -3,8 +3,10 @@
 
 pub mod config;
 pub mod db;
+pub mod db_v2;
 pub mod guardrails;
 pub mod security;
+pub mod skills;
 pub mod types;
 
 pub const APP_NAME: &str = "skein";

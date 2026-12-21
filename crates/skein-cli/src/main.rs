@@ -1,8 +1,10 @@
 mod client;
+mod git_sync;
 mod hooks;
 mod hud;
 mod install;
 mod mcp;
+mod runner;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -16,6 +18,8 @@ use skein_core::{
     },
     db::SkeinDb,
     security::{compute_device_fingerprint, generate_user_nkey},
+    skills::merge_managed_fence,
+    types::SkillBundle,
 };
 
 use crate::client::SkeinClient;
@@ -77,7 +81,7 @@ enum Commands {
         #[arg(long)]
         api_key: Option<String>,
     },
-    /// Auto-wire thin MCP server, 5 claude-mem hooks & live statusLine counter
+    /// Auto-wire thin MCP server, lifecycle hooks, Antigravity configs & Claude statusLine
     Install {
         #[arg(long)]
         claude: bool,
@@ -86,9 +90,42 @@ enum Commands {
         #[arg(long)]
         gemini: bool,
         #[arg(long)]
+        antigravity: bool,
+        #[arg(long)]
         vscode: bool,
     },
-    /// Run the minimal 7-tool stdio MCP server
+    /// Self-negotiating onboarding sanity check against Skein Hub (`POST /api/v1/handshake`)
+    Doctor {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "claude-code")]
+        runtime: String,
+        #[arg(long, default_value = "cli")]
+        surface: String,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Manage per-project canonical skills & sync universal AGENTS.md / .agents / .claude / .gemini
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCmd,
+    },
+    /// View or swap active project agents (100% context carryover)
+    Agents {
+        #[command(subcommand)]
+        action: AgentsCmd,
+    },
+    /// Push local Git repo snapshot or view merged multi-workstation visual Git status
+    Git {
+        #[command(subcommand)]
+        action: GitCmd,
+    },
+    /// Outbound remote-wake daemon (zero inbound SSH, strict local allowlist)
+    Runner {
+        #[command(subcommand)]
+        action: RunnerCmd,
+    },
+    /// Run the minimal 11-tool stdio MCP server
     Mcp,
     /// Fast (<5ms) lifecycle hook runner (session-start | user-prompt | post-tool | stop | session-end)
     Hook {
@@ -97,6 +134,8 @@ enum Commands {
         project: Option<String>,
         #[arg(long)]
         runtime: Option<String>,
+        #[arg(long)]
+        format: Option<String>,
     },
     /// Post a guardrail-checked message to the Skein bus
     Post {
@@ -389,6 +428,105 @@ enum ConfigCmd {
 }
 
 #[derive(Subcommand)]
+enum SkillsCmd {
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    Sync {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long, default_value = "all")]
+        runtime: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    Bootstrap {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        stack: Vec<String>,
+        #[arg(long)]
+        force: bool,
+    },
+    Evolve {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    Revert {
+        skill: String,
+        #[arg(long)]
+        version: i64,
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentsCmd {
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Add {
+        runtime: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+    },
+    Rm {
+        runtime: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GitCmd {
+    Sync {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    Status {
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunnerCmd {
+    Init {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        agents: Vec<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    Start {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        once: bool,
+    },
+    Status {
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DeviceCmd {
     List,
     Approve {
@@ -503,10 +641,212 @@ async fn main() -> Result<()> {
             claude,
             codex,
             gemini,
+            antigravity,
             vscode,
         } => {
-            install::run_install(claude, codex, gemini, vscode)?;
+            install::run_install(claude, codex, gemini, antigravity, vscode)?;
         }
+        Commands::Doctor {
+            project,
+            runtime,
+            surface,
+            agent,
+        } => {
+            let client = SkeinClient::load();
+            let proj = client.resolve_project(project.as_deref());
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let has_claude_mcp = home.join(".claude.json").exists();
+            let has_agy_mcp = home.join(".gemini").join("config").join("mcp_config.json").exists();
+            let has_hooks = home.join(".claude").join("settings.json").exists()
+                || cwd.join(".agents").join("hooks.json").exists();
+            let has_git = cwd.join(".git").exists();
+            let has_skills = cwd.join("AGENTS.md").exists() || cwd.join(".agents").join("skills").exists();
+
+            let res = client
+                .post_json(
+                    "/api/v1/handshake",
+                    &json!({
+                        "project": proj,
+                        "agent_name": agent.unwrap_or_else(|| client.cfg.agent_name.clone()),
+                        "runtime": runtime,
+                        "surface": surface,
+                        "os": std::env::consts::OS,
+                        "capabilities": {
+                            "has_mcp": has_claude_mcp || has_agy_mcp,
+                            "has_http_mcp": false,
+                            "has_hooks": has_hooks,
+                            "has_skein_cli": true,
+                            "has_git": has_git,
+                            "has_project_skills": has_skills
+                        }
+                    }),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Skills { action } => {
+            let client = SkeinClient::load();
+            match action {
+                SkillsCmd::List { project, agent } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let ag = agent.unwrap_or_default();
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/skills?agent={ag}"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SkillsCmd::Sync {
+                    project,
+                    runtime,
+                    dir,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let target_dir = dir
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let val = client
+                        .get_json(&format!(
+                            "/api/v1/projects/{proj}/skills/bundle?runtime={runtime}"
+                        ))
+                        .await?;
+                    let bundle: SkillBundle = serde_json::from_value(val)?;
+                    // Update AGENTS.md strictly inside managed fence markers!
+                    let agents_md_path = target_dir.join("AGENTS.md");
+                    let existing = std::fs::read_to_string(&agents_md_path).unwrap_or_default();
+                    let merged = merge_managed_fence(&existing, &bundle.agents_md_block);
+                    std::fs::write(&agents_md_path, merged)?;
+                    for f in &bundle.files {
+                        let full = target_dir.join(&f.path);
+                        if let Some(parent) = full.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&full, &f.content)?;
+                    }
+                    println!(
+                        "Synced {} canonical skills ({} files + AGENTS.md managed fence) into {}",
+                        bundle.skill_count,
+                        bundle.files.len(),
+                        target_dir.display()
+                    );
+                }
+                SkillsCmd::Bootstrap {
+                    project,
+                    stack,
+                    force,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/skills/bootstrap"),
+                            &json!({ "detected_stack": stack, "force": force }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SkillsCmd::Evolve { project, reason } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/skills/evolve"),
+                            &json!({ "reason": reason }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                SkillsCmd::Revert {
+                    skill,
+                    version,
+                    project,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/skills/{skill}/revert"),
+                            &json!({ "version": version, "author": "user" }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Agents { action } => {
+            let client = SkeinClient::load();
+            match action {
+                AgentsCmd::List { project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/agents"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                AgentsCmd::Add {
+                    runtime,
+                    name,
+                    project,
+                } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(
+                            &format!("/api/v1/projects/{proj}/agents"),
+                            &json!({ "runtime": runtime, "display_name": name, "enabled": true }),
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                AgentsCmd::Rm { runtime, project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    client
+                        .delete_path(&format!("/api/v1/projects/{proj}/agents/{runtime}"))
+                        .await?;
+                    println!("Removed runtime `{runtime}` from project `{proj}` (all tasks, memory & scratch preserved)");
+                }
+            }
+        }
+        Commands::Git { action } => {
+            let client = SkeinClient::load();
+            match action {
+                GitCmd::Sync { project, dir } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let d = dir
+                        .or_else(|| std::env::current_dir().ok())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let res = git_sync::push_git_snapshot(&client, &proj, &d).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                GitCmd::Status { project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .get_json(&format!("/api/v1/projects/{proj}/git"))
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+            }
+        }
+        Commands::Runner { action } => match action {
+            RunnerCmd::Init {
+                project,
+                path,
+                agents,
+                name,
+                config,
+            } => {
+                let client = SkeinClient::load();
+                let proj = client.resolve_project(project.as_deref());
+                runner::run_runner_init(config, proj, path, agents, name)?;
+            }
+            RunnerCmd::Start { config, once } => {
+                runner::run_runner_daemon(config, once).await?;
+            }
+            RunnerCmd::Status { project } => {
+                let client = SkeinClient::load();
+                let proj = client.resolve_project(project.as_deref());
+                let res = client
+                    .get_json(&format!("/api/v1/projects/{proj}/runners"))
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&res)?);
+            }
+        },
         Commands::Mcp => {
             let client = SkeinClient::load();
             mcp::run_mcp_server(client).await?;
@@ -515,9 +855,17 @@ async fn main() -> Result<()> {
             event,
             project,
             runtime,
+            format,
         } => {
             let client = SkeinClient::load();
-            hooks::run_hook(&client, &event, project.as_deref(), runtime.as_deref()).await?;
+            hooks::run_hook(
+                &client,
+                &event,
+                project.as_deref(),
+                runtime.as_deref(),
+                format.as_deref(),
+            )
+            .await?;
         }
         Commands::Post {
             text,

@@ -6,7 +6,10 @@ use tracing::{debug, warn};
 
 use skein_core::config::MemoryConfig;
 use skein_core::guardrails::{count_tokens, is_ignored_path, redact_sensitive};
-use skein_core::types::{HookEventPayload, Observation, SessionSummary, UserPrompt};
+use skein_core::skills::clamp_skill_body;
+use skein_core::types::{
+    HookEventPayload, MemoryTestResponse, Observation, ProjectSkill, SessionSummary, UserPrompt,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedObservation {
@@ -247,6 +250,234 @@ impl ByomWorker {
         } else {
             Some(vec)
         }
+    }
+
+    /// Live BYOM connectivity diagnostic (`POST /api/v1/memory/test`).
+    pub async fn test_connection(&self, cfg: &MemoryConfig) -> MemoryTestResponse {
+        let started = std::time::Instant::now();
+        let prov = cfg.provider.to_ascii_lowercase();
+        let model = cfg.model.clone();
+        if prov == "deterministic" || prov == "none" {
+            return MemoryTestResponse {
+                ok: true,
+                provider: cfg.provider.clone(),
+                model: if model.is_empty() { "none".into() } else { model },
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail: "Tier-0 Deterministic mode active (0 GPU, 0 API keys, 0 primary quota burn).".to_string(),
+            };
+        }
+
+        let base = cfg.base_url.trim_end_matches('/');
+        match prov.as_str() {
+            "ollama" => {
+                let url = format!("{base}/api/tags");
+                match self.http.get(&url).timeout(Duration::from_secs(6)).send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+                        let names: Vec<String> = val["models"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m["name"].as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let found = names
+                            .iter()
+                            .any(|n| n == &model || n.starts_with(&format!("{model}:")));
+                        let detail = if found {
+                            format!("Connected to Ollama at {base}; model `{model}` is pulled & ready.")
+                        } else if names.is_empty() {
+                            format!("Connected to Ollama at {base}, but no models pulled yet. Run `ollama pull {model}`.")
+                        } else {
+                            format!(
+                                "Connected to Ollama at {base}, but `{model}` wasn't found (available: {}). Run `ollama pull {model}`.",
+                                names.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                            )
+                        };
+                        MemoryTestResponse {
+                            ok: found,
+                            provider: cfg.provider.clone(),
+                            model,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            detail,
+                        }
+                    }
+                    Ok(resp) => MemoryTestResponse {
+                        ok: false,
+                        provider: cfg.provider.clone(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: format!("Ollama responded with HTTP {} at {url}.", resp.status()),
+                    },
+                    Err(e) => MemoryTestResponse {
+                        ok: false,
+                        provider: cfg.provider.clone(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: format!(
+                            "Could not reach Ollama at {url} ({e}). Tip: switch to `deterministic` or `gemini` while troubleshooting Ollama/NVIDIA."
+                        ),
+                    },
+                }
+            }
+            "lmstudio" => {
+                let url = format!("{base}/models");
+                match self.http.get(&url).timeout(Duration::from_secs(6)).send().await {
+                    Ok(resp) if resp.status().is_success() => MemoryTestResponse {
+                        ok: true,
+                        provider: cfg.provider.clone(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: format!("Connected to LM Studio OpenAI-compatible server at {base}."),
+                    },
+                    Ok(resp) => MemoryTestResponse {
+                        ok: false,
+                        provider: cfg.provider.clone(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: format!("LM Studio returned HTTP {} at {url}.", resp.status()),
+                    },
+                    Err(e) => MemoryTestResponse {
+                        ok: false,
+                        provider: cfg.provider.clone(),
+                        model,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        detail: format!("Could not reach LM Studio at {url}: {e}"),
+                    },
+                }
+            }
+            "gemini" | "openai" | "openrouter" | "anthropic" => {
+                let default_env = match prov.as_str() {
+                    "gemini" => "GEMINI_API_KEY",
+                    "openrouter" => "OPENROUTER_API_KEY",
+                    "anthropic" => "ANTHROPIC_API_KEY",
+                    _ => "OPENAI_API_KEY",
+                };
+                let env_name = cfg.api_key_env.as_deref().unwrap_or(default_env);
+                let has_key = std::env::var(env_name)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false);
+                MemoryTestResponse {
+                    ok: has_key,
+                    provider: cfg.provider.clone(),
+                    model,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    detail: if has_key {
+                        format!("API key `{env_name}` is configured on Hub for provider `{prov}`.")
+                    } else {
+                        format!("Missing environment variable `{env_name}` on Hub container/host for `{prov}`.")
+                    },
+                }
+            }
+            _ => MemoryTestResponse {
+                ok: true,
+                provider: cfg.provider.clone(),
+                model,
+                latency_ms: started.elapsed().as_millis() as u64,
+                detail: format!("Provider `{prov}` configured."),
+            },
+        }
+    }
+
+    /// Refines an unpinned project skill using BYOM LLM (or deterministic fallback when Ollama is off).
+    /// Returns `Option<(skill_id, new_body_md, change_reason)>`.
+    pub async fn evolve_skill_from_session(
+        &self,
+        cfg: &MemoryConfig,
+        existing_skills: &[ProjectSkill],
+        observations: &[Observation],
+        summary: Option<&SessionSummary>,
+        reason_hint: &str,
+    ) -> Option<(String, String, String)> {
+        // Pick primary unpinned architecture/workflow skill to refine
+        let target = existing_skills
+            .iter()
+            .find(|s| s.slug == "project-architecture-guardrails" && !s.pinned && s.status == "active")
+            .or_else(|| {
+                existing_skills
+                    .iter()
+                    .find(|s| !s.pinned && s.status == "active")
+            })?;
+
+        // Gather high-signal learnings (gotchas, bugfixes, decisions, summary learned)
+        let mut learnings: Vec<String> = Vec::new();
+        for o in observations.iter().rev().take(12) {
+            if matches!(o.obs_type.as_str(), "bugfix" | "decision" | "feature")
+                || o.concepts.iter().any(|c| c == "gotcha" || c == "contract" || c == "pattern")
+            {
+                let item = format!("[{}] {}", o.obs_type, o.title.trim());
+                if !learnings.contains(&item) && !target.body_md.contains(o.title.trim()) {
+                    learnings.push(item);
+                }
+            }
+        }
+        if let Some(sum) = summary {
+            let l = sum.learned.trim();
+            if !l.is_empty() && !target.body_md.contains(l) {
+                learnings.push(format!("Session takeaway: {}", l.chars().take(180).collect::<String>()));
+            }
+        }
+        if learnings.is_empty() {
+            return None;
+        }
+
+        // Try BYOM LLM refinement first if non-deterministic
+        if cfg.provider != "deterministic" && cfg.provider != "none" {
+            let prompt = format!(
+                "You maintain a concise project skill markdown document (max 3500 chars).\n\
+                 Current skill `{}`:\n{}\n\n\
+                 New verified learnings from recent agent work:\n- {}\n\n\
+                 Return strict JSON with keys `should_update` (bool), `change_reason` (string), `updated_body_md` (string). \
+                 Only merge concrete, reusable engineering rules; keep markdown terse.",
+                target.slug,
+                target.body_md,
+                learnings.join("\n- ")
+            );
+            let schema = json!({
+                "type": "object",
+                "properties": {
+                    "should_update": {"type": "boolean"},
+                    "change_reason": {"type": "string"},
+                    "updated_body_md": {"type": "string"}
+                },
+                "required": ["should_update", "change_reason", "updated_body_md"]
+            });
+            if let Ok(raw) = self.call_json_provider(cfg, &prompt, &schema).await {
+                if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                    if val["should_update"].as_bool().unwrap_or(false) {
+                        if let Some(body) = val["updated_body_md"].as_str() {
+                            if !body.trim().is_empty() && body.trim() != target.body_md.trim() {
+                                let reason = val["change_reason"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("BYOM auto-refined from session learnings")
+                                    .to_string();
+                                return Some((target.id.clone(), clamp_skill_body(body), reason));
+                            }
+                        }
+                    }
+                    return None;
+                }
+            }
+        }
+
+        // Deterministic fallback (works cleanly with 0 LLM / when Ollama is off!)
+        let mut new_body = target.body_md.trim_end().to_string();
+        if !new_body.contains("## Learned Project Conventions") {
+            new_body.push_str("\n\n## Learned Project Conventions\n");
+        } else {
+            new_body.push('\n');
+        }
+        for item in learnings.iter().take(3) {
+            new_body.push_str(&format!("- {item}\n"));
+        }
+        let reason = if reason_hint.trim().is_empty() {
+            format!("Auto-captured {} new session learning(s)", learnings.len().min(3))
+        } else {
+            reason_hint.trim().to_string()
+        };
+        Some((target.id.clone(), clamp_skill_body(&new_body), reason))
     }
 
     async fn call_json_provider(

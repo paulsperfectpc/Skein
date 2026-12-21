@@ -110,8 +110,8 @@ fn prompt_default(label: &str, default_val: &str) -> Result<String> {
     }
 }
 
-/// Auto-wires thin `skein mcp`, 5 `claude-mem` lifecycle hooks, and live `statusLine` counter.
-pub fn run_install(claude: bool, codex: bool, gemini: bool, vscode: bool) -> Result<()> {
+/// Auto-wires thin `skein mcp`, lifecycle hooks, Claude `statusLine`, and native Antigravity configs.
+pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, vscode: bool) -> Result<()> {
     let bin_path = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
@@ -180,7 +180,56 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, vscode: bool) -> Res
             "args": ["mcp"]
         });
         write_json(&gem_path, &doc)?;
-        println!("Installed Gemini/Antigravity MCP server in {}", gem_path.display());
+        println!("Installed Gemini CLI MCP server in {}", gem_path.display());
+    }
+
+    if antigravity {
+        // 1. Global Antigravity MCP config (`~/.gemini/config/mcp_config.json`)
+        let agy_mcp = home.join(".gemini").join("config").join("mcp_config.json");
+        let mut doc = read_json_or_obj(&agy_mcp);
+        if !doc["mcpServers"].is_object() {
+            doc["mcpServers"] = json!({});
+        }
+        doc["mcpServers"]["skein"] = json!({
+            "command": bin_path,
+            "args": ["mcp"]
+        });
+        write_json(&agy_mcp, &doc)?;
+
+        // 2. Workspace Antigravity lifecycle hooks (`.agents/hooks.json` with camelCase protojson contract!)
+        if let Ok(cwd) = std::env::current_dir() {
+            let hooks_path = cwd.join(".agents").join("hooks.json");
+            let mut hdoc = read_json_or_obj(&hooks_path);
+            hdoc["skein-memory-and-git"] = json!({
+                "enabled": true,
+                "SessionStart": [{
+                    "type": "command",
+                    "command": format!("{bin_path} hook session-start --runtime antigravity --format antigravity"),
+                    "timeout": 5
+                }],
+                "PostToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin_path} hook post-tool --runtime antigravity --format antigravity"),
+                        "timeout": 5
+                    }]
+                }],
+                "Stop": [{
+                    "type": "command",
+                    "command": format!("{bin_path} hook stop --runtime antigravity --format antigravity"),
+                    "timeout": 5
+                }]
+            });
+            write_json(&hooks_path, &hdoc)?;
+            println!(
+                "Installed Antigravity MCP ({}) + workspace hooks ({})",
+                agy_mcp.display(),
+                hooks_path.display()
+            );
+        } else {
+            println!("Installed Antigravity MCP server in {}", agy_mcp.display());
+        }
     }
 
     if vscode {
@@ -190,8 +239,8 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, vscode: bool) -> Res
         );
     }
 
-    if !claude && !codex && !gemini && !vscode {
-        println!("Specify at least one target: --claude, --codex, --gemini, or --vscode");
+    if !claude && !codex && !gemini && !antigravity && !vscode {
+        println!("Specify at least one target: --claude, --codex, --gemini, --antigravity, or --vscode");
     }
 
     Ok(())

@@ -408,6 +408,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/api/v1/security/mode", patch(set_security_mode))
         // WebSocket live stream
         .route("/ws", get(ws_handler))
+        // v2.0.0 APIs (Handshake, Streamable HTTP /mcp, Overview, Agents, Skills, Git, Runners/Wake, Settings)
+        .merge(crate::v2_routes::v2_router())
         // Embedded / static Web UI
         .route("/", get(serve_ui_index))
         .route("/{*path}", get(serve_ui_asset))
@@ -417,7 +419,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
 
 // ---------- Auth / Identity Helper ----------
 
-fn authorize(
+pub(crate) fn authorize(
     state: &HubState,
     headers: &HeaderMap,
     method: &Method,
@@ -554,7 +556,7 @@ fn verify_hmac_headers(
     })
 }
 
-fn err_500(err: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
+pub(crate) fn err_500(err: impl std::fmt::Display) -> (StatusCode, Json<Value>) {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({"error": err.to_string(), "code": "ERR:INTERNAL"})),
@@ -627,10 +629,66 @@ async fn create_project(
         )
         .map_err(err_500)?;
     state.scaffold_project_dir(&proj.slug);
+
+    // v2.0.0: save optional project settings, register chosen agents & auto-bootstrap starter skills!
+    let _ = state.db.update_project_settings(
+        &proj.slug,
+        &UpdateProjectSettingsRequest {
+            name: req.name.clone(),
+            default_sprint: req.default_sprint.clone(),
+            description: req.description.clone(),
+            detected_stack: req.detected_stack.clone(),
+            wire_tier: Some(tier),
+            git_remote_url: req.git_remote_url.clone(),
+            git_default_branch: req.git_default_branch.clone(),
+            auto_bootstrap_skills: req.auto_bootstrap_skills,
+            ..Default::default()
+        },
+        None,
+    );
+    let initial_agents = req
+        .agents
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec!["claude".to_string(), "gemini".to_string()]);
+    let mut skills_bootstrapped = 0usize;
+    for rt in &initial_agents {
+        if let Ok((_a, added)) = state.db.upsert_project_agent(
+            &proj.slug,
+            &ProjectAgentInput {
+                runtime: rt.clone(),
+                display_name: None,
+                role_hint: None,
+                enabled: true,
+                preferred_tier: Some(tier),
+            },
+        ) {
+            skills_bootstrapped += added.len();
+        }
+    }
+    if req.auto_bootstrap_skills.unwrap_or(true) {
+        if let Ok((_sks, count)) = state.db.bootstrap_project_skills(
+            &proj.slug,
+            req.detected_stack.as_deref().unwrap_or(&[]),
+            req.description.as_deref(),
+            false,
+        ) {
+            skills_bootstrapped += count;
+        }
+    }
+    let agents = state.db.list_project_agents(&proj.slug).unwrap_or_default();
+
     state
         .audit(&ctx, "hub", "http", "https", "project.create", &proj.slug, &body_bytes, 0)
         .await;
-    Ok((StatusCode::CREATED, Json(json!({ "project": proj }))))
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "project": proj,
+            "agents": agents,
+            "skills_bootstrapped": skills_bootstrapped
+        })),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -1729,11 +1787,23 @@ async fn handle_memory_hook(
             );
             state.sync_metrics_kv(&project).await;
             state.emit_event("memory", &project, json!({"kind": "summary", "record": summary}));
+
+            // v2.0.0: continuously evolve project skills from verified session learnings (0 primary quota burn!)
+            let (evolved_skills, _, _) = crate::v2_routes::maybe_auto_evolve_skills(
+                &state,
+                &project,
+                Some(&summary),
+                &obs,
+                "Auto-evolved from session summary",
+            )
+            .await;
+
             Ok(Json(json!({
                 "summary": summary,
                 "completed": is_end,
                 "byom_tokens": byom_tokens,
-                "primary_quota_tokens": primary_tokens
+                "primary_quota_tokens": primary_tokens,
+                "skills_evolved": evolved_skills.len()
             })))
         }
         other => Err((

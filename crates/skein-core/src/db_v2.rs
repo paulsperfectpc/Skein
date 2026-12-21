@@ -1,0 +1,1725 @@
+//! v2.0.0 SQLite Persistence Extensions for `SkeinDb`:
+//! `project_agents`, `project_skills`, `skill_revisions`, `project_settings`,
+//! `git_snapshots`, `agent_handshakes`, `wake_runners`, `wake_requests`, and Overview queries.
+
+use anyhow::Result;
+use chrono::{DateTime, Duration, Utc};
+use rusqlite::{params, OptionalExtension};
+use std::collections::{BTreeMap, HashSet};
+
+use crate::config::WireTier;
+use crate::db::{DbError, SkeinDb};
+use crate::security::sha256_hex;
+use crate::skills::{
+    build_starter_skills, canonical_runtime, clamp_skill_body, default_display_name,
+    fun_token_equivalent, git_overview_to_summary, merge_git_snapshots, quirk_for_agent,
+    scrub_git_url, skill_matches_runtime, slugify, starter_skill_for_runtime,
+};
+use crate::types::*;
+
+impl SkeinDb {
+    pub(crate) fn init_v2_schema(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS project_agents (
+                project          TEXT NOT NULL,
+                runtime          TEXT NOT NULL,
+                display_name     TEXT NOT NULL,
+                role_hint        TEXT NOT NULL DEFAULT '',
+                enabled          INTEGER NOT NULL DEFAULT 1,
+                preferred_tier   TEXT NOT NULL DEFAULT 'T1',
+                added_at         TEXT NOT NULL,
+                PRIMARY KEY (project, runtime)
+            );
+
+            CREATE TABLE IF NOT EXISTS project_skills (
+                id               TEXT PRIMARY KEY,
+                project          TEXT NOT NULL,
+                slug             TEXT NOT NULL,
+                title            TEXT NOT NULL,
+                description      TEXT NOT NULL,
+                target_agents    TEXT NOT NULL DEFAULT '["*"]',
+                trigger_mode     TEXT NOT NULL DEFAULT 'on_demand',
+                file_globs       TEXT NOT NULL DEFAULT '[]',
+                body_md          TEXT NOT NULL,
+                version          INTEGER NOT NULL DEFAULT 1,
+                source           TEXT NOT NULL DEFAULT 'auto_bootstrap',
+                pinned           INTEGER NOT NULL DEFAULT 0,
+                status           TEXT NOT NULL DEFAULT 'active',
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                UNIQUE (project, slug)
+            );
+            CREATE INDEX IF NOT EXISTS idx_skills_proj ON project_skills(project, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS skill_revisions (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                skill_id         TEXT NOT NULL,
+                project          TEXT NOT NULL,
+                version          INTEGER NOT NULL,
+                body_md          TEXT NOT NULL,
+                description      TEXT NOT NULL,
+                change_reason    TEXT NOT NULL DEFAULT '',
+                author           TEXT NOT NULL DEFAULT 'skein-auto',
+                created_at       TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_skill_rev ON skill_revisions(skill_id, version DESC);
+
+            CREATE TABLE IF NOT EXISTS project_settings (
+                project               TEXT PRIMARY KEY,
+                description           TEXT NOT NULL DEFAULT '',
+                detected_stack        TEXT NOT NULL DEFAULT '[]',
+                skill_evolve_mode     TEXT NOT NULL DEFAULT 'auto',
+                sync_agents_md        INTEGER NOT NULL DEFAULT 1,
+                auto_bootstrap_skills INTEGER NOT NULL DEFAULT 1,
+                wire_tier             TEXT NOT NULL DEFAULT 'T1',
+                auto_spill            INTEGER NOT NULL DEFAULT 1,
+                git_remote_url        TEXT NOT NULL DEFAULT '',
+                git_default_branch    TEXT NOT NULL DEFAULT 'main',
+                github_token_ref      TEXT NOT NULL DEFAULT '',
+                updated_at            TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS git_snapshots (
+                project          TEXT NOT NULL,
+                source_id        TEXT NOT NULL,
+                agent_name       TEXT NOT NULL DEFAULT '',
+                repo_name        TEXT NOT NULL DEFAULT '',
+                remote_url       TEXT NOT NULL DEFAULT '',
+                default_branch   TEXT NOT NULL DEFAULT 'main',
+                current_branch   TEXT NOT NULL DEFAULT '',
+                head_sha         TEXT NOT NULL DEFAULT '',
+                dirty_modified   INTEGER NOT NULL DEFAULT 0,
+                dirty_untracked  INTEGER NOT NULL DEFAULT 0,
+                dirty_staged     INTEGER NOT NULL DEFAULT 0,
+                ahead            INTEGER NOT NULL DEFAULT 0,
+                behind           INTEGER NOT NULL DEFAULT 0,
+                branches_json    TEXT NOT NULL DEFAULT '[]',
+                commits_json     TEXT NOT NULL DEFAULT '[]',
+                prs_json         TEXT NOT NULL DEFAULT '[]',
+                updated_at       TEXT NOT NULL,
+                PRIMARY KEY (project, source_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS agent_handshakes (
+                id                TEXT PRIMARY KEY,
+                project           TEXT NOT NULL,
+                agent_name        TEXT NOT NULL,
+                runtime           TEXT NOT NULL,
+                surface           TEXT NOT NULL,
+                os                TEXT NOT NULL DEFAULT '',
+                status            TEXT NOT NULL,
+                capabilities_json TEXT NOT NULL DEFAULT '{}',
+                passed_json       TEXT NOT NULL DEFAULT '[]',
+                missing_json      TEXT NOT NULL DEFAULT '[]',
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_handshakes_proj ON agent_handshakes(project, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS wake_runners (
+                runner_id        TEXT PRIMARY KEY,
+                name             TEXT NOT NULL,
+                os               TEXT NOT NULL,
+                device_fp        TEXT NOT NULL DEFAULT '',
+                projects_json    TEXT NOT NULL DEFAULT '[]',
+                agents_json      TEXT NOT NULL DEFAULT '[]',
+                transport        TEXT NOT NULL DEFAULT 'nats',
+                status           TEXT NOT NULL DEFAULT 'online',
+                last_heartbeat   TEXT NOT NULL,
+                created_at       TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS wake_requests (
+                id                TEXT PRIMARY KEY,
+                project           TEXT NOT NULL,
+                sprint            TEXT NOT NULL DEFAULT 's1',
+                target_agent      TEXT NOT NULL,
+                runner_id         TEXT NOT NULL DEFAULT '',
+                requested_by      TEXT NOT NULL DEFAULT 'User',
+                prompt            TEXT NOT NULL,
+                resume_session_id TEXT NOT NULL DEFAULT '',
+                status            TEXT NOT NULL DEFAULT 'queued',
+                result_note       TEXT NOT NULL DEFAULT '',
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_wakes_proj ON wake_requests(project, created_at DESC);
+            "#,
+        )?;
+        Ok(())
+    }
+
+    // ---------- Project Settings ----------
+
+    pub fn get_project_settings(&self, project: &str) -> Result<ProjectSettings> {
+        let proj = self.ensure_project(project, None, WireTier::T1, "")?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO project_settings
+             (project, wire_tier, updated_at) VALUES (?1, ?2, ?3)",
+            params![project, proj.wire_tier.as_str(), now],
+        )?;
+        let row = conn.query_row(
+            "SELECT description, detected_stack, skill_evolve_mode, sync_agents_md,
+                    auto_bootstrap_skills, wire_tier, auto_spill, git_remote_url,
+                    git_default_branch, github_token_ref, updated_at
+             FROM project_settings WHERE project = ?1",
+            params![project],
+            |r| {
+                let stack_s: String = r.get(1)?;
+                let tier_s: String = r.get(5)?;
+                let tok_ref: String = r.get(9)?;
+                Ok(ProjectSettings {
+                    project: project.to_string(),
+                    name: proj.name.clone(),
+                    default_sprint: proj.default_sprint.clone(),
+                    description: r.get(0)?,
+                    detected_stack: serde_json::from_str(&stack_s).unwrap_or_default(),
+                    skill_evolve_mode: r.get(2)?,
+                    sync_agents_md: r.get::<_, i64>(3)? != 0,
+                    auto_bootstrap_skills: r.get::<_, i64>(4)? != 0,
+                    wire_tier: WireTier::parse_str(&tier_s).unwrap_or(proj.wire_tier),
+                    auto_spill: r.get::<_, i64>(6)? != 0,
+                    git_remote_url: r.get(7)?,
+                    git_default_branch: r.get(8)?,
+                    github_token_configured: !tok_ref.is_empty(),
+                    updated_at: r.get(10)?,
+                })
+            },
+        )?;
+        Ok(row)
+    }
+
+    pub fn update_project_settings(
+        &self,
+        project: &str,
+        req: &UpdateProjectSettingsRequest,
+        github_token_ref_override: Option<Option<String>>,
+    ) -> Result<ProjectSettings> {
+        let mut cur = self.get_project_settings(project)?;
+        if let Some(n) = &req.name {
+            if !n.trim().is_empty() {
+                cur.name = n.trim().to_string();
+            }
+        }
+        if let Some(sp) = &req.default_sprint {
+            if !sp.trim().is_empty() {
+                cur.default_sprint = sp.trim().to_string();
+            }
+        }
+        if let Some(d) = &req.description {
+            cur.description = d.clone();
+        }
+        if let Some(st) = &req.detected_stack {
+            cur.detected_stack = st.clone();
+        }
+        if let Some(mode) = &req.skill_evolve_mode {
+            let m = mode.trim().to_ascii_lowercase();
+            if matches!(m.as_str(), "auto" | "suggest" | "manual") {
+                cur.skill_evolve_mode = m;
+            }
+        }
+        if let Some(v) = req.sync_agents_md {
+            cur.sync_agents_md = v;
+        }
+        if let Some(v) = req.auto_bootstrap_skills {
+            cur.auto_bootstrap_skills = v;
+        }
+        if let Some(t) = req.wire_tier {
+            cur.wire_tier = t;
+        }
+        if let Some(v) = req.auto_spill {
+            cur.auto_spill = v;
+        }
+        if let Some(u) = &req.git_remote_url {
+            cur.git_remote_url = scrub_git_url(u);
+        }
+        if let Some(b) = &req.git_default_branch {
+            if !b.trim().is_empty() {
+                cur.git_default_branch = b.trim().to_string();
+            }
+        }
+
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE projects SET name = ?1, default_sprint = ?2, wire_tier = ?3 WHERE slug = ?4",
+                params![cur.name, cur.default_sprint, cur.wire_tier.as_str(), project],
+            )?;
+            let stack_json = serde_json::to_string(&cur.detected_stack)?;
+            if let Some(tok_ref_opt) = github_token_ref_override {
+                let tok_val = tok_ref_opt.unwrap_or_default();
+                conn.execute(
+                    "UPDATE project_settings SET
+                        description = ?1, detected_stack = ?2, skill_evolve_mode = ?3,
+                        sync_agents_md = ?4, auto_bootstrap_skills = ?5, wire_tier = ?6,
+                        auto_spill = ?7, git_remote_url = ?8, git_default_branch = ?9,
+                        github_token_ref = ?10, updated_at = ?11
+                     WHERE project = ?12",
+                    params![
+                        cur.description,
+                        stack_json,
+                        cur.skill_evolve_mode,
+                        if cur.sync_agents_md { 1 } else { 0 },
+                        if cur.auto_bootstrap_skills { 1 } else { 0 },
+                        cur.wire_tier.as_str(),
+                        if cur.auto_spill { 1 } else { 0 },
+                        cur.git_remote_url,
+                        cur.git_default_branch,
+                        tok_val,
+                        now,
+                        project
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE project_settings SET
+                        description = ?1, detected_stack = ?2, skill_evolve_mode = ?3,
+                        sync_agents_md = ?4, auto_bootstrap_skills = ?5, wire_tier = ?6,
+                        auto_spill = ?7, git_remote_url = ?8, git_default_branch = ?9,
+                        updated_at = ?10
+                     WHERE project = ?11",
+                    params![
+                        cur.description,
+                        stack_json,
+                        cur.skill_evolve_mode,
+                        if cur.sync_agents_md { 1 } else { 0 },
+                        if cur.auto_bootstrap_skills { 1 } else { 0 },
+                        cur.wire_tier.as_str(),
+                        if cur.auto_spill { 1 } else { 0 },
+                        cur.git_remote_url,
+                        cur.git_default_branch,
+                        now,
+                        project
+                    ],
+                )?;
+            }
+        }
+        self.get_project_settings(project)
+    }
+
+    pub fn get_project_github_token_ref(&self, project: &str) -> Result<String> {
+        let conn = self.conn.lock().unwrap();
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT github_token_ref FROM project_settings WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val.unwrap_or_default())
+    }
+
+    // ---------- Project Agents Roster (Seamless Carryover) ----------
+
+    pub fn list_project_agents(&self, project: &str) -> Result<Vec<ProjectAgent>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project, runtime, display_name, role_hint, enabled, preferred_tier, added_at
+             FROM project_agents WHERE project = ?1 ORDER BY added_at ASC, runtime ASC",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            let tier_s: String = r.get(5)?;
+            Ok(ProjectAgent {
+                project: r.get(0)?,
+                runtime: r.get(1)?,
+                display_name: r.get(2)?,
+                role_hint: r.get(3)?,
+                enabled: r.get::<_, i64>(4)? != 0,
+                preferred_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+                presence_status: "offline".to_string(),
+                runner_online: false,
+                added_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn upsert_project_agent(
+        &self,
+        project: &str,
+        input: &ProjectAgentInput,
+    ) -> Result<(ProjectAgent, Vec<ProjectSkill>)> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let canon = canonical_runtime(&input.runtime);
+        let display = input
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_display_name(&canon));
+        let role_hint = input.role_hint.clone().unwrap_or_default();
+        let tier = input.preferred_tier.unwrap_or(WireTier::T1);
+        let now = Utc::now().to_rfc3339();
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO project_agents (project, runtime, display_name, role_hint, enabled, preferred_tier, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(project, runtime) DO UPDATE SET
+                   display_name = excluded.display_name,
+                   role_hint = excluded.role_hint,
+                   enabled = excluded.enabled,
+                   preferred_tier = excluded.preferred_tier",
+                params![
+                    project,
+                    canon,
+                    display,
+                    role_hint,
+                    if input.enabled { 1 } else { 0 },
+                    tier.as_str(),
+                    now
+                ],
+            )?;
+        }
+
+        // Auto-add dedicated starter playbook for this runtime if enabled & not already present!
+        let mut added_skills = Vec::new();
+        if input.enabled {
+            let existing_slugs: HashSet<String> = self
+                .list_skills(project, None, None)?
+                .into_iter()
+                .map(|s| s.slug)
+                .collect();
+            if let Some(starter) = starter_skill_for_runtime(project, &canon) {
+                let slug = starter.slug.clone().unwrap_or_else(|| slugify(&starter.title));
+                if !existing_slugs.contains(&slug) {
+                    if let Ok(sk) = self.create_skill(project, &starter) {
+                        added_skills.push(sk);
+                    }
+                }
+            }
+        }
+
+        let agent = self
+            .list_project_agents(project)?
+            .into_iter()
+            .find(|a| a.runtime == canon)
+            .unwrap_or(ProjectAgent {
+                project: project.to_string(),
+                runtime: canon,
+                display_name: display,
+                role_hint,
+                enabled: input.enabled,
+                preferred_tier: tier,
+                presence_status: "offline".to_string(),
+                runner_online: false,
+                added_at: now,
+            });
+        Ok((agent, added_skills))
+    }
+
+    pub fn replace_project_agents(
+        &self,
+        project: &str,
+        inputs: &[ProjectAgentInput],
+    ) -> Result<(Vec<ProjectAgent>, Vec<ProjectSkill>)> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let keep: HashSet<String> = inputs
+            .iter()
+            .map(|i| canonical_runtime(&i.runtime))
+            .collect();
+        // Remove unselected runtimes without touching ANY tasks, messages, memory, scratch, or universal skills!
+        {
+            let existing = self.list_project_agents(project)?;
+            let conn = self.conn.lock().unwrap();
+            for a in existing {
+                if !keep.contains(&a.runtime) {
+                    conn.execute(
+                        "DELETE FROM project_agents WHERE project = ?1 AND runtime = ?2",
+                        params![project, a.runtime],
+                    )?;
+                }
+            }
+        }
+        let mut skills_added = Vec::new();
+        for inp in inputs {
+            let (_a, mut sk) = self.upsert_project_agent(project, inp)?;
+            skills_added.append(&mut sk);
+        }
+        Ok((self.list_project_agents(project)?, skills_added))
+    }
+
+    pub fn remove_project_agent(&self, project: &str, runtime: &str) -> Result<Vec<ProjectAgent>> {
+        let canon = canonical_runtime(runtime);
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM project_agents WHERE project = ?1 AND runtime = ?2",
+                params![project, canon],
+            )?;
+        }
+        self.list_project_agents(project)
+    }
+
+    // ---------- Canonical Project Skills & Revisions ----------
+
+    pub fn list_skills(
+        &self,
+        project: &str,
+        agent_filter: Option<&str>,
+        status_filter: Option<&str>,
+    ) -> Result<Vec<ProjectSkill>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, slug, title, description, target_agents, trigger_mode,
+                    file_globs, body_md, version, source, pinned, status, created_at, updated_at
+             FROM project_skills WHERE project = ?1
+             ORDER BY CASE WHEN trigger_mode = 'always_on' THEN 0 ELSE 1 END, updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project], row_to_skill)?;
+        let mut out = Vec::new();
+        for sk in rows.flatten() {
+            if let Some(st) = status_filter.filter(|s| !s.trim().is_empty() && *s != "all") {
+                if !sk.status.eq_ignore_ascii_case(st) {
+                    continue;
+                }
+            }
+            if let Some(ag) = agent_filter.filter(|s| !s.trim().is_empty() && *s != "all") {
+                if !skill_matches_runtime(&sk, ag) {
+                    continue;
+                }
+            }
+            out.push(sk);
+        }
+        Ok(out)
+    }
+
+    pub fn get_skill(&self, project: &str, id_or_slug: &str) -> Result<Option<ProjectSkill>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, project, slug, title, description, target_agents, trigger_mode,
+                        file_globs, body_md, version, source, pinned, status, created_at, updated_at
+                 FROM project_skills WHERE project = ?1 AND (id = ?2 OR slug = ?2)",
+                params![project, id_or_slug],
+                row_to_skill,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn create_skill(&self, project: &str, req: &CreateSkillRequest) -> Result<ProjectSkill> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let slug = req
+            .slug
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(slugify)
+            .unwrap_or_else(|| slugify(&req.title));
+        let id = format!("sk_{}", &sha256_hex(format!("{project}:{slug}").as_bytes())[..8]);
+        let now = Utc::now().to_rfc3339();
+        let body = clamp_skill_body(&req.body_md);
+        let targets: Vec<String> = if req.target_agents.is_empty() {
+            vec!["*".to_string()]
+        } else {
+            req.target_agents
+                .iter()
+                .map(|t| if t == "*" { "*".to_string() } else { canonical_runtime(t) })
+                .collect()
+        };
+        let trigger = match req.trigger_mode.as_str() {
+            "always_on" | "on_demand" | "file_glob" => req.trigger_mode.clone(),
+            _ => "on_demand".to_string(),
+        };
+        let source = req
+            .source
+            .clone()
+            .unwrap_or_else(|| "user_edited".to_string());
+        let status = req.status.clone().unwrap_or_else(|| "active".to_string());
+        let author = req.author.clone().unwrap_or_else(|| "user".to_string());
+        let reason = req
+            .change_reason
+            .clone()
+            .unwrap_or_else(|| "Initial version".to_string());
+
+        let targets_json = serde_json::to_string(&targets)?;
+        let globs_json = serde_json::to_string(&req.file_globs)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO project_skills
+                 (id, project, slug, title, description, target_agents, trigger_mode, file_globs,
+                  body_md, version, source, pinned, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, 0, ?11, ?12, ?12)",
+                params![
+                    id,
+                    project,
+                    slug,
+                    req.title.trim(),
+                    req.description.trim(),
+                    targets_json,
+                    trigger,
+                    globs_json,
+                    body,
+                    source,
+                    status,
+                    now
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO skill_revisions (skill_id, project, version, body_md, description, change_reason, author, created_at)
+                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?7)",
+                params![id, project, body, req.description.trim(), reason, author, now],
+            )?;
+        }
+
+        self.get_skill(project, &id)?
+            .ok_or_else(|| anyhow::anyhow!("failed to read created skill"))
+    }
+
+    pub fn update_skill(
+        &self,
+        project: &str,
+        id_or_slug: &str,
+        req: &UpdateSkillRequest,
+    ) -> std::result::Result<ProjectSkill, DbError> {
+        let mut cur = self
+            .get_skill(project, id_or_slug)?
+            .ok_or_else(|| DbError::NotFound(format!("skill '{id_or_slug}' not found")))?;
+
+        let mut content_changed = false;
+        if let Some(t) = &req.title {
+            if !t.trim().is_empty() {
+                cur.title = t.trim().to_string();
+            }
+        }
+        if let Some(d) = &req.description {
+            if d.trim() != cur.description {
+                cur.description = d.trim().to_string();
+                content_changed = true;
+            }
+        }
+        if let Some(ta) = &req.target_agents {
+            cur.target_agents = if ta.is_empty() {
+                vec!["*".to_string()]
+            } else {
+                ta.iter()
+                    .map(|t| if t == "*" { "*".to_string() } else { canonical_runtime(t) })
+                    .collect()
+            };
+        }
+        if let Some(tm) = &req.trigger_mode {
+            if matches!(tm.as_str(), "always_on" | "on_demand" | "file_glob") {
+                cur.trigger_mode = tm.clone();
+            }
+        }
+        if let Some(g) = &req.file_globs {
+            cur.file_globs = g.clone();
+        }
+        if let Some(b) = &req.body_md {
+            let clamped = clamp_skill_body(b);
+            if clamped != cur.body_md {
+                cur.body_md = clamped;
+                content_changed = true;
+            }
+        }
+        if let Some(p) = req.pinned {
+            cur.pinned = p;
+        }
+        if let Some(st) = &req.status {
+            if matches!(st.as_str(), "active" | "proposed" | "archived") {
+                cur.status = st.clone();
+            }
+        }
+
+        let author = req.author.clone().unwrap_or_else(|| "user".to_string());
+        let reason = req
+            .change_reason
+            .clone()
+            .unwrap_or_else(|| "Updated skill".to_string());
+        let now = Utc::now().to_rfc3339();
+
+        if content_changed {
+            cur.version += 1;
+            if author == "user" {
+                cur.source = "user_edited".to_string();
+            } else if author == "skein-auto" {
+                cur.source = "auto_evolved".to_string();
+            } else {
+                cur.source = "agent_proposed".to_string();
+            }
+        }
+
+        let targets_json =
+            serde_json::to_string(&cur.target_agents).map_err(anyhow::Error::from)?;
+        let globs_json = serde_json::to_string(&cur.file_globs).map_err(anyhow::Error::from)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_skills SET
+                    title = ?1, description = ?2, target_agents = ?3, trigger_mode = ?4,
+                    file_globs = ?5, body_md = ?6, version = ?7, source = ?8, pinned = ?9,
+                    status = ?10, updated_at = ?11
+                 WHERE id = ?12 AND project = ?13",
+                params![
+                    cur.title,
+                    cur.description,
+                    targets_json,
+                    cur.trigger_mode,
+                    globs_json,
+                    cur.body_md,
+                    cur.version,
+                    cur.source,
+                    if cur.pinned { 1 } else { 0 },
+                    cur.status,
+                    now,
+                    cur.id,
+                    project
+                ],
+            )
+            .map_err(anyhow::Error::from)?;
+
+            if content_changed {
+                conn.execute(
+                    "INSERT INTO skill_revisions (skill_id, project, version, body_md, description, change_reason, author, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        cur.id,
+                        project,
+                        cur.version,
+                        cur.body_md,
+                        cur.description,
+                        reason,
+                        author,
+                        now
+                    ],
+                )
+                .map_err(anyhow::Error::from)?;
+            }
+        }
+
+        cur.updated_at = now;
+        Ok(cur)
+    }
+
+    pub fn delete_skill(&self, project: &str, id_or_slug: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM project_skills WHERE project = ?1 AND (id = ?2 OR slug = ?2)",
+            params![project, id_or_slug],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_skill_revisions(
+        &self,
+        project: &str,
+        id_or_slug: &str,
+    ) -> std::result::Result<Vec<SkillRevision>, DbError> {
+        let skill = self
+            .get_skill(project, id_or_slug)?
+            .ok_or_else(|| DbError::NotFound(format!("skill '{id_or_slug}' not found")))?;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, skill_id, project, version, body_md, description, change_reason, author, created_at
+                 FROM skill_revisions WHERE skill_id = ?1 ORDER BY version DESC, id DESC",
+            )
+            .map_err(anyhow::Error::from)?;
+        let rows = stmt
+            .query_map(params![skill.id], |r| {
+                Ok(SkillRevision {
+                    id: r.get(0)?,
+                    skill_id: r.get(1)?,
+                    project: r.get(2)?,
+                    version: r.get(3)?,
+                    body_md: r.get(4)?,
+                    description: r.get(5)?,
+                    change_reason: r.get(6)?,
+                    author: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            })
+            .map_err(anyhow::Error::from)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn revert_skill(
+        &self,
+        project: &str,
+        id_or_slug: &str,
+        target_version: i64,
+        author: &str,
+    ) -> std::result::Result<ProjectSkill, DbError> {
+        let revs = self.list_skill_revisions(project, id_or_slug)?;
+        let target = revs
+            .into_iter()
+            .find(|r| r.version == target_version)
+            .ok_or_else(|| DbError::NotFound(format!("revision v{target_version} not found")))?;
+        self.update_skill(
+            project,
+            id_or_slug,
+            &UpdateSkillRequest {
+                description: Some(target.description),
+                body_md: Some(target.body_md),
+                status: Some("active".to_string()),
+                change_reason: Some(format!("Reverted to v{target_version}")),
+                author: Some(author.to_string()),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Bootstraps starter skills for a project + its configured agents (idempotent unless `force=true`).
+    pub fn bootstrap_project_skills(
+        &self,
+        project: &str,
+        detected_stack: &[String],
+        description: Option<&str>,
+        force: bool,
+    ) -> Result<(Vec<ProjectSkill>, usize)> {
+        let mut settings = self.get_project_settings(project)?;
+        if !detected_stack.is_empty() || description.is_some() {
+            settings = self.update_project_settings(
+                project,
+                &UpdateProjectSettingsRequest {
+                    description: description.map(str::to_string),
+                    detected_stack: if detected_stack.is_empty() {
+                        None
+                    } else {
+                        Some(detected_stack.to_vec())
+                    },
+                    ..Default::default()
+                },
+                None,
+            )?;
+        }
+
+        let mut created = 0usize;
+        let mut agents = self.list_project_agents(project)?;
+        if agents.is_empty() {
+            for rt in ["claude", "gemini"] {
+                if let Ok((_a, added)) = self.upsert_project_agent(
+                    project,
+                    &ProjectAgentInput {
+                        runtime: rt.to_string(),
+                        display_name: None,
+                        role_hint: None,
+                        enabled: true,
+                        preferred_tier: Some(settings.wire_tier),
+                    },
+                ) {
+                    created += added.len();
+                }
+            }
+            agents = self.list_project_agents(project)?;
+        }
+        let active_rts: Vec<String> = agents
+            .iter()
+            .filter(|a| a.enabled)
+            .map(|a| a.runtime.clone())
+            .collect();
+
+        let starters = build_starter_skills(
+            project,
+            &settings.description,
+            &settings.detected_stack,
+            &active_rts,
+        );
+
+        let existing = self.list_skills(project, None, None)?;
+        let existing_by_slug: BTreeMap<String, ProjectSkill> =
+            existing.into_iter().map(|s| (s.slug.clone(), s)).collect();
+
+        for st in starters {
+            let slug = st.slug.clone().unwrap_or_else(|| slugify(&st.title));
+            if let Some(prev) = existing_by_slug.get(&slug) {
+                if force && !prev.pinned {
+                    let _ = self.update_skill(
+                        project,
+                        &prev.id,
+                        &UpdateSkillRequest {
+                            title: Some(st.title),
+                            description: Some(st.description),
+                            body_md: Some(st.body_md),
+                            status: Some("active".to_string()),
+                            change_reason: Some("Regenerated starter skill pack".to_string()),
+                            author: Some("skein-auto".to_string()),
+                            ..Default::default()
+                        },
+                    );
+                    created += 1;
+                }
+            } else if self.create_skill(project, &st).is_ok() {
+                created += 1;
+            }
+        }
+
+        Ok((self.list_skills(project, None, None)?, created))
+    }
+
+    // ---------- Client-Pushed Git Snapshots ----------
+
+    pub fn upsert_git_snapshot(
+        &self,
+        project: &str,
+        input: &GitSnapshotInput,
+    ) -> Result<GitOverview> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let now = Utc::now().to_rfc3339();
+        let clean_remote = scrub_git_url(&input.remote_url);
+        let branches_json = serde_json::to_string(&input.branches)?;
+        let commits_json = serde_json::to_string(&input.commits)?;
+        let prs_json = serde_json::to_string(&input.prs)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO git_snapshots
+                 (project, source_id, agent_name, repo_name, remote_url, default_branch,
+                  current_branch, head_sha, dirty_modified, dirty_untracked, dirty_staged,
+                  ahead, behind, branches_json, commits_json, prs_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+                 ON CONFLICT(project, source_id) DO UPDATE SET
+                  agent_name = excluded.agent_name,
+                  repo_name = excluded.repo_name,
+                  remote_url = excluded.remote_url,
+                  default_branch = excluded.default_branch,
+                  current_branch = excluded.current_branch,
+                  head_sha = excluded.head_sha,
+                  dirty_modified = excluded.dirty_modified,
+                  dirty_untracked = excluded.dirty_untracked,
+                  dirty_staged = excluded.dirty_staged,
+                  ahead = excluded.ahead,
+                  behind = excluded.behind,
+                  branches_json = excluded.branches_json,
+                  commits_json = excluded.commits_json,
+                  prs_json = CASE WHEN excluded.prs_json != '[]' THEN excluded.prs_json ELSE git_snapshots.prs_json END,
+                  updated_at = excluded.updated_at",
+                params![
+                    project,
+                    input.source_id.trim(),
+                    input.agent_name.trim(),
+                    input.repo_name.trim(),
+                    clean_remote,
+                    if input.default_branch.is_empty() {
+                        "main"
+                    } else {
+                        input.default_branch.as_str()
+                    },
+                    input.current_branch.trim(),
+                    input.head_sha.trim(),
+                    input.dirty_modified,
+                    input.dirty_untracked,
+                    input.dirty_staged,
+                    input.ahead,
+                    input.behind,
+                    branches_json,
+                    commits_json,
+                    prs_json,
+                    now
+                ],
+            )?;
+        }
+
+        // Persist remote_url into project_settings if unset
+        if !clean_remote.is_empty() {
+            let settings = self.get_project_settings(project)?;
+            if settings.git_remote_url.is_empty() {
+                let _ = self.update_project_settings(
+                    project,
+                    &UpdateProjectSettingsRequest {
+                        git_remote_url: Some(clean_remote),
+                        git_default_branch: if input.default_branch.is_empty() {
+                            None
+                        } else {
+                            Some(input.default_branch.clone())
+                        },
+                        ..Default::default()
+                    },
+                    None,
+                );
+            }
+        }
+
+        self.get_git_overview(project)
+    }
+
+    pub fn list_git_snapshots(&self, project: &str) -> Result<Vec<GitSnapshotRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project, source_id, agent_name, repo_name, remote_url, default_branch,
+                    current_branch, head_sha, dirty_modified, dirty_untracked, dirty_staged,
+                    ahead, behind, branches_json, commits_json, prs_json, updated_at
+             FROM git_snapshots WHERE project = ?1 ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            let b_s: String = r.get(13)?;
+            let c_s: String = r.get(14)?;
+            let p_s: String = r.get(15)?;
+            Ok(GitSnapshotRecord {
+                project: r.get(0)?,
+                source_id: r.get(1)?,
+                agent_name: r.get(2)?,
+                repo_name: r.get(3)?,
+                remote_url: r.get(4)?,
+                default_branch: r.get(5)?,
+                current_branch: r.get(6)?,
+                head_sha: r.get(7)?,
+                dirty_modified: r.get(8)?,
+                dirty_untracked: r.get(9)?,
+                dirty_staged: r.get(10)?,
+                ahead: r.get(11)?,
+                behind: r.get(12)?,
+                branches: serde_json::from_str(&b_s).unwrap_or_default(),
+                commits: serde_json::from_str(&c_s).unwrap_or_default(),
+                prs: serde_json::from_str(&p_s).unwrap_or_default(),
+                updated_at: r.get(16)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_git_overview(&self, project: &str) -> Result<GitOverview> {
+        let settings = self.get_project_settings(project)?;
+        let snaps = self.list_git_snapshots(project)?;
+        Ok(merge_git_snapshots(
+            project,
+            &settings.git_remote_url,
+            &settings.git_default_branch,
+            &snaps,
+        ))
+    }
+
+    // ---------- Agent Handshakes ----------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_handshake(
+        &self,
+        project: &str,
+        agent_name: &str,
+        runtime: &str,
+        surface: &str,
+        os: &str,
+        status: &str,
+        capabilities: &HandshakeCapabilities,
+        passed: &[HandshakeCheckPassed],
+        missing: &[HandshakeMissingItem],
+    ) -> Result<HandshakeRecord> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let key = format!("{project}:{}:{}", agent_name.to_ascii_lowercase(), runtime.to_ascii_lowercase());
+        let id = format!("hs_{}", &sha256_hex(key.as_bytes())[..10]);
+        let now = Utc::now().to_rfc3339();
+        let cap_json = serde_json::to_string(capabilities)?;
+        let passed_json = serde_json::to_string(passed)?;
+        let missing_json = serde_json::to_string(missing)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO agent_handshakes
+                 (id, project, agent_name, runtime, surface, os, status,
+                  capabilities_json, passed_json, missing_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+                 ON CONFLICT(id) DO UPDATE SET
+                  surface = excluded.surface,
+                  os = excluded.os,
+                  status = excluded.status,
+                  capabilities_json = excluded.capabilities_json,
+                  passed_json = excluded.passed_json,
+                  missing_json = excluded.missing_json,
+                  updated_at = excluded.updated_at",
+                params![
+                    id,
+                    project,
+                    agent_name,
+                    runtime,
+                    surface,
+                    os,
+                    status,
+                    cap_json,
+                    passed_json,
+                    missing_json,
+                    now
+                ],
+            )?;
+        }
+
+        Ok(HandshakeRecord {
+            id,
+            project: project.to_string(),
+            agent_name: agent_name.to_string(),
+            runtime: runtime.to_string(),
+            surface: surface.to_string(),
+            os: os.to_string(),
+            status: status.to_string(),
+            passed: passed.to_vec(),
+            missing: missing.to_vec(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_handshakes(&self, project: &str) -> Result<Vec<HandshakeRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, agent_name, runtime, surface, os, status,
+                    passed_json, missing_json, updated_at
+             FROM agent_handshakes WHERE project = ?1 ORDER BY updated_at DESC LIMIT 25",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            let p_s: String = r.get(7)?;
+            let m_s: String = r.get(8)?;
+            Ok(HandshakeRecord {
+                id: r.get(0)?,
+                project: r.get(1)?,
+                agent_name: r.get(2)?,
+                runtime: r.get(3)?,
+                surface: r.get(4)?,
+                os: r.get(5)?,
+                status: r.get(6)?,
+                passed: serde_json::from_str(&p_s).unwrap_or_default(),
+                missing: serde_json::from_str(&m_s).unwrap_or_default(),
+                updated_at: r.get(9)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    // ---------- Outbound `skein runner` & Wake Requests ----------
+
+    pub fn upsert_wake_runner(&self, req: &RunnerHeartbeatRequest) -> Result<WakeRunner> {
+        let now = Utc::now().to_rfc3339();
+        let projects_json = serde_json::to_string(&req.projects)?;
+        let agents_json = serde_json::to_string(&req.agents)?;
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO wake_runners
+                 (runner_id, name, os, device_fp, projects_json, agents_json, transport, status, last_heartbeat, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)
+                 ON CONFLICT(runner_id) DO UPDATE SET
+                  name = excluded.name,
+                  os = excluded.os,
+                  device_fp = excluded.device_fp,
+                  projects_json = excluded.projects_json,
+                  agents_json = excluded.agents_json,
+                  transport = excluded.transport,
+                  status = excluded.status,
+                  last_heartbeat = excluded.last_heartbeat",
+                params![
+                    req.runner_id,
+                    req.name,
+                    req.os,
+                    req.device_fp,
+                    projects_json,
+                    agents_json,
+                    req.transport,
+                    req.status,
+                    now
+                ],
+            )?;
+        }
+        Ok(WakeRunner {
+            runner_id: req.runner_id.clone(),
+            name: req.name.clone(),
+            os: req.os.clone(),
+            device_fp: req.device_fp.clone(),
+            projects: req.projects.clone(),
+            agents: req.agents.clone(),
+            transport: req.transport.clone(),
+            status: req.status.clone(),
+            is_online: true,
+            last_heartbeat: now.clone(),
+            created_at: now,
+        })
+    }
+
+    pub fn list_wake_runners(&self, project_filter: Option<&str>) -> Result<Vec<WakeRunner>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT runner_id, name, os, device_fp, projects_json, agents_json,
+                    transport, status, last_heartbeat, created_at
+             FROM wake_runners ORDER BY last_heartbeat DESC",
+        )?;
+        let cutoff = Utc::now() - Duration::seconds(75);
+        let rows = stmt.query_map([], |r| {
+            let p_s: String = r.get(4)?;
+            let a_s: String = r.get(5)?;
+            let hb: String = r.get(8)?;
+            let online = DateTime::parse_from_rfc3339(&hb)
+                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
+                .unwrap_or(false);
+            Ok(WakeRunner {
+                runner_id: r.get(0)?,
+                name: r.get(1)?,
+                os: r.get(2)?,
+                device_fp: r.get(3)?,
+                projects: serde_json::from_str(&p_s).unwrap_or_default(),
+                agents: serde_json::from_str(&a_s).unwrap_or_default(),
+                transport: r.get(6)?,
+                status: if online { r.get(7)? } else { "offline".to_string() },
+                is_online: online,
+                last_heartbeat: hb,
+                created_at: r.get(9)?,
+            })
+        })?;
+
+        let mut out = Vec::new();
+        for runner in rows.flatten() {
+            if let Some(proj) = project_filter {
+                let allowed = runner
+                    .projects
+                    .iter()
+                    .any(|p| p == "*" || p.eq_ignore_ascii_case(proj));
+                if !allowed {
+                    continue;
+                }
+            }
+            out.push(runner);
+        }
+        Ok(out)
+    }
+
+    pub fn create_wake_request(
+        &self,
+        project: &str,
+        req: &CreateWakeRequest,
+        matched_runner_id: &str,
+    ) -> Result<WakeRequest> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let now = Utc::now().to_rfc3339();
+        let id = format!("wk_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let status = if matched_runner_id.is_empty() {
+            "queued"
+        } else {
+            "dispatched"
+        };
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO wake_requests
+                 (id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                  resume_session_id, status, result_note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?10)",
+                params![
+                    id,
+                    project,
+                    req.sprint,
+                    req.target_agent,
+                    matched_runner_id,
+                    req.requested_by,
+                    req.prompt,
+                    req.resume_session_id,
+                    status,
+                    now
+                ],
+            )?;
+        }
+        Ok(WakeRequest {
+            id,
+            project: project.to_string(),
+            sprint: req.sprint.clone(),
+            target_agent: req.target_agent.clone(),
+            runner_id: matched_runner_id.to_string(),
+            requested_by: req.requested_by.clone(),
+            prompt: req.prompt.clone(),
+            resume_session_id: req.resume_session_id.clone(),
+            status: status.to_string(),
+            result_note: String::new(),
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    pub fn list_wake_requests(&self, project: &str, limit: usize) -> Result<Vec<WakeRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                    resume_session_id, status, result_note, created_at, updated_at
+             FROM wake_requests WHERE project = ?1 ORDER BY created_at DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![project, limit as i64], row_to_wake)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn pending_wakes_for_runner(&self, runner: &WakeRunner) -> Result<Vec<WakeRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                    resume_session_id, status, result_note, created_at, updated_at
+             FROM wake_requests
+             WHERE status IN ('queued', 'dispatched')
+               AND (runner_id = '' OR runner_id = ?1)
+             ORDER BY created_at ASC LIMIT 10",
+        )?;
+        let rows = stmt.query_map(params![runner.runner_id], row_to_wake)?;
+        let mut matched = Vec::new();
+        for w in rows.flatten() {
+            let proj_ok = runner
+                .projects
+                .iter()
+                .any(|p| p == "*" || p.eq_ignore_ascii_case(&w.project));
+            if proj_ok {
+                matched.push(w);
+            }
+        }
+        Ok(matched)
+    }
+
+    pub fn update_wake_status(
+        &self,
+        project: &str,
+        wake_id: &str,
+        req: &UpdateWakeStatusRequest,
+    ) -> std::result::Result<WakeRequest, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let changed = conn
+            .execute(
+                "UPDATE wake_requests SET runner_id = ?1, status = ?2, result_note = ?3, updated_at = ?4
+                 WHERE id = ?5 AND project = ?6",
+                params![req.runner_id, req.status, req.result_note, now, wake_id, project],
+            )
+            .map_err(anyhow::Error::from)?;
+        if changed == 0 {
+            return Err(DbError::NotFound(format!("wake request '{wake_id}' not found")));
+        }
+        let row = conn
+            .query_row(
+                "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                        resume_session_id, status, result_note, created_at, updated_at
+                 FROM wake_requests WHERE id = ?1",
+                params![wake_id],
+                row_to_wake,
+            )
+            .map_err(anyhow::Error::from)?;
+        Ok(row)
+    }
+
+    // ---------- Quirky Cross-Project Overview Aggregator ----------
+
+    pub fn build_overview(
+        &self,
+        nats_connected: bool,
+        transport: &str,
+        byom_provider: &str,
+        byom_model: &str,
+        scratch_max: u64,
+    ) -> Result<OverviewResponse> {
+        let projects = self.list_projects()?;
+        let runners = self.list_wake_runners(None)?;
+        let online_runners_total = runners.iter().filter(|r| r.is_online).count();
+        let global_metrics = self.build_savings_metrics(
+            None,
+            nats_connected,
+            transport,
+            byom_provider,
+            byom_model,
+            scratch_max,
+        )?;
+
+        let mut cards = Vec::new();
+        let mut total_skills = 0usize;
+        for p in &projects {
+            let tasks = self.list_tasks(&p.slug, None, None, None).unwrap_or_default();
+            let tasks_done = tasks.iter().filter(|t| t.status == TaskStatus::Done).count();
+            let agents = self.list_project_agents(&p.slug).unwrap_or_default();
+            let active_agents: Vec<String> = agents
+                .iter()
+                .filter(|a| a.enabled)
+                .map(|a| a.runtime.clone())
+                .collect();
+            let skills = self
+                .list_skills(&p.slug, None, Some("active"))
+                .unwrap_or_default();
+            total_skills += skills.len();
+            let git_ov = self.get_git_overview(&p.slug).ok();
+            let git_summary = git_ov.as_ref().and_then(git_overview_to_summary);
+            let online_r = runners
+                .iter()
+                .filter(|r| {
+                    r.is_online
+                        && r.projects
+                            .iter()
+                            .any(|rp| rp == "*" || rp.eq_ignore_ascii_case(&p.slug))
+                })
+                .count();
+
+            // Compute most recent activity across messages, tasks, skills, and project created_at
+            let mut last_act = p.created_at.clone();
+            if let Some(t) = tasks.iter().map(|x| &x.updated_at).max() {
+                if t > &last_act {
+                    last_act = t.clone();
+                }
+            }
+            if let Ok(msgs) = self.list_messages(&p.slug, Some(&p.default_sprint), 0, None, 100) {
+                if let Some(m) = msgs.last() {
+                    if m.created_at > last_act {
+                        last_act = m.created_at.clone();
+                    }
+                }
+            }
+            if let Some(s) = skills.iter().map(|x| &x.updated_at).max() {
+                if s > &last_act {
+                    last_act = s.clone();
+                }
+            }
+
+            cards.push(ProjectOverviewCard {
+                slug: p.slug.clone(),
+                name: p.name.clone(),
+                default_sprint: p.default_sprint.clone(),
+                last_activity_at: last_act,
+                tasks_done,
+                tasks_total: tasks.len(),
+                active_agents,
+                skills_count: skills.len(),
+                online_runners: online_r,
+                git_summary,
+            });
+        }
+
+        cards.sort_by(|a, b| b.last_activity_at.cmp(&a.last_activity_at));
+        let recent_project = cards.first().cloned();
+
+        // Pick Favorite / MVP Agent from agent_savings + completed tasks
+        let favorite_agent = {
+            let conn = self.conn.lock().unwrap();
+            let mut task_counts: BTreeMap<String, usize> = BTreeMap::new();
+            if let Ok(mut stmt) =
+                conn.prepare("SELECT owner, COUNT(*) FROM tasks WHERE status = 'done' GROUP BY owner")
+            {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))) {
+                    for (owner, cnt) in rows.flatten() {
+                        task_counts.insert(owner, cnt);
+                    }
+                }
+            }
+            let best_agent = global_metrics
+                .by_agent
+                .iter()
+                .max_by_key(|(name, m)| {
+                    let td = *task_counts.get(*name).unwrap_or(&0) as u64;
+                    m.tokens_saved + m.messages * 120 + td * 500
+                });
+
+            if let Some((name, am)) = best_agent {
+                let td = *task_counts.get(name).unwrap_or(&0);
+                let (title, tagline) = quirk_for_agent(name, am.messages, td, am.tokens_saved);
+                Some(FavoriteAgentCard {
+                    agent_name: name.clone(),
+                    runtime: canonical_runtime(name),
+                    quirk_title: title,
+                    quirk_tagline: tagline,
+                    messages: am.messages,
+                    tasks_done: td,
+                    tokens_saved: am.tokens_saved,
+                    preferred_tier: WireTier::T1,
+                })
+            } else {
+                None
+            }
+        };
+
+        let total_memories: usize = {
+            let conn = self.conn.lock().unwrap();
+            let obs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM observations", [], |r| r.get(0))
+                .unwrap_or(0);
+            let sums: i64 = conn
+                .query_row("SELECT COUNT(*) FROM session_summaries", [], |r| r.get(0))
+                .unwrap_or(0);
+            (obs + sums) as usize
+        };
+
+        let recent_skill_updates = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT s.id, s.project, s.slug, s.title, s.version, s.source, s.status, s.updated_at,
+                        COALESCE((SELECT r.change_reason FROM skill_revisions r
+                                  WHERE r.skill_id = s.id ORDER BY r.version DESC, r.id DESC LIMIT 1), '')
+                 FROM project_skills s
+                 ORDER BY s.updated_at DESC LIMIT 8",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok(RecentSkillUpdate {
+                    skill_id: r.get(0)?,
+                    project: r.get(1)?,
+                    slug: r.get(2)?,
+                    title: r.get(3)?,
+                    version: r.get(4)?,
+                    source: r.get(5)?,
+                    status: r.get(6)?,
+                    updated_at: r.get(7)?,
+                    change_reason: r.get(8)?,
+                })
+            })?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+
+        let lifetime_savings = LifetimeSavingsCard {
+            tokens_actual: global_metrics.tokens_actual,
+            tokens_baseline: global_metrics.tokens_baseline,
+            tokens_saved: global_metrics.tokens_saved,
+            saved_pct: global_metrics.saved_pct,
+            estimated_usd_saved: global_metrics.estimated_usd_saved,
+            polls_avoided: global_metrics.polls_avoided,
+            primary_quota_mem_tokens: global_metrics.primary_quota_mem_tokens,
+            zero_quota_streak: global_metrics.primary_quota_mem_tokens == 0,
+            fun_equivalent: fun_token_equivalent(global_metrics.tokens_saved),
+            total_projects: projects.len(),
+            total_skills,
+            total_memories,
+            online_runners: online_runners_total,
+        };
+
+        Ok(OverviewResponse {
+            generated_at: Utc::now().to_rfc3339(),
+            recent_project,
+            favorite_agent,
+            lifetime_savings,
+            projects_summary: cards,
+            recent_skill_updates,
+        })
+    }
+}
+
+fn row_to_skill(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSkill> {
+    let ta_s: String = r.get(5)?;
+    let gl_s: String = r.get(7)?;
+    Ok(ProjectSkill {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        slug: r.get(2)?,
+        title: r.get(3)?,
+        description: r.get(4)?,
+        target_agents: serde_json::from_str(&ta_s).unwrap_or_else(|_| vec!["*".to_string()]),
+        trigger_mode: r.get(6)?,
+        file_globs: serde_json::from_str(&gl_s).unwrap_or_default(),
+        body_md: r.get(8)?,
+        version: r.get(9)?,
+        source: r.get(10)?,
+        pinned: r.get::<_, i64>(11)? != 0,
+        status: r.get(12)?,
+        created_at: r.get(13)?,
+        updated_at: r.get(14)?,
+    })
+}
+
+fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {
+    Ok(WakeRequest {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        sprint: r.get(2)?,
+        target_agent: r.get(3)?,
+        runner_id: r.get(4)?,
+        requested_by: r.get(5)?,
+        prompt: r.get(6)?,
+        resume_session_id: r.get(7)?,
+        status: r.get(8)?,
+        result_note: r.get(9)?,
+        created_at: r.get(10)?,
+        updated_at: r.get(11)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skills::compile_skill_bundle;
+
+    #[test]
+    fn bootstrap_swap_agent_evolve_and_revert_skills() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let (skills, count) = db
+            .bootstrap_project_skills("my-app", &["rust".into()], Some("Test app"), false)
+            .unwrap();
+        assert!(count >= 4);
+        assert!(skills.iter().any(|s| s.slug == "skein-team-workflow"));
+        assert!(skills.iter().any(|s| s.slug == "claude-runtime-playbook"));
+        assert!(skills.iter().any(|s| s.slug == "gemini-antigravity-playbook"));
+
+        // Swap in codex mid-project -> auto-adds codex playbook without deleting anything
+        let (_agent, added) = db
+            .upsert_project_agent(
+                "my-app",
+                &ProjectAgentInput {
+                    runtime: "codex".into(),
+                    display_name: None,
+                    role_hint: None,
+                    enabled: true,
+                    preferred_tier: Some(WireTier::T1),
+                },
+            )
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].slug, "codex-runtime-playbook");
+
+        // Update skill -> version bumps to 2 -> revert restores v1
+        let target = &skills[0];
+        let v2 = db
+            .update_skill(
+                "my-app",
+                &target.id,
+                &UpdateSkillRequest {
+                    body_md: Some("# Evolved v2 body".into()),
+                    change_reason: Some("Learned gotcha".into()),
+                    author: Some("skein-auto".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(v2.version, 2);
+        let revs = db.list_skill_revisions("my-app", &target.id).unwrap();
+        assert_eq!(revs.len(), 2);
+
+        let reverted = db.revert_skill("my-app", &target.id, 1, "user").unwrap();
+        assert_eq!(reverted.version, 3);
+        assert_eq!(reverted.body_md, target.body_md);
+
+        // Compile universal bundle
+        let settings = db.get_project_settings("my-app").unwrap();
+        let agents = db.list_project_agents("my-app").unwrap();
+        let all_skills = db.list_skills("my-app", None, None).unwrap();
+        let bundle = compile_skill_bundle("my-app", &settings, &agents, &all_skills, "all");
+        assert!(bundle.agents_md_block.contains("<!-- SKEIN:MANAGED:START -->"));
+        assert!(bundle.files.iter().any(|f| f.path.starts_with(".agents/skills/")));
+        assert!(bundle.files.iter().any(|f| f.path.starts_with(".claude/skills/")));
+    }
+
+    #[test]
+    fn multi_workstation_git_snapshot_merge_and_scrub() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let _ = db
+            .upsert_git_snapshot(
+                "skein",
+                &GitSnapshotInput {
+                    source_id: "macbook".into(),
+                    agent_name: "Neon-Core".into(),
+                    repo_name: "paulsperfectpc/Skein".into(),
+                    remote_url: "https://paul:secret@github.com/paulsperfectpc/Skein.git".into(),
+                    default_branch: "main".into(),
+                    current_branch: "feat/core".into(),
+                    head_sha: "aaaa111".into(),
+                    dirty_modified: 0,
+                    dirty_untracked: 0,
+                    dirty_staged: 0,
+                    ahead: 2,
+                    behind: 0,
+                    branches: vec![GitBranch {
+                        name: "feat/core".into(),
+                        sha: "aaaa111".into(),
+                        upstream: "origin/feat/core".into(),
+                        ahead: 2,
+                        behind: 0,
+                        is_current: true,
+                        last_commit_msg: "core commit".into(),
+                        last_commit_author: "Neon-Core".into(),
+                        last_commit_at: "2026-12-21T23:00:00Z".into(),
+                        owner_agent: "Neon-Core".into(),
+                    }],
+                    commits: vec![],
+                    prs: vec![],
+                },
+            )
+            .unwrap();
+
+        let ov = db
+            .upsert_git_snapshot(
+                "skein",
+                &GitSnapshotInput {
+                    source_id: "desktop".into(),
+                    agent_name: "Claude".into(),
+                    repo_name: "paulsperfectpc/Skein".into(),
+                    remote_url: "https://github.com/paulsperfectpc/Skein.git".into(),
+                    default_branch: "main".into(),
+                    current_branch: "feat/web".into(),
+                    head_sha: "bbbb222".into(),
+                    dirty_modified: 2,
+                    dirty_untracked: 1,
+                    dirty_staged: 0,
+                    ahead: 1,
+                    behind: 0,
+                    branches: vec![GitBranch {
+                        name: "feat/web".into(),
+                        sha: "bbbb222".into(),
+                        upstream: "".into(),
+                        ahead: 1,
+                        behind: 0,
+                        is_current: true,
+                        last_commit_msg: "web commit".into(),
+                        last_commit_author: "Claude".into(),
+                        last_commit_at: "2026-12-21T23:05:00Z".into(),
+                        owner_agent: "Claude".into(),
+                    }],
+                    commits: vec![],
+                    prs: vec![GitPr {
+                        number: 14,
+                        title: "Sprint 2".into(),
+                        state: "open".into(),
+                        draft: false,
+                        head_branch: "feat/core".into(),
+                        base_branch: "main".into(),
+                        author: "paulsperfectpc".into(),
+                        url: "https://github.com/paulsperfectpc/Skein/pull/14".into(),
+                        checks_status: "passing".into(),
+                        updated_at: "2026-12-21T23:06:00Z".into(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        assert!(!ov.remote_url.contains("secret"));
+        assert_eq!(ov.workstations.len(), 2);
+        assert_eq!(ov.branches.len(), 2);
+        assert_eq!(ov.open_prs.len(), 1);
+        assert_eq!(ov.health_state, "dirty");
+        assert!(ov.health_label.contains("2 unsaved edits"));
+    }
+
+    #[test]
+    fn wake_runner_and_request_lifecycle() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let runner = db
+            .upsert_wake_runner(&RunnerHeartbeatRequest {
+                runner_id: "win-desktop".into(),
+                name: "Paul-Windows-Desktop".into(),
+                os: "windows".into(),
+                device_fp: "fp123".into(),
+                projects: vec!["skein".into()],
+                agents: vec!["claude".into(), "gemini".into()],
+                transport: "nats".into(),
+                status: "online".into(),
+            })
+            .unwrap();
+        assert!(runner.is_online);
+
+        let wake = db
+            .create_wake_request(
+                "skein",
+                &CreateWakeRequest {
+                    sprint: "s1".into(),
+                    target_agent: "claude".into(),
+                    requested_by: "Paul".into(),
+                    prompt: "Check failing test".into(),
+                    resume_session_id: "".into(),
+                    post_to_board: true,
+                },
+                &runner.runner_id,
+            )
+            .unwrap();
+        assert_eq!(wake.status, "dispatched");
+        assert_eq!(db.pending_wakes_for_runner(&runner).unwrap().len(), 1);
+
+        let done = db
+            .update_wake_status(
+                "skein",
+                &wake.id,
+                &UpdateWakeStatusRequest {
+                    runner_id: runner.runner_id.clone(),
+                    status: "completed".into(),
+                    result_note: "Fixed unit test".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(done.status, "completed");
+        assert!(db.pending_wakes_for_runner(&runner).unwrap().is_empty());
+    }
+}
