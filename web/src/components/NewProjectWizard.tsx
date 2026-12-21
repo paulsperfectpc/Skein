@@ -47,17 +47,6 @@ export function NewProjectWizard({ onClose, onCreate }: NewProjectWizardProps) {
 
     setCreating(true);
     try {
-      const agents = selectedAgents.map((rt) => {
-        const meta = AGENT_CATALOG.find((c) => c.id === rt);
-        return {
-          runtime: rt,
-          display_name: meta?.label || rt,
-          role_hint: '',
-          enabled: true,
-          preferred_tier: wireTier,
-        };
-      });
-
       await onCreate(
         {
           slug: cleanSlug,
@@ -65,7 +54,7 @@ export function NewProjectWizard({ onClose, onCreate }: NewProjectWizardProps) {
           default_sprint: 's1',
           wire_tier: wireTier,
           description: description.trim(),
-          agents,
+          agents: selectedAgents,
           git_remote_url: gitRemoteUrl.trim(),
           git_default_branch: gitDefaultBranch.trim() || 'main',
           detected_stack: selectedStack,

@@ -71,13 +71,7 @@ export interface CreateProjectPayload {
   default_sprint?: string;
   wire_tier?: WireTier;
   description?: string;
-  agents?: Array<{
-    runtime: AgentRuntime;
-    display_name: string;
-    role_hint?: string;
-    enabled?: boolean;
-    preferred_tier?: WireTier;
-  }>;
+  agents?: AgentRuntime[];
   git_remote_url?: string;
   git_default_branch?: string;
   detected_stack?: string[];

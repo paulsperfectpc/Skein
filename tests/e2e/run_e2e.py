@@ -927,10 +927,7 @@ def test_v2_handshake_and_http_mcp(base_url: str) -> str:
             "description": "Sprint 2 E2E verification project",
             "detected_stack": ["Rust", "TypeScript"],
             "auto_bootstrap_skills": True,
-            "agents": [
-                {"runtime": "claude", "display_name": "Claude Code", "preferred_tier": "T1"},
-                {"runtime": "gemini", "display_name": "Gemini CLI", "preferred_tier": "T1"},
-            ],
+            "agents": ["claude", "gemini"],
         },
     )
     assert st_p in (200, 201, 409), f"v2 project create failed: {st_p} {created}"
@@ -1197,6 +1194,47 @@ def test_v2_skills_and_agent_swap(base_url: str) -> str:
         {"runtime": "codex", "display_name": "Codex CLI", "role_hint": "QA", "preferred_tier": "T1"},
     )
     assert st_add in (200, 201), f"agent swap add failed: {st_add} {added}"
+
+    # Verify PUT /agents exact UI swap payload + skills/bootstrap
+    st_put, put_res = http_json(
+        base_url,
+        "PUT",
+        f"/api/v1/projects/{project}/agents",
+        {
+            "agents": [
+                {
+                    "runtime": "claude",
+                    "display_name": "Claude Code",
+                    "role_hint": "",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+                {
+                    "runtime": "gemini",
+                    "display_name": "Gemini CLI",
+                    "role_hint": "",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+                {
+                    "runtime": "codex",
+                    "display_name": "Codex CLI",
+                    "role_hint": "QA",
+                    "enabled": True,
+                    "preferred_tier": "T1",
+                },
+            ]
+        },
+    )
+    assert st_put == 200 and len(put_res.get("agents", [])) >= 3, f"PUT /agents failed: {st_put} {put_res}"
+
+    st_bs, bs_res = http_json(
+        base_url,
+        "POST",
+        f"/api/v1/projects/{project}/skills/bootstrap",
+        {"force": False},
+    )
+    assert st_bs == 200 and "skills" in bs_res, f"skills/bootstrap failed: {st_bs} {bs_res}"
 
     # 2. Create custom skill v1 -> edit to v2 -> pin -> evolve -> verify revisions -> revert to v1
     st_cs, cs = http_json(
