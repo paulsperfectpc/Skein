@@ -182,22 +182,10 @@ pub fn validate_wake_against_allowlist(
     Ok((dir, requested))
 }
 
-/// Safely spawns an allowlisted CLI agent directly via `argv` (NEVER via `sh -c` or `cmd /c`!).
-/// Falls back to an interactive OS notification when GUI-only / binary not installed.
-async fn execute_allowlisted_wake(
-    dir: &Path,
-    agent_family: &str,
-    wake: &WakeRequest,
-    timeout_secs: u64,
-    allow_gui_notify: bool,
-) -> std::result::Result<String, String> {
-    let prompt_arg = format!(
-        "[Skein Remote Wake from {} · project={} · sprint={}] {}\n\
-         Reply concisely on the Skein board (`board_post`) when finished.",
-        wake.requested_by, wake.project, wake.sprint, wake.prompt
-    );
-
-    let candidates: Vec<(&str, Vec<String>)> = match agent_family {
+/// Builds candidate executables for an allowlisted agent family.
+/// On Windows, checks native `.exe` first and npm `.cmd` shims second (no manual shell string interpolation!).
+fn candidate_binaries(agent_family: &str, wake: &WakeRequest, prompt_arg: &str) -> Vec<(&'static str, Vec<String>)> {
+    match agent_family {
         "claude" => {
             let mut args = Vec::new();
             if !wake.resume_session_id.trim().is_empty() {
@@ -205,17 +193,88 @@ async fn execute_allowlisted_wake(
                 args.push(wake.resume_session_id.trim().to_string());
             }
             args.push("-p".to_string());
-            args.push(prompt_arg.clone());
-            vec![("claude", args)]
+            args.push(prompt_arg.to_string());
+            #[cfg(target_os = "windows")]
+            {
+                vec![
+                    ("claude.exe", args.clone()),
+                    ("claude.cmd", args.clone()),
+                    ("claude", args),
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                vec![("claude", args)]
+            }
         }
-        "gemini" => vec![
-            ("agy", vec!["-p".to_string(), prompt_arg.clone()]),
-            ("gemini", vec!["-p".to_string(), prompt_arg.clone()]),
-        ],
-        "codex" => vec![("codex", vec!["exec".to_string(), prompt_arg.clone()])],
-        "opencode" => vec![("opencode", vec!["run".to_string(), prompt_arg.clone()])],
+        "gemini" => {
+            let args = vec!["-p".to_string(), prompt_arg.to_string()];
+            #[cfg(target_os = "windows")]
+            {
+                vec![
+                    ("agy.exe", args.clone()),
+                    ("agy.cmd", args.clone()),
+                    ("agy", args.clone()),
+                    ("gemini.exe", args.clone()),
+                    ("gemini.cmd", args.clone()),
+                    ("gemini", args),
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                vec![("agy", args.clone()), ("gemini", args)]
+            }
+        }
+        "codex" => {
+            let args = vec!["exec".to_string(), prompt_arg.to_string()];
+            #[cfg(target_os = "windows")]
+            {
+                vec![
+                    ("codex.exe", args.clone()),
+                    ("codex.cmd", args.clone()),
+                    ("codex", args),
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                vec![("codex", args)]
+            }
+        }
+        "opencode" => {
+            let args = vec!["run".to_string(), prompt_arg.to_string()];
+            #[cfg(target_os = "windows")]
+            {
+                vec![
+                    ("opencode.exe", args.clone()),
+                    ("opencode.cmd", args.clone()),
+                    ("opencode", args),
+                ]
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                vec![("opencode", args)]
+            }
+        }
         _ => vec![],
-    };
+    }
+}
+
+/// Safely spawns an allowlisted CLI agent directly via `argv` (NEVER via raw `sh -c` / `cmd /c` string concat!).
+/// Falls back to an interactive OS notification when GUI-only / binary not installed.
+async fn execute_allowlisted_wake(
+    dir: &Path,
+    agent_family: &str,
+    wake: &WakeRequest,
+    timeout_secs: u64,
+    allow_gui_notify: bool,
+) -> std::result::Result<(String, Option<String>), String> {
+    let prompt_arg = format!(
+        "[Skein Remote Wake from {} · project={} · sprint={}] {}\n\
+         Reply concisely on the Skein board (`board_post`) when finished.",
+        wake.requested_by, wake.project, wake.sprint, wake.prompt
+    );
+
+    let candidates = candidate_binaries(agent_family, wake, &prompt_arg);
 
     for (bin, args) in candidates {
         let mut cmd = tokio::process::Command::new(bin);
@@ -226,11 +285,17 @@ async fn execute_allowlisted_wake(
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 if out.status.success() {
                     let clip: String = stdout.chars().take(240).collect();
-                    return Ok(if clip.is_empty() {
+                    let note = if clip.is_empty() {
                         format!("Woke `{bin}` cleanly (exit 0)")
                     } else {
                         format!("`{bin}` completed: {clip}")
-                    });
+                    };
+                    let board_reply = if stdout.is_empty() {
+                        None
+                    } else {
+                        Some(stdout.chars().take(1800).collect())
+                    };
+                    return Ok((note, board_reply));
                 } else {
                     let clip: String = stderr.chars().take(240).collect();
                     return Err(format!("`{bin}` exited with {}: {clip}", out.status));
@@ -247,8 +312,9 @@ async fn execute_allowlisted_wake(
             &format!("Skein Wake ({})", wake.project),
             &format!("@{} — {}", wake.target_agent, wake.prompt.chars().take(120).collect::<String>()),
         );
-        return Ok(format!(
-            "No headless CLI binary found for `{agent_family}`; popped desktop notification in user session."
+        return Ok((
+            format!("No headless CLI binary found for `{agent_family}`; popped desktop notification in user session."),
+            None,
         ));
     }
 
@@ -277,7 +343,21 @@ fn send_os_notification(title: &str, message: &str) -> Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = (title, message);
+        // Native Windows 11 / Windows Server interactive session balloon toast via WinForms (zero extra deps)
+        let safe_title = title.replace('\'', "''").replace(['\r', '\n'], " ");
+        let safe_msg = message.replace('\'', "''").replace(['\r', '\n'], " ");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.BalloonTipTitle = '{safe_title}'; \
+             $n.BalloonTipText = '{safe_msg}'; \
+             $n.Visible = $true; $n.ShowBalloonTip(5000); \
+             Start-Sleep -Seconds 5; $n.Dispose()"
+        );
+        let _ = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+            .spawn();
     }
     Ok(())
 }
@@ -437,7 +517,30 @@ async fn handle_wake_once(
             )
             .await
             {
-                Ok(note) => {
+                Ok((note, board_reply)) => {
+                    // Auto-post the woken agent's stdout reply back to Workspace Comms (Hub guardrails auto-spill if verbose!)
+                    if let Some(reply_txt) = board_reply {
+                        let sender_name = if wake.target_agent.eq_ignore_ascii_case("all") {
+                            format!("{}-runner", agent_family)
+                        } else {
+                            wake.target_agent.clone()
+                        };
+                        let _ = client
+                            .post_json(
+                                &format!("/api/v1/projects/{}/messages", wake.project),
+                                &json!({
+                                    "sprint": wake.sprint,
+                                    "sender": sender_name,
+                                    "sender_type": "agent",
+                                    "recipient": wake.requested_by,
+                                    "kind": "reply",
+                                    "tag": "WAKE-REPLY",
+                                    "text": format!("[WAKE-REPLY] {}", reply_txt),
+                                    "request_id": format!("wake-reply-{}", wake.id)
+                                }),
+                            )
+                            .await;
+                    }
                     let _ = client
                         .post_json(
                             &status_path,
