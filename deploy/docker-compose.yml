@@ -61,6 +61,8 @@ services:
       SKEIN_AUTO_SPILL: "${SKEIN_AUTO_SPILL:-true}"
       # Security posture: "open" (local/LAN) or "strict" (Phase-5 allowlist + NKeys)
       SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-open}"
+      # Address used in guest links, e.g. https://skein.example.com (see docs/FRIEND_SHARING_PROXY.md)
+      SKEIN_PUBLIC_URL: "${SKEIN_PUBLIC_URL:-}"
       # BYOM Memory Worker (0 primary coding-agent quota burn)
       SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"
       SKEIN_MEMORY_BASE_URL: "${SKEIN_MEMORY_BASE_URL:-http://host.docker.internal:11434}"

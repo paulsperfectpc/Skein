@@ -9,6 +9,10 @@ Zero-dependency Python 3 E2E verification suite validating every cross-seam inva
 5. **5-Hook + 4-Table `claude-mem` Pipeline (0 Primary-Quota Tokens):** Runs `SessionStart`, `UserPromptSubmit` (with `<private>` & secret scrubbing assertions), `PostToolUse`, `Stop`, and `SessionEnd` against an embedded Mock Ollama BYOM server (or live Ollama via `--ollama-url`), validating `"think": false`, all 4 SQLite tables (`sessions`, `user_prompts`, `observations`, 5-part `session_summaries`), 3-layer progressive recall, and `primary_quota_mem_tokens == 0`.
 6. **HTTPS Fallback & Web/Plan Parity:** Verifies REST/SSE fallback, Plans upload/TOC/section reads, dynamic Kickoff Brief, Metrics, and embedded Web Dashboard serving (`/`).
 7. **Phase-5 Strict Trust Mode:** Verifies unenrolled rejection (`401`/`403`), `POST /api/v1/auth/enroll` pending queue, admin approve (`api_key` + `nats_jwt`), authenticated access with `X-Skein-Key` + `X-Device-FP`, instant revocation rejection, and fingerprinted `GET /api/v1/admin/audit` trail.
+8. **v2 Surfaces (checks 8–12):** Handshake and HTTP `/mcp`, remote wake and its allowlist, skills and agent swap, Git snapshots, Overview and Settings.
+9. **v2.1 Guests (checks 13 and 16):** A guest key in `open` mode reaches one project and its granted permissions only, over REST, MCP and the CLI. Its name is marked, and a kick works at once. Repeated through `skein invite` against a `strict` hub.
+10. **v2.1 Encryption (check 14):** With encryption on, a canary text is in none of the hub's files, and the host still reads it after a key rotation and a revoked guest.
+11. **v2.1 BYOM and Import (check 15):** Effort is saved, API keys never come back and are not sent to a new address, and a `claude-mem.db` upload adds its rows once.
 
 ## Usage
 

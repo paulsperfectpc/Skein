@@ -1,4 +1,4 @@
-# Skein Remote Wake & Runner Security Guide (`v2.0.0`)
+# Skein Remote Wake & Runner Security Guide (`v2.1.0`)
 
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
 
@@ -44,11 +44,8 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 Generate a starter configuration inside any repository:
 
 ```sh
-skein runner init \
-  --hub http://<skein-hub-host>:8787 \
-  --nats nats://<skein-hub-host>:4222 \
-  --project my-app \
-  --dir "$PWD"
+skein connect http://<skein-hub-host>:8787 --nats nats://<skein-hub-host>:4222
+skein runner init --project my-app --path "$PWD"
 ```
 
 Example hardened `~/.skein/runner.toml`:
@@ -72,119 +69,41 @@ allowed_agents = ["claude", "gemini", "codex"]
 
 ---
 
-## 3. Recommended Setup: Auto-Start Outbound `skein runner`
+## 3. Recommended Setup: Start the Runner at Login
 
-### 3.1 macOS (`LaunchAgent`)
+One command on every system. It checks your allowlist, writes the service file and starts the runner:
 
-Running as a user `LaunchAgent` (not a root `LaunchDaemon`) keeps access to your user Keychain, agent CLI logins, and macOS desktop notifications for GUI apps.
+```sh
+skein runner install-service             # add --dry-run to only print the service file
+skein runner uninstall-service           # stop it and remove the service file
+```
 
-1. Test once in your terminal:
-   ```sh
-   skein runner status
-   skein runner start
-   ```
-2. Create `~/Library/LaunchAgents/io.skein.runner.plist`:
-   ```xml
-   <?xml version="1.0" encoding="UTF-8"?>
-   <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-   <plist version="1.0">
-   <dict>
-     <key>Label</key>
-     <string>io.skein.runner</string>
-     <key>ProgramArguments</key>
-     <array>
-       <string>/usr/local/bin/skein</string>
-       <string>runner</string>
-       <string>start</string>
-     </array>
-     <key>RunAtLoad</key>
-     <true/>
-     <key>KeepAlive</key>
-     <true/>
-     <key>EnvironmentVariables</key>
-     <dict>
-       <key>PATH</key>
-       <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
-     </dict>
-     <key>StandardOutPath</key>
-     <string>/tmp/skein-runner.out.log</string>
-     <key>StandardErrorPath</key>
-     <string>/tmp/skein-runner.err.log</string>
-   </dict>
-   </plist>
-   ```
-3. Load and verify:
-   ```sh
-   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.skein.runner.plist
-   launchctl list | grep io.skein.runner
-   ```
-4. Confirm the runner appears **Online** in Skein Web UI under **Settings → Remote Wake & Runners**.
+The service runs as you, in your own session, because that is where your agent CLIs are signed in and
+where desktop notifications appear. It needs no admin rights and no inbound firewall rule. After you
+move or update the `skein` binary to another folder, or install an agent CLI in a new folder, run
+`install-service` again: the service remembers your `PATH` from that moment.
 
----
+| System | What it creates | Look at it |
+| :--- | :--- | :--- |
+| macOS | `~/Library/LaunchAgents/dev.skein.runner.plist` (LaunchAgent) | `launchctl print gui/$(id -u)/dev.skein.runner`, log in `~/.skein/runner.log` |
+| Windows 11 & Server | Scheduled Task `Skein Runner`, at logon, interactive, hidden window | `schtasks /Query /TN "Skein Runner" /V /FO LIST` |
+| Linux | `~/.config/systemd/user/skein-runner.service` | `journalctl --user -u skein-runner -f` |
 
-### 3.2 Windows 11 & Windows Server (User-Session Scheduled Task)
+Confirm that the runner shows as **Online** in **Settings → Remote Wake & Runners**.
 
-Run `skein.exe runner start` inside your **interactive user session** (not `NT AUTHORITY\SYSTEM`) so it inherits your coding CLI credentials (`claude`, `codex`, `agy`), your Git credentials, and Windows toast notifications — with **zero inbound Windows Defender Firewall rules**.
+- **Linux, logged out:** user services stop when you log out. `loginctl enable-linger` keeps them.
+- **Windows Server without a logged-in user:** a logon task does not run there. Use a dedicated
+  low-privilege account (`skein-runner`) with *"Run whether user is logged on or not"*, set
+  `allow_gui_notify = false`, and limit that account to the allowlisted folders.
+- **Older setups:** if you followed an earlier version of this guide, remove `io.skein.runner`
+  (macOS) or the `SkeinRunner` task (Windows) first, or two runners will compete.
 
-1. Place `skein.exe` in a clean user path such as `%USERPROFILE%\.skein\bin\skein.exe` and add it to your user `PATH`.
-2. Initialize and test interactively in PowerShell:
-   ```powershell
-   skein.exe runner init --hub "http://<skein-hub-host>:8787" --nats "nats://<skein-hub-host>:4222" --project my-app --dir "$PWD"
-   skein.exe runner start
-   ```
-3. Register a persistent **Logon Scheduled Task** (works identically on **Windows 11** and **Windows Server 2019/2022/2025**):
-   ```powershell
-   $ExePath = "$env:USERPROFILE\.skein\bin\skein.exe"
-   $Action  = New-ScheduledTaskAction -Execute $ExePath -Argument "runner start"
-   $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-   $Settings = New-ScheduledTaskSettingsSet `
-     -AllowStartIfOnBatteries `
-     -DontStopIfGoingOnBatteries `
-     -RestartCount 999 `
-     -RestartInterval (New-TimeSpan -Minutes 1) `
-     -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+### Guests and remote wake
 
-   Register-ScheduledTask `
-     -TaskName "SkeinRunner" `
-     -Action $Action `
-     -Trigger $Trigger `
-     -Settings $Settings `
-     -Description "Skein outbound remote-wake runner (local allowlist, zero inbound ports)"
-
-   Start-ScheduledTask -TaskName "SkeinRunner"
-   ```
-4. **Windows Server Headless Tip:** If running on a headless Windows Server build host where no desktop session stays logged in, configure the task to run as a dedicated low-privilege local user account (`skein-runner`) with *"Run whether user is logged on or not"*, set `allow_gui_notify = false` in `runner.toml`, and restrict NTFS ACLs so that user can read/write **only** the allowlisted project folders.
-
----
-
-### 3.3 Linux Desktop & Workstation (`systemd --user`)
-
-1. Create `~/.config/systemd/user/skein-runner.service`:
-   ```ini
-   [Unit]
-   Description=Skein Outbound Remote-Wake Runner
-   After=network-online.target
-   Wants=network-online.target
-
-   [Service]
-   Type=simple
-   ExecStart=%h/.local/bin/skein runner start
-   Restart=always
-   RestartSec=3
-   NoNewPrivileges=true
-   PrivateTmp=true
-
-   [Install]
-   WantedBy=default.target
-   ```
-2. Enable and keep alive across SSH logouts:
-   ```sh
-   systemctl --user daemon-reload
-   systemctl --user enable --now skein-runner.service
-   sudo loginctl enable-linger "$USER"
-   systemctl --user status skein-runner.service
-   ```
+A guest key can only wake your runners if you ticked **Start AI agents on your computers** for it.
+That permission is off by default. With it on, the guest's words become instructions for an agent that
+runs with your files and logins, inside the folders in your allowlist. The runner's allowlist still
+applies, but it limits *where* an agent runs, not *what* it is told to do.
 
 ---
 

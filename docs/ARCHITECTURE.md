@@ -1,4 +1,4 @@
-# Skein Architecture (`v2.0.0`)
+# Skein Architecture (`v2.1.0`)
 
 ### *Interwoven agent context.*
 
@@ -63,7 +63,7 @@ flowchart LR
 ### 2.1 Rust Workspace (`crates/`)
 - **`skein-core`**: Shared domain types, wire tier validators (`T0–T3`), `tiktoken-rs` BPE token accounting across 4 auditable buckets, `<private>` & regex/entropy secret scrubbing, SQLite `claude-mem` 4-table schema + v2.0.0 additive tables (`project_agents`, `project_skills`, `skill_revisions`, `project_settings`, `git_snapshots`, `agent_handshakes`, `wake_runners`, `wake_requests`), Starter Skill Packs, Adapter Compiler, Runtime Capability Matrix, Git Snapshot Merger, and Phase-5 security primitives (`ed25519-dalek`, `nkeys`, HMAC-SHA256).
 - **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, **Hub-Native Streamable HTTP `POST /mcp`** (all 11 lean MCP tools), `GET /connect` + `POST /api/v1/handshake`, `/runners*` + `/wake*` NATS dispatch & audit logging, `/overview`, `/agents`, `/skills*`, `/git` (+ GitHub REST PR poller), `/settings`, `/wire/config`, `POST /api/v1/memory/test`, `async-nats` JetStream/KV integration, managed `nats-server` sidecar, dedicated `zstd` Scratch Workspace manager, async BYOM memory & skill evolver worker, and `rust-embed` static asset serving for `web/dist/`.
-- **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing `skein up`, `skein init`, `skein connect`, `skein install` (including native `--antigravity`), `skein doctor`, `skein skills`, `skein agents`, `skein git sync|status`, **outbound `skein runner init|start|status`**, 11-tool stdio `skein mcp`, `<5ms` `skein hook`, `skein statusline`, and `skein top`.
+- **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing `skein up`, `skein init`, `skein connect`, `skein install` (including native `--antigravity`), `skein doctor`, `skein skills`, `skein agents`, `skein git sync|status`, `skein invite`, **outbound `skein runner init|start|status|install-service`**, 11-tool stdio `skein mcp`, `<5ms` `skein hook`, `skein statusline`, and `skein top`.
 
 ### 2.2 NATS JetStream, KV & Storage Layout
 
@@ -103,6 +103,14 @@ flowchart LR
 - `skein git sync` (and automatic silent hooks, `<25 ms`) reads local git refs, branch ahead/behind counts, recent commit DAG, dirty working tree stats, and optional `gh pr list`, scrubs all embedded credentials from remote URLs, and posts a ~2 KB `GitSnapshot` to `POST /api/v1/projects/:p/git/snapshot`.
 - `GET /api/v1/projects/:p/git` merges snapshots across all workstations into a read-only `GitOverview` rendered as an **interactive SVG Branch Metro-Map**, plain-English repo health bar, active branch cards, and Open PR cards (with optional GitHub REST API PR/CI refresh via `POST /git/refresh`).
 
+### 3.5 Guests & Per-Project Encryption (`v2.1.0`)
+- A guest key (`skn_inv_...`) belongs to one project and carries `InviteScopes`. SQLite holds only its SHA-256. It is sent as `X-Skein-Invite` or `?invite=`.
+- **The jail is deny-by-default and applies in `open` mode too.** A middleware looks up the matched route in one table (`crates/skein-hub/src/guest.rs`); a route that is not listed is closed to guests, so a new route starts closed. Handlers check the project a second time. A present but wrong key is refused, never treated as "no key".
+- Guests are stored as `Name (guest:Label)` with `sender_type = "guest"`, capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
+- With encryption on, each project has its own random AES-256-GCM key, which is stored wrapped by the Hub's master key. Message text, prompts, summaries and scratch files are sealed. Observation titles and facts, tasks, plans, skills, file names and wake prompts are not, because search and lists read them. Guests never receive a key, so revoking one cannot lock the host out.
+- The master key comes from `SKEIN_MASTER_KEY`, or from `master.key` in the Hub's data folder. **Keep it apart from your backups:** a copy of the whole data folder holds both the lock and the key. Without the master key, encrypted projects cannot be read by anyone, so do keep a copy somewhere safe.
+- Encryption does not protect against someone who controls the running Hub.
+
 ---
 
 ## 4. Minimalist Embedded Web Dashboard (`web/` → `web/dist/`)
@@ -113,7 +121,7 @@ Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly 
 - **`Overview`:** Most Recent Project card w/ clickable Git pill, MVP Agent quirk badge, Token-Savings Trophy Case (`0 Primary Quota Burned` streak), Projects Grid, and Recent Auto-Skill Tweaks.
 - **`Workspace`:** Distraction-free 2-column canvas — NATS Agent Comms with `@All`/`@Agent` target picker (`Awake` / `Runner Ready` / `Queued`), `⚡ Send & Wake` button, collapsible CAS Live Tasks, Scratch Work Area (dropzone + quick-paste note creator), compact savings strip, and `+ Connect / Swap Agent` modal (zero config sliders!).
 - **`Repo / Git`, `Skills`, `Memory`, `Plans`:** Single-purpose, read-only/search-first views with zero cluttered config forms.
-- **`Settings` (Dedicated 8-Section Hub):** General & Agents, Remote Wake & Runners (w/ OS setup helper), Skills & Harness, Git & Repos (masked PAT), Scratch Storage (live quota slider + TTL), Wire Guardrails, Memory & BYOM (+ live `Test Connection`), and Security & Audit.
+- **`Settings`:** Share with Friends, General & Agents, Remote Wake & Runners (w/ OS setup helper), Skills & Harness, Git & Repos (masked PAT), Scratch Storage (live quota slider + TTL), Wire Guardrails, Memory & BYOM (+ live `Test Connection`), and Security & Audit.
 
 ---
 
