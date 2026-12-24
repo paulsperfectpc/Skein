@@ -2,11 +2,16 @@ import type {
   AgentRuntime,
   AuditEvent,
   CreateProjectPayload,
+  CreatedInvite,
   DeviceRecord,
   GitOverview,
+  GuestSession,
   HealthResponse,
   HubInfo,
+  Invite,
+  InviteScopes,
   MemoryConfig,
+  MemoryImportCounts,
   MemorySearchResult,
   MemorySession,
   MemoryTestResponse,
@@ -22,6 +27,7 @@ import type {
   PresenceEntry,
   Project,
   ProjectAgent,
+  ProjectEncryption,
   ProjectHandshakesResponse,
   ProjectSettings,
   ProjectSkill,
@@ -39,6 +45,7 @@ import type {
   WireTier,
   WsEnvelope,
 } from './types';
+import { getInvite, isGuestPage } from './guest';
 import { normalizeHandle } from './utils';
 
 export class ApiError extends Error {
@@ -85,21 +92,40 @@ export function setStoredAuth(apiKey: string, deviceFp: string): void {
 }
 
 function buildHeaders(extra?: Record<string, string>): HeadersInit {
-  const { apiKey, deviceFp } = getStoredAuth();
   const headers: Record<string, string> = { ...(extra || {}) };
+  if (isGuestPage) {
+    headers['X-Skein-Invite'] = getInvite();
+    return headers;
+  }
+  const { apiKey, deviceFp } = getStoredAuth();
   if (apiKey) headers['X-Skein-Key'] = apiKey;
   if (deviceFp) headers['X-Device-FP'] = deviceFp;
   return headers;
 }
 
+/** Sends the caller's key, and tells the guest room when the Hub no longer accepts it. */
+async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
+  const res = await fetch(path, {
+    ...init,
+    headers: buildHeaders(init?.headers as Record<string, string>),
+  });
+  if (isGuestPage && res.status === 401) {
+    const body = await res.clone().json().catch(() => ({}));
+    window.dispatchEvent(
+      new CustomEvent('skein-guest-ended', { detail: body.error || 'This guest key no longer works.' })
+    );
+  }
+  return res;
+}
+
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = buildHeaders({
+  const headers = {
     ...(init?.body && typeof init.body === 'string'
       ? { 'Content-Type': 'application/json' }
       : {}),
     ...((init?.headers as Record<string, string>) || {}),
-  });
-  const res = await fetch(path, { ...init, headers });
+  };
+  const res = await hubFetch(path, { ...init, headers });
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   let parsed: Record<string, unknown> = {};
@@ -123,7 +149,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 async function requestText(path: string): Promise<string> {
-  const res = await fetch(path, { headers: buildHeaders() });
+  const res = await hubFetch(path);
   const text = await res.text();
   if (!res.ok) {
     throw new ApiError(res.status, text || res.statusText);
@@ -228,12 +254,12 @@ export const api = {
     if (opts.uploader) q.set('uploader', opts.uploader);
     if (opts.ttl_secs) q.set('ttl_secs', String(opts.ttl_secs));
     if (opts.pin) q.set('pin', 'true');
-    const res = await fetch(`/api/v1/projects/${enc(project)}/scratch?${q.toString()}`, {
+    const res = await hubFetch(`/api/v1/projects/${enc(project)}/scratch?${q.toString()}`, {
       method: 'POST',
-      headers: buildHeaders({
+      headers: {
         'Content-Type': 'application/octet-stream',
-        'X-Filename': opts.filename,
-      }),
+        'X-Filename': encodeURIComponent(opts.filename),
+      },
       body: file,
     });
     const text = await res.text();
@@ -252,12 +278,21 @@ export const api = {
     }
     return parsed as unknown as { object: ScratchObject; handle: string };
   },
-  scratchDownloadUrl: (project: string, handle: string) =>
-    `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`,
+  // A plain link cannot carry the key, so the file is fetched first and then saved.
+  downloadScratch: async (project: string, handle: string): Promise<void> => {
+    const res = await hubFetch(
+      `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`
+    );
+    if (!res.ok) throw new ApiError(res.status, `Could not download ${handle}`);
+    const name = res.headers.get('Content-Disposition')?.match(/filename="(.*)"/)?.[1];
+    const url = URL.createObjectURL(await res.blob());
+    const link = Object.assign(document.createElement('a'), { href: url, download: name || handle });
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  },
   fetchScratchPreview: async (project: string, handle: string): Promise<string> => {
-    const res = await fetch(
-      `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`,
-      { headers: buildHeaders() }
+    const res = await hubFetch(
+      `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`
     );
     if (!res.ok) throw new ApiError(res.status, `Could not read ${handle}`);
     const buf = await res.arrayBuffer();
@@ -354,15 +389,60 @@ export const api = {
       `/api/v1/projects/${enc(project)}/memory/summaries?limit=${limit}`
     ),
   getMemoryConfig: () => requestJson<MemoryConfig>('/api/v1/memory/config'),
-  updateMemoryConfig: (payload: Partial<MemoryConfig>) =>
+  updateMemoryConfig: (payload: Partial<MemoryConfig> & { api_key?: string }) =>
     requestJson<MemoryConfig>('/api/v1/memory/config', {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
-  testMemoryConnection: (payload?: { provider?: string; base_url?: string; model?: string }) =>
+  testMemoryConnection: (payload?: {
+    provider?: string;
+    base_url?: string;
+    model?: string;
+    reasoning_effort?: string;
+    api_key?: string;
+  }) =>
     requestJson<MemoryTestResponse>('/api/v1/memory/test', {
       method: 'POST',
       body: JSON.stringify(payload || {}),
+    }),
+
+  importClaudeMem: (file: File) =>
+    requestJson<MemoryImportCounts>('/api/v1/memory/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }),
+
+  // v2.1 Guest invites & per-project encryption
+  guestSession: (resume: boolean) =>
+    requestJson<GuestSession>(`/api/v1/guest/session${resume ? '?resume=1' : ''}`),
+  listInvites: (project: string) =>
+    requestJson<{ invites: Invite[] }>(`/api/v1/projects/${enc(project)}/invites`),
+  createInvite: (
+    project: string,
+    payload: {
+      label: string;
+      expires_in_secs: number;
+      max_uses: number;
+      wire_tier: WireTier;
+      scopes: InviteScopes;
+    }
+  ) =>
+    requestJson<CreatedInvite>(`/api/v1/projects/${enc(project)}/invites`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  revokeInvite: (project: string, id: string) =>
+    requestJson<{ invite: Invite }>(`/api/v1/projects/${enc(project)}/invites/${enc(id)}/revoke`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  getEncryption: (project: string) =>
+    requestJson<ProjectEncryption>(`/api/v1/projects/${enc(project)}/encryption`),
+  setEncryption: (project: string, enabled: boolean) =>
+    requestJson<ProjectEncryption>(`/api/v1/projects/${enc(project)}/encryption`, {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
     }),
 
   // 5.10 Phase-5 Admin Endpoints
@@ -588,22 +668,15 @@ export const api = {
 
 export type LiveTransportState = 'ws' | 'sse' | 'reconnecting' | 'offline';
 
-const SSE_EVENT_TYPES = [
-  'message',
-  'task',
-  'presence',
-  'metrics',
-  'scratch',
-  'memory',
-  'device',
-  'handshake_updated',
-  'wake_updated',
-  'runner_updated',
-  'skill_updated',
-  'agents_updated',
-  'git_updated',
-  'settings_updated',
-];
+const hex = (s: string) =>
+  Array.from(new TextEncoder().encode(s), (b) => b.toString(16).padStart(2, '0')).join('');
+
+/** Browsers cannot set WebSocket headers, so the host key travels as a subprotocol, not in the URL. */
+function wsProtocols(): string[] {
+  const { apiKey, deviceFp } = getStoredAuth();
+  if (isGuestPage || !apiKey) return [];
+  return ['skein', `skein-auth.${hex(apiKey)}${deviceFp ? `.${hex(deviceFp)}` : ''}`];
+}
 
 /**
  * Connects to Skein's real-time stream:
@@ -612,7 +685,7 @@ const SSE_EVENT_TYPES = [
  */
 export class LiveStreamClient {
   private ws: WebSocket | null = null;
-  private sse: EventSource | null = null;
+  private sse: AbortController | null = null;
   private closed = false;
   private reconnectTimer: number | null = null;
   private wsFailures = 0;
@@ -640,7 +713,7 @@ export class LiveStreamClient {
       this.ws = null;
     }
     if (this.sse) {
-      this.sse.close();
+      this.sse.abort();
       this.sse = null;
     }
   }
@@ -651,10 +724,10 @@ export class LiveStreamClient {
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/ws?project=${enc(this.project)}&sprint=${enc(
       this.sprint
-    )}`;
+    )}${isGuestPage ? `&invite=${enc(getInvite())}` : ''}`;
 
     try {
-      const ws = new WebSocket(url);
+      const ws = new WebSocket(url, wsProtocols());
       this.ws = ws;
       let opened = false;
 
@@ -686,58 +759,61 @@ export class LiveStreamClient {
           this.wsFailures += 1;
         }
         if (this.wsFailures >= 1) {
-          this.connectSse();
+          void this.connectSse();
         } else {
           this.scheduleReconnect(() => this.connectWs(), 2000);
         }
       };
     } catch {
-      this.connectSse();
+      void this.connectSse();
     }
   }
 
-  private connectSse(): void {
+  // fetch instead of EventSource, which cannot send a key.
+  private async connectSse(): Promise<void> {
     if (this.closed) return;
-    if (typeof EventSource === 'undefined') {
-      this.onState('offline');
-      return;
-    }
     this.onState('reconnecting');
-    const url = `/api/v1/projects/${enc(this.project)}/events?sprint=${enc(this.sprint)}`;
-    const sse = new EventSource(url);
-    this.sse = sse;
-
-    sse.onopen = () => {
+    const abort = new AbortController();
+    this.sse = abort;
+    try {
+      const res = await hubFetch(
+        `/api/v1/projects/${enc(this.project)}/events?sprint=${enc(this.sprint)}`,
+        { signal: abort.signal }
+      );
+      if (!res.ok || !res.body) throw new ApiError(res.status, 'Live updates are not available');
       this.onState('sse');
-    };
-
-    for (const evtType of SSE_EVENT_TYPES) {
-      sse.addEventListener(evtType, (ev) => {
-        try {
-          const parsed = JSON.parse((ev as MessageEvent).data);
-          this.onEvent({ type: evtType, data: parsed });
-        } catch {
-          // ignore malformed event
-        }
-      });
-    }
-
-    sse.onmessage = (ev) => {
-      try {
-        const parsed = JSON.parse(ev.data) as WsEnvelope;
-        if (parsed && parsed.type) this.onEvent(parsed);
-      } catch {
-        // ignore
+      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const blocks = (buffer + value).split('\n\n');
+        buffer = blocks.pop() || '';
+        for (const block of blocks) this.emitSse(block);
       }
-    };
+    } catch {
+      // Falls through to the reconnect below
+    }
+    if (this.closed || abort.signal.aborted) return;
+    this.sse = null;
+    this.onState('offline');
+    this.scheduleReconnect(() => this.connectWs(), 4000);
+  }
 
-    sse.onerror = () => {
-      if (this.closed) return;
-      sse.close();
-      this.sse = null;
-      this.onState('offline');
-      this.scheduleReconnect(() => this.connectWs(), 4000);
-    };
+  private emitSse(block: string): void {
+    const field = (name: string) =>
+      block
+        .split('\n')
+        .filter((line) => line.startsWith(`${name}:`))
+        .map((line) => line.slice(name.length + 1).trimStart())
+        .join('\n');
+    const type = field('event');
+    if (!type) return;
+    try {
+      this.onEvent({ type, data: JSON.parse(field('data')) });
+    } catch {
+      // ignore malformed event
+    }
   }
 
   private scheduleReconnect(fn: () => void, ms: number): void {

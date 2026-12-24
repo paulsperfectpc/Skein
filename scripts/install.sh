@@ -1,0 +1,64 @@
+#!/bin/sh
+# Installs the Skein CLI for the current user on macOS or Linux. No root needed.
+#   curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
+# Options: SKEIN_VERSION=2.1.0  SKEIN_INSTALL_DIR=~/bin  SKEIN_DOWNLOAD_URL=<mirror of a release>
+set -eu
+
+fail() {
+  echo "skein install: $*" >&2
+  exit 1
+}
+
+main() {
+  case "$(uname -s)" in
+    Darwin) os=macos ;;
+    Linux) os=linux ;;
+    *) fail "this script supports macOS and Linux. On Windows, use scripts/install.ps1." ;;
+  esac
+  case "$(uname -m)" in
+    arm64 | aarch64) arch=arm64 ;;
+    x86_64 | amd64) arch=x64 ;;
+    *) fail "no prebuilt binary for $(uname -m)" ;;
+  esac
+  asset="skein-$os-$arch.tar.gz"
+  releases=https://github.com/paulsperfectpc/Skein/releases
+  if [ -n "${SKEIN_VERSION:-}" ]; then
+    url="$releases/download/v${SKEIN_VERSION#v}"
+  else
+    url="$releases/latest/download"
+  fi
+  url="${SKEIN_DOWNLOAD_URL:-$url}"
+  dir="${SKEIN_INSTALL_DIR:-$HOME/.local/bin}"
+
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  echo "Downloading $asset"
+  curl -fsSL "$url/$asset" -o "$tmp/$asset" || fail "could not download $url/$asset"
+  curl -fsSL "$url/SHA256SUMS.txt" -o "$tmp/sums" || fail "could not download the checksums"
+
+  want="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/sums")"
+  if command -v sha256sum >/dev/null; then
+    got="$(sha256sum "$tmp/$asset")"
+  else
+    got="$(shasum -a 256 "$tmp/$asset")"
+  fi
+  [ -n "$want" ] && [ "${got%% *}" = "$want" ] || fail "checksum mismatch for $asset. Nothing was installed."
+
+  tar -xzf "$tmp/$asset" -C "$tmp" skein
+  mkdir -p "$dir"
+  # Moving into place keeps a running skein alive, which overwriting would not.
+  mv "$tmp/skein" "$dir/skein.new"
+  chmod 755 "$dir/skein.new"
+  mv -f "$dir/skein.new" "$dir/skein"
+
+  echo "Installed $("$dir/skein" --version) to $dir/skein"
+  case ":$PATH:" in
+    *":$dir:"*) ;;
+    *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;;
+  esac
+  command -v nats-server >/dev/null ||
+    echo "Optional: install nats-server for instant delivery. Without it, Skein uses HTTP."
+  echo "Start a Hub with: skein up      Join one with: skein connect <hub-url> --invite <key>"
+}
+
+main

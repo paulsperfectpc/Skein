@@ -7,7 +7,7 @@ use axum::{
     extract::{Query, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    Json,
+    Extension, Json,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -20,7 +20,8 @@ use skein_core::{
     types::*,
 };
 
-use crate::server::{authorize, HubState};
+use crate::guest::{self, cap_tier, guest_name, is_guest, Guest};
+use crate::server::{authorize, guest_scratch_room, HubState};
 
 #[derive(Deserialize)]
 pub struct McpQuery {
@@ -42,13 +43,19 @@ pub async fn get_mcp_info(Query(q): Query<McpQuery>) -> impl IntoResponse {
     }))
 }
 
-pub async fn post_mcp(
+pub(crate) async fn post_mcp(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Query(q): Query<McpQuery>,
     body: axum::body::Bytes,
 ) -> Response {
-    let default_project = q.project.clone().unwrap_or_else(|| "default".to_string());
+    let guest = guest.map(|g| g.0 .0);
+    let default_project = guest
+        .as_ref()
+        .map(|g| g.project.clone())
+        .or_else(|| q.project.clone())
+        .unwrap_or_else(|| "default".to_string());
     let default_sprint = q.sprint.clone().unwrap_or_else(|| "s1".to_string());
     let default_agent = q.agent.clone().unwrap_or_else(|| "http-mcp-agent".to_string());
 
@@ -86,6 +93,8 @@ pub async fn post_mcp(
         }
     };
 
+    let default_agent = guest_name(&ctx, &default_agent);
+
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -114,13 +123,28 @@ pub async fn post_mcp(
         "tools/list" => json!({
             "jsonrpc": "2.0",
             "id": id,
-            "result": { "tools": tool_definitions() }
+            "result": { "tools": visible_tools(guest.as_deref()) }
         }),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_hub_tool(
+            if let Some((status, Json(err))) = tool_denied(&ctx, guest.as_deref(), name, &args) {
+                return make_mcp_response(
+                    status,
+                    &session_id,
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "code": err["code"],
+                        "error": {
+                            "code": -32001,
+                            "message": format!("{}: {}", err["code"].as_str().unwrap_or(""), err["error"].as_str().unwrap_or(""))
+                        }
+                    }),
+                );
+            }
+            let result = dispatch_hub_tool(
                 &state,
                 &ctx,
                 &default_project,
@@ -129,8 +153,14 @@ pub async fn post_mcp(
                 name,
                 &args,
             )
-            .await
-            {
+            .await;
+            // board_wait can block for a minute; the key may have been revoked meanwhile.
+            if let Some(token) = guest::header_token(&headers) {
+                if let Err(e) = guest::authenticate(&state, token, false) {
+                    return e.into_response();
+                }
+            }
+            match result {
                 Ok(text) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -158,6 +188,38 @@ pub async fn post_mcp(
     };
 
     make_mcp_response(StatusCode::OK, &session_id, payload)
+}
+
+fn visible_tools(guest: Option<&InviteRecord>) -> Value {
+    let mut tools = tool_definitions();
+    if let (Some(inv), Some(list)) = (guest, tools.as_array_mut()) {
+        list.retain(|t| {
+            guest::tool_scope(t["name"].as_str().unwrap_or("")).is_some_and(|allowed| allowed(&inv.scopes))
+        });
+    }
+    tools
+}
+
+/// A tool call names its own project, so the project check on the URL is not enough.
+fn tool_denied(
+    ctx: &IdentityContext,
+    guest: Option<&InviteRecord>,
+    tool: &str,
+    args: &Value,
+) -> Option<guest::ApiErr> {
+    let project = args.get("project").and_then(|v| v.as_str()).filter(|p| !p.trim().is_empty());
+    let allowed = |p: &str| guest.map_or_else(|| ctx.can_access_project(p), |inv| inv.project == p);
+    if project.is_some_and(|p| !allowed(p)) {
+        return Some(guest::api_err(
+            StatusCode::FORBIDDEN,
+            "ERR:PROJECT_FORBIDDEN",
+            "this key does not unlock that project",
+        ));
+    }
+    if guest.is_some_and(|inv| !guest::tool_scope(tool).is_some_and(|allowed| allowed(&inv.scopes))) {
+        return Some(guest::scope_denied(&format!("the tool `{tool}`")));
+    }
+    None
 }
 
 fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Response {
@@ -368,14 +430,10 @@ async fn dispatch_hub_tool(
     let val = match name {
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
-            let agent = args
-                .get("agent")
-                .and_then(|v| v.as_str())
-                .unwrap_or(default_agent);
+            let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
-                .db
-                .list_message_index(&project, Some(&sprint), after, Some(agent), 50)?;
+                .message_index(&project, Some(&sprint), after, Some(agent), 50)?;
             let cursor = state.db.max_message_id(&project)?;
             let presence: Vec<PresenceEntry> = state
                 .presence
@@ -408,10 +466,12 @@ async fn dispatch_hub_tool(
                 .get("text")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required argument `text`"))?;
-            let sender = args
-                .get("sender")
-                .and_then(|v| v.as_str())
-                .unwrap_or(default_agent);
+            let sender = &guest_name(ctx, args.get("sender").and_then(|v| v.as_str()).unwrap_or(default_agent));
+            let (sender_type, breaker_key) = if is_guest(ctx) {
+                ("guest", ctx.user_id.as_str())
+            } else {
+                ("agent", sender.as_str())
+            };
             let recipient = args
                 .get("recipient")
                 .and_then(|v| v.as_str())
@@ -426,11 +486,11 @@ async fn dispatch_hub_tool(
 
             let clean = redact_sensitive(text);
             let raw_tok = count_tokens(&clean);
-            if let Err(cooldown) = state.breaker.check_and_record(sender, raw_tok) {
+            if let Err(cooldown) = state.breaker.check_and_record(breaker_key, raw_tok) {
                 anyhow::bail!("ERR:CIRCUIT_OPEN (cooldown {cooldown}s)");
             }
             let wire_cfg = state.config.read().unwrap().wire.clone();
-            let tier = wire_cfg.default_tier;
+            let tier = cap_tier(ctx, wire_cfg.default_tier);
             let (final_text, spilled_handle) = match evaluate_wire_guardrail(
                 &clean,
                 tier,
@@ -467,23 +527,27 @@ async fn dispatch_hub_tool(
             let actual_tok = count_tokens(&final_text);
             let baseline = raw_tok.max(200);
             let saved_tok = baseline.saturating_sub(actual_tok);
-            let (_is_new, msg) = state.db.insert_message(
-                &project,
-                &sprint,
-                sender,
-                "agent",
-                recipient,
-                kind,
-                tag,
-                task_id,
-                tier,
-                &final_text,
-                spilled_handle.as_deref(),
-                actual_tok,
-                saved_tok,
-                None,
-                request_id,
-            )?;
+            let (_is_new, msg) = state
+                .store_message(&project, &final_text, |text| {
+                    state.db.insert_message(
+                        &project,
+                        &sprint,
+                        sender,
+                        sender_type,
+                        recipient,
+                        kind,
+                        tag,
+                        task_id,
+                        tier,
+                        text,
+                        spilled_handle.as_deref(),
+                        actual_tok,
+                        saved_tok,
+                        None,
+                        request_id,
+                    )
+                })
+                .await?;
             let _ = state.db.record_savings(
                 &project,
                 Some(sender),
@@ -496,9 +560,6 @@ async fn dispatch_hub_tool(
                 0,
                 true,
             );
-            if let Some(nats) = &state.nats {
-                let _ = nats.publish_board_msg(&msg).await;
-            }
             state.emit_event("message", &project, serde_json::to_value(&msg)?);
             state.sync_metrics_kv(&project).await;
             json!({
@@ -509,11 +570,7 @@ async fn dispatch_hub_tool(
             })
         }
         "board_wait" => {
-            let agent = args
-                .get("agent")
-                .and_then(|v| v.as_str())
-                .unwrap_or(default_agent)
-                .to_string();
+            let agent = guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let timeout_secs = args
                 .get("timeout_secs")
@@ -522,8 +579,7 @@ async fn dispatch_hub_tool(
                 .min(60);
 
             let existing = state
-                .db
-                .list_messages(&project, Some(&sprint), after, Some(&agent), 20)?;
+                .messages(&project, Some(&sprint), after, Some(&agent), 20)?;
             if !existing.is_empty() {
                 json!({"messages": existing, "timed_out": false})
             } else {
@@ -600,11 +656,11 @@ async fn dispatch_hub_tool(
                 if let Some(slug) = args.get("section_slug").and_then(|v| v.as_str()) {
                     let sec = state
                         .db
-                        .get_plan_section(plan_id, slug)?
+                        .get_plan_section_for_project(&project, plan_id, slug)?
                         .ok_or_else(|| anyhow::anyhow!("section `{slug}` not found"))?;
                     serde_json::to_value(sec)?
                 } else {
-                    let toc = state.db.get_plan_toc(plan_id)?;
+                    let toc = state.db.get_plan_toc_for_project(&project, plan_id)?;
                     json!({"plan_id": plan_id, "sections": toc})
                 }
             } else {
@@ -632,7 +688,11 @@ async fn dispatch_hub_tool(
                         .and_then(|v| v.as_str())
                         .unwrap_or("snippet.txt");
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).map(str::to_string);
-                    let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let mut pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if is_guest(ctx) {
+                        guest_scratch_room(state, content.len()).map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
+                        pin = false;
+                    }
                     let obj = state
                         .store_scratch_blob(
                             &project,
@@ -653,7 +713,7 @@ async fn dispatch_hub_tool(
                         .ok_or_else(|| anyhow::anyhow!("missing `handle` for scratch get"))?;
                     let obj = state
                         .db
-                        .get_scratch_meta(handle)?
+                        .get_scratch_meta_for_project(&project, handle)?
                         .ok_or_else(|| anyhow::anyhow!("scratch handle `{handle}` not found"))?;
                     let raw = state.load_scratch_blob(&obj).await?;
                     let text = String::from_utf8_lossy(&raw).to_string();
@@ -689,15 +749,15 @@ async fn dispatch_hub_tool(
                         summary_ids: json_i64_vec(args.get("summary_ids")),
                         prompt_ids: json_i64_vec(args.get("prompt_ids")),
                     };
-                    let (obs, sums, prompts) = state.db.fetch_memory_records(&req)?;
+                    let (obs, sums, prompts) = state.fetch_memory(&project, &req)?;
                     json!({"observations": obs, "summaries": sums, "prompts": prompts})
                 }
                 "summaries" => {
-                    let sums = state.db.list_summaries(&project, limit)?;
+                    let sums = state.summaries(&project, limit)?;
                     json!({"summaries": sums})
                 }
                 "prompts" => {
-                    let prompts = state.db.list_prompts(&project, None, limit)?;
+                    let prompts = state.prompts(&project, None, limit)?;
                     json!({"prompts": prompts})
                 }
                 other => anyhow::bail!("unknown mem_query action `{other}`"),
@@ -759,10 +819,7 @@ async fn dispatch_hub_tool(
                 .get("reason")
                 .and_then(|v| v.as_str())
                 .unwrap_or("Agent-proposed refinement via MCP");
-            let author = args
-                .get("author")
-                .and_then(|v| v.as_str())
-                .unwrap_or(default_agent);
+            let author = &guest_name(ctx, args.get("author").and_then(|v| v.as_str()).unwrap_or(default_agent));
             let targets: Vec<String> = args
                 .get("target_agents")
                 .and_then(|v| v.as_array())
@@ -777,7 +834,13 @@ async fn dispatch_hub_tool(
             if settings.skill_evolve_mode == "manual" {
                 anyhow::bail!("project `{project}` has skill_evolve_mode=manual");
             }
-            let target_status = if settings.skill_evolve_mode == "suggest" {
+            // Active skills are fed to the host's agents, so a guest can only suggest new ones.
+            if is_guest(ctx) {
+                if let Some(s) = slug.filter(|s| matches!(state.db.get_skill(&project, s), Ok(Some(_)))) {
+                    anyhow::bail!("guests cannot change the existing skill `{s}`; propose a new slug");
+                }
+            }
+            let target_status = if settings.skill_evolve_mode == "suggest" || is_guest(ctx) {
                 "proposed"
             } else {
                 "active"

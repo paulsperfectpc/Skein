@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1481,6 +1482,172 @@ def test_v2_overview_settings_and_byom_test(base_url: str, byom_url: str) -> str
     )
 
 
+def create_invite(base_url: str, project: str, body: Dict[str, Any], headers: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+    st, v = http_json(base_url, "POST", f"/api/v1/projects/{project}/invites", body, headers=headers)
+    assert st == 201, f"invite create failed: {st} {v}"
+    return v["invite"]["id"], v["token"]
+
+
+def test_v21_guest_jail(base_url: str) -> str:
+    mine, other = "/api/v1/projects/e2e-guest", "/api/v1/projects/e2e-private"
+    http_json(base_url, "POST", f"{mine}/messages", {"sender": "Host", "text": "hello guest", "sprint": "s1"})
+    http_json(base_url, "POST", f"{other}/messages", {"sender": "Host", "text": "canary-private", "sprint": "s1"})
+    invite_id, token = create_invite(base_url, "e2e-guest", {"label": "Alex", "expires_in_secs": 3600})
+    guest = {"X-Skein-Invite": token}
+
+    st, sess = http_json(base_url, "GET", "/api/v1/guest/session", headers=guest)
+    assert st == 200, f"guest session failed: {st} {sess}"
+    st, msgs = http_json(base_url, "GET", f"{mine}/messages", headers=guest)
+    assert st == 200 and "hello guest" in json.dumps(msgs), f"guest cannot read its board: {st} {msgs}"
+
+    # This hub is in open mode, where a request without a key may do anything. A guest key may not.
+    refused = [
+        ("GET", f"{other}/messages", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", "/api/v1/projects", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", "/api/v1/memory/config", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", "/api/v1/admin/audit", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", f"{mine}/settings", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", f"{mine}/invites", "ERR:PROJECT_FORBIDDEN"),
+        ("GET", f"{mine}/memory/search?q=x", "ERR:SCOPE_DENIED"),
+        ("POST", f"{mine}/wake", "ERR:SCOPE_DENIED"),
+    ]
+    for method, path, code in refused:
+        body = {"target_agent": "All", "prompt": "x"} if method == "POST" else None
+        st, v = http_json(base_url, method, path, body, headers=guest)
+        assert (st, v.get("code")) == (403, code), f"guest {method} {path}: {st} {v}"
+
+    # The same rules hold for an agent on /mcp with the key in the URL.
+    def tool(name: str, args: Dict[str, Any]) -> Tuple[int, Any]:
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
+        return http_json(base_url, "POST", f"/mcp?invite={token}", call)
+
+    st, v = tool("board_sync", {})
+    assert st == 200 and "hello guest" in json.dumps(v), f"guest MCP failed: {st} {v}"
+    st, v = tool("board_sync", {"project": "e2e-private"})
+    assert st == 403 and "canary-private" not in json.dumps(v), f"guest MCP left its project: {st} {v}"
+
+    st, v = http_json(
+        base_url, "POST", f"{mine}/messages", {"sender": "Host", "sender_type": "human", "text": "hi"}, headers=guest
+    )
+    assert st == 201 and v["message"]["sender"] == "Host (guest:Alex)", f"guest can pose as the host: {st} {v}"
+
+    st, _, page = http_req(base_url, "GET", f"/join/{token}")
+    assert st == 200 and b"<html" in page.lower() and token.encode() not in page, f"join page failed: {st}"
+    st, listed = http_json(base_url, "GET", f"{mine}/invites")
+    assert st == 200 and token not in json.dumps(listed), "raw guest key came back from the invite list"
+
+    st, _ = http_json(base_url, "POST", f"{mine}/invites/{invite_id}/revoke", {})
+    assert st == 200, f"revoke failed: {st}"
+    for headers in (guest, {"X-Skein-Invite": "skn_inv_wrong"}):
+        st, v = http_json(base_url, "GET", f"{mine}/messages", headers=headers)
+        assert (st, v.get("code")) == (401, "ERR:INVITE_INVALID"), f"dead key still works: {st} {v}"
+    return f"{len(refused)} routes + MCP refused in open mode, guest name marked, kick is immediate"
+
+
+def test_v21_project_encryption(base_url: str, hub_data: Optional[Path]) -> str:
+    path = "/api/v1/projects/e2e-sealed"
+    canary = "quartz-zebra-canary"
+    st, v = http_json(base_url, "POST", f"{path}/encryption", {"enabled": True})
+    assert st == 200 and v.get("enabled") is True, f"encryption failed: {st} {v}"
+    invite_id, _ = create_invite(base_url, "e2e-sealed", {"label": "Alex"})
+    http_json(base_url, "POST", f"{path}/messages", {"sender": "Host", "text": canary, "sprint": "s1"})
+    st, v = http_json(base_url, "POST", f"{path}/encryption", {"enabled": True, "rotate": True})
+    assert st == 200, f"key rotation failed: {st} {v}"
+    http_json(base_url, "POST", f"{path}/invites/{invite_id}/revoke", {})
+    st, v = http_json(base_url, "GET", f"{path}/messages")
+    assert st == 200 and canary in json.dumps(v), f"host lost access after rotate + revoke: {st} {v}"
+    if hub_data is None:
+        return "host still reads after rotate + revoke (files not checked on an external hub)"
+    found = [f.name for f in hub_data.rglob("*") if f.is_file() and canary.encode() in f.read_bytes()]
+    assert not found, f"plaintext on disk in {found}"
+    return "nothing readable in the hub's files, host still reads after rotate + revoke"
+
+
+def test_v21_byom_vault_and_import(base_url: str, byom_url: str, tmpdir: Path) -> str:
+    cfg_path, secret = "/api/v1/memory/config", "sk-e2e-write-only"
+    ollama = {"provider": "ollama", "base_url": byom_url, "model": "qwen3:4b"}
+    try:
+        st, v = http_json(
+            base_url, "PATCH", cfg_path, {**ollama, "provider": "openai", "reasoning_effort": "high", "api_key": secret}
+        )
+        assert st == 200 and v["api_key_configured"] is True, f"BYOM save failed: {st} {v}"
+        st, got = http_json(base_url, "GET", cfg_path)
+        assert got["reasoning_effort"] == "high" and got["provider_presets"], f"BYOM config not saved: {got}"
+        assert secret not in json.dumps([v, got]), "stored API key came back from the API"
+        st, v = http_json(base_url, "POST", "/api/v1/memory/test", {"base_url": "http://127.0.0.1:9/v1"})
+        assert st == 400, f"the saved key may be sent to a new address: {st} {v}"
+        _, v = http_json(base_url, "PATCH", cfg_path, {"reasoning_effort": "extreme"})
+        assert v["reasoning_effort"] == "off", f"an unknown effort must fall back to off: {v}"
+    finally:
+        http_json(base_url, "PATCH", cfg_path, {"provider": "openai", "api_key": ""})
+        http_json(base_url, "PATCH", cfg_path, {**ollama, "reasoning_effort": "off"})
+
+    source = tmpdir / "claude-mem.db"
+    db = sqlite3.connect(source)
+    db.executescript(
+        """
+        CREATE TABLE sdk_sessions (content_session_id TEXT, memory_session_id TEXT, project TEXT, user_prompt TEXT,
+            started_at_epoch INTEGER, status TEXT, prompt_counter INTEGER);
+        CREATE TABLE user_prompts (content_session_id TEXT, prompt_number INTEGER, prompt_text TEXT,
+            created_at_epoch INTEGER);
+        CREATE TABLE observations (memory_session_id TEXT, project TEXT, type TEXT, title TEXT, subtitle TEXT,
+            facts TEXT, narrative TEXT, concepts TEXT, files_read TEXT, files_modified TEXT, prompt_number INTEGER,
+            discovery_tokens INTEGER, created_at_epoch INTEGER);
+        CREATE TABLE session_summaries (memory_session_id TEXT, project TEXT, request TEXT, investigated TEXT,
+            learned TEXT, completed TEXT, next_steps TEXT, created_at_epoch INTEGER);
+        INSERT INTO sdk_sessions VALUES ('e2e-c1','e2e-m1','e2e-import','hi',1700000000,'completed',1);
+        INSERT INTO observations VALUES
+            ('e2e-m1','e2e-import','decision','Imported canary',NULL,'[]','n','[]','[]','[]',1,5,1700000000);
+        """
+    )
+    db.close()
+    counts = []
+    for _ in range(2):
+        st, _, raw = http_req(base_url, "POST", "/api/v1/memory/import", raw_bytes=source.read_bytes())
+        assert st == 200, f"import failed: {st} {raw!r}"
+        counts.append(json.loads(raw)["observations"])
+    assert counts == [1, 0], f"a second import must add nothing: {counts}"
+    st, v = http_json(base_url, "GET", "/api/v1/projects/e2e-import/memory/search?q=Imported")
+    assert st == 200 and len(v["results"]) == 1, f"imported memory not found: {st} {v}"
+    return "effort saved, API key write-only and pinned to its address, claude-mem.db imported once"
+
+
+def test_v21_cli_invite_on_strict_hub(skein_bin: str, strict_url: str, admin_key: str, tmpdir: Path) -> str:
+    def skein(who: str, *args: str) -> Tuple[int, str]:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SKEIN_")}
+        env["SKEIN_HOME"] = str(tmpdir / f"home-{who}")
+        if who == "host":
+            env["SKEIN_API_KEY"] = admin_key
+        out = subprocess.run([skein_bin, *args], env=env, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+        return out.returncode, out.stdout + out.stderr
+
+    code, out = skein("host", "connect", strict_url, "--project", "e2e-cli")
+    assert code == 0, f"host connect failed: {out}"
+    code, out = skein("host", "invite", "create", "Alex", "--deny", "git")
+    assert code == 0, f"invite create failed: {out}"
+    token = next(word for word in out.split() if word.startswith("skn_inv_"))
+    code, out = skein("guest", "connect", strict_url, "--invite", token)
+    assert code == 0, f"guest connect failed: {out}"
+    code, out = skein("guest", "post", "hello from a friend", "--from", "Bot")
+    assert code == 0, f"guest post failed: {out}"
+    code, out = skein("host", "sync")
+    assert code == 0 and "Bot (guest:Alex)" in out, f"host does not see the guest: {out}"
+    for denied in (["git", "status"], ["invite", "list"], ["post", "x", "--project", "e2e-other"]):
+        code, out = skein("guest", *denied)
+        assert code != 0 and "403" in out, f"guest may run {denied}: {out}"
+
+    code, out = skein("host", "invite", "list")
+    assert code == 0 and token not in out, "raw guest key came back from invite list"
+    invite_id = json.loads(out)["invites"][0]["id"]
+    code, out = skein("host", "invite", "revoke", invite_id)
+    assert code == 0, f"revoke failed: {out}"
+    code, out = skein("guest", "sync")
+    assert code != 0 and "401" in out, f"kicked guest still gets in: {out}"
+    st, _ = http_json(strict_url, "GET", "/api/v1/projects/e2e-cli/messages")
+    assert st == 401, f"strict hub answered a request without a key: {st}"
+    return "create, join, post, 3 refusals, list, revoke; no key gets 401"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Skein Cross-Seam E2E QA Suite")
     parser.add_argument(
@@ -1549,6 +1716,10 @@ def main() -> int:
         runner.run_check("10. [v2] Auto-Skills IR, Agent Swap, Managed AGENTS.md & 1-Click Revert", lambda: test_v2_skills_and_agent_swap(open_url))
         runner.run_check("11. [v2] Multi-Machine Visual Git Snapshots & Credential URL Scrubbing", lambda: test_v2_visual_git_snapshots_and_scrubbing(open_url))
         runner.run_check("12. [v2] Quirky Overview, Dedicated Settings (PAT Mask) & BYOM Test", lambda: test_v2_overview_settings_and_byom_test(open_url, byom_url))
+        hub_data = None if args.hub_url else tmpdir / "open" / "hub_data"
+        runner.run_check("13. [v2.1] Guest key jail in open mode, MCP, join page & kick", lambda: test_v21_guest_jail(open_url))
+        runner.run_check("14. [v2.1] Per-project encryption at rest, rotate & revoke", lambda: test_v21_project_encryption(open_url, hub_data))
+        runner.run_check("15. [v2.1] BYOM effort, write-only API key & claude-mem.db upload", lambda: test_v21_byom_vault_and_import(open_url, byom_url, tmpdir))
 
         if not args.skip_strict:
             strict_admin_key = "skn_e2e_bootstrap_admin_token"
@@ -1563,6 +1734,7 @@ def main() -> int:
             )
             procs.extend(p_strict)
             runner.run_check("7. Phase-5 Strict Trust allowlist, revocation & audit", lambda: test_phase5_strict_security(strict_url))
+            runner.run_check("16. [v2.1] skein invite / connect --invite against a strict hub", lambda: test_v21_cli_invite_on_strict_hub(args.bin, strict_url, strict_admin_key, tmpdir))
 
         passed = sum(1 for r in runner.results if r["ok"])
         failed = sum(1 for r in runner.results if not r["ok"])

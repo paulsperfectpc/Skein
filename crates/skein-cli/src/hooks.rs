@@ -28,6 +28,14 @@ pub async fn run_hook(
                 .unwrap_or(false)
         });
 
+    // Hooks fire in every folder. A guest's prompts and tool output are not for the host's Hub.
+    if client.invite().is_some() {
+        if is_antigravity {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
+
     // Read stdin JSON (Claude Code / Codex / Antigravity camelCase protojson) without hanging if empty
     let mut stdin_buf = String::new();
     if !atty_stdin() {

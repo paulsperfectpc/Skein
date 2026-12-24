@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { LiveTransportState } from '../api';
+import { allowedViews, guest } from '../guest';
 import type { ActiveView, GitOverview, HubInfo, MetricsSnapshot, Project } from '../types';
 import { formatTokens } from '../utils';
 
@@ -58,7 +59,8 @@ export function Sidebar({
   }, []);
 
   const currentProject = projects.find((p) => p.slug === project);
-  const currentLabel = currentProject?.name || project;
+  const currentLabel = guest()?.project_name || currentProject?.name || project;
+  const views = allowedViews();
   const initials = currentLabel.slice(0, 2).toUpperCase();
 
   const transportDot =
@@ -136,7 +138,7 @@ export function Sidebar({
           <button
             type="button"
             class="sidebar-brand"
-            onClick={() => go('overview')}
+            onClick={() => go(views[0])}
             title="Skein — Interwoven agent context."
           >
             <svg width="26" height="26" viewBox="0 0 32 32" aria-hidden="true" style="flex-shrink:0">
@@ -158,7 +160,7 @@ export function Sidebar({
             {!collapsed && (
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                 <span class="sidebar-brand-title">Skein</span>
-                <span class="sidebar-brand-ver">v{info?.version || '2.0'}</span>
+                {info && <span class="sidebar-brand-ver">v{info.version}</span>}
               </span>
             )}
           </button>
@@ -179,6 +181,7 @@ export function Sidebar({
           <button
             type="button"
             class={`proj-trigger ${collapsed ? 'proj-trigger-collapsed' : ''}`}
+            disabled={!!guest()}
             onClick={() => setDropdownOpen((o) => !o)}
             title={`Project: ${currentLabel}`}
             aria-expanded={dropdownOpen}
@@ -190,7 +193,7 @@ export function Sidebar({
                 <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:left">
                   {currentLabel}
                 </span>
-                <span style="color:var(--text-dim);font-size:11px">▾</span>
+                {!guest() && <span style="color:var(--text-dim);font-size:11px">▾</span>}
               </>
             )}
           </button>
@@ -251,7 +254,7 @@ export function Sidebar({
 
         {/* Clean Single-Column Navigation */}
         <nav class="sidebar-nav" aria-label="Workspace Sections">
-          {navItems.map((item) => (
+          {navItems.filter((item) => views.includes(item.id)).map((item) => (
             <button
               key={item.id}
               type="button"
@@ -299,7 +302,7 @@ export function Sidebar({
             )}
           </div>
 
-          <button
+          {!guest() && (<button
             type="button"
             class={`nav-item ${view === 'settings' ? 'active' : ''}`}
             onClick={() => go('settings')}
@@ -309,7 +312,7 @@ export function Sidebar({
               ⚙
             </span>
             {!collapsed && <span>Settings</span>}
-          </button>
+          </button>)}
 
           <button
             type="button"

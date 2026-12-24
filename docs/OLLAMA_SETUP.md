@@ -129,7 +129,9 @@ docker exec -it skein-ollama ollama pull qwen3:4b
 
 ## 5. Other Supported BYOM Providers
 
-You can switch providers anytime via `skein init`, `skein.toml`, or the **Memory → BYOM Settings** panel in the Web Dashboard (`PATCH /api/v1/memory/config`):
+You can switch providers anytime via `skein init`, `skein.toml`, or **Settings → Memory & BYOM** in the Web Dashboard (`PATCH /api/v1/memory/config`).
+
+There you can also paste an API key instead of setting an environment variable: it is stored encrypted and never shown again. **Effort** (`Off / Low / Medium / High`) sets how much the model thinks first. `Off` is the default, and is the fastest and cheapest.
 
 | Provider Key | Example `base_url` | Example `model` | Notes |
 | :--- | :--- | :--- | :--- |
@@ -138,7 +140,7 @@ You can switch providers anytime via `skein init`, `skein.toml`, or the **Memory
 | `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` | Set `OPENAI_API_KEY` env var |
 | `gemini` | `https://generativelanguage.googleapis.com` | `gemini-2.5-flash` | Set `GEMINI_API_KEY` env var |
 | `openrouter` | `https://openrouter.ai/api/v1` | `qwen/qwen-2.5-coder-7b-instruct` | Set `OPENROUTER_API_KEY` env var |
-| `anthropic` | `https://api.anthropic.com` | `claude-haiku-4-5` | Separate pay-as-you-go API key (`ANTHROPIC_API_KEY`) |
+| `anthropic` | `https://api.anthropic.com` | `claude-haiku-5-5` | Separate pay-as-you-go API key (`ANTHROPIC_API_KEY`) |
 | `deterministic` | *(none)* | `rule-based` | Tier-0 zero-LLM heuristic extractor (0 GPU, 0 API cost) |
 
 > **Zero-Burn Verification:** Open the Skein Web Dashboard (`http://127.0.0.1:8787`) or query `GET /api/v1/metrics` and confirm:

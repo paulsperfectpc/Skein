@@ -1,0 +1,59 @@
+# Installs the Skein CLI for the current user on Windows 10, 11 or Server. No admin rights needed.
+#   irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
+# Options: $env:SKEIN_VERSION, $env:SKEIN_INSTALL_DIR, $env:SKEIN_DOWNLOAD_URL
+& {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'  # The progress bar makes Windows PowerShell downloads crawl.
+    [Net.ServicePointManager]::SecurityProtocol =
+        [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    $asset = 'skein-windows-x64.zip'
+    $releases = 'https://github.com/paulsperfectpc/Skein/releases'
+    $url = "$releases/latest/download"
+    if ($env:SKEIN_VERSION) { $url = "$releases/download/v$($env:SKEIN_VERSION -replace '^v')" }
+    if ($env:SKEIN_DOWNLOAD_URL) { $url = $env:SKEIN_DOWNLOAD_URL }
+    $dir = Join-Path $env:LOCALAPPDATA 'Programs\Skein'
+    if ($env:SKEIN_INSTALL_DIR) { $dir = $env:SKEIN_INSTALL_DIR }
+
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid())
+    New-Item -ItemType Directory $tmp | Out-Null
+    try {
+        Write-Host "Downloading $asset"
+        Invoke-WebRequest -UseBasicParsing "$url/$asset" -OutFile "$tmp\$asset"
+        Invoke-WebRequest -UseBasicParsing "$url/SHA256SUMS.txt" -OutFile "$tmp\sums"
+
+        $line = Get-Content "$tmp\sums" | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
+        $got = (Get-FileHash -Algorithm SHA256 "$tmp\$asset").Hash
+        if (-not $line -or ($line -split '\s+')[0] -ne $got) {
+            throw "Checksum mismatch for $asset. Nothing was installed."
+        }
+
+        Expand-Archive "$tmp\$asset" "$tmp\out"
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        try {
+            Copy-Item -Force "$tmp\out\skein.exe" "$dir\skein.exe"
+        } catch {
+            throw "Could not replace $dir\skein.exe. If Skein is running, close it (or run 'skein runner uninstall-service') and try again."
+        }
+    } finally {
+        Remove-Item -Recurse -Force $tmp
+    }
+
+    # Read and write the raw value: the usual API would expand %VARIABLES% in the user's PATH for good.
+    $key = Get-Item 'HKCU:\Environment'
+    $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+    if (($path -split ';') -notcontains $dir) {
+        $new = (@($path.TrimEnd(';'), $dir) | Where-Object { $_ }) -join ';'
+        Set-ItemProperty 'HKCU:\Environment' Path $new -Type ExpandString
+        # Setting any variable this way tells open programs that the environment changed.
+        [Environment]::SetEnvironmentVariable('SKEIN_PATH_REFRESH', $null, 'User')
+        Write-Host "Added $dir to your PATH. Terminals that are already open need a restart."
+    }
+    if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
+
+    Write-Host "Installed $(& "$dir\skein.exe" --version) to $dir\skein.exe"
+    if (-not (Get-Command nats-server -ErrorAction SilentlyContinue)) {
+        Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
+    }
+    Write-Host 'Start a Hub with: skein up      Join one with: skein connect <hub-url> --invite <key>'
+}

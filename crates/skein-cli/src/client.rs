@@ -7,6 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use skein_core::config::ClientConfig;
+use skein_core::crypto::ENC_TEXT_PREFIX;
 use skein_core::security::{compute_device_fingerprint, sign_hmac_request};
 
 pub struct SkeinClient {
@@ -30,7 +31,18 @@ impl SkeinClient {
         Self::from_config(ClientConfig::load_or_default())
     }
 
+    /// The guest invite key, when this machine joined someone else's Hub.
+    pub fn invite(&self) -> Option<&str> {
+        self.cfg.invite_token.as_deref().filter(|t| !t.is_empty())
+    }
+
     pub fn resolve_project(&self, explicit: Option<&str>) -> String {
+        // An invite names its project exactly, so it must not be turned into a slug.
+        if let (Some(_), Some(p)) = (self.invite(), &self.cfg.default_project) {
+            if explicit.is_none_or(|e| e.trim().is_empty() || sanitize_slug(e) == sanitize_slug(p)) {
+                return p.clone();
+            }
+        }
         if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
             return sanitize_slug(p);
         }
@@ -48,6 +60,13 @@ impl SkeinClient {
             if let Ok(v) = HeaderValue::from_str(fp) {
                 map.insert(HeaderName::from_static("x-device-fp"), v);
             }
+        }
+        // The host's own key must never travel to a Hub we are only a guest on.
+        if let Some(token) = self.invite() {
+            if let Ok(v) = HeaderValue::from_str(token) {
+                map.insert(HeaderName::from_static("x-skein-invite"), v);
+            }
+            return map;
         }
         let key = self
             .cfg
@@ -229,7 +248,12 @@ impl SkeinClient {
         }
 
         // Primary: Native NATS push subscription (zero polling turns!)
-        if let Ok(client) = async_nats::connect(&self.cfg.nats_url).await {
+        // Guests have no NATS access; the configured address would be their own local server.
+        let nats = match self.invite() {
+            Some(_) => None,
+            None => async_nats::connect(&self.cfg.nats_url).await.ok(),
+        };
+        if let Some(client) = nats {
             let p = skein_hub::nats_bus::sanitize_subject_token(project);
             let s = skein_hub::nats_bus::sanitize_subject_token(sprint);
             let a = skein_hub::nats_bus::sanitize_subject_token(agent);
@@ -250,10 +274,21 @@ impl SkeinClient {
             })
             .await;
 
-            return match wait_res {
-                Ok(found) => Ok(found),
-                Err(_) => Ok(None),
+            let Ok(Some(mut found)) = wait_res else {
+                return Ok(None);
             };
+            // An encrypted project's messages are sealed on NATS; the Hub returns the readable text.
+            let msg = &found["messages"][0];
+            if msg["text"].as_str().is_some_and(|t| t.starts_with(ENC_TEXT_PREFIX)) {
+                let before = msg["id"].as_i64().unwrap_or(1) - 1;
+                let clear = self
+                    .get_json(&format!(
+                        "/api/v1/projects/{project}/messages?sprint={sprint}&after={before}&to={agent}&limit=1"
+                    ))
+                    .await?;
+                found["messages"] = clear["messages"].clone();
+            }
+            return Ok(Some(found));
         }
 
         // Automatic fallback: HTTPS SSE/delta wait when NATS port is blocked

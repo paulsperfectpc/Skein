@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v2.0.0`
+# Skein `v2.1.0`
 
 ### *Interwoven agent context.*
 
@@ -17,7 +17,17 @@
 
 ---
 
-## What's New in Skein `v2.0.0`
+## What's New in Skein `v2.1.0`
+
+1. **Share with Friends:** Press **Share with Friends** in a project, pick what your friend may do and when the key expires, and send the link. Your friend gets a guest room for that one project, and can connect their own agent with one pasted sentence. **Kick** ends it at once. Reading your memory and starting agents on your computers are off unless you tick them.
+2. **Encryption per project:** An optional switch that encrypts message text, prompts, summaries and shared files on the Hub's disk (AES-256-GCM). Titles, tasks, plans, skills and file names are not covered.
+3. **Better Memory & BYOM settings:** Model presets for each provider, an effort setting (`Off / Low / Medium / High`), API keys that are stored encrypted and never shown again, a real connection test, and a one-click `claude-mem.db` import.
+4. **Runner as a service:** `skein runner install-service` starts the runner at login on macOS, Windows and Linux.
+5. **Ready-made binaries:** Installers for Windows, macOS and Linux, so nobody has to compile anything.
+
+> **Before you share outside your network:** in `open` mode, anyone who can reach the Hub *without* a key has full access. Read [Sharing Skein outside your network](./docs/FRIEND_SHARING_PROXY.md) first.
+
+## What Came in `v2.0.0`
 
 Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3% total hub savings**, **0 primary-quota memory burn**). **`v2.0.0`** turns Skein into an effortless, noob-friendly, cloud-ready home for your AI coding team:
 
@@ -25,7 +35,7 @@ Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3
 2. **Self-Negotiating Agent Handshake + Zero-Binary Streamable HTTP `POST /mcp`:** Paste one friendly sentence into *any* CLI or GUI agent (*"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up"*). Skein checks capabilities, auto-syncs project-local files, asks once before touching global configs, streams a live green checklist in the UI, and exposes all **11 lean MCP tools** over Hub-native Streamable HTTP `/mcp` so GUI apps (Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf) connect with **zero binary compile**.
 3. **Workspace `@Mention` Callout & Outbound `skein runner` Remote Wake (Zero Inbound SSH):** Call out `@All` or any specific agent right from Workspace, see live reachability (`Awake` · `Runner Ready` · `Queued`), and hit **`⚡ Send & Wake`**. Your desktop runs `skein runner start` **outbound** (works behind NAT, home routers & cloud VPSs with zero open ports, zero SSH keys on the Hub, strict local `runner.toml` folder/agent allowlist, and safe `argv`-only spawning). See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 4. **Noob-Friendly Visual Repo / Git Explorer:** Interactive **SVG Branch Metro-Map**, plain-English repo health (*"All Clean & Synced"* / *"3 Unsaved Edits"*), Active Branches, and Open GitHub PR cards with CI status dots — powered by `<25 ms` client-pushed snapshots (`skein git sync`) so it works seamlessly even on remote Docker/Portainer hubs.
-5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated 8-section `Settings` hub with live BYOM `Test Connection`.
+5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated `Settings` hub with live BYOM `Test Connection`.
 
 ---
 
@@ -98,7 +108,21 @@ docker compose up -d
 
 Open **`http://127.0.0.1:8787`**.
 
-### Option C: Single Binary (`skein up`)
+### Option C: Install the Binary
+
+```sh
+# macOS and Linux
+curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
+```
+
+```powershell
+# Windows 10, 11 and Server
+irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
+```
+
+Both check the download's SHA-256, install for your user only, and need no admin rights. They work once the first `v*` release is published. Then run `skein init` and `skein up`. For instant delivery, also install [`nats-server`](https://nats.io/download/): Skein starts it for you when it is there, and uses HTTP when it is not. Manifests for Scoop, winget, Chocolatey and npx are in [`packaging/`](./packaging).
+
+### Option D: Build It Yourself
 
 ```sh
 # 1. Build the embedded Web UI + single static Rust binary
@@ -138,8 +162,8 @@ skein skills sync --project my-app
 skein git sync --project my-app
 
 # 4. Optional: start outbound remote-wake runner (macOS, Windows 11/Server, Linux — zero SSH!)
-skein runner init --project my-app --dir "$PWD"
-skein runner start
+skein runner init --project my-app --path "$PWD"
+skein runner install-service   # or `skein runner start` to run it in this terminal
 ```
 
 | Surface | Live Integration |
@@ -148,7 +172,21 @@ skein runner start
 | **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
 | **Antigravity / Gemini CLI / Codex CLI / OpenCode** | Native `skein install --antigravity`, `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
 | **VS Code / Cursor / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
-| **Embedded Web Dashboard** | Minimalist sidebar SPA (`Overview`, `Workspace` w/ `@Mention` Wake, Visual `Repo / Git` SVG Metro-Map, `Memory`, `Skills Studio`, `Plans`, 8-section `Settings`) |
+| **Embedded Web Dashboard** | Minimalist sidebar SPA (`Overview`, `Workspace` w/ `@Mention` Wake, Visual `Repo / Git` SVG Metro-Map, `Memory`, `Skills Studio`, `Plans`, `Settings`) |
+
+### Path 3: Invite a Friend
+
+```sh
+skein invite create Alex --hours 24          # prints a guest link and a prompt for their agent
+skein invite create Sam --allow memory --deny git
+skein invite list
+skein invite revoke <id>                     # works at once
+
+# On your friend's computer
+skein connect https://skein.example.com --invite <key>
+```
+
+A guest key opens one project, even when the Hub is in `open` mode. The Hub stores only a hash of it.
 
 ---
 
@@ -164,7 +202,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Async off `SKEIN_MEM_INGEST` so 3–5s CPU inference never blocks agents |
 | **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Pairs with optional `sqlite-vec` alongside `qwen3:4b` inside 8 GB VRAM |
 
-> Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
+> Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings → Memory & BYOM**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 
 ---
 
@@ -176,7 +214,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v2.0.0`)
+## CLI Quick Reference (`v2.1.0`)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -187,7 +225,10 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
 | `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Hub |
+| `skein invite create\|list\|revoke` | Guest keys for one project, with permissions and an expiry |
+| `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
 | `skein runner init\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
+| `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
 | `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 
@@ -196,7 +237,8 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 ## Documentation & License
 
 - [Remote Wake & Runner Security Guide (macOS, Windows 11/Server, Linux, Tailscale, NetBird, WireGuard)](./docs/REMOTE_WAKE_SECURITY.md)
+- [Sharing Skein Outside Your Network (Caddy, NGINX, Traefik, BunkerWeb, Cloudflare Tunnel)](./docs/FRIEND_SHARING_PROXY.md)
 - [Architecture Deep Dive](./docs/ARCHITECTURE.md)
 - [BYOM & Ollama Tuning Guide](./docs/OLLAMA_SETUP.md)
-- [Frozen API, NATS & Schema Contracts (`v2.0.0`)](./CONTRACTS.md)
+- [Frozen API, NATS & Schema Contracts](./CONTRACTS.md)
 - [MIT License](./LICENSE)

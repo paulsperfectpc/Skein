@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
+import { guest } from '../guest';
 import type { GitCommit, GitOverview } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
 
@@ -217,7 +218,7 @@ export function GitExplorerPage({
           </p>
         </div>
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        {!guest() && (<div style="display:flex;gap:8px;flex-wrap:wrap">
           <button type="button" class="btn" onClick={() => void copySyncCmd()}>
             📋 Copy `skein git sync`
           </button>
@@ -232,7 +233,7 @@ export function GitExplorerPage({
           <button type="button" class="btn btn-ghost" onClick={onGoSettingsGit}>
             ⚙ Repo Settings
           </button>
-        </div>
+        </div>)}
       </div>
 
       {/* Plain-English Health Banner */}
@@ -298,7 +299,10 @@ export function GitExplorerPage({
             style="max-width:460px;margin:0 auto 14px;text-align:left"
           >{`# Inside your project repository:
 skein git sync --project ${project}`}</pre>
-          <div style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap">
+          <div
+            style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap"
+            hidden={!!guest()}
+          >
             <button type="button" class="btn btn-primary" onClick={() => void copySyncCmd()}>
               Copy Sync Command
             </button>

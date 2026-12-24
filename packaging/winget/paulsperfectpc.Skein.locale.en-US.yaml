@@ -1,0 +1,12 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: paulsperfectpc.Skein
+PackageVersion: 2.1.0
+PackageLocale: en-US
+Publisher: paulsperfectpc
+PackageName: Skein
+PackageUrl: https://github.com/paulsperfectpc/Skein
+License: MIT
+LicenseUrl: https://github.com/paulsperfectpc/Skein/blob/main/LICENSE
+ShortDescription: Coordination hub, shared memory and remote wake for AI coding agents
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

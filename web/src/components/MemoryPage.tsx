@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
+import { guest } from '../guest';
 import type {
   HubInfo,
   MemorySearchResult,
@@ -115,7 +116,7 @@ export function MemoryPage({
         <div>
           <h1 class="page-title">
             ◈ Memory
-            <span class="badge badge-green">
+            <span class="badge badge-green" hidden={!!guest()}>
               BYOM: {info?.byom_provider || 'ollama'} · {info?.byom_model || 'qwen3:4b'} (0 primary
               tok)
             </span>
@@ -130,7 +131,7 @@ export function MemoryPage({
           <button type="button" class="btn" onClick={() => void loadAll()}>
             ↻ Refresh
           </button>
-          <button type="button" class="btn btn-ghost" onClick={onGoSettingsMemory}>
+          <button type="button" class="btn btn-ghost" hidden={!!guest()} onClick={onGoSettingsMemory}>
             ⚙ Configure BYOM →
           </button>
         </div>
