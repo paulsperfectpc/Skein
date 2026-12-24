@@ -146,13 +146,15 @@ export function activate(context: vscode.ExtensionContext): void {
 
   const connectWs = () => {
     if (disposed || typeof WebSocket === 'undefined') return;
-    const { hubUrl, telemetryUrl, project } = getConfig();
+    const { hubUrl, telemetryUrl, project, apiKey, deviceFp } = getConfig();
     const wsUrl = `${telemetryUrl.replace(/^http/, 'ws')}/ws${
       project ? `?project=${encodeURIComponent(project)}` : ''
     }`;
     try {
       ws?.close();
-      ws = new WebSocket(wsUrl);
+      // WebSocket has no headers, so the Hub reads the key from a subprotocol (hex, to be a valid token).
+      const parts = [apiKey, deviceFp].filter(Boolean).map((v) => Buffer.from(v).toString('hex'));
+      ws = new WebSocket(wsUrl, apiKey ? ['skein', `skein-auth.${parts.join('.')}`] : []);
       ws.onmessage = (evt) => {
         try {
           const env = JSON.parse(String(evt.data)) as { type?: string; data?: MetricsSnapshot };

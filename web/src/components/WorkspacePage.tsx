@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api, type LiveTransportState } from '../api';
+import { can, guest } from '../guest';
 import type {
   GitOverview,
   Message,
@@ -48,6 +49,7 @@ interface WorkspacePageProps {
   scratchObjects: ScratchObject[];
   onSelectSprint: (sprint: string) => void;
   onOpenConnect: () => void;
+  onOpenShare: () => void;
   onGoGit: () => void;
   onGoSettings: (section?: 'scratch' | 'wake') => void;
   onCycleTask: (task: Task, next: TaskStatus) => Promise<void>;
@@ -91,6 +93,7 @@ export function WorkspacePage({
   scratchObjects,
   onSelectSprint,
   onOpenConnect,
+  onOpenShare,
   onGoGit,
   onGoSettings,
   onCycleTask,
@@ -108,7 +111,7 @@ export function WorkspacePage({
   // Agent Comms + @Mention Wake Composer
   const [filterText, setFilterText] = useState('');
   const [targetAgent, setTargetAgent] = useState('All');
-  const [senderName, setSenderName] = useState('Human');
+  const [senderName, setSenderName] = useState(guest()?.label || 'Human');
   const [tag, setTag] = useState('HANDOFF');
   const [taskId, setTaskId] = useState('');
   const [tier, setTier] = useState<WireTier>(defaultTier);
@@ -432,7 +435,7 @@ export function WorkspacePage({
           </div>
 
           {/* Clickable Git Pill */}
-          <button
+          {can('can_view_git') && (<button
             type="button"
             class="git-pill"
             onClick={onGoGit}
@@ -452,7 +455,7 @@ export function WorkspacePage({
                 {git.open_prs.length} PR
               </span>
             ) : null}
-          </button>
+          </button>)}
 
           {/* Live Agent Dots */}
           <div class="pill-row">
@@ -477,13 +480,20 @@ export function WorkspacePage({
           </div>
         </div>
 
-        <button type="button" class="btn btn-primary" onClick={onOpenConnect}>
-          + Connect / Swap Agent
-        </button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          {!guest() && (
+            <button type="button" class="btn btn-accent" onClick={onOpenShare}>
+              Share with Friends
+            </button>
+          )}
+          <button type="button" class="btn btn-primary" onClick={onOpenConnect}>
+            {guest() ? 'Connect My Agent' : '+ Connect / Swap Agent'}
+          </button>
+        </div>
       </div>
 
       {/* 2. Compact Token Savings Strip (Zero clutter) */}
-      <div class="savings-strip">
+      {!guest() && (<div class="savings-strip">
         <div class="savings-strip-metrics">
           <span class="savings-stat">
             ⚡ Saved{' '}
@@ -518,7 +528,7 @@ export function WorkspacePage({
         >
           {expandSavings ? 'Hide Breakdown ▲' : '4-Bucket Breakdown ▾'}
         </button>
-      </div>
+      </div>)}
 
       {expandSavings && metrics?.buckets && (
         <div class="kpi-grid">
@@ -685,6 +695,7 @@ export function WorkspacePage({
                   <button
                     type="button"
                     class="btn btn-sm btn-ghost"
+                    hidden={!!guest()}
                     onClick={() => onGoSettings('wake')}
                   >
                     Runners →
@@ -694,7 +705,7 @@ export function WorkspacePage({
             )}
 
             {/* @Mention Callout & Send & Wake Composer */}
-            <form class="composer-box" onSubmit={handleSendNormal}>
+            {can('can_post_board') && (<form class="composer-box" onSubmit={handleSendNormal}>
               <div class="target-picker-row">
                 <span style="font-size:11.5px;font-weight:700;color:var(--text-muted)">
                   Call out:
@@ -783,10 +794,13 @@ export function WorkspacePage({
                     value={tier}
                     onChange={(e) => setTier((e.target as HTMLSelectElement).value as WireTier)}
                   >
-                    <option value="T0">T0</option>
-                    <option value="T1">T1</option>
-                    <option value="T2">T2</option>
-                    <option value="T3">T3</option>
+                    {(Object.keys(TIER_LIMITS) as WireTier[])
+                      .filter((t) => t <= (guest()?.wire_tier || 'T3'))
+                      .map((t) => (
+                        <option key={t} value={t}>
+                          {t}
+                        </option>
+                      ))}
                   </select>
                   <span
                     class="mono"
@@ -811,7 +825,7 @@ export function WorkspacePage({
                   >
                     {posting ? 'Sending…' : 'Send'}
                   </button>
-                  <button
+                  {can('can_wake_runners') && (<button
                     type="button"
                     class="btn btn-wake"
                     disabled={posting || waking || !text.trim()}
@@ -819,14 +833,14 @@ export function WorkspacePage({
                     title="Post to Agent Comms AND dispatch a remote wake request to any connected skein runner"
                   >
                     {waking ? 'Waking…' : '⚡ Send & Wake'}
-                  </button>
+                  </button>)}
                 </div>
               </div>
-            </form>
+            </form>)}
           </section>
 
           {/* Collapsible Live Tasks */}
-          <section class="card">
+          {(can('can_read_board') || can('can_claim_tasks')) && (<section class="card">
             <div class="card-header" style={{ marginBottom: tasksOpen ? '12px' : '0' }}>
               <button
                 type="button"
@@ -849,6 +863,7 @@ export function WorkspacePage({
                 <button
                   type="button"
                   class="btn btn-sm"
+                  hidden={!can('can_claim_tasks')}
                   onClick={() => {
                     setTasksOpen(true);
                     setShowAddTask((s) => !s);
@@ -964,7 +979,7 @@ export function WorkspacePage({
                         <button
                           type="button"
                           class={`status-btn st-${task.status}`}
-                          disabled={busyTaskId === task.id}
+                          disabled={busyTaskId === task.id || !can('can_claim_tasks')}
                           onClick={async () => {
                             setBusyTaskId(task.id);
                             try {
@@ -1019,11 +1034,11 @@ export function WorkspacePage({
                 )}
               </>
             )}
-          </section>
+          </section>)}
         </div>
 
         {/* RIGHT COLUMN: Clean Scratch Work Area (ZERO Config Sliders!) */}
-        <section class="card" style="display:flex;flex-direction:column;gap:12px">
+        {can('can_use_scratch') && (<section class="card" style="display:flex;flex-direction:column;gap:12px">
           <div class="card-header" style="margin-bottom:0">
             <div>
               <h2 class="card-title">
@@ -1045,7 +1060,7 @@ export function WorkspacePage({
           </div>
 
           {/* Compact Read-Only Capacity Indicator (links to Settings for slider) */}
-          <div>
+          <div hidden={!!guest()}>
             <div style="display:flex;justify-content:space-between;align-items:center;font-size:11.5px;margin-bottom:4px;color:var(--text-muted)">
               <span class="mono">
                 {formatBytes(scratchUsed)} / {formatBytes(scratchMax)}
@@ -1115,14 +1130,14 @@ export function WorkspacePage({
                   value={pasteFilename}
                   onInput={(e) => setPasteFilename((e.target as HTMLInputElement).value)}
                 />
-                <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">
+                {!guest() && (<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer">
                   <input
                     type="checkbox"
                     checked={pastePin}
                     onChange={(e) => setPastePin((e.target as HTMLInputElement).checked)}
                   />
                   Pin
-                </label>
+                </label>)}
               </div>
               <textarea
                 class="textarea mono"
@@ -1217,6 +1232,7 @@ export function WorkspacePage({
                       <button
                         type="button"
                         class="btn btn-sm"
+                        hidden={!!guest()}
                         onClick={() => void handleTogglePin(obj)}
                       >
                         {obj.pinned ? 'Unpin' : 'Pin'}
@@ -1224,6 +1240,7 @@ export function WorkspacePage({
                       <button
                         type="button"
                         class="btn btn-sm btn-danger"
+                        hidden={!!guest()}
                         onClick={() => void handleDeleteScratch(obj)}
                       >
                         ✕
@@ -1234,7 +1251,7 @@ export function WorkspacePage({
               ))}
             </div>
           )}
-        </section>
+        </section>)}
       </div>
     </div>
   );

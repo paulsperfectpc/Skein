@@ -4,9 +4,11 @@ import type {
   AgentRuntime,
   HubInfo,
   MemoryConfig,
+  MemoryImportCounts,
   MemoryTestResponse,
   ProjectAgent,
   ProjectSettings,
+  ReasoningEffort,
   ScratchConfig,
   SettingsSection,
   WakeRequest,
@@ -25,6 +27,7 @@ import {
   runtimeMeta,
 } from '../utils';
 import { SecurityPanel } from './SecurityPanel';
+import { SharePanel } from './SharePanel';
 
 interface SettingsPageProps {
   project: string;
@@ -34,6 +37,7 @@ interface SettingsPageProps {
   runners: WakeRunner[];
   wakes: WakeRequest[];
   scratchConfig: ScratchConfig | null;
+  inviteTick: number;
   onSelectSection: (s: SettingsSection) => void;
   onAgentsChanged: (agents: ProjectAgent[]) => void;
   onRefreshScratch: () => Promise<void>;
@@ -67,11 +71,16 @@ const TTL_OPTIONS = [
   { label: '30 days', secs: 2592000 },
 ];
 
-const OLLAMA_PRESETS = [
-  { model: 'qwen3:4b', note: '8 GB VRAM sweet spot' },
-  { model: 'qwen2.5-coder:7b', note: 'Code-heavy 8 GB' },
-  { model: 'qwen3:8b', note: '12–16 GB VRAM' },
-  { model: 'qwen3:1.7b', note: 'CPU / shared laptop' },
+const EFFORTS: ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
+
+const PROVIDERS = [
+  { id: 'ollama', label: 'Ollama (Local · Recommended)' },
+  { id: 'lmstudio', label: 'LM Studio (Local OpenAI-compatible)' },
+  { id: 'gemini', label: 'Google Gemini API' },
+  { id: 'openrouter', label: 'OpenRouter' },
+  { id: 'openai', label: 'OpenAI API' },
+  { id: 'anthropic', label: 'Anthropic API (Separate Key)' },
+  { id: 'deterministic', label: 'Deterministic (Tier-0 · Zero LLM)' },
 ];
 
 function bytesToSlider(bytes: number): number {
@@ -92,6 +101,7 @@ const SECTIONS: Array<{ id: SettingsSection; icon: string; label: string }> = [
   { id: 'scratch', icon: '◫', label: 'Scratch Storage' },
   { id: 'wire', icon: '▤', label: 'Wire Guardrails' },
   { id: 'memory', icon: '◉', label: 'Memory & BYOM' },
+  { id: 'sharing', icon: '⇄', label: 'Share with Friends' },
   { id: 'security', icon: '🛡', label: 'Security & Audit' },
 ];
 
@@ -103,6 +113,7 @@ export function SettingsPage({
   runners,
   wakes,
   scratchConfig,
+  inviteTick,
   onSelectSection,
   onAgentsChanged,
   onRefreshScratch,
@@ -164,11 +175,16 @@ export function SettingsPage({
     provider: info?.byom_provider || 'ollama',
     base_url: 'http://127.0.0.1:11434',
     model: info?.byom_model || 'qwen3:4b',
+    reasoning_effort: 'off',
     embedding_model: 'nomic-embed-text',
     enable_vectors: false,
     daily_token_cap: 250000,
     allow_oauth_bridge: false,
   });
+  const [savedMem, setSavedMem] = useState<MemoryConfig | null>(null);
+  const [apiKey, setApiKey] = useState('');
+  const [importing, setImporting] = useState(false);
+  const [imported, setImported] = useState<MemoryImportCounts | null>(null);
   const [savingMem, setSavingMem] = useState(false);
   const [testingMem, setTestingMem] = useState(false);
   const [memTestResult, setMemTestResult] = useState<MemoryTestResponse | null>(null);
@@ -191,7 +207,10 @@ export function SettingsPage({
     ]).then(([projRes, wireRes, memRes]) => {
       if (projRes.status === 'fulfilled') setSettings(projRes.value);
       if (wireRes.status === 'fulfilled') setWireConfig(wireRes.value);
-      if (memRes.status === 'fulfilled') setMemConfig(memRes.value);
+      if (memRes.status === 'fulfilled') {
+        setMemConfig(memRes.value);
+        setSavedMem(memRes.value);
+      }
     });
   }, [project]);
 
@@ -284,12 +303,45 @@ export function SettingsPage({
     }
   }
 
-  async function saveByom(e: Event) {
-    e.preventDefault();
+  const preset = memConfig.provider_presets?.[memConfig.provider];
+  const keySaved = !!memConfig.api_keys_configured?.[memConfig.provider];
+
+  function selectProvider(provider: string) {
+    const next = memConfig.provider_presets?.[provider];
+    const saved = savedMem?.provider === provider ? savedMem : null;
+    setApiKey('');
+    setMemTestResult(null);
+    setMemConfig({
+      ...memConfig,
+      provider,
+      // The preset for Ollama is its Docker address; most people run it on this machine.
+      base_url:
+        saved?.base_url ??
+        (provider === 'ollama' ? 'http://127.0.0.1:11434' : next?.default_base_url || ''),
+      model: saved?.model ?? (next?.models[0] || ''),
+    });
+  }
+
+  async function saveByom(e: Event | null, key = apiKey.trim() || undefined) {
+    e?.preventDefault();
     setSavingMem(true);
     try {
-      const updated = await api.updateMemoryConfig(memConfig);
+      const { provider, base_url, model, reasoning_effort, embedding_model } = memConfig;
+      const { enable_vectors, daily_token_cap, allow_oauth_bridge } = memConfig;
+      const updated = await api.updateMemoryConfig({
+        provider,
+        base_url,
+        model,
+        reasoning_effort,
+        embedding_model,
+        enable_vectors,
+        daily_token_cap,
+        allow_oauth_bridge,
+        api_key: key,
+      });
       setMemConfig(updated);
+      setSavedMem(updated);
+      setApiKey('');
       onNotify(`Saved BYOM worker: ${updated.provider} (${updated.model})`, 'ok');
       void onRefreshAll();
     } catch (err) {
@@ -307,6 +359,8 @@ export function SettingsPage({
         provider: memConfig.provider,
         base_url: memConfig.base_url,
         model: memConfig.model,
+        reasoning_effort: memConfig.reasoning_effort,
+        api_key: apiKey.trim() || undefined,
       });
       setMemTestResult(res);
       onNotify(
@@ -330,6 +384,20 @@ export function SettingsPage({
     }
   }
 
+  async function importClaudeMem(file?: File) {
+    if (!file) return;
+    setImporting(true);
+    setImported(null);
+    try {
+      setImported(await api.importClaudeMem(file));
+      void onRefreshAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Import failed', 'error');
+    } finally {
+      setImporting(false);
+    }
+  }
+
   async function copySnippet(text: string, label: string) {
     await copyText(text);
     onNotify(`Copied ${label}`, 'ok');
@@ -343,36 +411,35 @@ export function SettingsPage({
     macos: {
       title: 'macOS (Outbound skein runner + LaunchAgent)',
       note: 'Opens an outbound connection to your Hub — zero inbound ports, zero SSH keys on the server, and strict local folder/agent allowlist in ~/.skein/runner.toml.',
-      cmd: `# 1. Initialize strict local allowlist (~/.skein/runner.toml)
-skein runner init --hub ${origin} --nats ${natsUrl} --project ${project} --dir "$PWD"
+      cmd: `# In the project folder:
+skein connect ${origin} --nats ${natsUrl}
+skein runner init --project ${project} --path "$PWD"
 
-# 2. Run foreground test (verify it turns green above!)
-skein runner start
-
-# 3. Auto-start at login: see docs/REMOTE_WAKE_SECURITY.md for LaunchAgent plist`,
+# Start now and at every login (remove with: skein runner uninstall-service)
+skein runner install-service`,
     },
     windows: {
       title: 'Windows 11 & Windows Server (Outbound skein runner + Scheduled Task)',
       note: 'Run inside your interactive Windows user session so both CLI agents (claude/codex/agy) and GUI desktop notifications work cleanly with zero OpenSSH exposure.',
-      cmd: `# PowerShell (Windows 11 or Windows Server):
-skein.exe runner init --hub ${origin} --nats ${natsUrl} --project ${project} --dir "$PWD"
-skein.exe runner start
+      cmd: `# PowerShell, in the project folder:
+skein connect ${origin} --nats ${natsUrl}
+skein runner init --project ${project} --path "$PWD"
 
-# Optional auto-start at logon (runs as current user, no inbound firewall rules!):
-$Action = New-ScheduledTaskAction -Execute "$env:USERPROFILE\\.skein\\bin\\skein.exe" -Argument "runner start"
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-Register-ScheduledTask -TaskName "SkeinRunner" -Action $Action -Trigger $Trigger`,
+# Start now and at every logon (remove with: skein runner uninstall-service)
+skein runner install-service`,
     },
     linux: {
       title: 'Linux Desktop / Workstation (Outbound skein runner + systemd --user)',
-      note: 'Uses systemd user units with loginctl enable-linger so your workstation stays wakeable without root privileges or open SSH ports.',
-      cmd: `# 1. Create allowlist (~/.skein/runner.toml)
-skein runner init --hub ${origin} --nats ${natsUrl} --project ${project} --dir "$PWD"
+      note: 'Uses a systemd user unit, so it needs no root privileges and no open SSH ports.',
+      cmd: `# In the project folder:
+skein connect ${origin} --nats ${natsUrl}
+skein runner init --project ${project} --path "$PWD"
 
-# 2. Start & verify
-skein runner start
+# Start now and at every login (remove with: skein runner uninstall-service)
+skein runner install-service
 
-# 3. Persistent user service: see docs/REMOTE_WAKE_SECURITY.md for ~/.config/systemd/user/skein-runner.service`,
+# Optional: keep it running while you are logged out
+loginctl enable-linger`,
     },
     mesh: {
       title: 'Self-Hosted Cloud / VPS (Tailscale, NetBird, or WireGuard Mesh)',
@@ -1266,32 +1333,13 @@ skein doctor --project ${project}`}</pre>
                     <select
                       class="select"
                       value={memConfig.provider}
-                      onChange={(e) => {
-                        const provider = (e.target as HTMLSelectElement).value;
-                        const defaultUrl =
-                          provider === 'ollama'
-                            ? 'http://127.0.0.1:11434'
-                            : provider === 'lmstudio'
-                            ? 'http://127.0.0.1:1234/v1'
-                            : provider === 'openrouter'
-                            ? 'https://openrouter.ai/api/v1'
-                            : provider === 'openai'
-                            ? 'https://api.openai.com/v1'
-                            : provider === 'gemini'
-                            ? 'https://generativelanguage.googleapis.com'
-                            : provider === 'anthropic'
-                            ? 'https://api.anthropic.com'
-                            : '';
-                        setMemConfig({ ...memConfig, provider, base_url: defaultUrl });
-                      }}
+                      onChange={(e) => selectProvider((e.target as HTMLSelectElement).value)}
                     >
-                      <option value="ollama">Ollama (Local · Recommended)</option>
-                      <option value="lmstudio">LM Studio (Local OpenAI-compatible)</option>
-                      <option value="gemini">Google Gemini API</option>
-                      <option value="openrouter">OpenRouter</option>
-                      <option value="openai">OpenAI API</option>
-                      <option value="anthropic">Anthropic API (Separate Key)</option>
-                      <option value="deterministic">Deterministic (Tier-0 · Zero LLM)</option>
+                      {PROVIDERS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
                     </select>
                   </div>
 
@@ -1337,24 +1385,78 @@ skein doctor --project ${project}`}</pre>
                   </div>
                 </div>
 
-                {memConfig.provider === 'ollama' && (
+                {preset && preset.models.length > 0 && (
                   <div>
-                    <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px">
-                      Recommended Ollama models (<code class="mono">"think": false</code> + strict
-                      JSON schema enabled automatically):
+                    <div class="card-subtitle" style="margin-bottom:6px">
+                      Suggested models, or type any other above:
                     </div>
                     <div class="pill-row">
-                      {OLLAMA_PRESETS.map((p) => (
+                      {preset.models.map((model) => (
                         <button
-                          key={p.model}
+                          key={model}
                           type="button"
-                          class={`filter-pill ${memConfig.model === p.model ? 'active' : ''}`}
-                          onClick={() => setMemConfig({ ...memConfig, model: p.model })}
+                          class={`filter-pill mono ${memConfig.model === model ? 'active' : ''}`}
+                          onClick={() => setMemConfig({ ...memConfig, model })}
                         >
-                          <span class="mono">{p.model}</span> · {p.note}
+                          {model}
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {preset?.supports_effort !== false && (
+                  <fieldset class="scope-grid" style="grid-template-columns:repeat(4,auto);justify-content:start">
+                    <legend>Effort</legend>
+                    {EFFORTS.map((level) => (
+                      <label key={level}>
+                        <input
+                          type="radio"
+                          name="byom-effort"
+                          checked={memConfig.reasoning_effort === level}
+                          onChange={() => setMemConfig({ ...memConfig, reasoning_effort: level })}
+                        />
+                        {level[0].toUpperCase() + level.slice(1)}
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
+
+                {memConfig.provider !== 'deterministic' && (
+                  <div class="field">
+                    <label for="byom-key">
+                      API key{' '}
+                      {keySaved ? (
+                        <span class="badge badge-green">key saved</span>
+                      ) : (
+                        !preset?.requires_api_key && '(not needed for most local setups)'
+                      )}
+                    </label>
+                    <div style="display:flex;gap:8px">
+                      <input
+                        id="byom-key"
+                        class="input mono"
+                        style="flex:1"
+                        type="password"
+                        autocomplete="new-password"
+                        value={apiKey}
+                        placeholder={keySaved ? 'Paste a new key to replace the saved one' : 'Paste your key'}
+                        onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
+                      />
+                      {keySaved && (
+                        <button
+                          type="button"
+                          class="btn btn-danger"
+                          disabled={savingMem}
+                          onClick={() => void saveByom(null, '')}
+                        >
+                          Remove Key
+                        </button>
+                      )}
+                    </div>
+                    <span class="card-subtitle">
+                      Encrypted on the Hub and never shown again, not even here.
+                    </span>
                   </div>
                 )}
 
@@ -1419,10 +1521,47 @@ skein doctor --project ${project}`}</pre>
                   </button>
                 </div>
               </form>
+
+              <div class="card-subtle" style="margin-top:16px">
+                <strong>Bring your claude-mem history</strong>
+                <p class="card-subtitle">
+                  Usually at <code class="mono">~/.claude-mem/claude-mem.db</code>. Your file is not
+                  changed, and importing it twice adds nothing.
+                </p>
+                <label class={`btn btn-accent ${importing ? 'disabled' : ''}`}>
+                  {importing ? 'Importing…' : 'Import claude-mem.db'}
+                  <input
+                    type="file"
+                    accept=".db,.sqlite,.sqlite3"
+                    class="visually-hidden"
+                    disabled={importing}
+                    onChange={(e) => {
+                      const input = e.target as HTMLInputElement;
+                      void importClaudeMem(input.files?.[0]);
+                      input.value = '';
+                    }}
+                  />
+                </label>
+                {imported && (
+                  <div class="info-banner" role="status" style="margin-top:10px">
+                    Added {imported.sessions} sessions, {imported.prompts} prompts,{' '}
+                    {imported.observations} observations and {imported.summaries} summaries.
+                  </div>
+                )}
+              </div>
             </section>
           )}
 
           {/* 8. Security & Audit */}
+          {section === 'sharing' && (
+            <SharePanel
+              project={project}
+              securityMode={info?.security_mode || 'open'}
+              inviteTick={inviteTick}
+              onNotify={onNotify}
+            />
+          )}
+
           {section === 'security' && (
             <SecurityPanel
               project={project}

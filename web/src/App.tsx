@@ -2,14 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, LiveStreamClient, type LiveTransportState, api } from './api';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
 import { GitExplorerPage } from './components/GitExplorerPage';
+import { GuestBanner, GuestConnectModal } from './components/GuestRoom';
 import { MemoryPage } from './components/MemoryPage';
 import { NewProjectWizard } from './components/NewProjectWizard';
 import { OverviewPage } from './components/OverviewPage';
 import { PlansPage } from './components/PlansPage';
 import { SettingsPage } from './components/SettingsPage';
+import { SharePanel } from './components/SharePanel';
 import { Sidebar } from './components/Sidebar';
 import { SkillsStudioPage } from './components/SkillsStudioPage';
 import { WorkspacePage } from './components/WorkspacePage';
+import { allowedViews, can, guest } from './guest';
 import type {
   ActiveView,
   CreateProjectPayload,
@@ -51,6 +54,10 @@ function getInitialParam(key: string, fallback: string): string {
   }
 }
 
+/** Skips requests the Hub would refuse anyway, which would fill the host's audit log. */
+const when = <T,>(ok: boolean, request: () => Promise<T>): Promise<T> =>
+  ok ? request() : Promise.reject(new Error('not available to this guest'));
+
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     try {
@@ -70,17 +77,9 @@ export function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const [view, setView] = useState<ActiveView>(() => {
-    const v = getInitialParam('view', 'overview') as ActiveView;
-    const allowed: ActiveView[] = [
-      'overview',
-      'workspace',
-      'git',
-      'memory',
-      'skills',
-      'plans',
-      'settings',
-    ];
-    return allowed.includes(v) ? v : 'overview';
+    const views = allowedViews();
+    const v = getInitialParam('view', views[0]) as ActiveView;
+    return views.includes(v) ? v : views[0];
   });
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
 
@@ -89,8 +88,12 @@ export function App() {
   const [overviewLoading, setOverviewLoading] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
-  const [project, setProject] = useState<string>(() => getInitialParam('project', 'default'));
-  const [sprint, setSprint] = useState<string>(() => getInitialParam('sprint', 's1'));
+  const [project, setProject] = useState<string>(
+    () => guest()?.project || getInitialParam('project', 'default')
+  );
+  const [sprint, setSprint] = useState<string>(() =>
+    getInitialParam('sprint', guest()?.default_sprint || 's1')
+  );
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -114,6 +117,8 @@ export function App() {
   // Modals & Toasts
   const [showNewProject, setShowNewProject] = useState(false);
   const [showConnectModal, setShowConnectModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+  const [inviteTick, setInviteTick] = useState(0);
   const [scratchPreview, setScratchPreview] = useState<{
     handle: string;
     loading: boolean;
@@ -162,6 +167,7 @@ export function App() {
   }, [project, sprint, view]);
 
   const refreshOverview = useCallback(async () => {
+    if (guest()) return;
     setOverviewLoading(true);
     try {
       const data = await api.getOverview();
@@ -209,9 +215,9 @@ export function App() {
 
   const refreshScratch = useCallback(async () => {
     const [cfgRes, listRes, metRes] = await Promise.allSettled([
-      api.getScratchConfig(),
-      api.listScratch(project),
-      api.getMetrics(project),
+      when(!guest(), api.getScratchConfig),
+      when(can('can_use_scratch'), () => api.listScratch(project)),
+      when(can('can_read_board'), () => api.getMetrics(project)),
     ]);
     if (cfgRes.status === 'fulfilled') setScratchConfig(cfgRes.value);
     if (listRes.status === 'fulfilled') setScratchObjects(listRes.value.objects || []);
@@ -242,22 +248,22 @@ export function App() {
       wakeRes,
       ovRes,
     ] = await Promise.allSettled([
-      api.info(),
-      api.listProjects(),
-      api.listTasks(project, sprint),
-      api.listMessages(project, sprint, 0, 150),
-      api.listPresence(project),
-      api.getMetrics(project),
-      api.listPlans(project, sprint),
-      api.getScratchConfig(),
-      api.listScratch(project),
-      api.listProjectAgents(project),
-      api.listSkills(project),
-      api.getGitOverview(project),
-      api.listHandshakes(project),
-      api.listRunners(project),
-      api.listWakes(project, 30),
-      api.getOverview(),
+      when(!guest(), api.info),
+      when(!guest(), api.listProjects),
+      when(can('can_read_board') || can('can_claim_tasks'), () => api.listTasks(project, sprint)),
+      when(can('can_read_board'), () => api.listMessages(project, sprint, 0, 150)),
+      when(can('can_read_board'), () => api.listPresence(project)),
+      when(can('can_read_board'), () => api.getMetrics(project)),
+      when(can('can_read_plans'), () => api.listPlans(project, sprint)),
+      when(!guest(), api.getScratchConfig),
+      when(can('can_use_scratch'), () => api.listScratch(project)),
+      when(can('can_read_board'), () => api.listProjectAgents(project)),
+      when(can('can_view_skills'), () => api.listSkills(project)),
+      when(can('can_view_git'), () => api.getGitOverview(project)),
+      when(!guest(), () => api.listHandshakes(project)),
+      when(can('can_wake_runners'), () => api.listRunners(project)),
+      when(can('can_wake_runners'), () => api.listWakes(project, 30)),
+      when(!guest(), api.getOverview),
     ]);
 
     if (infoRes.status === 'fulfilled') setInfo(infoRes.value);
@@ -409,6 +415,10 @@ export function App() {
         }
         case 'settings_updated': {
           void loadWorkspace();
+          break;
+        }
+        case 'invite_updated': {
+          setInviteTick((n) => n + 1);
           break;
         }
         case 'device': {
@@ -572,7 +582,7 @@ export function App() {
       const res = await api.dispatchWake(project, {
         sprint,
         target_agent: targetAgent,
-        requested_by: 'User',
+        requested_by: guest()?.label || 'User',
         prompt,
         post_to_board: true,
       });
@@ -612,7 +622,8 @@ export function App() {
   }
 
   const currentProjectObj = projects.find((p) => p.slug === project);
-  const currentProjectName = currentProjectObj?.name || project;
+  const currentProjectName = guest()?.project_name || currentProjectObj?.name || project;
+  const defaultTier = guest()?.wire_tier || info?.wire_tier || 'T1';
   const proposedSkillCount = skills.filter((s) => s.status === 'proposed').length;
   const activeTaskCount = tasks.filter((t) => t.status !== 'done').length;
 
@@ -640,6 +651,7 @@ export function App() {
       />
 
       <div class="main-stage">
+        {guest() && <GuestBanner session={guest()!} />}
         {/* Mobile Top Header */}
         <header class="mobile-topbar">
           <button
@@ -682,7 +694,7 @@ export function App() {
               project={project}
               projectName={currentProjectName}
               sprint={sprint}
-              defaultTier={info?.wire_tier || 'T1'}
+              defaultTier={defaultTier}
               autoSpill={info?.auto_spill ?? true}
               transport={transport}
               tasks={tasks}
@@ -697,6 +709,7 @@ export function App() {
               scratchObjects={scratchObjects}
               onSelectSprint={setSprint}
               onOpenConnect={() => setShowConnectModal(true)}
+              onOpenShare={() => setShowShareModal(true)}
               onGoGit={() => setView('git')}
               onGoSettings={(sec = 'scratch') => {
                 setSettingsSection(sec);
@@ -767,6 +780,7 @@ export function App() {
               runners={runners}
               wakes={wakes}
               scratchConfig={scratchConfig}
+              inviteTick={inviteTick}
               onSelectSection={setSettingsSection}
               onAgentsChanged={setProjectAgents}
               onRefreshScratch={refreshScratch}
@@ -788,7 +802,42 @@ export function App() {
       )}
 
       {/* + Connect / Swap Agent Modal (Universal Prompt + GUI App /mcp + Live Checklist) */}
-      {showConnectModal && (
+      {showConnectModal && guest() && (
+        <GuestConnectModal
+          session={guest()!}
+          onClose={() => setShowConnectModal(false)}
+          onNotify={notify}
+        />
+      )}
+      {showShareModal && (
+        <div class="modal-backdrop" onClick={() => setShowShareModal(false)}>
+          <div
+            class="modal"
+            role="dialog"
+            aria-label="Share with Friends"
+            style="max-width:820px"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style="display:flex;justify-content:flex-end">
+              <button
+                type="button"
+                class="icon-btn"
+                aria-label="Close"
+                onClick={() => setShowShareModal(false)}
+              >
+                ✕
+              </button>
+            </div>
+            <SharePanel
+              project={project}
+              securityMode={info?.security_mode || 'open'}
+              inviteTick={inviteTick}
+              onNotify={notify}
+            />
+          </div>
+        </div>
+      )}
+      {showConnectModal && !guest() && (
         <ConnectAgentModal
           project={project}
           sprint={sprint}
@@ -811,13 +860,17 @@ export function App() {
             <div class="card-header">
               <h3 class="card-title mono">Scratch Artifact {displayHandle(scratchPreview.handle)}</h3>
               <div style="display:flex;gap:6px">
-                <a
+                <button
+                  type="button"
                   class="btn btn-sm btn-primary"
-                  href={api.scratchDownloadUrl(project, scratchPreview.handle)}
-                  download
+                  onClick={() =>
+                    api
+                      .downloadScratch(project, scratchPreview.handle)
+                      .catch((err: Error) => notify(err.message, 'error'))
+                  }
                 >
                   Download Raw
-                </a>
+                </button>
                 <button
                   type="button"
                   class="icon-btn"

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
+import { guest } from '../guest';
 import type { PlanMeta, PlanSection, PlanSectionContent } from '../types';
 import { formatTimeAgo, renderMarkdownSafe } from '../utils';
 
@@ -162,7 +163,7 @@ export function PlansPage({
           </p>
         </div>
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
+        {!guest() && (<div style="display:flex;gap:8px;flex-wrap:wrap">
           <button
             type="button"
             class="btn"
@@ -177,11 +178,12 @@ export function PlansPage({
           >
             {showEditor ? 'Close Editor' : '+ Paste Plan'}
           </button>
-        </div>
+        </div>)}
       </div>
 
       {/* Compact Drag-and-Drop Strip */}
       <div
+        hidden={!!guest()}
         class={`dropzone ${dragging ? 'dragging' : ''}`}
         onDragOver={(e) => {
           e.preventDefault();

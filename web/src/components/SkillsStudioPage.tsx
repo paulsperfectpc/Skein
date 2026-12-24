@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
+import { guest } from '../guest';
 import type { ProjectAgent, ProjectSkill, SkillBundle, SkillRevision } from '../types';
 import {
   AGENT_CATALOG,
@@ -300,6 +301,7 @@ export function SkillsStudioPage({
           <button
             type="button"
             class="btn"
+            hidden={!!guest()}
             onClick={() => void handleBootstrap()}
             disabled={busyAction}
           >
@@ -308,12 +310,13 @@ export function SkillsStudioPage({
           <button
             type="button"
             class="btn"
+            hidden={!!guest()}
             onClick={() => void handleEvolve()}
             disabled={busyAction}
           >
             ✦ Evolve Now
           </button>
-          <button type="button" class="btn btn-primary" onClick={openNewSkill}>
+          <button type="button" class="btn btn-primary" hidden={!!guest()} onClick={openNewSkill}>
             + New Skill
           </button>
         </div>
@@ -329,7 +332,7 @@ export function SkillsStudioPage({
               100%.
             </p>
           </div>
-          <button type="button" class="btn btn-sm btn-accent" onClick={onOpenConnect}>
+          <button type="button" class="btn btn-sm btn-accent" hidden={!!guest()} onClick={onOpenConnect}>
             + Connect / Swap Agent
           </button>
         </div>
@@ -451,7 +454,7 @@ export function SkillsStudioPage({
 
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto">
                 <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  {sk.status === 'proposed' && (
+                  {sk.status === 'proposed' && !guest() && (
                     <button
                       type="button"
                       class="btn btn-sm btn-accent"
@@ -463,6 +466,7 @@ export function SkillsStudioPage({
                   <button
                     type="button"
                     class="btn btn-sm"
+                    hidden={!!guest()}
                     onClick={() => openEditSkill(sk)}
                   >
                     Edit
@@ -477,6 +481,7 @@ export function SkillsStudioPage({
                   <button
                     type="button"
                     class="btn btn-sm"
+                    hidden={!!guest()}
                     onClick={() => void handleTogglePin(sk)}
                   >
                     {sk.pinned ? 'Unpin' : '📌 Pin'}
@@ -486,6 +491,7 @@ export function SkillsStudioPage({
                 <button
                   type="button"
                   class="btn btn-sm btn-danger"
+                  hidden={!!guest()}
                   onClick={() => void handleDeleteSkill(sk)}
                 >
                   Delete
@@ -624,6 +630,7 @@ export function SkillsStudioPage({
                       <button
                         type="button"
                         class="btn btn-sm btn-primary"
+                        hidden={!!guest()}
                         disabled={selectedRev.version === historySkill.version}
                         onClick={() => void handleRevert(historySkill, selectedRev.version)}
                       >

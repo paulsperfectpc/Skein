@@ -35,6 +35,7 @@ export type SettingsSection =
   | 'scratch'
   | 'wire'
   | 'memory'
+  | 'sharing'
   | 'security';
 
 export interface HealthResponse {
@@ -309,16 +310,85 @@ export interface MemoryConfig {
     | string;
   base_url: string;
   model: string;
+  reasoning_effort: ReasoningEffort;
   embedding_model: string;
   enable_vectors: boolean;
   daily_token_cap: number;
   allow_oauth_bridge: boolean;
+  /** For each provider, whether the Hub has a key. The keys themselves are never returned. */
+  api_keys_configured?: Record<string, boolean>;
+  provider_presets?: Record<
+    string,
+    { default_base_url: string; models: string[]; supports_effort: boolean; requires_api_key: boolean }
+  >;
+}
+
+export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';
+
+export interface MemoryImportCounts {
+  sessions: number;
+  prompts: number;
+  observations: number;
+  summaries: number;
+}
+
+export interface InviteScopes {
+  can_read_board: boolean;
+  can_post_board: boolean;
+  can_claim_tasks: boolean;
+  can_use_scratch: boolean;
+  can_view_skills: boolean;
+  can_view_git: boolean;
+  can_read_plans: boolean;
+  can_read_memory: boolean;
+  can_wake_runners: boolean;
+}
+
+export interface Invite {
+  id: string;
+  project: string;
+  label: string;
+  token_prefix: string;
+  scopes: InviteScopes;
+  wire_tier: WireTier;
+  max_uses: number;
+  use_count: number;
+  expires_at: string | null;
+  last_used_at: string | null;
+  status: 'active' | 'expired' | 'revoked' | string;
+}
+
+export interface CreatedInvite {
+  invite: Invite;
+  token: string;
+  join_url: string;
+  friend_prompt: string;
+}
+
+export interface GuestSession {
+  project: string;
+  project_name: string;
+  default_sprint: string;
+  label: string;
+  scopes: InviteScopes;
+  wire_tier: WireTier;
+  expires_at: string | null;
+  connect_url: string;
+  mcp_http_url: string;
+  friend_prompt: string;
+}
+
+export interface ProjectEncryption {
+  project: string;
+  enabled: boolean;
+  key_fingerprint: string;
 }
 
 export interface MemoryTestResponse {
   ok: boolean;
   provider: string;
   model: string;
+  reasoning_effort?: ReasoningEffort;
   latency_ms: number;
   detail: string;
 }
