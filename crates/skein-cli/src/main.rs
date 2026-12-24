@@ -5,6 +5,7 @@ mod hud;
 mod install;
 mod mcp;
 mod runner;
+mod service;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -19,7 +20,7 @@ use skein_core::{
     db::SkeinDb,
     security::{compute_device_fingerprint, generate_user_nkey},
     skills::merge_managed_fence,
-    types::SkillBundle,
+    types::{InviteScopes, SkillBundle},
 };
 
 use crate::client::SkeinClient;
@@ -80,6 +81,14 @@ enum Commands {
         project: Option<String>,
         #[arg(long)]
         api_key: Option<String>,
+        /// Join a friend's project with the guest key they sent you
+        #[arg(long, conflicts_with_all = ["api_key", "nats"])]
+        invite: Option<String>,
+    },
+    /// Share one project with a friend: create, list or revoke guest keys
+    Invite {
+        #[command(subcommand)]
+        action: InviteCmd,
     },
     /// Auto-wire thin MCP server, lifecycle hooks, Antigravity configs & Claude statusLine
     Install {
@@ -501,6 +510,70 @@ enum GitCmd {
 }
 
 #[derive(Subcommand)]
+enum InviteCmd {
+    /// Create a guest key. It is shown once, so copy it from the output.
+    Create {
+        /// Who it is for, such as "Alex"
+        label: String,
+        #[arg(long)]
+        project: Option<String>,
+        /// Hours until the key stops working (0 = never)
+        #[arg(long, default_value_t = 24)]
+        hours: u64,
+        /// How many times the key can be joined with (0 = no limit)
+        #[arg(long, default_value_t = 0)]
+        max_uses: i64,
+        #[arg(long)]
+        tier: Option<String>,
+        /// Extra permissions, off by default: memory, wake
+        #[arg(long, value_delimiter = ',')]
+        allow: Vec<Scope>,
+        /// Permissions to take away
+        #[arg(long, value_delimiter = ',')]
+        deny: Vec<Scope>,
+    },
+    List {
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// Stop a guest key from working, at once
+    Revoke {
+        id: String,
+        #[arg(long)]
+        project: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Scope {
+    Board,
+    Post,
+    Tasks,
+    Scratch,
+    Skills,
+    Git,
+    Plans,
+    Memory,
+    Wake,
+}
+
+impl Scope {
+    fn set(self, s: &mut InviteScopes, on: bool) {
+        *match self {
+            Scope::Board => &mut s.can_read_board,
+            Scope::Post => &mut s.can_post_board,
+            Scope::Tasks => &mut s.can_claim_tasks,
+            Scope::Scratch => &mut s.can_use_scratch,
+            Scope::Skills => &mut s.can_view_skills,
+            Scope::Git => &mut s.can_view_git,
+            Scope::Plans => &mut s.can_read_plans,
+            Scope::Memory => &mut s.can_read_memory,
+            Scope::Wake => &mut s.can_wake_runners,
+        } = on;
+    }
+}
+
+#[derive(Subcommand)]
 enum RunnerCmd {
     Init {
         #[arg(long)]
@@ -520,6 +593,16 @@ enum RunnerCmd {
         #[arg(long)]
         once: bool,
     },
+    /// Start the runner at every login (macOS LaunchAgent, systemd --user, Windows Scheduled Task)
+    InstallService {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Print the service file and change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the login service
+    UninstallService,
     Status {
         #[arg(long)]
         project: Option<String>,
@@ -618,24 +701,89 @@ async fn main() -> Result<()> {
             agent,
             project,
             api_key,
+            invite,
         } => {
             let mut cfg = ClientConfig::load_or_default();
+            // Joining again with the same key must not use up another of its uses.
+            let resume = invite.is_some() && cfg.invite_token == invite && cfg.hub_url == hub_url;
             cfg.hub_url = hub_url;
+            if cfg.invite_token.is_some() && invite.is_none() {
+                cfg.default_project = None;
+            }
+            cfg.invite_token = invite;
             if let Some(n) = nats {
                 cfg.nats_url = n;
             }
             if let Some(a) = agent {
                 cfg.agent_name = a;
             }
-            if project.is_some() {
+            let project_given = project.is_some();
+            if project_given {
                 cfg.default_project = project;
             }
             if api_key.is_some() {
                 cfg.api_key = api_key;
             }
             cfg.device_fp = Some(compute_device_fingerprint());
+            if cfg.invite_token.is_some() {
+                let path = if resume { "/api/v1/guest/session?resume=1" } else { "/api/v1/guest/session" };
+                let session = SkeinClient::from_config(cfg.clone()).get_json(path).await?;
+                let joined = session["project"].as_str().unwrap_or_default().to_string();
+                if cfg.default_project.as_ref().is_some_and(|p| project_given && *p != joined) {
+                    anyhow::bail!("this invite is for project `{joined}`");
+                }
+                println!(
+                    "Joined `{joined}` as guest {} (key expires: {}).",
+                    session["label"].as_str().unwrap_or("?"),
+                    session["expires_at"].as_str().unwrap_or("never")
+                );
+                println!("Memory hooks stay off while you are a guest, so your prompts are not sent to the host.");
+                cfg.default_project = Some(joined);
+            }
             let saved = cfg.save()?;
             println!("Saved Skein client config to {}", saved.display());
+        }
+        Commands::Invite { action } => {
+            let client = SkeinClient::load();
+            match action {
+                InviteCmd::Create { label, project, hours, max_uses, tier, allow, deny } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let mut scopes = InviteScopes::default();
+                    allow.iter().for_each(|s| s.set(&mut scopes, true));
+                    deny.iter().for_each(|s| s.set(&mut scopes, false));
+                    let mut body = json!({
+                        "label": label, "expires_in_secs": hours.saturating_mul(3600),
+                        "max_uses": max_uses, "scopes": scopes, "created_by": client.cfg.agent_name
+                    });
+                    if let Some(t) = tier {
+                        body["wire_tier"] = json!(t.to_ascii_uppercase());
+                    }
+                    let res = client.post_json(&format!("/api/v1/projects/{proj}/invites"), &body).await?;
+                    let text = |k: &str| res[k].as_str().unwrap_or_default();
+                    println!("Guest key for {label} on `{proj}` (id {}):", res["invite"]["id"].as_str().unwrap_or("?"));
+                    println!("\n  Key:  {}\n  Link: {}\n", text("token"), text("join_url"));
+                    println!("Message for their AI agent:\n\n{}\n", text("friend_prompt"));
+                    println!("The key is shown only this once.");
+                    if scopes.can_wake_runners {
+                        println!("WARNING: this guest can start AI agents on your computers.");
+                    }
+                    if ["://127.", "://localhost", "://[::1]"].iter().any(|h| text("join_url").contains(h)) {
+                        println!("NOTE: this link only works on this computer. Set SKEIN_PUBLIC_URL on the Hub to your public address.");
+                    }
+                }
+                InviteCmd::List { project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client.get_json(&format!("/api/v1/projects/{proj}/invites")).await?;
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                InviteCmd::Revoke { id, project } => {
+                    let proj = client.resolve_project(project.as_deref());
+                    let res = client
+                        .post_json(&format!("/api/v1/projects/{proj}/invites/{id}/revoke"), &json!({}))
+                        .await?;
+                    println!("Revoked {id} ({}).", res["invite"]["label"].as_str().unwrap_or("?"));
+                }
+            }
         }
         Commands::Install {
             claude,
@@ -838,6 +986,8 @@ async fn main() -> Result<()> {
             RunnerCmd::Start { config, once } => {
                 runner::run_runner_daemon(config, once).await?;
             }
+            RunnerCmd::InstallService { config, dry_run } => service::install_service(config, dry_run)?,
+            RunnerCmd::UninstallService => service::uninstall_service()?,
             RunnerCmd::Status { project } => {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());

@@ -46,7 +46,11 @@ pub async fn run_statusline(client: &SkeinClient) -> Result<()> {
         http: fast_http,
     };
 
-    let metrics = match fast_client.get_json("/api/v1/metrics").await {
+    let metrics_path = match client.invite() {
+        Some(_) => format!("/api/v1/projects/{}/metrics", client.resolve_project(None)),
+        None => "/api/v1/metrics".to_string(),
+    };
+    let metrics = match fast_client.get_json(&metrics_path).await {
         Ok(val) => {
             if let Some(p) = metrics_cache_path().parent() {
                 let _ = std::fs::create_dir_all(p);
