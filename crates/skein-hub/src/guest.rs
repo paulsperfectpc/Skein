@@ -109,12 +109,26 @@ pub(crate) fn tool_scope(tool: &str) -> Option<ScopeCheck> {
     })
 }
 
-fn query_param(uri: &Uri, key: &str) -> Option<String> {
+fn query_pairs(query: Option<&str>) -> Vec<(String, String)> {
     // Lenient on purpose: a malformed query must not hide an invite token from the jail.
     let mut url = reqwest::Url::parse("http://hub/").expect("static url");
-    url.set_query(uri.query());
-    let found = url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
-    found
+    url.set_query(query);
+    let pairs = url.query_pairs().into_owned().collect();
+    pairs
+}
+
+fn query_param(uri: &Uri, key: &str) -> Option<String> {
+    query_pairs(uri.query()).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+/// The guest key in a URL. Near misses such as `INVITE=` or `;invite=` count as a bad key: a proxy
+/// that admits only guests may read them as one, and to an open Hub "no key" means the host.
+fn query_invite(uri: &Uri) -> Option<String> {
+    query_param(uri, "invite").or_else(|| {
+        let loose = uri.query()?.replace(';', "&");
+        let is_invite = |k: &str| k.trim_matches(|c: char| !c.is_alphanumeric()).eq_ignore_ascii_case("invite");
+        query_pairs(Some(&loose)).iter().any(|(k, _)| is_invite(k)).then(String::new)
+    })
 }
 
 pub(crate) fn authenticate(state: &HubState, token: &str, count_use: bool) -> Result<InviteRecord, ApiErr> {
@@ -195,7 +209,7 @@ pub(crate) async fn authorize_with_scope(
     }
     let token = match req.headers().get(INVITE_HEADER) {
         Some(v) => v.to_str().unwrap_or("").to_string(),
-        None => match query_param(req.uri(), "invite") {
+        None => match query_invite(req.uri()) {
             Some(t) => t,
             None => return next.run(req).await,
         },

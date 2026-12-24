@@ -168,7 +168,17 @@ async fn default_scopes_and_key_lifecycle() {
     // The key works from the query string, and a wrong key is never treated as "no key".
     let url = |q: &str| format!("{}{p}/messages{q}", h.base);
     assert_eq!(reqwest::get(url(&format!("?invite={tok}"))).await.unwrap().status(), 200);
-    for q in ["?invite=nope", "?invite=", "?x=%zz&invite=skn_inv_0000000000000000"] {
+    for q in [
+        "?invite=nope",
+        "?invite=",
+        "?x=%zz&invite=skn_inv_0000000000000000",
+        // Spellings a proxy may take for a guest key.
+        "?INVITE=x",
+        "?x=1;invite=x",
+        "?+invite=x",
+        "?invite[]=x",
+        "?%69nvite=x",
+    ] {
         assert_eq!(reqwest::get(url(q)).await.unwrap().status(), 401, "{q}");
     }
     let both = h.http.get(url("?project=proj-b")).header("X-Skein-Invite", &tok).send().await.unwrap();
