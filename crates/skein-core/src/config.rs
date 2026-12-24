@@ -170,6 +170,7 @@ pub struct MemoryConfig {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
+    pub reasoning_effort: String, // off | low | medium | high
     pub disable_thinking: bool,
     pub temperature: f32,
     pub num_ctx: u32,
@@ -188,6 +189,7 @@ impl Default for MemoryConfig {
             base_url: "http://127.0.0.1:11434".to_string(),
             model: "qwen3:4b".to_string(),
             api_key_env: None,
+            reasoning_effort: "off".to_string(),
             disable_thinking: true,
             temperature: 0.1,
             num_ctx: 8192,
@@ -241,6 +243,7 @@ pub struct ClientConfig {
     pub default_project: Option<String>,
     pub default_sprint: String,
     pub api_key: Option<String>,
+    pub invite_token: Option<String>,
     pub device_fp: Option<String>,
     pub nkey_seed_path: Option<String>,
     pub mcp_stats_footer: bool,
@@ -256,6 +259,7 @@ impl Default for ClientConfig {
             default_project: None,
             default_sprint: "s1".to_string(),
             api_key: None,
+            invite_token: None,
             device_fp: None,
             nkey_seed_path: None,
             mcp_stats_footer: false,
@@ -333,6 +337,10 @@ impl SkeinConfig {
         }
         if let Ok(v) = std::env::var("SKEIN_MEMORY_MODEL") {
             self.memory.model = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_MEMORY_EFFORT") {
+            self.memory.reasoning_effort = normalize_reasoning_effort(&v);
+            self.memory.disable_thinking = self.memory.reasoning_effort == "off";
         }
     }
 
@@ -454,6 +462,63 @@ pub fn format_bytes_human(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+pub fn normalize_reasoning_effort(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => "low".to_string(),
+        "medium" | "med" => "medium".to_string(),
+        "high" => "high".to_string(),
+        _ => "off".to_string(),
+    }
+}
+
+/// Recommended model presets surfaced by `GET /api/v1/memory/config` for noob-friendly in-app selection.
+pub fn byom_provider_presets() -> serde_json::Value {
+    serde_json::json!({
+        "gemini": {
+            "default_base_url": "https://generativelanguage.googleapis.com",
+            "models": ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
+            "supports_effort": true,
+            "requires_api_key": true
+        },
+        "ollama": {
+            "default_base_url": "http://host.docker.internal:11434",
+            "models": ["qwen3:4b", "qwen3.5:4b", "qwen2.5-coder:7b", "qwen3:8b", "qwen3:1.7b"],
+            "supports_effort": true,
+            "requires_api_key": false
+        },
+        "lmstudio": {
+            "default_base_url": "http://127.0.0.1:1234/v1",
+            "models": ["qwen2.5-coder-7b-instruct", "qwen3-4b"],
+            "supports_effort": true,
+            "requires_api_key": false
+        },
+        "openai": {
+            "default_base_url": "https://api.openai.com/v1",
+            "models": ["gpt-4o-mini", "gpt-4.1-mini", "o4-mini"],
+            "supports_effort": true,
+            "requires_api_key": true
+        },
+        "anthropic": {
+            "default_base_url": "https://api.anthropic.com",
+            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"],
+            "supports_effort": true,
+            "requires_api_key": true
+        },
+        "openrouter": {
+            "default_base_url": "https://openrouter.ai/api/v1",
+            "models": ["google/gemini-2.5-flash-lite", "google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+            "supports_effort": true,
+            "requires_api_key": true
+        },
+        "deterministic": {
+            "default_base_url": "",
+            "models": ["none"],
+            "supports_effort": false,
+            "requires_api_key": false
+        }
+    })
 }
 
 /// Default JetStream `max_file_store` ceiling (dedicated strictly to streams & KV; decoupled from Scratch Pool).

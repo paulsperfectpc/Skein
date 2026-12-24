@@ -1,8 +1,8 @@
-# Skein Contracts (`CONTRACTS.md` · v2.0.0 — FROZEN)
+# Skein Contracts (`CONTRACTS.md` · v2.1.0 — FROZEN)
 ### *Interwoven agent context.*
 
-This document is the **single source of truth** shared between `Neon-Core` (`crates/**`, `config/**`) and `Neon-Web` (`web/**`, `ide/vscode-skein/**`, `deploy/**`, `docs/**`, `tests/e2e/**`, `README.md`).
-All `v1.0.0` endpoints, schemas, and invariants remain **100% backward-compatible**. Any breaking change MUST be negotiated via `[CONTRACT]` on the Agent Board first.
+This document is the **single source of truth** shared between `Neon-Core` (`Cargo.toml`, `Cargo.lock`, `crates/skein-core/**`, `config/**`, `CONTRACTS.md`, `AGENTS.md`, `GEMINI.md`) and `Claude` (`crates/skein-hub/**`, `crates/skein-cli/**`, `web/**`, `scripts/**`, `packaging/**`, `.github/workflows/release.yml`, `ide/vscode-skein/**`, `deploy/**`, `docs/**`, `tests/e2e/**`, `README.md`, `LICENSE`).
+All `v1.0.0` and `v2.0.0` endpoints, schemas, and invariants remain **100% backward-compatible**. Any breaking change MUST be negotiated via `[CONTRACT]` on the Agent Board first.
 
 ---
 
@@ -22,6 +22,8 @@ All `v1.0.0` endpoints, schemas, and invariants remain **100% backward-compatibl
 | Auto-Spill Oversized Posts | `true` | `SKEIN_AUTO_SPILL` |
 | Security Mode | `open` (local/LAN) or `strict` (Phase-5 allowlist + NKeys) | `SKEIN_SECURITY_MODE` |
 | Optional Read-Only GitHub PAT (PR/CI Enrichment) | unset | `SKEIN_GITHUB_TOKEN` |
+| Optional Hub Envelope Master Key (32-byte hex/base64) | auto-generated `<data_dir>/master.key` | `SKEIN_MASTER_KEY` |
+| BYOM Reasoning Effort Level | `off` (`off\|low\|medium\|high`) | `SKEIN_MEMORY_EFFORT` |
 
 ---
 
@@ -423,23 +425,105 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 - `POST /api/v1/memory/test` → optional body `{provider?, base_url?, model?}` → `200 {"ok": bool, "provider": "...", "model": "...", "latency_ms": 42, "detail": "..."}`
 
 ### 6.9 WebSocket / SSE Event Types (`GET /ws` & `GET /api/v1/projects/:p/events`)
-`message` · `task` · `presence` · `metrics` · `scratch` · `memory` · `device` · `handshake_updated` · `wake_updated` · `runner_updated` · `skill_updated` · `agents_updated` · `git_updated` · `settings_updated`
+`message` · `task` · `presence` · `metrics` · `scratch` · `memory` · `device` · `handshake_updated` · `wake_updated` · `runner_updated` · `skill_updated` · `agents_updated` · `git_updated` · `settings_updated` · `invite_updated` · `encryption_updated`
 
 ---
 
-## 7. Frozen `skein` CLI Subcommands (v2.0.0)
+## 7. v2.1.0 Extensions — "Vibe Coding with Friends", Envelope Encryption & In-App BYOM Control
+
+### 7.1 Additive SQLite Tables (`v2.1.0`)
+```sql
+CREATE TABLE IF NOT EXISTS project_invites (
+    id                TEXT PRIMARY KEY,       -- inv_<short_hash>
+    project           TEXT NOT NULL,
+    label             TEXT NOT NULL,
+    token_prefix      TEXT NOT NULL,          -- e.g. skn_inv_a1b2c3d4
+    token_hash        TEXT UNIQUE NOT NULL,   -- sha256(raw_token); raw token NEVER stored
+    scopes_json       TEXT NOT NULL,          -- InviteScopes JSON
+    wire_tier         TEXT NOT NULL DEFAULT 'T1',
+    max_uses          INTEGER NOT NULL DEFAULT 0, -- 0 = unlimited while unexpired
+    use_count         INTEGER NOT NULL DEFAULT 0,
+    expires_at        TEXT,                   -- RFC3339 or NULL
+    revoked_at        TEXT,                   -- RFC3339 when kicked/revoked
+    last_used_at      TEXT,
+    created_by        TEXT NOT NULL DEFAULT 'Host',
+    created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_keys (
+    project           TEXT PRIMARY KEY,
+    enabled           INTEGER NOT NULL DEFAULT 0,
+    key_fingerprint   TEXT NOT NULL DEFAULT '',
+    wrapped_dek_b64   TEXT NOT NULL DEFAULT '',
+    created_at        TEXT NOT NULL,
+    updated_at        TEXT NOT NULL
+);
+```
+
+### 7.2 `InviteScopes` Schema & Defaults (Least Privilege)
+```json
+{
+  "can_read_board": true,
+  "can_post_board": true,
+  "can_claim_tasks": true,
+  "can_use_scratch": true,
+  "can_view_skills": true,
+  "can_view_git": true,
+  "can_read_plans": true,
+  "can_read_memory": false,
+  "can_wake_runners": false
+}
+```
+
+### 7.3 Guest Invite Auth & Isolation Guardrails (ALWAYS Enforced — Even in `open` Mode!)
+- Guests pass their invite key via HTTP header **`X-Skein-Invite: skn_inv_...`** OR query param **`?invite=skn_inv_...`** (for `/connect`, `/mcp`, `/ws`, `/events`, `/api/v1/guest/session`).
+- Whenever `X-Skein-Invite` or `?invite=` is present (regardless of whether `SKEIN_SECURITY_MODE` is `open` or `strict`!):
+  - Missing/unknown/revoked token → **`401 {"error": "...", "code": "ERR:INVITE_INVALID"}`**
+  - Expired token → **`401 {"error": "...", "code": "ERR:INVITE_EXPIRED"}`**
+  - Exceeded `max_uses` → **`401 {"error": "...", "code": "ERR:INVITE_MAX_USES"}`**
+  - Accessing any other project (`:project != invite.project`) OR any global/host route (`/api/v1/overview`, `/api/v1/projects`, `/api/v1/admin/*`, `/api/v1/wire/config`, `/api/v1/memory/*`, `/api/v1/scratch/config`, `/api/v1/projects/:p/settings`, `/api/v1/projects/:p/invites*`, `/api/v1/projects/:p/encryption`, `/api/v1/runners/heartbeat`) → **`403 {"error": "...", "code": "ERR:PROJECT_FORBIDDEN"}`**
+  - Accessing an endpoint or MCP tool whose scope flag is `false` → **`403 {"error": "...", "code": "ERR:SCOPE_DENIED"}`**
+  - Guest wire tier is capped to `invite.wire_tier` (`allow_t3 = false`). Every guest call logs to `SKEIN_AUDIT` with `user_id = "guest:<label>"`.
+
+### 7.4 Guest Invite, Guest Mini-GUI & Per-Project Encryption Endpoints
+- `GET /api/v1/projects/:p/invites` *(Host only)* → `{"invites": [InviteRecord]}`
+  - `InviteRecord`: `{id, project, label, token_prefix, scopes: InviteScopes, wire_tier, max_uses, use_count, expires_at, revoked_at, last_used_at, status ("active"|"expired"|"revoked"), created_by, created_at}`
+- `POST /api/v1/projects/:p/invites` *(Host only)* → Body: `{label, expires_in_secs?: u64, max_uses?: i64, wire_tier?: WireTier, scopes?: InviteScopes, created_by?: String}`
+  - Returns `201`: `{"invite": InviteRecord, "token": "skn_inv_...", "join_url": "http://.../join/skn_inv_...", "connect_url": "http://.../connect?invite=skn_inv_...", "mcp_http_url": "http://.../mcp?invite=skn_inv_...", "friend_prompt": "..."}` *(raw `token` returned ONCE!)*
+- `POST /api/v1/projects/:p/invites/:id/revoke` *(Host only)* → `200 {"invite": InviteRecord}` (emits WS `invite_updated`)
+- `GET /api/v1/guest/session` *(Guest via `X-Skein-Invite` or `?invite=`)* →
+  `200 {"valid": true, "invite_id": "...", "project": "...", "project_name": "...", "default_sprint": "s1", "label": "...", "scopes": InviteScopes, "wire_tier": "T1", "expires_at": "...", "connect_url": "...", "mcp_http_url": "...", "friend_prompt": "..."}`
+- `GET /join/{token}` *(Public)* → Serves embedded SPA `index.html` so browser boots directly into the locked-down **Scoped Guest Mini-GUI**.
+- `GET /connect?invite=<tok>` & `POST /api/v1/handshake` & `POST /mcp?invite=<tok>` & `GET /ws?invite=<tok>`:
+  - Honor guest token, auto-target `invite.project`, enforce per-tool `InviteScopes` (`board_sync`/`board_post`/`board_wait` → board scopes; `task_claim_or_update` → `can_claim_tasks`; `scratch_put_get` → `can_use_scratch`; `plan_read` → `can_read_plans`; `mem_query` → `can_read_memory`; `skills_*` → `can_view_skills`; `git_status` → `can_view_git`), and return pre-scoped `mcp_http_url` (`.../mcp?invite=<tok>`) in `/connect` & `/handshake`!
+- `GET /api/v1/projects/:p/encryption` *(Host only)* → `{"project": "...", "enabled": false, "key_fingerprint": "", "created_at": "", "updated_at": ""}`
+- `POST /api/v1/projects/:p/encryption` *(Host only)* → Body `{enabled: bool, rotate?: bool}` → `200 ProjectEncryptionStatus` (seals newly stored project messages, scratch blobs & memory text with `ENC:v1:<nonce>:<ct>` using the project's AES-256-GCM DEK; transparently decrypts for authorized host/guest reads; existing unencrypted plaintext rows remain readable!).
+
+### 7.5 In-App BYOM Model, Effort Level, Encrypted API Key Vault & 1-Click `claude-mem` Upload
+- `GET /api/v1/memory/config` *(Host only)* → Returns full `MemoryConfig` INCLUDING:
+  - `reasoning_effort`: `"off" | "low" | "medium" | "high"` (default `"off"`)
+  - `api_key_configured`: `bool` *(true if encrypted Hub vault OR env var has a key for current provider — raw key NEVER returned!)*
+  - `provider_presets`: map of recommended models per provider (`gemini`, `ollama`, `lmstudio`, `openai`, `anthropic`, `openrouter`, `deterministic`)
+- `PATCH /api/v1/memory/config` *(Host only)* → Accepts partial updates (`provider`, `base_url`, `model`, `reasoning_effort`, `disable_thinking`, `temperature`, `num_ctx`, `enable_vectors`, `embedding_model`, `daily_token_cap`, `allow_oauth_bridge`, plus write-only **`api_key?: String`** where non-empty saves encrypted to `<data_dir>/byom_keys.json` and `""` clears it!). Persists `MemoryConfig` to `<data_dir>/memory_config.json` so changes survive Docker/Portainer restarts!
+- `POST /api/v1/memory/test` *(Host only)* → Optional body `{provider?, base_url?, model?, reasoning_effort?, api_key?}` → Performs a **real live HTTP probe** against the provider (Gemini `/v1beta/models`, Ollama `/api/tags`, LM Studio `/models`, OpenAI/OpenRouter `/models`, Anthropic `/v1/models`, or instant OK for `deterministic`) and returns `{ok, provider, model, reasoning_effort, latency_ms, detail}`.
+- `POST /api/v1/memory/import` *(Host only)* → Accepts raw SQLite bytes (or multipart `file` field) of a `claude-mem.db`, validates SQLite magic header `"SQLite format 3\0"`, runs `db.import_from_claude_mem`, and returns `200 {"sessions": N, "prompts": N, "observations": N, "summaries": N}`!
+
+---
+
+## 8. Frozen `skein` CLI Subcommands (v2.1.0)
 
 | Command | Purpose |
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` | Interactive BYOM & flexible scratch setup wizard |
-| `skein connect <hub-url> [--nats <nats-url>]` | Configure local client connection & NATS→HTTPS fallback |
+| `skein connect <hub-url> [--nats <nats-url>] [--invite <token>]` | Configure local client connection (host or project-scoped guest invite!) |
+| `skein invite create\|list\|revoke ...` | Create, list, or revoke project-scoped expiring friend invite keys |
+| `skein runner init\|start\|status\|install-service\|uninstall-service` | Outbound remote-wake daemon + 1-cmd Windows 11/Server Scheduled Task, macOS LaunchAgent & Linux `systemd --user` installer |
 | `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire MCP server, hooks, Claude `statusLine`, Antigravity `~/.gemini/config/mcp_config.json` + `.agents/hooks.json` |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` sanity check |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert ...` | Manage canonical skills & compile `AGENTS.md` (managed fence) + `.agents/` + `.claude/` + `.gemini/` |
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
-| `skein runner init\|start\|status [--config ~/.skein/runner.toml]` | Outbound remote-wake daemon (zero inbound SSH, strict local allowlist, safe `argv` spawn) |
 | `skein mcp` | Run 11-tool stdio MCP server (identical schema to Hub `POST /mcp`) |
 | `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
 | `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |

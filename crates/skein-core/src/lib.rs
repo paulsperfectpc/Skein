@@ -2,6 +2,7 @@
 //! secret scrubbing, `claude-mem`-faithful SQLite memory store, and security primitives.
 
 pub mod config;
+pub mod crypto;
 pub mod db;
 pub mod db_v2;
 pub mod guardrails;

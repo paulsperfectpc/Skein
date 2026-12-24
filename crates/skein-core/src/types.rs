@@ -889,6 +889,10 @@ pub struct MemoryTestRequest {
     pub base_url: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1325,4 +1329,193 @@ pub struct OverviewResponse {
     pub lifetime_savings: LifetimeSavingsCard,
     pub projects_summary: Vec<ProjectOverviewCard>,
     pub recent_skill_updates: Vec<RecentSkillUpdate>,
+}
+
+// =========================================================================
+// v2.1.0 Domain Types: "Vibe Coding with Friends" Guest Invites,
+// Per-Project AES-256-GCM Envelope Encryption & In-App claude-mem Import
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InviteScopes {
+    pub can_read_board: bool,
+    pub can_post_board: bool,
+    pub can_claim_tasks: bool,
+    pub can_use_scratch: bool,
+    pub can_view_skills: bool,
+    pub can_view_git: bool,
+    pub can_read_plans: bool,
+    pub can_read_memory: bool,
+    pub can_wake_runners: bool,
+}
+
+impl Default for InviteScopes {
+    fn default() -> Self {
+        Self {
+            can_read_board: true,
+            can_post_board: true,
+            can_claim_tasks: true,
+            can_use_scratch: true,
+            can_view_skills: true,
+            can_view_git: true,
+            can_read_plans: true,
+            // Least-privilege defaults: private memory & desktop runner wake are OFF!
+            can_read_memory: false,
+            can_wake_runners: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub id: String,
+    pub project: String,
+    pub label: String,
+    pub token_prefix: String,
+    pub scopes: InviteScopes,
+    pub wire_tier: WireTier,
+    pub max_uses: i64,
+    pub use_count: i64,
+    pub expires_at: Option<String>,
+    pub revoked_at: Option<String>,
+    pub last_used_at: Option<String>,
+    pub status: String, // active | expired | revoked
+    pub created_by: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteRequest {
+    pub label: String,
+    #[serde(default)]
+    pub expires_in_secs: Option<u64>,
+    #[serde(default)]
+    pub max_uses: i64,
+    #[serde(default)]
+    pub wire_tier: Option<WireTier>,
+    #[serde(default)]
+    pub scopes: InviteScopes,
+    #[serde(default = "default_host_creator")]
+    pub created_by: String,
+}
+
+fn default_host_creator() -> String {
+    "Host".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestSessionResponse {
+    pub valid: bool,
+    pub invite_id: String,
+    pub project: String,
+    pub project_name: String,
+    pub default_sprint: String,
+    pub label: String,
+    pub scopes: InviteScopes,
+    pub wire_tier: WireTier,
+    pub expires_at: Option<String>,
+    pub connect_url: String,
+    pub mcp_http_url: String,
+    pub friend_prompt: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum InviteAuthResult {
+    Valid(Box<InviteRecord>),
+    Expired,
+    Revoked,
+    MaxUsesExceeded,
+    Invalid,
+}
+
+/// Type-safe caller identity distinguishing Host / Enrolled Device from Project-Jailed Guest Invite.
+#[derive(Debug, Clone)]
+pub enum AuthPrincipal {
+    Host(IdentityContext),
+    Guest {
+        ctx: IdentityContext,
+        invite: Box<InviteRecord>,
+    },
+}
+
+impl AuthPrincipal {
+    pub fn identity(&self) -> &IdentityContext {
+        match self {
+            Self::Host(ctx) => ctx,
+            Self::Guest { ctx, .. } => ctx,
+        }
+    }
+
+    pub fn is_guest(&self) -> bool {
+        matches!(self, Self::Guest { .. })
+    }
+
+    pub fn guest_invite(&self) -> Option<&InviteRecord> {
+        match self {
+            Self::Guest { invite, .. } => Some(invite.as_ref()),
+            Self::Host(_) => None,
+        }
+    }
+
+    pub fn can_access_project(&self, project: &str) -> bool {
+        match self {
+            Self::Host(ctx) => ctx.can_access_project(project),
+            Self::Guest { invite, .. } => invite.project.eq_ignore_ascii_case(project),
+        }
+    }
+
+    pub fn has_scope(&self, check: impl FnOnce(&InviteScopes) -> bool) -> bool {
+        match self {
+            Self::Host(_) => true,
+            Self::Guest { invite, .. } => check(invite.scopes.as_ref_or_self()),
+        }
+    }
+}
+
+impl InviteScopes {
+    fn as_ref_or_self(&self) -> &Self {
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EncryptionConfigOutcome {
+    pub status: ProjectEncryptionStatus,
+    pub old_dek: Option<[u8; 32]>,
+    pub new_dek: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectKeyRecord {
+    pub project: String,
+    pub enabled: bool,
+    pub key_fingerprint: String,
+    pub wrapped_dek_b64: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectEncryptionStatus {
+    pub project: String,
+    pub enabled: bool,
+    pub key_fingerprint: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateEncryptionRequest {
+    pub enabled: bool,
+    #[serde(default)]
+    pub rotate: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryImportResponse {
+    pub sessions: usize,
+    pub prompts: usize,
+    pub observations: usize,
+    pub summaries: usize,
 }

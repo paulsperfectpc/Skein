@@ -146,6 +146,33 @@ impl SkeinDb {
                 updated_at        TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_wakes_proj ON wake_requests(project, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS project_invites (
+                id                TEXT PRIMARY KEY,
+                project           TEXT NOT NULL,
+                label             TEXT NOT NULL,
+                token_prefix      TEXT NOT NULL,
+                token_hash        TEXT UNIQUE NOT NULL,
+                scopes_json       TEXT NOT NULL,
+                wire_tier         TEXT NOT NULL DEFAULT 'T1',
+                max_uses          INTEGER NOT NULL DEFAULT 0,
+                use_count         INTEGER NOT NULL DEFAULT 0,
+                expires_at        TEXT,
+                revoked_at        TEXT,
+                last_used_at      TEXT,
+                created_by        TEXT NOT NULL DEFAULT 'Host',
+                created_at        TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_invites_proj ON project_invites(project, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS project_keys (
+                project           TEXT PRIMARY KEY,
+                enabled           INTEGER NOT NULL DEFAULT 0,
+                key_fingerprint   TEXT NOT NULL DEFAULT '',
+                wrapped_dek_b64   TEXT NOT NULL DEFAULT '',
+                created_at        TEXT NOT NULL,
+                updated_at        TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -1479,6 +1506,443 @@ impl SkeinDb {
             recent_skill_updates,
         })
     }
+
+    // ---------- v2.1.0 Project-Scoped Guest Invites ("Vibe Coding with Friends") ----------
+
+    pub fn create_project_invite(
+        &self,
+        project: &str,
+        req: &CreateInviteRequest,
+    ) -> Result<(InviteRecord, String)> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let (raw_token, token_prefix, token_hash) = crate::crypto::generate_invite_token();
+        let id = format!("inv_{}", &token_hash[..10]);
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let expires_at = req
+            .expires_in_secs
+            .filter(|s| *s > 0)
+            .map(|secs| (now + Duration::seconds(secs as i64)).to_rfc3339());
+        let wire_tier = match req.wire_tier.unwrap_or(WireTier::T1) {
+            WireTier::T3 => WireTier::T2,
+            other => other,
+        };
+        let label = if req.label.trim().is_empty() {
+            "Friend".to_string()
+        } else {
+            req.label.trim().to_string()
+        };
+        let created_by = if req.created_by.trim().is_empty() {
+            "Host".to_string()
+        } else {
+            req.created_by.trim().to_string()
+        };
+        let max_uses = req.max_uses.max(0);
+        let scopes_json = serde_json::to_string(&req.scopes)?;
+
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO project_invites
+                 (id, project, label, token_prefix, token_hash, scopes_json, wire_tier,
+                  max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, NULL, NULL, ?10, ?11)",
+                params![
+                    id,
+                    project,
+                    label,
+                    token_prefix,
+                    token_hash,
+                    scopes_json,
+                    wire_tier.as_str(),
+                    max_uses,
+                    expires_at,
+                    created_by,
+                    now_s
+                ],
+            )?;
+        }
+
+        let record = self
+            .get_project_invite(project, &id)?
+            .ok_or_else(|| anyhow::anyhow!("failed to read created invite"))?;
+        Ok((record, raw_token))
+    }
+
+    pub fn list_project_invites(&self, project: &str) -> Result<Vec<InviteRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, label, token_prefix, scopes_json, wire_tier,
+                    max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at
+             FROM project_invites WHERE project = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project], row_to_invite)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_project_invite(&self, project: &str, id: &str) -> Result<Option<InviteRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, project, label, token_prefix, scopes_json, wire_tier,
+                        max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at
+                 FROM project_invites WHERE project = ?1 AND id = ?2",
+                params![project, id],
+                row_to_invite,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn revoke_project_invite(&self, project: &str, id: &str) -> Result<Option<InviteRecord>> {
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE project_invites SET revoked_at = COALESCE(revoked_at, ?1)
+                 WHERE project = ?2 AND id = ?3",
+                params![now, project, id],
+            )?;
+        }
+        self.get_project_invite(project, id)
+    }
+
+    /// Authenticates a raw guest invite token (`skn_inv_...`) by SHA-256 hash.
+    /// Pass `increment_use = true` on session/handshake entry and `false` on steady-state API calls.
+    pub fn authenticate_invite_token(
+        &self,
+        raw_token: &str,
+        increment_use: bool,
+    ) -> Result<InviteAuthResult> {
+        let trimmed = raw_token.trim();
+        if !trimmed.starts_with("skn_inv_") || trimmed.len() < 16 {
+            return Ok(InviteAuthResult::Invalid);
+        }
+        let token_hash = sha256_hex(trimmed.as_bytes());
+        let conn = self.conn.lock().unwrap();
+        let rec_opt = conn
+            .query_row(
+                "SELECT id, project, label, token_prefix, scopes_json, wire_tier,
+                        max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at
+                 FROM project_invites WHERE token_hash = ?1",
+                params![token_hash],
+                row_to_invite,
+            )
+            .optional()?;
+
+        let Some(mut rec) = rec_opt else {
+            return Ok(InviteAuthResult::Invalid);
+        };
+        if rec.revoked_at.is_some() {
+            return Ok(InviteAuthResult::Revoked);
+        }
+        let now = Utc::now();
+        if let Some(exp) = &rec.expires_at {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
+                if dt.with_timezone(&Utc) <= now {
+                    return Ok(InviteAuthResult::Expired);
+                }
+            }
+        }
+        if rec.max_uses > 0 && rec.use_count >= rec.max_uses {
+            return Ok(InviteAuthResult::MaxUsesExceeded);
+        }
+
+        let now_s = now.to_rfc3339();
+        if increment_use {
+            conn.execute(
+                "UPDATE project_invites SET use_count = use_count + 1, last_used_at = ?1 WHERE id = ?2",
+                params![now_s, rec.id],
+            )?;
+            rec.use_count += 1;
+        } else {
+            conn.execute(
+                "UPDATE project_invites SET last_used_at = ?1 WHERE id = ?2",
+                params![now_s, rec.id],
+            )?;
+        }
+        rec.last_used_at = Some(now_s);
+        rec.status = compute_invite_status(
+            rec.expires_at.as_deref(),
+            rec.revoked_at.as_deref(),
+            rec.max_uses,
+            rec.use_count,
+            now,
+        );
+        Ok(InviteAuthResult::Valid(Box::new(rec)))
+    }
+
+    // ---------- v2.1.0 Per-Project AES-256-GCM Envelope Encryption Keys ----------
+
+    pub fn get_project_key(&self, project: &str) -> Result<Option<ProjectKeyRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT project, enabled, key_fingerprint, wrapped_dek_b64, created_at, updated_at
+                 FROM project_keys WHERE project = ?1",
+                params![project],
+                |r| {
+                    Ok(ProjectKeyRecord {
+                        project: r.get(0)?,
+                        enabled: r.get::<_, i64>(1)? != 0,
+                        key_fingerprint: r.get(2)?,
+                        wrapped_dek_b64: r.get(3)?,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn upsert_project_key(
+        &self,
+        project: &str,
+        enabled: bool,
+        key_fingerprint: &str,
+        wrapped_dek_b64: &str,
+    ) -> Result<ProjectKeyRecord> {
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let now = Utc::now().to_rfc3339();
+        {
+            let conn = self.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO project_keys (project, enabled, key_fingerprint, wrapped_dek_b64, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(project) DO UPDATE SET
+                   enabled = excluded.enabled,
+                   key_fingerprint = excluded.key_fingerprint,
+                   wrapped_dek_b64 = excluded.wrapped_dek_b64,
+                   updated_at = excluded.updated_at",
+                params![
+                    project,
+                    if enabled { 1 } else { 0 },
+                    key_fingerprint,
+                    wrapped_dek_b64,
+                    now
+                ],
+            )?;
+        }
+        self.get_project_key(project)?
+            .ok_or_else(|| anyhow::anyhow!("failed to read upserted project key"))
+    }
+
+    pub fn get_project_encryption_status(&self, project: &str) -> Result<ProjectEncryptionStatus> {
+        if let Some(k) = self.get_project_key(project)? {
+            Ok(ProjectEncryptionStatus {
+                project: k.project,
+                enabled: k.enabled,
+                key_fingerprint: k.key_fingerprint,
+                created_at: k.created_at,
+                updated_at: k.updated_at,
+            })
+        } else {
+            Ok(ProjectEncryptionStatus {
+                project: project.to_string(),
+                enabled: false,
+                key_fingerprint: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+        }
+    }
+
+    /// Returns the project DEK ONLY when encryption is currently enabled (for sealing new writes).
+    pub fn get_project_dek_for_write(
+        &self,
+        project: &str,
+        master_key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        let Some(rec) = self.get_project_key(project)? else {
+            return Ok(None);
+        };
+        if !rec.enabled || rec.wrapped_dek_b64.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::crypto::unwrap_dek(
+            master_key,
+            &rec.wrapped_dek_b64,
+        )?))
+    }
+
+    /// Returns the project DEK whenever a wrapped key exists (even if later toggled off, so old `ENC:v1:` rows stay readable!).
+    pub fn get_project_dek_for_read(
+        &self,
+        project: &str,
+        master_key: &[u8; 32],
+    ) -> Result<Option<[u8; 32]>> {
+        let Some(rec) = self.get_project_key(project)? else {
+            return Ok(None);
+        };
+        if rec.wrapped_dek_b64.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(crate::crypto::unwrap_dek(
+            master_key,
+            &rec.wrapped_dek_b64,
+        )?))
+    }
+
+    /// Enables, disables, or rotates per-project AES-256-GCM envelope encryption.
+    /// When rotating an existing DEK, automatically re-seals existing `ENC:v1:` DB rows and returns
+    /// `EncryptionConfigOutcome` (with `old_dek` / `new_dek`) so the Hub can also re-seal on-disk scratch blobs if needed.
+    pub fn configure_project_encryption(
+        &self,
+        project: &str,
+        master_key: &[u8; 32],
+        enabled: bool,
+        rotate: bool,
+    ) -> Result<EncryptionConfigOutcome> {
+        let existing = self.get_project_key(project)?;
+        let existing_dek = match &existing {
+            Some(rec) if !rec.wrapped_dek_b64.trim().is_empty() => {
+                Some(crate::crypto::unwrap_dek(master_key, &rec.wrapped_dek_b64)?)
+            }
+            _ => None,
+        };
+
+        let (rec, old_dek_out, new_dek_out) = if rotate || (enabled && existing_dek.is_none()) {
+            let new_dek = crate::crypto::generate_dek();
+            let fp = crate::crypto::key_fingerprint(&new_dek);
+            let wrapped = crate::crypto::wrap_dek(master_key, &new_dek)?;
+            if let Some(old_dek) = existing_dek {
+                let _ = self.reencrypt_project_db_rows(project, &old_dek, &new_dek)?;
+            }
+            let saved = self.upsert_project_key(project, enabled, &fp, &wrapped)?;
+            (saved, existing_dek, Some(new_dek))
+        } else if let Some(prev) = existing {
+            let saved = self.upsert_project_key(
+                project,
+                enabled,
+                &prev.key_fingerprint,
+                &prev.wrapped_dek_b64,
+            )?;
+            (saved, None, existing_dek)
+        } else {
+            let saved = self.upsert_project_key(project, false, "", "")?;
+            (saved, None, None)
+        };
+
+        Ok(EncryptionConfigOutcome {
+            status: ProjectEncryptionStatus {
+                project: rec.project,
+                enabled: rec.enabled,
+                key_fingerprint: rec.key_fingerprint,
+                created_at: rec.created_at,
+                updated_at: rec.updated_at,
+            },
+            old_dek: old_dek_out,
+            new_dek: new_dek_out,
+        })
+    }
+
+    /// Re-seals existing `ENC:v1:` rows in `messages` and `observations` for a project under a rotated DEK.
+    pub fn reencrypt_project_db_rows(
+        &self,
+        project: &str,
+        old_dek: &[u8; 32],
+        new_dek: &[u8; 32],
+    ) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut updated = 0usize;
+
+        let msg_rows: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, text FROM messages WHERE project = ?1 AND text LIKE 'ENC:v1:%'",
+            )?;
+            let iter = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+        for (id, sealed) in msg_rows {
+            if let Ok(plain) = crate::crypto::open_text(old_dek, &sealed) {
+                if let Ok(resealed) = crate::crypto::seal_text(new_dek, &plain) {
+                    conn.execute(
+                        "UPDATE messages SET text = ?1 WHERE id = ?2",
+                        params![resealed, id],
+                    )?;
+                    updated += 1;
+                }
+            }
+        }
+
+        let obs_rows: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, narrative FROM observations WHERE project = ?1 AND narrative LIKE 'ENC:v1:%'",
+            )?;
+            let iter = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+        for (id, sealed) in obs_rows {
+            if let Ok(plain) = crate::crypto::open_text(old_dek, &sealed) {
+                if let Ok(resealed) = crate::crypto::seal_text(new_dek, &plain) {
+                    conn.execute(
+                        "UPDATE observations SET narrative = ?1 WHERE id = ?2",
+                        params![resealed, id],
+                    )?;
+                    updated += 1;
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+}
+
+fn compute_invite_status(
+    expires_at: Option<&str>,
+    revoked_at: Option<&str>,
+    max_uses: i64,
+    use_count: i64,
+    now: DateTime<Utc>,
+) -> String {
+    if revoked_at.is_some() {
+        return "revoked".to_string();
+    }
+    if let Some(exp) = expires_at {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
+            if dt.with_timezone(&Utc) <= now {
+                return "expired".to_string();
+            }
+        }
+    }
+    if max_uses > 0 && use_count >= max_uses {
+        return "expired".to_string();
+    }
+    "active".to_string()
+}
+
+fn row_to_invite(r: &rusqlite::Row<'_>) -> rusqlite::Result<InviteRecord> {
+    let scopes_s: String = r.get(4)?;
+    let tier_s: String = r.get(5)?;
+    let max_uses: i64 = r.get(6)?;
+    let use_count: i64 = r.get(7)?;
+    let expires_at: Option<String> = r.get(8)?;
+    let revoked_at: Option<String> = r.get(9)?;
+    let last_used_at: Option<String> = r.get(10)?;
+    let status = compute_invite_status(
+        expires_at.as_deref(),
+        revoked_at.as_deref(),
+        max_uses,
+        use_count,
+        Utc::now(),
+    );
+    Ok(InviteRecord {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        label: r.get(2)?,
+        token_prefix: r.get(3)?,
+        scopes: serde_json::from_str(&scopes_s).unwrap_or_default(),
+        wire_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+        max_uses,
+        use_count,
+        expires_at,
+        revoked_at,
+        last_used_at,
+        status,
+        created_by: r.get(11)?,
+        created_at: r.get(12)?,
+    })
 }
 
 fn row_to_skill(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSkill> {
@@ -1721,5 +2185,124 @@ mod tests {
             .unwrap();
         assert_eq!(done.status, "completed");
         assert!(db.pending_wakes_for_runner(&runner).unwrap().is_empty());
+    }
+
+    #[test]
+    fn project_invites_lifecycle_scopes_max_uses_and_revocation() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let (inv, raw_tok) = db
+            .create_project_invite(
+                "alpha",
+                &CreateInviteRequest {
+                    label: "Alex".into(),
+                    expires_in_secs: Some(3600),
+                    max_uses: 2,
+                    wire_tier: Some(WireTier::T3), // must clamp to T2
+                    scopes: InviteScopes::default(),
+                    created_by: "Paul".into(),
+                },
+            )
+            .unwrap();
+        assert!(raw_tok.starts_with("skn_inv_"));
+        assert_eq!(inv.project, "alpha");
+        assert_eq!(inv.status, "active");
+        assert_eq!(inv.wire_tier, WireTier::T2);
+        assert!(!inv.scopes.can_read_memory);
+        assert!(!inv.scopes.can_wake_runners);
+        assert!(inv.scopes.can_read_board);
+
+        // Steady-state call does not burn use_count
+        match db.authenticate_invite_token(&raw_tok, false).unwrap() {
+            InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 0),
+            other => panic!("expected Valid, got {other:?}"),
+        }
+        // Session calls increment up to max_uses (2)
+        match db.authenticate_invite_token(&raw_tok, true).unwrap() {
+            InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 1),
+            other => panic!("expected Valid, got {other:?}"),
+        }
+        match db.authenticate_invite_token(&raw_tok, true).unwrap() {
+            InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 2),
+            other => panic!("expected Valid, got {other:?}"),
+        }
+        assert!(matches!(
+            db.authenticate_invite_token(&raw_tok, false).unwrap(),
+            InviteAuthResult::MaxUsesExceeded
+        ));
+
+        // Second invite: revoke immediately -> Revoked
+        let (inv2, raw2) = db
+            .create_project_invite(
+                "alpha",
+                &CreateInviteRequest {
+                    label: "Sam".into(),
+                    expires_in_secs: Some(3600),
+                    max_uses: 0,
+                    wire_tier: None,
+                    scopes: InviteScopes::default(),
+                    created_by: "Paul".into(),
+                },
+            )
+            .unwrap();
+        let revoked = db.revoke_project_invite("alpha", &inv2.id).unwrap().unwrap();
+        assert_eq!(revoked.status, "revoked");
+        assert!(matches!(
+            db.authenticate_invite_token(&raw2, false).unwrap(),
+            InviteAuthResult::Revoked
+        ));
+        assert!(matches!(
+            db.authenticate_invite_token("skn_inv_deadbeef00000000", false).unwrap(),
+            InviteAuthResult::Invalid
+        ));
+        assert_eq!(db.list_project_invites("alpha").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn project_keys_enable_toggle_and_rotate() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let master = crate::crypto::generate_dek();
+        assert!(!db.get_project_encryption_status("beta").unwrap().enabled);
+
+        let out1 = db
+            .configure_project_encryption("beta", &master, true, false)
+            .unwrap();
+        assert!(out1.status.enabled);
+        assert!(out1.status.key_fingerprint.starts_with("dek_"));
+        assert!(out1.old_dek.is_none());
+        let dek1 = out1.new_dek.unwrap();
+
+        // Seal a message with dek1, disable encryption -> write DEK is None, read DEK still Some(dek1)!
+        let sealed = crate::crypto::seal_text(&dek1, "top secret").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO messages (project, sprint, sender, recipient, kind, tier, text, created_at)
+                 VALUES ('beta', 's1', 'Host', 'All', 'handoff', 'T1', ?1, '2026-12-24T00:00:00Z')",
+                params![sealed],
+            )
+            .unwrap();
+        }
+        let out_off = db
+            .configure_project_encryption("beta", &master, false, false)
+            .unwrap();
+        assert!(!out_off.status.enabled);
+        assert!(db.get_project_dek_for_write("beta", &master).unwrap().is_none());
+        let read_dek = db.get_project_dek_for_read("beta", &master).unwrap().unwrap();
+        assert_eq!(read_dek, dek1);
+
+        // Rotate DEK -> re-encrypts messages transparently so dek2 decrypts the row!
+        let out2 = db
+            .configure_project_encryption("beta", &master, true, true)
+            .unwrap();
+        assert!(out2.status.enabled);
+        assert_ne!(out2.status.key_fingerprint, out1.status.key_fingerprint);
+        assert_eq!(out2.old_dek.unwrap(), dek1);
+        let dek2 = out2.new_dek.unwrap();
+        let stored_text: String = {
+            let conn = db.conn.lock().unwrap();
+            conn.query_row("SELECT text FROM messages WHERE project = 'beta'", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(crate::crypto::open_text(&dek2, &stored_text).unwrap(), "top secret");
     }
 }
