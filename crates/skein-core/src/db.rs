@@ -1552,7 +1552,8 @@ impl SkeinDb {
     }
 
     /// Idempotently imports an existing `claude-mem` SQLite database (`sdk_sessions`, `user_prompts`, `observations`, `session_summaries`),
-    /// preserving original timestamps when present and skipping rows already imported.
+    /// preserving original timestamps when present, normalizing full OS paths to clean project basenames,
+    /// wrapping all inserts in a single transaction for <1s multi-thousand-row imports, and skipping rows already imported.
     pub fn import_from_claude_mem(&self, source_path: &Path) -> Result<(usize, usize, usize, usize)> {
         let src = Connection::open_with_flags(
             source_path,
@@ -1578,6 +1579,39 @@ impl SkeinDb {
                 _ => Utc::now().timestamp(),
             }
         };
+        let norm_project = |raw: Option<String>| -> String {
+            let s = raw.unwrap_or_default();
+            let trimmed = s.trim().trim_end_matches(['/', '\\']);
+            if trimmed.is_empty() {
+                return "default".to_string();
+            }
+            // Convert full filesystem paths (e.g. `C:\Users\...\my-app` or `/home/.../my-app`) to URL-safe basenames
+            let base = if trimmed.contains('\\') || trimmed.contains('/') {
+                trimmed
+                    .rsplit(['/', '\\'])
+                    .find(|seg| !seg.trim().is_empty())
+                    .unwrap_or("default")
+            } else {
+                trimmed
+            };
+            let clean: String = base
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect();
+            let clean = clean.trim_matches('-').to_string();
+            if clean.is_empty() {
+                "default".to_string()
+            } else {
+                clean
+            }
+        };
 
         let mut sess_n = 0usize;
         let mut prompt_n = 0usize;
@@ -1586,6 +1620,7 @@ impl SkeinDb {
         let mut imported_projects = std::collections::BTreeSet::<String>::new();
 
         let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
 
         if let Ok(mut st) = src.prepare(
             "SELECT content_session_id, memory_session_id, project, user_prompt, started_at_epoch, status, prompt_counter FROM sdk_sessions",
@@ -1603,13 +1638,10 @@ impl SkeinDb {
             }) {
                 for row in rows.flatten() {
                     let (csid, msid, proj, up, ts, status, pcnt) = row;
-                    let proj = proj
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| "default".to_string());
+                    let proj = norm_project(proj);
                     imported_projects.insert(proj.clone());
                     let msid = msid.unwrap_or_else(|| csid.clone());
-                    let changed = conn.execute(
+                    let changed = tx.execute(
                         "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
                          VALUES (?1, ?2, ?3, 'claude-code', 'claude-mem-import', '', ?4, ?5, ?6, ?7)",
                         params![
@@ -1643,7 +1675,7 @@ impl SkeinDb {
             }) {
                 for (csid, pnum, text, ts) in rows.flatten() {
                     let pnum_val = pnum.unwrap_or(1);
-                    let exists: bool = conn
+                    let exists: bool = tx
                         .query_row(
                             "SELECT 1 FROM user_prompts
                              WHERE content_session_id = ?1 AND prompt_number = ?2 AND prompt_text = ?3
@@ -1656,14 +1688,14 @@ impl SkeinDb {
                     if exists {
                         continue;
                     }
-                    let proj: String = conn
+                    let proj: String = tx
                         .query_row(
                             "SELECT project FROM sessions WHERE content_session_id = ?1",
                             params![csid],
                             |r| r.get(0),
                         )
                         .unwrap_or_else(|_| "default".to_string());
-                    conn.execute(
+                    tx.execute(
                         "INSERT INTO user_prompts (content_session_id, project, prompt_number, prompt_text, created_at_epoch)
                          VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![csid, proj, pnum_val, text, norm_epoch(ts)],
@@ -1684,7 +1716,7 @@ impl SkeinDb {
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(3)?,
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, Option<String>>(5)?,
                     r.get::<_, Option<String>>(6)?,
@@ -1697,21 +1729,21 @@ impl SkeinDb {
                 ))
             }) {
                 for r in rows.flatten() {
-                    let proj = r
-                        .1
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or_else(|| "default".to_string());
+                    let proj = norm_project(r.1);
                     imported_projects.insert(proj.clone());
                     let obs_type = r.2.unwrap_or_else(|| "discovery".to_string());
+                    let title = r
+                        .3
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| format!("({obs_type})"));
                     let narrative = r.6.unwrap_or_default();
-                    let exists: bool = conn
+                    let exists: bool = tx
                         .query_row(
                             "SELECT 1 FROM observations
                              WHERE memory_session_id = ?1 AND project = ?2 AND title = ?3
                                AND narrative = ?4 AND COALESCE(prompt_number, -1) = COALESCE(?5, -1)
                              LIMIT 1",
-                            params![r.0, proj, r.3, narrative, r.10],
+                            params![r.0, proj, title, narrative, r.10],
                             |_| Ok(true),
                         )
                         .optional()?
@@ -1719,14 +1751,14 @@ impl SkeinDb {
                     if exists {
                         continue;
                     }
-                    conn.execute(
+                    tx.execute(
                         "INSERT INTO observations (memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch)
                          VALUES (?1, ?2, 'claude-mem-import', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
                         params![
                             r.0,
                             proj,
                             obs_type,
-                            r.3,
+                            title,
                             r.4,
                             r.5.unwrap_or_else(|| "[]".to_string()),
                             narrative,
@@ -1747,10 +1779,10 @@ impl SkeinDb {
             has_col("session_summaries", "project"),
             has_col("session_summaries", "created_at_epoch"),
         ) {
-            (true, true) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, project, created_at_epoch FROM session_summaries",
-            (true, false) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, project, NULL FROM session_summaries",
-            (false, true) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, NULL, created_at_epoch FROM session_summaries",
-            (false, false) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, NULL, NULL FROM session_summaries",
+            (true, true) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, project, created_at_epoch FROM session_summaries ORDER BY created_at_epoch DESC, rowid DESC",
+            (true, false) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, project, NULL FROM session_summaries ORDER BY rowid DESC",
+            (false, true) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, NULL, created_at_epoch FROM session_summaries ORDER BY created_at_epoch DESC, rowid DESC",
+            (false, false) => "SELECT memory_session_id, request, investigated, learned, completed, next_steps, NULL, NULL FROM session_summaries ORDER BY rowid DESC",
         };
         if let Ok(mut st) = src.prepare(sum_sql) {
             if let Ok(rows) = st.query_map([], |r| {
@@ -1768,8 +1800,9 @@ impl SkeinDb {
                 for (msid, req, inv, lrn, cmp, nxt, src_proj, ts) in rows.flatten() {
                     let proj: String = src_proj
                         .filter(|p| !p.trim().is_empty())
+                        .map(|p| norm_project(Some(p)))
                         .or_else(|| {
-                            conn.query_row(
+                            tx.query_row(
                                 "SELECT project FROM sessions WHERE memory_session_id = ?1",
                                 params![msid],
                                 |r| r.get(0),
@@ -1778,7 +1811,7 @@ impl SkeinDb {
                         })
                         .unwrap_or_else(|| "default".to_string());
                     imported_projects.insert(proj.clone());
-                    let changed = conn.execute(
+                    let changed = tx.execute(
                         "INSERT OR IGNORE INTO session_summaries (memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                         params![
@@ -1799,13 +1832,14 @@ impl SkeinDb {
 
         let now_rfc3339 = Utc::now().to_rfc3339();
         for slug in imported_projects {
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
                  VALUES (?1, ?1, 's1', 'T1', '', ?2)",
                 params![slug, now_rfc3339],
             );
         }
 
+        tx.commit()?;
         Ok((sess_n, prompt_n, obs_n, sum_n))
     }
 
