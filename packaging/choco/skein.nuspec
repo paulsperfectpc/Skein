@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>skein</id>
+    <version>2.1.0</version>
+    <title>Skein</title>
+    <authors>paulsperfectpc</authors>
+    <projectUrl>https://github.com/paulsperfectpc/Skein</projectUrl>
+    <licenseUrl>https://github.com/paulsperfectpc/Skein/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <description>Coordination hub, shared memory and remote wake for AI coding agents.</description>
+    <tags>ai agents mcp nats cli</tags>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>

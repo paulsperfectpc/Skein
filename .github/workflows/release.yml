@@ -1,0 +1,97 @@
+# Builds the release binaries. Runs for v* tags only, or by hand, never on a normal push.
+# A run by hand builds and keeps the files as workflow artifacts; only a tag publishes a release.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: release-${{ github.ref }}
+
+jobs:
+  ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund && npm run build
+        working-directory: web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+
+  build:
+    needs: ui
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: skein-windows-x64, os: windows-2022, target: x86_64-pc-windows-msvc }
+          - { name: skein-macos-arm64, os: macos-15, target: aarch64-apple-darwin }
+          - { name: skein-macos-x64, os: macos-15-intel, target: x86_64-apple-darwin }
+          # The older Ubuntu keeps the binaries working on older distributions (glibc 2.35).
+          - { name: skein-linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: skein-linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      NAME: ${{ matrix.name }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo build --release --locked --bin skein --features skein-hub/embed-ui --target "$TARGET"
+      - name: Test and package
+        run: |
+          mkdir out
+          cp LICENSE README.md out/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/skein.exe" out/
+            ./out/skein.exe --version
+            (cd out && 7z a "../$NAME.zip" .)
+          else
+            cp "target/$TARGET/release/skein" out/
+            ./out/skein --version
+            tar -czf "$NAME.tar.gz" -C out skein LICENSE README.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}.*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: skein-*
+          path: dist
+          merge-multiple: true
+      - run: |
+          (cd dist && sha256sum skein-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          python3 scripts/update_packaging.py "$TAG" dist/SHA256SUMS.txt
+          zip -qr dist/skein-packaging.zip packaging
+          gh release create "$TAG" --verify-tag --title "Skein $TAG" --generate-notes dist/*

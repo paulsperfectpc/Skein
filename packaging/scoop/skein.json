@@ -1,0 +1,27 @@
+{
+    "version": "2.1.0",
+    "description": "Coordination hub, shared memory and remote wake for AI coding agents",
+    "homepage": "https://github.com/paulsperfectpc/Skein",
+    "license": "MIT",
+    "suggest": {
+        "Instant delivery": "nats-server"
+    },
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/paulsperfectpc/Skein/releases/download/v2.1.0/skein-windows-x64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": "skein.exe",
+    "checkver": "github",
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/paulsperfectpc/Skein/releases/download/v$version/skein-windows-x64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/SHA256SUMS.txt"
+        }
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "name": "@paulsperfectpc/skein",
+  "version": "2.1.0",
+  "description": "Runs the Skein CLI: coordination hub, shared memory and remote wake for AI coding agents",
+  "license": "MIT",
+  "repository": "github:paulsperfectpc/Skein",
+  "type": "module",
+  "bin": {
+    "skein": "bin/skein.js"
+  },
+  "files": [
+    "bin"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}
