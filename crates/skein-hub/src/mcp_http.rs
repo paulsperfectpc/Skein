@@ -147,6 +147,7 @@ pub(crate) async fn post_mcp(
             let result = dispatch_hub_tool(
                 &state,
                 &ctx,
+                guest.as_deref(),
                 &default_project,
                 &default_sprint,
                 &default_agent,
@@ -405,9 +406,11 @@ pub fn tool_definitions() -> Value {
     ])
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_hub_tool(
     state: &HubState,
     ctx: &IdentityContext,
+    guest: Option<&InviteRecord>,
     default_project: &str,
     default_sprint: &str,
     default_agent: &str,
@@ -491,12 +494,14 @@ async fn dispatch_hub_tool(
             }
             let wire_cfg = state.config.read().unwrap().wire.clone();
             let tier = cap_tier(ctx, wire_cfg.default_tier);
+            let allow_spill = wire_cfg.auto_spill
+                && guest.is_none_or(|g| g.scopes.can_use_scratch);
             let (final_text, spilled_handle) = match evaluate_wire_guardrail(
                 &clean,
                 tier,
                 "agent",
                 ctx.allow_t3,
-                wire_cfg.auto_spill,
+                allow_spill,
                 tag,
                 task_id,
             ) {
@@ -506,6 +511,10 @@ async fn dispatch_hub_tool(
                     full_body,
                     ..
                 } => {
+                    if is_guest(ctx) {
+                        guest_scratch_room(state, full_body.len())
+                            .map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
+                    }
                     let obj = state
                         .store_scratch_blob(
                             &project,

@@ -477,13 +477,19 @@ CREATE TABLE IF NOT EXISTS project_keys (
 
 ### 7.3 Guest Invite Auth & Isolation Guardrails (ALWAYS Enforced — Even in `open` Mode!)
 - Guests pass their invite key via HTTP header **`X-Skein-Invite: skn_inv_...`** OR query param **`?invite=skn_inv_...`** (for `/connect`, `/mcp`, `/ws`, `/events`, `/api/v1/guest/session`).
+- Malformed or near-miss invite query params (`?INVITE=`, `;invite=`, `invite[]=`) are treated as an invalid guest key (`401 ERR:INVITE_INVALID`), NEVER silently downgraded to host access.
 - Whenever `X-Skein-Invite` or `?invite=` is present (regardless of whether `SKEIN_SECURITY_MODE` is `open` or `strict`!):
   - Missing/unknown/revoked token → **`401 {"error": "...", "code": "ERR:INVITE_INVALID"}`**
   - Expired token → **`401 {"error": "...", "code": "ERR:INVITE_EXPIRED"}`**
   - Exceeded `max_uses` → **`401 {"error": "...", "code": "ERR:INVITE_MAX_USES"}`**
-  - Accessing any other project (`:project != invite.project`) OR any global/host route (`/api/v1/overview`, `/api/v1/projects`, `/api/v1/admin/*`, `/api/v1/wire/config`, `/api/v1/memory/*`, `/api/v1/scratch/config`, `/api/v1/projects/:p/settings`, `/api/v1/projects/:p/invites*`, `/api/v1/projects/:p/encryption`, `/api/v1/runners/heartbeat`) → **`403 {"error": "...", "code": "ERR:PROJECT_FORBIDDEN"}`**
+  - Accessing any other project (`:project != invite.project`, exact case-sensitive) OR any global/host route (`/api/v1/overview`, `/api/v1/projects`, `/api/v1/admin/*`, `/api/v1/wire/config`, `/api/v1/memory/*`, `/api/v1/scratch/config`, `/api/v1/projects/:p/settings`, `/api/v1/projects/:p/invites*`, `/api/v1/projects/:p/encryption`, `/api/v1/runners/heartbeat`) → **`403 {"error": "...", "code": "ERR:PROJECT_FORBIDDEN"}`**
   - Accessing an endpoint or MCP tool whose scope flag is `false` → **`403 {"error": "...", "code": "ERR:SCOPE_DENIED"}`**
-  - Guest wire tier is capped to `invite.wire_tier` (`allow_t3 = false`). Every guest call logs to `SKEIN_AUDIT` with `user_id = "guest:<label>"`.
+  - Additional v2.1.0 error codes: `400 ERR:API_KEY_REQUIRED` (saved BYOM API key is never sent to a changed `base_url`), `400 ERR:BAD_UPLOAD` (non-SQLite or invalid `claude-mem.db` upload), `507 ERR:SCRATCH_FULL` (guest scratch upload or spill refused instead of evicting host files).
+  - Guest wire tier is capped to `invite.wire_tier` (`allow_t3 = false`); guest auto-spill is disabled when `can_use_scratch == false` and quota-checked (`ERR:SCRATCH_FULL`) when enabled.
+  - Guest authors are tagged as `"Name (guest:Label)"` with `sender_type = "guest"`. Skills proposed by guests via `skills_propose` cannot overwrite existing skills and always enter `status = "proposed"` for host approval.
+  - Every guest call logs to `SKEIN_AUDIT` with `user_id = "guest:<label>"`.
+- **Strict Mode Hardening & WebSocket Auth:** In `strict` mode, `/kickoff`, `/presence`, `/metrics`, `/scratch/config`, `/memory/config`, SSE `/events`, and `/ws` all require authentication. Host browsers pass credentials to `/ws` via WebSocket subprotocols `["skein", "skein-auth.<hex key>[.<hex fp>]"]` (keeping host keys out of query strings/proxy logs); guests use `/ws?invite=<token>`.
+- **`SKEIN_PUBLIC_URL`:** Optional Hub env var overriding the host/scheme used in generated `/join/`, `/connect`, `/mcp`, and `/handshake` URLs behind reverse proxies or Portainer.
 
 ### 7.4 Guest Invite, Guest Mini-GUI & Per-Project Encryption Endpoints
 - `GET /api/v1/projects/:p/invites` *(Host only)* → `{"invites": [InviteRecord]}`
@@ -491,18 +497,19 @@ CREATE TABLE IF NOT EXISTS project_keys (
 - `POST /api/v1/projects/:p/invites` *(Host only)* → Body: `{label, expires_in_secs?: u64, max_uses?: i64, wire_tier?: WireTier, scopes?: InviteScopes, created_by?: String}`
   - Returns `201`: `{"invite": InviteRecord, "token": "skn_inv_...", "join_url": "http://.../join/skn_inv_...", "connect_url": "http://.../connect?invite=skn_inv_...", "mcp_http_url": "http://.../mcp?invite=skn_inv_...", "friend_prompt": "..."}` *(raw `token` returned ONCE!)*
 - `POST /api/v1/projects/:p/invites/:id/revoke` *(Host only)* → `200 {"invite": InviteRecord}` (emits WS `invite_updated`)
-- `GET /api/v1/guest/session` *(Guest via `X-Skein-Invite` or `?invite=`)* →
+- `GET /api/v1/guest/session[?resume=1]` *(Guest via `X-Skein-Invite` or `?invite=`; `?resume=1` skips incrementing `use_count` on browser reloads)* →
   `200 {"valid": true, "invite_id": "...", "project": "...", "project_name": "...", "default_sprint": "s1", "label": "...", "scopes": InviteScopes, "wire_tier": "T1", "expires_at": "...", "connect_url": "...", "mcp_http_url": "...", "friend_prompt": "..."}`
 - `GET /join/{token}` *(Public)* → Serves embedded SPA `index.html` so browser boots directly into the locked-down **Scoped Guest Mini-GUI**.
 - `GET /connect?invite=<tok>` & `POST /api/v1/handshake` & `POST /mcp?invite=<tok>` & `GET /ws?invite=<tok>`:
   - Honor guest token, auto-target `invite.project`, enforce per-tool `InviteScopes` (`board_sync`/`board_post`/`board_wait` → board scopes; `task_claim_or_update` → `can_claim_tasks`; `scratch_put_get` → `can_use_scratch`; `plan_read` → `can_read_plans`; `mem_query` → `can_read_memory`; `skills_*` → `can_view_skills`; `git_status` → `can_view_git`), and return pre-scoped `mcp_http_url` (`.../mcp?invite=<tok>`) in `/connect` & `/handshake`!
 - `GET /api/v1/projects/:p/encryption` *(Host only)* → `{"project": "...", "enabled": false, "key_fingerprint": "", "created_at": "", "updated_at": ""}`
-- `POST /api/v1/projects/:p/encryption` *(Host only)* → Body `{enabled: bool, rotate?: bool}` → `200 ProjectEncryptionStatus` (seals newly stored project messages, scratch blobs & memory text with `ENC:v1:<nonce>:<ct>` using the project's AES-256-GCM DEK; transparently decrypts for authorized host/guest reads; existing unencrypted plaintext rows remain readable!).
+- `POST /api/v1/projects/:p/encryption` *(Host only)* → Body `{enabled: bool, rotate?: bool}` → `200 ProjectEncryptionStatus` (seals newly stored message text, prompts, summaries, observation narratives & scratch blobs with `ENC:v1:<nonce>:<ct>` / `SKNE1` using the project's AES-256-GCM DEK; observation titles/facts, tasks, plans, skills, filenames & wake prompts stay searchable unsealed; transparently decrypts for authorized host/guest reads; legacy plaintext rows remain readable!).
 
 ### 7.5 In-App BYOM Model, Effort Level, Encrypted API Key Vault & 1-Click `claude-mem` Upload
 - `GET /api/v1/memory/config` *(Host only)* → Returns full `MemoryConfig` INCLUDING:
   - `reasoning_effort`: `"off" | "low" | "medium" | "high"` (default `"off"`)
   - `api_key_configured`: `bool` *(true if encrypted Hub vault OR env var has a key for current provider — raw key NEVER returned!)*
+  - `api_keys_configured`: `Record<string, bool>` *(per-provider key presence map)*
   - `provider_presets`: map of recommended models per provider (`gemini`, `ollama`, `lmstudio`, `openai`, `anthropic`, `openrouter`, `deterministic`)
 - `PATCH /api/v1/memory/config` *(Host only)* → Accepts partial updates (`provider`, `base_url`, `model`, `reasoning_effort`, `disable_thinking`, `temperature`, `num_ctx`, `enable_vectors`, `embedding_model`, `daily_token_cap`, `allow_oauth_bridge`, plus write-only **`api_key?: String`** where non-empty saves encrypted to `<data_dir>/byom_keys.json` and `""` clears it!). Persists `MemoryConfig` to `<data_dir>/memory_config.json` so changes survive Docker/Portainer restarts!
 - `POST /api/v1/memory/test` *(Host only)* → Optional body `{provider?, base_url?, model?, reasoning_effort?, api_key?}` → Performs a **real live HTTP probe** against the provider (Gemini `/v1beta/models`, Ollama `/api/tags`, LM Studio `/models`, OpenAI/OpenRouter `/models`, Anthropic `/v1/models`, or instant OK for `deterministic`) and returns `{ok, provider, model, reasoning_effort, latency_ms, detail}`.

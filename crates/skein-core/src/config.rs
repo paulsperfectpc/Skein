@@ -502,7 +502,7 @@ pub fn byom_provider_presets() -> serde_json::Value {
         },
         "anthropic": {
             "default_base_url": "https://api.anthropic.com",
-            "models": ["claude-haiku-4-5", "claude-sonnet-4-5"],
+            "models": ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-6"],
             "supports_effort": true,
             "requires_api_key": true
         },

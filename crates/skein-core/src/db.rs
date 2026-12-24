@@ -1583,6 +1583,7 @@ impl SkeinDb {
         let mut prompt_n = 0usize;
         let mut obs_n = 0usize;
         let mut sum_n = 0usize;
+        let mut imported_projects = std::collections::BTreeSet::<String>::new();
 
         let conn = self.conn.lock().unwrap();
 
@@ -1602,7 +1603,11 @@ impl SkeinDb {
             }) {
                 for row in rows.flatten() {
                     let (csid, msid, proj, up, ts, status, pcnt) = row;
-                    let proj = proj.unwrap_or_else(|| "default".to_string());
+                    let proj = proj
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "default".to_string());
+                    imported_projects.insert(proj.clone());
                     let msid = msid.unwrap_or_else(|| csid.clone());
                     let changed = conn.execute(
                         "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
@@ -1692,7 +1697,12 @@ impl SkeinDb {
                 ))
             }) {
                 for r in rows.flatten() {
-                    let proj = r.1.unwrap_or_else(|| "default".to_string());
+                    let proj = r
+                        .1
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or_else(|| "default".to_string());
+                    imported_projects.insert(proj.clone());
                     let obs_type = r.2.unwrap_or_else(|| "discovery".to_string());
                     let narrative = r.6.unwrap_or_default();
                     let exists: bool = conn
@@ -1767,6 +1777,7 @@ impl SkeinDb {
                             .ok()
                         })
                         .unwrap_or_else(|| "default".to_string());
+                    imported_projects.insert(proj.clone());
                     let changed = conn.execute(
                         "INSERT OR IGNORE INTO session_summaries (memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1784,6 +1795,15 @@ impl SkeinDb {
                     sum_n += changed;
                 }
             }
+        }
+
+        let now_rfc3339 = Utc::now().to_rfc3339();
+        for slug in imported_projects {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
+                 VALUES (?1, ?1, 's1', 'T1', '', ?2)",
+                params![slug, now_rfc3339],
+            );
         }
 
         Ok((sess_n, prompt_n, obs_n, sum_n))

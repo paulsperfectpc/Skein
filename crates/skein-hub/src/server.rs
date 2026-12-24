@@ -831,6 +831,7 @@ async fn post_message(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
     Json(mut req): Json<PostMessageRequest>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/messages");
@@ -879,12 +880,16 @@ async fn post_message(
     }
 
     let allow_t3 = ctx.allow_t3 || req.sender_type == "human";
+    let allow_spill = wire_cfg.auto_spill
+        && guest
+            .as_ref()
+            .is_none_or(|g| g.0 .0.scopes.can_use_scratch);
     let decision = evaluate_wire_guardrail(
         &req.text,
         effective_tier,
         &req.sender_type,
         allow_t3,
-        wire_cfg.auto_spill,
+        allow_spill,
         &req.tag,
         req.task_id.as_deref(),
     );
@@ -906,6 +911,11 @@ async fn post_message(
             full_body,
             raw_tokens,
         } => {
+            if is_guest(&ctx) {
+                guest_scratch_room(&state, full_body.len()).map_err(|m| {
+                    api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
+                })?;
+            }
             let fname = format!("spill_{}.txt", Utc::now().timestamp_millis());
             let obj = state
                 .store_scratch_blob(
@@ -2188,6 +2198,9 @@ struct TempFile(PathBuf);
 impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        let s = self.0.display().to_string();
+        let _ = std::fs::remove_file(format!("{s}-wal"));
+        let _ = std::fs::remove_file(format!("{s}-shm"));
     }
 }
 
@@ -2484,12 +2497,18 @@ async fn serve_ui_asset(
 }
 
 pub(crate) fn serve_ui_path(state: &HubState, rel: &str) -> Response {
-    // 1. Optional runtime web_dir override
+    // 1. Optional runtime web_dir override (guarded against path traversal)
     if let Some(dir) = &state.web_dir {
-        let candidate = dir.join(rel);
-        if candidate.is_file() {
-            if let Ok(bytes) = std::fs::read(&candidate) {
-                return ([(header::CONTENT_TYPE, guess_mime(rel))], bytes).into_response();
+        let safe_rel = !rel.contains("..") && !rel.contains('\\') && !rel.starts_with('/');
+        if safe_rel {
+            if let (Ok(base_canon), Ok(cand_canon)) =
+                (dir.canonicalize(), dir.join(rel).canonicalize())
+            {
+                if cand_canon.starts_with(&base_canon) && cand_canon.is_file() {
+                    if let Ok(bytes) = std::fs::read(&cand_canon) {
+                        return ([(header::CONTENT_TYPE, guess_mime(rel))], bytes).into_response();
+                    }
+                }
             }
         }
         let fallback = dir.join("index.html");

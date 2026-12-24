@@ -71,10 +71,15 @@ services:
       SKEIN_AUTO_SPILL: "${SKEIN_AUTO_SPILL:-true}"
       # Security posture: "open" (local/LAN) or "strict" (Phase-5 allowlist + NKeys)
       SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-open}"
-      # BYOM Memory Worker (0 primary coding-agent quota burn)
+      # Optional public address used in guest links, e.g. https://skein.example.com (see docs/FRIEND_SHARING_PROXY.md)
+      SKEIN_PUBLIC_URL: "${SKEIN_PUBLIC_URL:-}"
+      # Optional 32-byte hex/base64 master key for per-project AES-256-GCM encryption & BYOM API key vault (auto-generated in /var/lib/skein/master.key if omitted)
+      SKEIN_MASTER_KEY: "${SKEIN_MASTER_KEY:-}"
+      # BYOM Memory Worker (0 primary coding-agent quota burn; adjustable live from Settings -> Memory & BYOM!)
       SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"
       SKEIN_MEMORY_BASE_URL: "${SKEIN_MEMORY_BASE_URL:-http://host.docker.internal:11434}"
       SKEIN_MEMORY_MODEL: "${SKEIN_MEMORY_MODEL:-qwen3:4b}"
+      SKEIN_MEMORY_EFFORT: "${SKEIN_MEMORY_EFFORT:-off}"
       # Optional read-only GitHub PAT for private PR/CI refresh in Visual Git Explorer
       SKEIN_GITHUB_TOKEN: "${SKEIN_GITHUB_TOKEN:-}"
       RUST_LOG: "${RUST_LOG:-info,skein_hub=info}"
