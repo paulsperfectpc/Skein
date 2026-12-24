@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use std::collections::{BTreeMap, HashSet};
 
 use crate::config::WireTier;
-use crate::db::{DbError, SkeinDb};
+use crate::db::{normalize_handle, DbError, SkeinDb};
 use crate::security::sha256_hex;
 use crate::skills::{
     build_starter_skills, canonical_runtime, clamp_skill_body, default_display_name,
@@ -1887,6 +1887,159 @@ impl SkeinDb {
 
         Ok(updated)
     }
+
+    // ---------- v2.1.0 SQL-Level Project-Scoped IDOR Prevention Helpers ----------
+
+    pub fn get_scratch_meta_for_project(
+        &self,
+        project: &str,
+        handle: &str,
+    ) -> Result<Option<ScratchObject>> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        conn.query_row(
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+             FROM scratch_objects WHERE project = ?1 AND handle = ?2",
+            params![project, norm],
+            Self::row_to_scratch,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_scratch_pin_for_project(
+        &self,
+        project: &str,
+        handle: &str,
+        pinned: bool,
+    ) -> Result<Option<ScratchObject>> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        let n = conn.execute(
+            "UPDATE scratch_objects SET pinned = ?1 WHERE project = ?2 AND handle = ?3",
+            params![if pinned { 1 } else { 0 }, project, norm],
+        )?;
+        if n == 0 {
+            return Ok(None);
+        }
+        conn.query_row(
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+             FROM scratch_objects WHERE project = ?1 AND handle = ?2",
+            params![project, norm],
+            Self::row_to_scratch,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_scratch_meta_for_project(&self, project: &str, handle: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let norm = normalize_handle(handle);
+        let n = conn.execute(
+            "DELETE FROM scratch_objects WHERE project = ?1 AND handle = ?2",
+            params![project, norm],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn get_plan_toc_for_project(&self, project: &str, plan_id: &str) -> Result<Vec<PlanSection>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT ps.slug, ps.level, ps.heading, ps.est_tokens
+             FROM plan_sections ps
+             JOIN plans p ON p.id = ps.plan_id
+             WHERE p.project = ?1 AND ps.plan_id = ?2
+             ORDER BY ps.idx ASC",
+        )?;
+        let rows = stmt.query_map(params![project, plan_id], |r| {
+            Ok(PlanSection {
+                slug: r.get(0)?,
+                level: r.get::<_, i64>(1)? as u8,
+                heading: r.get(2)?,
+                est_tokens: r.get::<_, i64>(3)? as u64,
+                content: None,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_plan_section_for_project(
+        &self,
+        project: &str,
+        plan_id: &str,
+        slug: &str,
+    ) -> Result<Option<PlanSection>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT ps.slug, ps.level, ps.heading, ps.est_tokens, ps.content
+             FROM plan_sections ps
+             JOIN plans p ON p.id = ps.plan_id
+             WHERE p.project = ?1 AND ps.plan_id = ?2 AND ps.slug = ?3",
+            params![project, plan_id, slug],
+            |r| {
+                Ok(PlanSection {
+                    slug: r.get(0)?,
+                    level: r.get::<_, i64>(1)? as u8,
+                    heading: r.get(2)?,
+                    est_tokens: r.get::<_, i64>(3)? as u64,
+                    content: Some(r.get(4)?),
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn fetch_memory_records_for_project(
+        &self,
+        project: &str,
+        req: &MemoryFetchRequest,
+    ) -> Result<(Vec<Observation>, Vec<SessionSummary>, Vec<UserPrompt>)> {
+        let conn = self.conn.lock().unwrap();
+        let mut obs = Vec::new();
+        for &id in &req.observation_ids {
+            if let Some(o) = conn
+                .query_row(
+                    "SELECT id, memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch
+                     FROM observations WHERE project = ?1 AND id = ?2",
+                    params![project, id],
+                    Self::row_to_observation,
+                )
+                .optional()?
+            {
+                obs.push(o);
+            }
+        }
+        let mut sums = Vec::new();
+        for &id in &req.summary_ids {
+            if let Some(s) = conn
+                .query_row(
+                    "SELECT id, memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch
+                     FROM session_summaries WHERE project = ?1 AND id = ?2",
+                    params![project, id],
+                    Self::row_to_summary,
+                )
+                .optional()?
+            {
+                sums.push(s);
+            }
+        }
+        let mut prompts = Vec::new();
+        for &id in &req.prompt_ids {
+            if let Some(p) = conn
+                .query_row(
+                    "SELECT id, content_session_id, project, prompt_number, prompt_text, created_at_epoch
+                     FROM user_prompts WHERE project = ?1 AND id = ?2",
+                    params![project, id],
+                    Self::row_to_prompt,
+                )
+                .optional()?
+            {
+                prompts.push(p);
+            }
+        }
+        Ok((obs, sums, prompts))
+    }
 }
 
 fn compute_invite_status(
@@ -2304,5 +2457,85 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(crate::crypto::open_text(&dek2, &stored_text).unwrap(), "top secret");
+    }
+
+    #[test]
+    fn project_scoped_queries_block_cross_project_idor() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        db.upsert_scratch_meta(&ScratchObject {
+            handle: "#o1234abcd".into(),
+            project: "proj-b".into(),
+            filename: "secret.txt".into(),
+            sha256: "abc".into(),
+            raw_bytes: 10,
+            stored_bytes: 10,
+            task_id: None,
+            uploader: "Host".into(),
+            pinned: false,
+            ttl_secs: 3600,
+            expires_at_epoch: 9_999_999_999,
+            created_at: "2026-12-24T00:00:00Z".into(),
+        })
+        .unwrap();
+        assert!(db.get_scratch_meta_for_project("proj-a", "#o1234abcd").unwrap().is_none());
+        assert!(db.set_scratch_pin_for_project("proj-a", "#o1234abcd", true).unwrap().is_none());
+        assert!(!db.delete_scratch_meta_for_project("proj-a", "#o1234abcd").unwrap());
+        assert!(db.get_scratch_meta_for_project("proj-b", "#o1234abcd").unwrap().is_some());
+
+        let (plan, sections) = db
+            .insert_plan(
+                "proj-b",
+                &UploadPlanRequest {
+                    sprint: "s1".into(),
+                    title: "Secret Plan".into(),
+                    format: "markdown".into(),
+                    content: "# Intro\nHidden".into(),
+                },
+            )
+            .unwrap();
+        let slug = &sections[0].slug;
+        assert!(db.get_plan_toc_for_project("proj-a", &plan.id).unwrap().is_empty());
+        assert!(db.get_plan_section_for_project("proj-a", &plan.id, slug).unwrap().is_none());
+        assert!(db.get_plan_section_for_project("proj-b", &plan.id, slug).unwrap().is_some());
+
+        let obs = db
+            .insert_observation(
+                "sess-b",
+                "proj-b",
+                "Host",
+                "note",
+                "Secret",
+                None,
+                &[],
+                "hidden",
+                &[],
+                &[],
+                &[],
+                None,
+                0,
+            )
+            .unwrap();
+        let (a_obs, _, _) = db
+            .fetch_memory_records_for_project(
+                "proj-a",
+                &MemoryFetchRequest {
+                    observation_ids: vec![obs.id],
+                    summary_ids: vec![],
+                    prompt_ids: vec![],
+                },
+            )
+            .unwrap();
+        assert!(a_obs.is_empty());
+        let (b_obs, _, _) = db
+            .fetch_memory_records_for_project(
+                "proj-b",
+                &MemoryFetchRequest {
+                    observation_ids: vec![obs.id],
+                    summary_ids: vec![],
+                    prompt_ids: vec![],
+                },
+            )
+            .unwrap();
+        assert_eq!(b_obs.len(), 1);
     }
 }

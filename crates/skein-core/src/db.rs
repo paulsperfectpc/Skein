@@ -785,7 +785,7 @@ impl SkeinDb {
         }
     }
 
-    fn row_to_scratch(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScratchObject> {
+    pub(crate) fn row_to_scratch(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScratchObject> {
         Ok(ScratchObject {
             handle: r.get(0)?,
             project: r.get(1)?,
@@ -1719,7 +1719,7 @@ impl SkeinDb {
         })
     }
 
-    fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserPrompt> {
+    pub(crate) fn row_to_prompt(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserPrompt> {
         Ok(UserPrompt {
             id: r.get(0)?,
             content_session_id: r.get(1)?,
@@ -1730,7 +1730,7 @@ impl SkeinDb {
         })
     }
 
-    fn row_to_observation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
+    pub(crate) fn row_to_observation(r: &rusqlite::Row<'_>) -> rusqlite::Result<Observation> {
         let facts_s: String = r.get(7)?;
         let concepts_s: String = r.get(9)?;
         let fread_s: String = r.get(10)?;
@@ -1754,7 +1754,7 @@ impl SkeinDb {
         })
     }
 
-    fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
+    pub(crate) fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
         Ok(SessionSummary {
             id: r.get(0)?,
             memory_session_id: r.get(1)?,
