@@ -36,6 +36,7 @@ from mock_ollama import MockOllamaServer
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
+PUBLIC_URL = "https://skein.example.com"
 
 
 def free_port() -> int:
@@ -1626,6 +1627,10 @@ def test_v21_cli_invite_on_strict_hub(skein_bin: str, strict_url: str, admin_key
     code, out = skein("host", "invite", "create", "Alex", "--deny", "git")
     assert code == 0, f"invite create failed: {out}"
     token = next(word for word in out.split() if word.startswith("skn_inv_"))
+    # The strict hub has a public address. Guests get it; the host's own agents stay on the local one.
+    for query, headers, public in (("project=e2e-cli", {"X-Skein-Key": admin_key}, False), (f"invite={token}", {}, True)):
+        st, _, page = http_req(strict_url, "GET", f"/connect?{query}", headers=headers)
+        assert st == 200 and (PUBLIC_URL.encode() in page) is public, f"wrong address in /connect?{query[:7]}: {st}"
     code, out = skein("guest", "connect", strict_url, "--invite", token)
     assert code == 0, f"guest connect failed: {out}"
     code, out = skein("guest", "post", "hello from a friend", "--from", "Bot")
@@ -1730,7 +1735,7 @@ def main() -> int:
                 "strict",
                 "strict",
                 byom_url,
-                extra_env={"SKEIN_ADMIN_KEY": strict_admin_key},
+                extra_env={"SKEIN_ADMIN_KEY": strict_admin_key, "SKEIN_PUBLIC_URL": PUBLIC_URL},
             )
             procs.extend(p_strict)
             runner.run_check("7. Phase-5 Strict Trust allowlist, revocation & audit", lambda: test_phase5_strict_security(strict_url))
