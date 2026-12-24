@@ -13,6 +13,7 @@ Cargo.lock.bak
 .skein/
 data/
 node_modules/
+dist/
 web/dist/
 ide/vscode-skein/out/
 ide/vscode-skein/*.vsix

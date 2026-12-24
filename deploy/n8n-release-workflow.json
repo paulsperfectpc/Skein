@@ -1,0 +1,112 @@
+{
+  "name": "Skein Local Multi-OS Release Builder (No GitHub Actions)",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "skein-manual-trigger",
+      "name": "Manual Release Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [220, 260]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "skein-release-tag",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "skein-webhook-trigger",
+      "name": "GitHub Tag Webhook (Optional)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [220, 440],
+      "notesInFlow": true,
+      "notes": "Point a GitHub repository webhook (Tag creation event) here, OR click Execute Workflow manually."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "tag-field",
+              "name": "tag",
+              "value": "={{ $json.body?.ref ? $json.body.ref.replace('refs/tags/', '') : 'v2.1.0' }}",
+              "type": "string"
+            },
+            {
+              "id": "repo-dir",
+              "name": "repo_dir",
+              "value": "/path/to/Skein",
+              "type": "string"
+            },
+            {
+              "id": "targets-field",
+              "name": "targets",
+              "value": "all",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "skein-set-params",
+      "name": "Set Release Params",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [470, 340],
+      "notesInFlow": true,
+      "notes": "Update repo_dir to your Mac/Linux build host path, and configure GITHUB_TOKEN in your n8n environment or SSH command."
+    },
+    {
+      "parameters": {
+        "authentication": "privateKey",
+        "command": "=set -e\ncd {{ $json.repo_dir }}\ngit fetch origin --tags\ngit checkout {{ $json.tag }}\nGITHUB_TOKEN=\"${SKEIN_GITHUB_TOKEN}\" ./scripts/build-release-local.sh --tag {{ $json.tag }} --targets {{ $json.targets }} --publish"
+      },
+      "id": "skein-ssh-build",
+      "name": "SSH: Build & Publish GitHub Release",
+      "type": "n8n-nodes-base.ssh",
+      "typeVersion": 1,
+      "position": [730, 340],
+      "notesInFlow": true,
+      "notes": "Select your SSH credential for the Mac/Linux build host. Set SKEIN_GITHUB_TOKEN (fine-grained PAT with Contents: Read & write) on the build host (~/.zshenv or ~/.bashrc) or pass it from n8n credentials."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "summary-out",
+              "name": "release_result",
+              "value": "={{ $json.stdout }}",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "skein-summary",
+      "name": "Release Output Summary",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [990, 340]
+    }
+  ],
+  "connections": {
+    "Manual Release Trigger": {
+      "main": [[{ "node": "Set Release Params", "type": "main", "index": 0 }]]
+    },
+    "GitHub Tag Webhook (Optional)": {
+      "main": [[{ "node": "Set Release Params", "type": "main", "index": 0 }]]
+    },
+    "Set Release Params": {
+      "main": [[{ "node": "SSH: Build & Publish GitHub Release", "type": "main", "index": 0 }]]
+    },
+    "SSH: Build & Publish GitHub Release": {
+      "main": [[{ "node": "Release Output Summary", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
