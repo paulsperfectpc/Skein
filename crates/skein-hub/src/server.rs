@@ -3,9 +3,9 @@ use axum::{
     body::Bytes,
     extract::{
         ws::{Message as WsMsg, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        DefaultBodyLimit, FromRequest, Multipart, Path, Query, Request, State,
     },
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
@@ -30,10 +30,9 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use skein_core::{
-    config::{
-        format_bytes_human, parse_byte_size, MemoryConfig, SecurityMode, SkeinConfig, WireTier,
-    },
-    db::{normalize_handle, DbError, SkeinDb},
+    config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
+    crypto,
+    db::{DbError, SkeinDb},
     guardrails::{
         build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, CircuitBreaker,
         GuardrailOutcome,
@@ -44,6 +43,7 @@ use skein_core::{
 };
 
 use crate::byom::{format_session_start_context, ByomWorker};
+use crate::guest::{self, api_err, cap_tier, guest_name, is_guest, ApiErr, Relay};
 use crate::nats_bus::NatsBus;
 
 #[cfg(feature = "embed-ui")]
@@ -64,17 +64,24 @@ pub struct HubState {
     pub scratch_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub admin_key: String,
+    pub(crate) master_key: [u8; 32],
+    /// Writers of sealed data hold this for reading; changing a project key holds it for writing.
+    pub(crate) dek_lock: RwLock<()>,
     pub events_tx: broadcast::Sender<WsEvent>,
 }
 
 impl HubState {
-    pub fn new(cfg: SkeinConfig, db: SkeinDb, nats: Option<NatsBus>) -> Result<Arc<Self>> {
+    pub fn new(mut cfg: SkeinConfig, db: SkeinDb, nats: Option<NatsBus>) -> Result<Arc<Self>> {
         let data_dir = cfg.resolved_data_dir();
         let scratch_dir = cfg.resolved_scratch_dir();
         std::fs::create_dir_all(&scratch_dir)?;
         std::fs::create_dir_all(data_dir.join("projects"))?;
 
         let admin_key = load_or_create_admin_key(&data_dir)?;
+        let master_key = crypto::load_or_create_master_key(&data_dir)?;
+        if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
+            cfg.memory = saved;
+        }
         let scratch_max_bytes = cfg.scratch.max_bytes_clamped();
         let scratch_ttl_secs = cfg.scratch.default_ttl_secs;
         let breaker = CircuitBreaker::from_config(&cfg.wire);
@@ -86,7 +93,7 @@ impl HubState {
             db,
             nats,
             breaker,
-            byom: ByomWorker::new(),
+            byom: ByomWorker::new(data_dir.clone()),
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
@@ -94,6 +101,8 @@ impl HubState {
             scratch_dir,
             web_dir,
             admin_key,
+            master_key,
+            dek_lock: RwLock::new(()),
             events_tx,
         }))
     }
@@ -219,16 +228,19 @@ impl HubState {
         let sha = sha256_hex(raw);
         let handle = format!("#o{}", &sha[..8]);
         let compressed = zstd::encode_all(raw, 3)?;
-        let stored_bytes = compressed.len() as u64;
         let ttl = ttl_secs.unwrap_or_else(|| *self.scratch_ttl_secs.read().unwrap());
         let now = Utc::now();
-        let obj = ScratchObject {
+        // Handles are only 32 bits of the hash, so different content can be made to collide.
+        if self.db.get_scratch_meta(&handle)?.is_some_and(|prev| prev.sha256 != sha) {
+            anyhow::bail!("ERR:SCRATCH_COLLISION: another file already uses handle {handle}");
+        }
+        let mut obj = ScratchObject {
             handle: handle.clone(),
             project: project.to_string(),
             filename: filename.to_string(),
             sha256: sha,
             raw_bytes: raw.len() as u64,
-            stored_bytes,
+            stored_bytes: 0,
             task_id,
             uploader: uploader.to_string(),
             pinned,
@@ -239,10 +251,13 @@ impl HubState {
 
         // Write compressed blob strictly to dedicated Scratch Workspace volume/directory
         // (zero double-storage in JetStream; NATS broadcasts instant handle notifications!)
-        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
-        std::fs::write(&blob_path, &compressed)?;
-
-        self.db.upsert_scratch_meta(&obj)?;
+        {
+            let _no_rotation = self.dek_lock.read().unwrap();
+            let stored = self.seal_blob(project, compressed)?;
+            obj.stored_bytes = stored.len() as u64;
+            std::fs::write(self.blob_path(&obj.handle), stored)?;
+            self.db.upsert_scratch_meta(&obj)?;
+        }
 
         // Enforce flexible quota cap via LRU eviction of oldest unpinned blobs
         let max_bytes = *self.scratch_max_bytes.read().unwrap();
@@ -279,14 +294,12 @@ impl HubState {
     }
 
     pub async fn load_scratch_blob(&self, obj: &ScratchObject) -> Result<Vec<u8>> {
-        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
-        let compressed = std::fs::read(blob_path)?;
+        let compressed = self.open_blob(&obj.project, std::fs::read(self.blob_path(&obj.handle))?)?;
         Ok(zstd::decode_all(compressed.as_slice())?)
     }
 
     pub async fn remove_scratch_storage(&self, obj: &ScratchObject) {
-        let blob_path = self.scratch_dir.join(format!("{}.zst", &obj.handle[1..]));
-        let _ = std::fs::remove_file(blob_path);
+        let _ = std::fs::remove_file(self.blob_path(&obj.handle));
     }
 }
 
@@ -399,6 +412,25 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/memory/config",
             get(get_memory_config).patch(update_memory_config),
         )
+        .route(
+            "/api/v1/memory/import",
+            post(import_claude_mem).layer(DefaultBodyLimit::max(IMPORT_MAX_BYTES)),
+        )
+        // v2.1.0 guest invites, guest session and per-project encryption
+        .route(
+            "/api/v1/projects/{project}/invites",
+            get(guest::list_invites).post(guest::create_invite),
+        )
+        .route(
+            "/api/v1/projects/{project}/invites/{id}/revoke",
+            post(guest::revoke_invite),
+        )
+        .route(
+            "/api/v1/projects/{project}/encryption",
+            get(guest::get_encryption).post(guest::set_encryption),
+        )
+        .route("/api/v1/guest/session", get(guest::guest_session))
+        .route("/join/{token}", get(guest::join_page))
         // Phase-5 Security, Device Allowlist & Audit
         .route("/api/v1/auth/enroll", post(enroll_device))
         .route("/api/v1/admin/devices", get(list_devices))
@@ -413,6 +445,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         // Embedded / static Web UI
         .route("/", get(serve_ui_index))
         .route("/{*path}", get(serve_ui_asset))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            guest::authorize_with_scope,
+        ))
         .layer(cors)
         .with_state(state)
 }
@@ -428,6 +464,10 @@ pub(crate) fn authorize(
     project: Option<&str>,
     require_admin: bool,
 ) -> std::result::Result<IdentityContext, (StatusCode, Json<Value>)> {
+    // An invite key is a guest key in every security mode, including open.
+    if let Some(token) = headers.get(guest::INVITE_HEADER) {
+        return guest::authorize_guest(state, token, project, require_admin);
+    }
     let sec = state.config.read().unwrap().security.clone();
     if sec.mode == SecurityMode::Open {
         let mut ctx = IdentityContext::open_dev();
@@ -699,8 +739,11 @@ struct KickoffQuery {
 async fn get_kickoff(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
+    headers: HeaderMap,
     Query(q): Query<KickoffQuery>,
-) -> impl IntoResponse {
+) -> std::result::Result<impl IntoResponse, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/kickoff");
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let sprint = q.sprint.unwrap_or_else(|| "s1".to_string());
     let cfg = state.config.read().unwrap().clone();
     let max_h = format_bytes_human(*state.scratch_max_bytes.read().unwrap());
@@ -710,28 +753,32 @@ async fn get_kickoff(
         .unwrap_or_default();
     let mut text = format!(
         "# Skein Dynamic Kickoff · Project `{project}` · Sprint `{sprint}`\n\
-         *Interwoven agent context.*\n\n\
-         - NATS URL: `{}`\n\
-         - HTTP Fallback: `http://{}`\n\
-         - Wire Tier: `{}` ({} max {} chars, auto_spill={})\n\
-         - Scratch Pool: `{max_h}` (live resizable)\n\
-         - Memory BYOM: `{}` (`{}` — 0 primary coding-agent tokens)\n\n\
+         *Interwoven agent context.*\n\n"
+    );
+    if !is_guest(&ctx) {
+        text.push_str(&format!(
+            "- NATS URL: `{}`\n\
+             - HTTP Fallback: `http://{}`\n\
+             - Scratch Pool: `{max_h}` (live resizable)\n\
+             - Memory BYOM: `{}` (`{}` — 0 primary coding-agent tokens)\n",
+            cfg.hub.nats_url, cfg.hub.http_addr, cfg.memory.provider, cfg.memory.model,
+        ));
+    }
+    let tier = cap_tier(&ctx, cfg.wire.default_tier);
+    text.push_str(&format!(
+        "- Wire Tier: `{}` ({} max {} chars, auto_spill={})\n\n\
          ## Quick Commands\n\
          - Sync state: `skein sync --project {project} --sprint {sprint}`\n\
          - Wait (zero-poll NATS): `skein wait --as <YOUR_NAME> --project {project}`\n\
          - Post terse update: `skein post \"[DONE] <ID> sha=<SHA> | summary\" --project {project}`\n\
          - Offload artifact: `skein scratch put ./patch.diff --project {project}`\n\n\
          ## Live Tasks ({})\n",
-        cfg.hub.nats_url,
-        cfg.hub.http_addr,
-        cfg.wire.default_tier.as_str(),
-        cfg.wire.default_tier.label(),
-        cfg.wire.default_tier.max_chars(),
+        tier.as_str(),
+        tier.label(),
+        tier.max_chars(),
         cfg.wire.auto_spill,
-        cfg.memory.provider,
-        cfg.memory.model,
         tasks.len()
-    );
+    ));
     for t in tasks {
         text.push_str(&format!(
             "- `{}` [{}] ({}) — {}\n",
@@ -741,10 +788,10 @@ async fn get_kickoff(
             t.title
         ));
     }
-    (
+    Ok((
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
         text,
-    )
+    ))
 }
 
 #[derive(Deserialize)]
@@ -763,20 +810,19 @@ async fn list_messages(
     Query(q): Query<MessagesQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/messages");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let to = q.to.as_deref().map(|t| guest_name(&ctx, t));
     let after = q.after.unwrap_or(0);
     let limit = q.limit.unwrap_or(100);
     let cursor = state.db.max_message_id(&project).unwrap_or(0);
     if q.mode.as_deref() == Some("index") {
         let items = state
-            .db
-            .list_message_index(&project, q.sprint.as_deref(), after, q.to.as_deref(), limit)
+            .message_index(&project, q.sprint.as_deref(), after, to.as_deref(), limit)
             .map_err(err_500)?;
         return Ok(Json(json!({ "messages": items, "cursor": cursor, "mode": "index" })));
     }
     let msgs = state
-        .db
-        .list_messages(&project, q.sprint.as_deref(), after, q.to.as_deref(), limit)
+        .messages(&project, q.sprint.as_deref(), after, to.as_deref(), limit)
         .map_err(err_500)?;
     Ok(Json(json!({ "messages": msgs, "cursor": cursor, "mode": "full" })))
 }
@@ -785,7 +831,7 @@ async fn post_message(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<PostMessageRequest>,
+    Json(mut req): Json<PostMessageRequest>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/messages");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
@@ -803,12 +849,19 @@ async fn post_message(
     let _ = state.db.ensure_project(&project, None, wire_cfg.default_tier, "");
     state.scaffold_project_dir(&project);
 
-    let effective_tier = req.tier.unwrap_or(wire_cfg.default_tier);
+    let effective_tier = cap_tier(&ctx, req.tier.unwrap_or(wire_cfg.default_tier));
     let raw_tok = count_tokens(&req.text);
+    let mut breaker_key = req.sender.clone();
+    if is_guest(&ctx) {
+        // A guest cannot claim to be the human host, or dodge the breaker by changing names.
+        req.sender = guest_name(&ctx, &req.sender);
+        req.sender_type = "guest".to_string();
+        breaker_key = ctx.user_id.clone();
+    }
 
     // Circuit breaker for agent traffic
     if req.sender_type != "human" {
-        if let Err(cooldown) = state.breaker.check_and_record(&req.sender, raw_tok) {
+        if let Err(cooldown) = state.breaker.check_and_record(&breaker_key, raw_tok) {
             state.emit_event(
                 "guardrail",
                 &project,
@@ -889,30 +942,29 @@ async fn post_message(
     };
 
     let (created, msg) = state
-        .db
-        .insert_message(
-            &project,
-            &req.sprint,
-            &req.sender,
-            &req.sender_type,
-            &req.recipient,
-            &req.kind,
-            &req.tag,
-            req.task_id.as_deref(),
-            effective_tier,
-            &final_text,
-            spilled_handle.as_deref(),
-            tokens_actual,
-            wire_saved + scratch_saved,
-            req.reply_to,
-            req.request_id.as_deref(),
-        )
+        .store_message(&project, &final_text, |text| {
+            state.db.insert_message(
+                &project,
+                &req.sprint,
+                &req.sender,
+                &req.sender_type,
+                &req.recipient,
+                &req.kind,
+                &req.tag,
+                req.task_id.as_deref(),
+                effective_tier,
+                text,
+                spilled_handle.as_deref(),
+                tokens_actual,
+                wire_saved + scratch_saved,
+                req.reply_to,
+                req.request_id.as_deref(),
+            )
+        })
+        .await
         .map_err(err_500)?;
 
     if created {
-        if let Some(nats) = &state.nats {
-            let _ = nats.publish_board_msg(&msg).await;
-        }
         let _ = state.db.record_savings(
             &project,
             Some(&req.sender),
@@ -974,7 +1026,8 @@ async fn sync_snapshot(
     Query(q): Query<SyncQuery>,
 ) -> std::result::Result<Json<SyncSnapshot>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/sync");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let agent = q.agent.as_deref().map(|a| guest_name(&ctx, a));
     let sprint = q.sprint.unwrap_or_else(|| "s1".to_string());
     let after = q.after.unwrap_or(0);
     let tasks = state
@@ -982,8 +1035,7 @@ async fn sync_snapshot(
         .list_tasks(&project, Some(&sprint), None, None)
         .map_err(err_500)?;
     let unread_index = state
-        .db
-        .list_message_index(&project, Some(&sprint), after, q.agent.as_deref(), 50)
+        .message_index(&project, Some(&sprint), after, agent.as_deref(), 50)
         .map_err(err_500)?;
     let cursor = state.db.max_message_id(&project).unwrap_or(0);
     let presence = current_presence_for_project(&state, &project);
@@ -996,7 +1048,7 @@ async fn sync_snapshot(
     if tokens_saved > 0 {
         let _ = state.db.record_savings(
             &project,
-            q.agent.as_deref(),
+            agent.as_deref(),
             tokens_actual,
             0,
             tokens_saved,
@@ -1030,14 +1082,25 @@ struct SseQuery {
 async fn sse_events(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
+    headers: HeaderMap,
     Query(_q): Query<SseQuery>,
-) -> Sse<impl Stream<Item = std::result::Result<SseEvent, Infallible>>> {
+) -> std::result::Result<Sse<impl Stream<Item = std::result::Result<SseEvent, Infallible>>>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/events");
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let guest_token = guest::header_token(&headers).map(str::to_string);
     let mut rx = state.events_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(SseEvent::default().event("connected").data(json!({"project": project}).to_string()));
         loop {
             match rx.recv().await {
                 Ok(ev) => {
+                    if let Some(token) = &guest_token {
+                        match guest::relay(&state, token, &project, &ev) {
+                            Relay::Send => {}
+                            Relay::Skip => continue,
+                            Relay::Close => break,
+                        }
+                    }
                     if ev.project == project || ev.project == "global" {
                         let data = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".to_string());
                         yield Ok(SseEvent::default().event(ev.event_type).data(data));
@@ -1048,7 +1111,7 @@ async fn sse_events(
             }
         }
     };
-    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
 // ---------- Live Tasks ----------
@@ -1154,8 +1217,11 @@ fn current_presence_for_project(state: &HubState, project: &str) -> Vec<Presence
 async fn list_presence(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
-) -> Json<Value> {
-    Json(json!({ "agents": current_presence_for_project(&state, &project) }))
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/presence");
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    Ok(Json(json!({ "agents": current_presence_for_project(&state, &project) })))
 }
 
 async fn post_heartbeat(
@@ -1168,7 +1234,7 @@ async fn post_heartbeat(
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
     let entry = PresenceEntry {
-        agent_id: req.agent_id.clone(),
+        agent_id: guest_name(&ctx, &req.agent_id),
         project: project.clone(),
         status: req.status,
         model: req.model,
@@ -1194,7 +1260,13 @@ async fn post_heartbeat(
 
 async fn get_global_metrics(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<SavingsMetrics>, (StatusCode, Json<Value>)> {
+    authorize(&state, &headers, &Method::GET, "/api/v1/metrics", b"", None, false)?;
+    global_metrics(&state).map(Json)
+}
+
+fn global_metrics(state: &HubState) -> std::result::Result<SavingsMetrics, ApiErr> {
     let (prov, model) = {
         let c = state.config.read().unwrap();
         (c.memory.provider.clone(), c.memory.model.clone())
@@ -1211,13 +1283,16 @@ async fn get_global_metrics(
             max_b,
         )
         .map_err(err_500)?;
-    Ok(Json(m))
+    Ok(m)
 }
 
 async fn get_project_metrics(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<SavingsMetrics>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/metrics");
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let (prov, model) = {
         let c = state.config.read().unwrap();
         (c.memory.provider.clone(), c.memory.model.clone())
@@ -1241,7 +1316,13 @@ async fn get_project_metrics(
 
 async fn get_scratch_config(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
 ) -> std::result::Result<Json<ScratchConfigResponse>, (StatusCode, Json<Value>)> {
+    authorize(&state, &headers, &Method::GET, "/api/v1/scratch/config", b"", None, false)?;
+    scratch_config(&state)
+}
+
+fn scratch_config(state: &HubState) -> std::result::Result<Json<ScratchConfigResponse>, ApiErr> {
     let (used_bytes, object_count) = state.db.scratch_usage().map_err(err_500)?;
     Ok(Json(ScratchConfigResponse {
         max_bytes: *state.scratch_max_bytes.read().unwrap(),
@@ -1313,7 +1394,7 @@ async fn resize_scratch_config(
     state
         .audit(&ctx, "hub", "http", "https", "scratch.resize", "global", &body_bytes, 0)
         .await;
-    get_scratch_config(State(state)).await
+    scratch_config(&state)
 }
 
 async fn list_scratch(
@@ -1322,9 +1403,13 @@ async fn list_scratch(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/scratch");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let objects = state.db.list_scratch(Some(&project)).map_err(err_500)?;
-    let (used_bytes, _) = state.db.scratch_usage().map_err(err_500)?;
+    let used_bytes = if is_guest(&ctx) {
+        objects.iter().map(|o| o.stored_bytes).sum()
+    } else {
+        state.db.scratch_usage().map_err(err_500)?.0
+    };
     let max_bytes = *state.scratch_max_bytes.read().unwrap();
     Ok(Json(json!({
         "objects": objects,
@@ -1358,17 +1443,17 @@ async fn upload_scratch(
         ));
     }
     let filename = q.filename.unwrap_or_else(|| "artifact.bin".to_string());
-    let uploader = q.uploader.unwrap_or_else(|| ctx.user_id.clone());
+    let uploader = guest_name(&ctx, &q.uploader.unwrap_or_else(|| ctx.user_id.clone()));
+    let (ttl_secs, pin) = if is_guest(&ctx) {
+        guest_scratch_room(&state, body.len()).map_err(|m| {
+            api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
+        })?;
+        (None, false)
+    } else {
+        (q.ttl_secs, q.pin.unwrap_or(false))
+    };
     let obj = state
-        .store_scratch_blob(
-            &project,
-            &filename,
-            &body,
-            q.task_id,
-            &uploader,
-            q.ttl_secs,
-            q.pin.unwrap_or(false),
-        )
+        .store_scratch_blob(&project, &filename, &body, q.task_id, &uploader, ttl_secs, pin)
         .await
         .map_err(err_500)?;
     state
@@ -1380,6 +1465,16 @@ async fn upload_scratch(
     ))
 }
 
+/// The scratch pool is shared by all projects and evicts the oldest files when full. A guest upload
+/// is refused instead, so a guest can never push out the host's files.
+pub(crate) fn guest_scratch_room(state: &HubState, bytes: usize) -> std::result::Result<(), String> {
+    let (used, _) = state.db.scratch_usage().map_err(|e| e.to_string())?;
+    if used + bytes as u64 > *state.scratch_max_bytes.read().unwrap() {
+        return Err("the host's scratch pool is full".to_string());
+    }
+    Ok(())
+}
+
 async fn download_scratch(
     State(state): State<Arc<HubState>>,
     Path((project, handle)): Path<(String, String)>,
@@ -1389,7 +1484,7 @@ async fn download_scratch(
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let obj = state
         .db
-        .get_scratch_meta(&handle)
+        .get_scratch_meta_for_project(&project, &handle)
         .map_err(err_500)?
         .ok_or_else(|| {
             (
@@ -1431,7 +1526,7 @@ async fn pin_scratch(
     let _ctx = authorize(&state, &headers, &Method::PATCH, &path, &raw, Some(&project), false)?;
     let updated = state
         .db
-        .set_scratch_pin(&handle, body.pinned)
+        .set_scratch_pin_for_project(&project, &handle, body.pinned)
         .map_err(err_500)?
         .ok_or_else(|| {
             (
@@ -1449,9 +1544,13 @@ async fn delete_scratch(
 ) -> std::result::Result<StatusCode, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/scratch/{handle}");
     let _ctx = authorize(&state, &headers, &Method::DELETE, &path, b"", Some(&project), false)?;
-    if let Some(obj) = state.db.get_scratch_meta(&handle).map_err(err_500)? {
+    if let Some(obj) = state
+        .db
+        .get_scratch_meta_for_project(&project, &handle)
+        .map_err(err_500)?
+    {
         state.remove_scratch_storage(&obj).await;
-        let _ = state.db.delete_scratch_meta(&normalize_handle(&handle));
+        let _ = state.db.delete_scratch_meta_for_project(&project, &handle);
         state.sync_metrics_kv(&project).await;
     }
     Ok(StatusCode::NO_CONTENT)
@@ -1551,7 +1650,7 @@ async fn get_plan_toc(
                 Json(json!({"error": "plan not found", "code": "ERR:NOT_FOUND"})),
             )
         })?;
-    let sections = state.db.get_plan_toc(&id).map_err(err_500)?;
+    let sections = state.db.get_plan_toc_for_project(&project, &id).map_err(err_500)?;
     Ok(Json(json!({ "plan": meta, "sections": sections })))
 }
 
@@ -1564,7 +1663,7 @@ async fn get_plan_section(
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let sec = state
         .db
-        .get_plan_section(&id, &slug)
+        .get_plan_section_for_project(&project, &id, &slug)
         .map_err(err_500)?
         .ok_or_else(|| {
             (
@@ -1601,18 +1700,24 @@ async fn handle_memory_hook(
     match event.to_ascii_lowercase().as_str() {
         "session_start" | "session-start" => {
             let clean_init = payload.prompt_text.as_deref().map(redact_sensitive);
-            let sess = state
-                .db
-                .upsert_session(
+            let mut sess = {
+                let _no_rotation = state.dek_lock.read().unwrap();
+                let sealed = clean_init
+                    .map(|t| state.seal(&project, &t))
+                    .transpose()
+                    .map_err(err_500)?;
+                state.db.upsert_session(
                     &payload.session_id,
                     &project,
                     &payload.agent_runtime,
                     &payload.agent_name,
                     &fp,
-                    clean_init.as_deref(),
+                    sealed.as_deref(),
                 )
-                .map_err(err_500)?;
-            let summaries = state.db.list_summaries(&project, 3).unwrap_or_default();
+            }
+            .map_err(err_500)?;
+            state.open(&project, sess.initial_prompt.as_mut());
+            let summaries = state.summaries(&project, 3).unwrap_or_default();
             let recent_obs = state
                 .db
                 .search_memory_index(&project, None, None, 12)
@@ -1636,10 +1741,12 @@ async fn handle_memory_hook(
             );
             let raw_prompt = payload.prompt_text.as_deref().unwrap_or("");
             let clean_prompt = redact_sensitive(raw_prompt);
-            let saved = state
-                .db
-                .record_user_prompt(&payload.session_id, &project, &clean_prompt)
-                .map_err(err_500)?;
+            let mut saved = {
+                let _no_rotation = state.dek_lock.read().unwrap();
+                let sealed = state.seal(&project, &clean_prompt).map_err(err_500)?;
+                state.db.record_user_prompt(&payload.session_id, &project, &sealed)
+            }
+            .map_err(err_500)?;
             if let Some(nats) = &state.nats {
                 let _ = nats
                     .publish_mem_event(
@@ -1650,6 +1757,7 @@ async fn handle_memory_hook(
                     )
                     .await;
             }
+            state.open(&project, [&mut saved.prompt_text]);
             state.emit_event("memory", &project, json!({"kind": "prompt", "record": saved}));
             Ok(Json(json!({ "prompt": saved })))
         }
@@ -1678,9 +1786,10 @@ async fn handle_memory_hook(
 
             let (extracted, byom_tokens, primary_tokens) =
                 state.byom.extract_observation(&mem_cfg, &payload).await;
-            let obs = state
-                .db
-                .insert_observation(
+            let mut obs = {
+                let _no_rotation = state.dek_lock.read().unwrap();
+                let narrative = state.seal(&project, &extracted.narrative).map_err(err_500)?;
+                state.db.insert_observation(
                     &payload.session_id,
                     &project,
                     &payload.agent_name,
@@ -1688,14 +1797,16 @@ async fn handle_memory_hook(
                     &extracted.title,
                     extracted.subtitle.as_deref(),
                     &extracted.facts,
-                    &extracted.narrative,
+                    &narrative,
                     &extracted.concepts,
                     &payload.files_read,
                     &payload.files_modified,
                     None,
                     byom_tokens,
                 )
-                .map_err(err_500)?;
+            }
+            .map_err(err_500)?;
+            obs.narrative = extracted.narrative;
 
             if let Some(vec) = state
                 .byom
@@ -1738,12 +1849,10 @@ async fn handle_memory_hook(
                 None,
             );
             let prompts = state
-                .db
-                .list_prompts(&project, Some(&payload.session_id), 100)
+                .prompts(&project, Some(&payload.session_id), 100)
                 .unwrap_or_default();
             let obs = state
-                .db
-                .list_observations_for_session(&payload.session_id)
+                .session_observations(&project, &payload.session_id)
                 .unwrap_or_default();
             if let Some(nats) = &state.nats {
                 let _ = nats
@@ -1757,18 +1866,21 @@ async fn handle_memory_hook(
             }
             let (extracted, byom_tokens, primary_tokens) =
                 state.byom.synthesize_summary(&mem_cfg, &prompts, &obs).await;
-            let summary = state
-                .db
-                .upsert_session_summary(
+            let mut summary = {
+                let _no_rotation = state.dek_lock.read().unwrap();
+                let seal = |t: &str| state.seal(&project, t).map_err(err_500);
+                state.db.upsert_session_summary(
                     &payload.session_id,
                     &project,
-                    &extracted.request,
-                    &extracted.investigated,
-                    &extracted.learned,
-                    &extracted.completed,
-                    &extracted.next_steps,
+                    &seal(&extracted.request)?,
+                    &seal(&extracted.investigated)?,
+                    &seal(&extracted.learned)?,
+                    &seal(&extracted.completed)?,
+                    &seal(&extracted.next_steps)?,
                 )
-                .map_err(err_500)?;
+            }
+            .map_err(err_500)?;
+            state.open(&project, crate::vault::summary_texts(&mut summary));
             if is_end {
                 let _ = state.db.complete_session(&payload.session_id);
             }
@@ -1828,8 +1940,7 @@ async fn list_memory_sessions(
     let path = format!("/api/v1/projects/{project}/memory/sessions");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let sessions = state
-        .db
-        .list_sessions(&project, q.limit.unwrap_or(25))
+        .sessions(&project, q.limit.unwrap_or(25))
         .map_err(err_500)?;
     Ok(Json(json!({ "sessions": sessions })))
 }
@@ -1843,8 +1954,7 @@ async fn list_memory_prompts(
     let path = format!("/api/v1/projects/{project}/memory/prompts");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let prompts = state
-        .db
-        .list_prompts(&project, q.session_id.as_deref(), q.limit.unwrap_or(50))
+        .prompts(&project, q.session_id.as_deref(), q.limit.unwrap_or(50))
         .map_err(err_500)?;
     Ok(Json(json!({ "prompts": prompts })))
 }
@@ -1908,7 +2018,7 @@ async fn fetch_memory(
     let path = format!("/api/v1/projects/{project}/memory/fetch");
     let raw = serde_json::to_vec(&req).unwrap_or_default();
     let _ctx = authorize(&state, &headers, &Method::POST, &path, &raw, Some(&project), false)?;
-    let (observations, summaries, prompts) = state.db.fetch_memory_records(&req).map_err(err_500)?;
+    let (observations, summaries, prompts) = state.fetch_memory(&project, &req).map_err(err_500)?;
     Ok(Json(json!({
         "observations": observations,
         "summaries": summaries,
@@ -1925,54 +2035,202 @@ async fn list_memory_summaries(
     let path = format!("/api/v1/projects/{project}/memory/summaries");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let summaries = state
-        .db
-        .list_summaries(&project, q.limit.unwrap_or(20))
+        .summaries(&project, q.limit.unwrap_or(20))
         .map_err(err_500)?;
     Ok(Json(json!({ "summaries": summaries })))
 }
 
-async fn get_memory_config(State(state): State<Arc<HubState>>) -> Json<MemoryConfig> {
-    Json(state.config.read().unwrap().memory.clone())
+const IMPORT_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;
+
+fn memory_config_json(state: &HubState) -> Value {
+    let cfg = state.config.read().unwrap().memory.clone();
+    let presets = skein_core::config::byom_provider_presets();
+    let key_for = |provider: &str| {
+        let cfg = skein_core::config::MemoryConfig { provider: provider.to_string(), ..cfg.clone() };
+        crypto::has_byom_api_key(&state.data_dir, &cfg)
+    };
+    let keys: serde_json::Map<String, Value> = presets
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(p, _)| (p.clone(), json!(key_for(p))))
+        .collect();
+    let mut out = serde_json::to_value(&cfg).unwrap_or(json!({}));
+    out["api_key_configured"] = json!(key_for(&cfg.provider));
+    out["api_keys_configured"] = Value::Object(keys);
+    out["provider_presets"] = presets;
+    out
+}
+
+async fn get_memory_config(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, ApiErr> {
+    authorize(&state, &headers, &Method::GET, "/api/v1/memory/config", b"", None, false)?;
+    Ok(Json(memory_config_json(&state)))
 }
 
 async fn update_memory_config(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     Json(patch_cfg): Json<Value>,
-) -> std::result::Result<Json<MemoryConfig>, (StatusCode, Json<Value>)> {
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let raw = serde_json::to_vec(&patch_cfg).unwrap_or_default();
-    let _ctx = authorize(&state, &headers, &Method::PATCH, "/api/v1/memory/config", &raw, None, false)?;
-    let updated = {
-        let mut cfg = state.config.write().unwrap();
-        if let Some(v) = patch_cfg.get("provider").and_then(|v| v.as_str()) {
-            cfg.memory.provider = v.to_string();
+    let ctx = authorize(&state, &headers, &Method::PATCH, "/api/v1/memory/config", &raw, None, false)?;
+    let text = |k: &str| patch_cfg.get(k).and_then(|v| v.as_str()).map(|v| v.trim().to_string());
+    let flag = |k: &str| patch_cfg.get(k).and_then(|v| v.as_bool());
+
+    let current = state.config.read().unwrap().memory.clone();
+    let mut next = current.clone();
+    if let Some(v) = text("provider") {
+        next.provider = v;
+    }
+    if let Some(v) = text("base_url") {
+        next.base_url = v;
+    } else if next.provider != current.provider {
+        next.base_url = crate::byom::base_url_after_switch(&next);
+    }
+    if let Some(v) = text("model") {
+        next.model = v;
+    }
+    if let Some(v) = text("embedding_model") {
+        next.embedding_model = v;
+    }
+    if let Some(v) = flag("enable_vectors") {
+        next.enable_vectors = v;
+    }
+    // reasoning_effort replaced disable_thinking; the old switch still works for old clients.
+    if let Some(v) = text("reasoning_effort") {
+        next.reasoning_effort = skein_core::config::normalize_reasoning_effort(&v);
+        next.disable_thinking = next.reasoning_effort == "off";
+    } else if let Some(off) = flag("disable_thinking") {
+        next.disable_thinking = off;
+        if off {
+            next.reasoning_effort = "off".to_string();
         }
-        if let Some(v) = patch_cfg.get("base_url").and_then(|v| v.as_str()) {
-            cfg.memory.base_url = v.to_string();
-        }
-        if let Some(v) = patch_cfg.get("model").and_then(|v| v.as_str()) {
-            cfg.memory.model = v.to_string();
-        }
-        if let Some(v) = patch_cfg.get("embedding_model").and_then(|v| v.as_str()) {
-            cfg.memory.embedding_model = v.to_string();
-        }
-        if let Some(v) = patch_cfg.get("enable_vectors").and_then(|v| v.as_bool()) {
-            cfg.memory.enable_vectors = v;
-        }
-        if let Some(v) = patch_cfg.get("disable_thinking").and_then(|v| v.as_bool()) {
-            cfg.memory.disable_thinking = v;
-        }
-        if let Some(v) = patch_cfg.get("daily_token_cap").and_then(|v| v.as_u64()) {
-            cfg.memory.daily_token_cap = v;
-        }
-        if let Some(v) = patch_cfg.get("allow_oauth_bridge").and_then(|v| v.as_bool()) {
-            cfg.memory.allow_oauth_bridge = v;
-        }
-        cfg.memory.clone()
-    };
+    }
+    if let Some(v) = patch_cfg.get("temperature").and_then(|v| v.as_f64()) {
+        next.temperature = v.clamp(0.0, 2.0) as f32;
+    }
+    if let Some(v) = patch_cfg.get("num_ctx").and_then(|v| v.as_u64()) {
+        next.num_ctx = v.clamp(512, 1_048_576) as u32;
+    }
+    if let Some(v) = patch_cfg.get("daily_token_cap").and_then(|v| v.as_u64()) {
+        next.daily_token_cap = v;
+    }
+    if let Some(v) = flag("allow_oauth_bridge") {
+        next.allow_oauth_bridge = v;
+    }
+
+    let new_key = text("api_key");
+    crate::byom::check_base_url(&state.data_dir, &current, &next, new_key.as_deref())
+        .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
+    match new_key.as_deref() {
+        Some("") => crypto::clear_byom_api_key(&state.data_dir, &next.provider),
+        Some(key) => crypto::save_byom_api_key(&state.data_dir, &next.provider, key),
+        None => Ok(()),
+    }
+    .map_err(err_500)?;
+    crypto::save_persisted_memory_config(&state.data_dir, &next).map_err(err_500)?;
+    state.config.write().unwrap().memory = next;
+
     state.sync_metrics_kv("global").await;
-    Ok(Json(updated))
+    state
+        .audit(&ctx, "hub", "http", "https", "memory.config", "global", b"redacted", 0)
+        .await;
+    Ok(Json(memory_config_json(&state)))
 }
+
+/// Accepts a `claude-mem.db` as raw bytes or as the multipart field `file`. The upload goes to a
+/// temporary file, because these databases can be larger than memory.
+async fn import_claude_mem(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    req: Request,
+) -> std::result::Result<Json<MemoryImportResponse>, ApiErr> {
+    // The body is not signed here: HMAC would need the whole file in memory.
+    let ctx = authorize(&state, &headers, &Method::POST, "/api/v1/memory/import", b"", None, true)?;
+    let tmp = TempFile(state.data_dir.join(format!("import-{}.db", uuid::Uuid::new_v4())));
+    let bytes = receive_upload(&headers, req, &tmp.0)
+        .await
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_UPLOAD", format!("{e:#}")))?;
+
+    let st = state.clone();
+    let imported = tokio::task::spawn_blocking(move || {
+        // A copied WAL-mode database cannot always be opened read-only without its side files.
+        rusqlite::Connection::open(&tmp.0)
+            .and_then(|c| c.pragma_update(None, "journal_mode", "DELETE"))
+            .map_err(anyhow::Error::from)
+            .and_then(|_| st.db.import_from_claude_mem(&tmp.0))
+    })
+    .await
+    .map_err(err_500)?
+    .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_UPLOAD", format!("{e:#}")))?;
+    let (sessions, prompts, observations, summaries) = imported;
+    state.sync_metrics_kv("global").await;
+    state
+        .audit(
+            &ctx,
+            "hub",
+            "http",
+            "https",
+            "memory.import",
+            "global",
+            format!("{bytes} bytes").as_bytes(),
+            0,
+        )
+        .await;
+    Ok(Json(MemoryImportResponse { sessions, prompts, observations, summaries }))
+}
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+async fn receive_upload(headers: &HeaderMap, req: Request, dest: &std::path::Path) -> Result<usize> {
+    use futures::StreamExt;
+    let is_form = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("multipart/form-data"));
+    let mut form;
+    let mut chunks: futures::stream::BoxStream<'_, Result<Bytes>> = if is_form {
+        form = Multipart::from_request(req, &()).await?;
+        loop {
+            let field = form.next_field().await?.ok_or_else(|| anyhow::anyhow!("no `file` field in the form"))?;
+            if field.name() == Some("file") {
+                break field.map(|c| c.map_err(Into::into)).boxed();
+            }
+        }
+    } else {
+        req.into_body().into_data_stream().map(|c| c.map_err(Into::into)).boxed()
+    };
+
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::File::create(dest).await?;
+    let mut total = 0usize;
+    let mut head = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        total += chunk.len();
+        anyhow::ensure!(total <= IMPORT_MAX_BYTES, "the file is larger than 4 GiB");
+        if head.len() < SQLITE_MAGIC.len() {
+            head.extend_from_slice(&chunk[..chunk.len().min(SQLITE_MAGIC.len() - head.len())]);
+            let n = head.len();
+            anyhow::ensure!(head == SQLITE_MAGIC[..n], "this is not a SQLite database");
+        }
+        file.write_all(&chunk).await?;
+    }
+    anyhow::ensure!(head == SQLITE_MAGIC, "this is not a SQLite database");
+    file.flush().await?;
+    Ok(total)
+}
+
+const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
 // ---------- Phase-5 Security, Device Allowlist & Audit ----------
 
@@ -2095,18 +2353,59 @@ struct WsQuery {
     project: Option<String>,
 }
 
+const WS_PROTOCOL: &str = "skein";
+const WS_AUTH_PREFIX: &str = "skein-auth.";
+
+/// Browsers cannot set headers on a WebSocket, so the web UI sends the host key as a subprotocol:
+/// `skein-auth.<hex key>.<hex fingerprint>`. Unlike a query string, that stays out of proxy logs.
+fn ws_auth_headers(mut headers: HeaderMap, sec: &skein_core::config::SecurityConfig) -> HeaderMap {
+    let offered = headers
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').find_map(|p| p.trim().strip_prefix(WS_AUTH_PREFIX)))
+        .map(str::to_string);
+    let mut parts = offered.iter().flat_map(|o| o.split('.')).map(|h| {
+        hex::decode(h)
+            .ok()
+            .and_then(|raw| HeaderValue::from_bytes(&raw).ok())
+            .filter(|v| !v.is_empty())
+    });
+    for name in [&sec.api_key_header, &sec.device_fp_header] {
+        if let (Some(Some(value)), Ok(name)) = (parts.next(), header::HeaderName::try_from(name.as_str())) {
+            headers.insert(name, value);
+        }
+    }
+    headers
+}
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
     Query(q): Query<WsQuery>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_ws(socket, state, q.project))
+) -> std::result::Result<Response, ApiErr> {
+    let sec = state.config.read().unwrap().security.clone();
+    let headers = ws_auth_headers(headers, &sec);
+    let project = guest.map(|g| g.0 .0.project.clone()).or(q.project);
+    let ctx = authorize(&state, &headers, &Method::GET, "/ws", b"", project.as_deref(), false)?;
+    let guest_token = guest::header_token(&headers).map(str::to_string);
+    Ok(ws
+        .protocols([WS_PROTOCOL])
+        .on_upgrade(move |socket| handle_ws(socket, state, project, ctx, guest_token)))
 }
 
-async fn handle_ws(mut socket: WebSocket, state: Arc<HubState>, project_filter: Option<String>) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: Arc<HubState>,
+    project_filter: Option<String>,
+    ctx: IdentityContext,
+    guest_token: Option<String>,
+) {
     let mut rx = state.events_tx.subscribe();
+    let mut recheck = tokio::time::interval(Duration::from_secs(20));
     // Send initial metrics snapshot immediately so IDE widgets / dashboard render in <5ms
-    if let Ok(Json(m)) = get_global_metrics(State(state.clone())).await {
+    if let (None, Ok(m)) = (&guest_token, global_metrics(&state)) {
         let init = WsEvent {
             event_type: "metrics".to_string(),
             project: "global".to_string(),
@@ -2121,10 +2420,18 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<HubState>, project_filter: 
             res = rx.recv() => {
                 match res {
                     Ok(ev) => {
-                        if let Some(ref p) = project_filter {
-                            if ev.project != *p && ev.project != "global" {
-                                continue;
+                        if let Some(token) = &guest_token {
+                            match guest::relay(&state, token, project_filter.as_deref().unwrap_or_default(), &ev) {
+                                Relay::Send => {}
+                                Relay::Skip => continue,
+                                Relay::Close => break,
                             }
+                        }
+                        if ev.project != "global"
+                            && (project_filter.as_ref().is_some_and(|p| ev.project != *p)
+                                || !ctx.can_access_project(&ev.project))
+                        {
+                            continue;
                         }
                         if let Ok(txt) = serde_json::to_string(&ev) {
                             if socket.send(WsMsg::Text(txt.into())).await.is_err() {
@@ -2134,6 +2441,12 @@ async fn handle_ws(mut socket: WebSocket, state: Arc<HubState>, project_filter: 
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            // Drops an expired guest even when nothing is happening in the project.
+            _ = recheck.tick(), if guest_token.is_some() => {
+                if guest::authenticate(&state, guest_token.as_deref().unwrap_or_default(), false).is_err() {
+                    break;
                 }
             }
             incoming = socket.recv() => {
@@ -2170,7 +2483,7 @@ async fn serve_ui_asset(
     serve_ui_path(&state, clean)
 }
 
-fn serve_ui_path(state: &HubState, rel: &str) -> Response {
+pub(crate) fn serve_ui_path(state: &HubState, rel: &str) -> Response {
     // 1. Optional runtime web_dir override
     if let Some(dir) = &state.web_dir {
         let candidate = dir.join(rel);

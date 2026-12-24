@@ -1,10 +1,12 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing::{debug, warn};
 
-use skein_core::config::MemoryConfig;
+use skein_core::config::{byom_provider_presets, normalize_reasoning_effort, MemoryConfig};
+use skein_core::crypto::{has_byom_api_key, resolve_byom_api_key};
 use skein_core::guardrails::{count_tokens, is_ignored_path, redact_sensitive};
 use skein_core::skills::clamp_skill_body;
 use skein_core::types::{
@@ -46,21 +48,16 @@ pub struct ExtractedSummary {
 
 pub struct ByomWorker {
     http: reqwest::Client,
-}
-
-impl Default for ByomWorker {
-    fn default() -> Self {
-        Self::new()
-    }
+    data_dir: PathBuf,
 }
 
 impl ByomWorker {
-    pub fn new() -> Self {
+    pub fn new(data_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        Self { http }
+        Self { http, data_dir }
     }
 
     pub fn should_ignore_tool(cfg: &MemoryConfig, payload: &HookEventPayload) -> bool {
@@ -252,132 +249,91 @@ impl ByomWorker {
         }
     }
 
-    /// Live BYOM connectivity diagnostic (`POST /api/v1/memory/test`).
-    pub async fn test_connection(&self, cfg: &MemoryConfig) -> MemoryTestResponse {
+    /// Live BYOM connectivity diagnostic (`POST /api/v1/memory/test`): lists the provider's models
+    /// with the real key, and checks that the configured model is one of them.
+    pub async fn test_connection(&self, cfg: &MemoryConfig, api_key: Option<&str>) -> MemoryTestResponse {
         let started = std::time::Instant::now();
-        let prov = cfg.provider.to_ascii_lowercase();
-        let model = cfg.model.clone();
-        if prov == "deterministic" || prov == "none" {
-            return MemoryTestResponse {
-                ok: true,
-                provider: cfg.provider.clone(),
-                model: if model.is_empty() { "none".into() } else { model },
-                latency_ms: started.elapsed().as_millis() as u64,
-                detail: "Tier-0 Deterministic mode active (0 GPU, 0 API keys, 0 primary quota burn).".to_string(),
-            };
-        }
-
-        let base = cfg.base_url.trim_end_matches('/');
-        match prov.as_str() {
-            "ollama" => {
-                let url = format!("{base}/api/tags");
-                match self.http.get(&url).timeout(Duration::from_secs(6)).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-                        let names: Vec<String> = val["models"]
-                            .as_array()
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|m| m["name"].as_str().map(str::to_string))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let found = names
-                            .iter()
-                            .any(|n| n == &model || n.starts_with(&format!("{model}:")));
-                        let detail = if found {
-                            format!("Connected to Ollama at {base}; model `{model}` is pulled & ready.")
-                        } else if names.is_empty() {
-                            format!("Connected to Ollama at {base}, but no models pulled yet. Run `ollama pull {model}`.")
-                        } else {
-                            format!(
-                                "Connected to Ollama at {base}, but `{model}` wasn't found (available: {}). Run `ollama pull {model}`.",
-                                names.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
-                            )
-                        };
-                        MemoryTestResponse {
-                            ok: found,
-                            provider: cfg.provider.clone(),
-                            model,
-                            latency_ms: started.elapsed().as_millis() as u64,
-                            detail,
-                        }
-                    }
-                    Ok(resp) => MemoryTestResponse {
-                        ok: false,
-                        provider: cfg.provider.clone(),
-                        model,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!("Ollama responded with HTTP {} at {url}.", resp.status()),
-                    },
-                    Err(e) => MemoryTestResponse {
-                        ok: false,
-                        provider: cfg.provider.clone(),
-                        model,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!(
-                            "Could not reach Ollama at {url} ({e}). Tip: switch to `deterministic` or `gemini` while troubleshooting Ollama/NVIDIA."
-                        ),
-                    },
-                }
-            }
-            "lmstudio" => {
-                let url = format!("{base}/models");
-                match self.http.get(&url).timeout(Duration::from_secs(6)).send().await {
-                    Ok(resp) if resp.status().is_success() => MemoryTestResponse {
-                        ok: true,
-                        provider: cfg.provider.clone(),
-                        model,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!("Connected to LM Studio OpenAI-compatible server at {base}."),
-                    },
-                    Ok(resp) => MemoryTestResponse {
-                        ok: false,
-                        provider: cfg.provider.clone(),
-                        model,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!("LM Studio returned HTTP {} at {url}.", resp.status()),
-                    },
-                    Err(e) => MemoryTestResponse {
-                        ok: false,
-                        provider: cfg.provider.clone(),
-                        model,
-                        latency_ms: started.elapsed().as_millis() as u64,
-                        detail: format!("Could not reach LM Studio at {url}: {e}"),
-                    },
-                }
-            }
-            "gemini" | "openai" | "openrouter" | "anthropic" => {
-                let default_env = match prov.as_str() {
-                    "gemini" => "GEMINI_API_KEY",
-                    "openrouter" => "OPENROUTER_API_KEY",
-                    "anthropic" => "ANTHROPIC_API_KEY",
-                    _ => "OPENAI_API_KEY",
-                };
-                let env_name = cfg.api_key_env.as_deref().unwrap_or(default_env);
-                let has_key = std::env::var(env_name)
-                    .map(|v| !v.trim().is_empty())
-                    .unwrap_or(false);
-                MemoryTestResponse {
-                    ok: has_key,
-                    provider: cfg.provider.clone(),
-                    model,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    detail: if has_key {
-                        format!("API key `{env_name}` is configured on Hub for provider `{prov}`.")
-                    } else {
-                        format!("Missing environment variable `{env_name}` on Hub container/host for `{prov}`.")
-                    },
-                }
-            }
-            _ => MemoryTestResponse {
-                ok: true,
-                provider: cfg.provider.clone(),
-                model,
-                latency_ms: started.elapsed().as_millis() as u64,
-                detail: format!("Provider `{prov}` configured."),
+        let result = self.probe(cfg, api_key).await;
+        MemoryTestResponse {
+            ok: result.is_ok(),
+            provider: cfg.provider.clone(),
+            model: if cfg.model.is_empty() { "none".into() } else { cfg.model.clone() },
+            latency_ms: started.elapsed().as_millis() as u64,
+            detail: match result {
+                Ok(detail) => detail,
+                Err(e) => e.to_string(),
             },
         }
+    }
+
+    async fn probe(&self, cfg: &MemoryConfig, api_key: Option<&str>) -> Result<String> {
+        let prov = cfg.provider.to_ascii_lowercase();
+        if prov == "deterministic" || prov == "none" {
+            return Ok("Tier-0 Deterministic mode active (0 GPU, 0 API keys, 0 primary quota burn).".to_string());
+        }
+        let base = provider_base(cfg);
+        let key = match api_key {
+            Some(k) => Some(k.to_string()),
+            None => resolve_byom_api_key(&self.data_dir, cfg),
+        };
+        if key.is_none() && requires_key(&prov) {
+            bail!("No API key for {prov}. Paste one in Settings -> Memory & BYOM, or set its environment variable on the Hub.");
+        }
+        let key = key.unwrap_or_default();
+        let get = |url: String| self.http.get(url).timeout(Duration::from_secs(8));
+        let req = match prov.as_str() {
+            "ollama" => get(format!("{base}/api/tags")),
+            "gemini" => get(format!("{base}/v1beta/models?pageSize=1000")).header("x-goog-api-key", &key),
+            "anthropic" => get(format!("{base}/v1/models?limit=1000"))
+                .header("x-api-key", &key)
+                .header("anthropic-version", "2023-06-01"),
+            "openai" | "openrouter" | "lmstudio" => with_bearer(get(format!("{}/models", openai_base(&base))), &key),
+            other => bail!("Unknown provider `{other}`."),
+        };
+        // without_url: some providers accept keys in the URL, and errors must never echo one.
+        let resp = req.send().await.map_err(|e| {
+            anyhow::anyhow!("Could not reach {prov} at {base}: {}", e.without_url())
+        })?;
+        let status = resp.status();
+        if matches!(status.as_u16(), 401 | 403) || (prov == "gemini" && status.as_u16() == 400) {
+            bail!("{prov} rejected the API key (HTTP {status}).");
+        }
+        if !status.is_success() {
+            bail!("{prov} answered HTTP {status} at {base}.");
+        }
+        // OpenRouter lists models without checking the key, so ask it about the key itself.
+        if prov == "openrouter" {
+            let who = with_bearer(get(format!("{}/key", openai_base(&base))), &key).send().await;
+            if who.is_ok_and(|r| r.status().as_u16() == 401) {
+                bail!("openrouter rejected the API key (HTTP 401).");
+            }
+        }
+        let val: Value = resp.json().await.unwrap_or_default();
+        let names: Vec<&str> = [&val["models"], &val["data"]]
+            .into_iter()
+            .filter_map(|v| v.as_array())
+            .flatten()
+            .filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()))
+            .map(|n| n.trim_start_matches("models/"))
+            .collect();
+        let model = cfg.model.as_str();
+        // `qwen3` also means `qwen3:latest`, and `claude-haiku-4-5` means its dated release.
+        let found = names.iter().any(|n| {
+            n.strip_prefix(model).is_some_and(|rest| {
+                rest.is_empty()
+                    || rest.starts_with(':')
+                    || rest.strip_prefix('-').is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+        if found {
+            return Ok(format!("Connected to {prov}; model `{model}` is available."));
+        }
+        let hint = if prov == "ollama" { format!(" Run `ollama pull {model}`.") } else { String::new() };
+        let sample = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+        bail!(
+            "Connected to {prov}, but model `{model}` is not available{}.{hint}",
+            if sample.is_empty() { String::new() } else { format!(" (it offers {sample}, ...)") }
+        );
     }
 
     /// Refines an unpinned project skill using BYOM LLM (or deterministic fallback when Ollama is off).
@@ -486,148 +442,237 @@ impl ByomWorker {
         prompt: &str,
         schema: &Value,
     ) -> Result<String> {
-        let sys = "You are Skein's memory distillation engine. Return ONLY valid raw JSON matching the schema with zero markdown fences or chatter.";
-        match cfg.provider.to_ascii_lowercase().as_str() {
-            "ollama" => {
-                let url = format!("{}/api/chat", cfg.base_url.trim_end_matches('/'));
-                let mut body = json!({
-                    "model": cfg.model,
-                    "stream": false,
-                    "format": schema,
-                    "options": {
-                        "temperature": cfg.temperature,
-                        "num_ctx": cfg.num_ctx
-                    },
-                    "messages": [
-                        {"role": "system", "content": sys},
-                        {"role": "user", "content": prompt}
-                    ]
-                });
-                if cfg.disable_thinking {
-                    body["think"] = json!(false);
-                }
-                let resp = self.http.post(&url).json(&body).send().await?;
-                if !resp.status().is_success() {
-                    bail!("ollama status {}", resp.status());
-                }
-                let val: Value = resp.json().await?;
-                val["message"]["content"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("missing ollama message.content"))
-            }
-            "lmstudio" | "openai" | "openrouter" => {
-                let base = cfg.base_url.trim_end_matches('/');
-                let url = if base.ends_with("/v1") {
-                    format!("{base}/chat/completions")
-                } else {
-                    format!("{base}/v1/chat/completions")
-                };
-                let mut req = self.http.post(&url).json(&json!({
-                    "model": cfg.model,
-                    "temperature": cfg.temperature,
-                    "response_format": { "type": "json_object" },
-                    "messages": [
-                        {"role": "system", "content": sys},
-                        {"role": "user", "content": prompt}
-                    ]
-                }));
-                if let Some(key) = resolve_provider_key(cfg) {
-                    req = req.bearer_auth(key);
-                }
-                let resp = req.send().await?;
-                if !resp.status().is_success() {
-                    bail!("openai-compat status {}", resp.status());
-                }
-                let val: Value = resp.json().await?;
-                val["choices"][0]["message"]["content"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("missing choices[0].message.content"))
-            }
-            "gemini" => {
-                let key = resolve_provider_key(cfg)
-                    .ok_or_else(|| anyhow::anyhow!("missing GEMINI_API_KEY"))?;
-                let base = if cfg.base_url.is_empty() || cfg.base_url.contains("11434") {
-                    "https://generativelanguage.googleapis.com"
-                } else {
-                    cfg.base_url.trim_end_matches('/')
-                };
-                let url = format!(
-                    "{base}/v1beta/models/{}:generateContent?key={key}",
-                    cfg.model
-                );
-                let resp = self
-                    .http
-                    .post(&url)
-                    .json(&json!({
-                        "contents": [{"parts": [{"text": format!("{sys}\n\n{prompt}")}]}],
-                        "generationConfig": {
-                            "temperature": cfg.temperature,
-                            "responseMimeType": "application/json"
-                        }
-                    }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("gemini status {}", resp.status());
-                }
-                let val: Value = resp.json().await?;
-                val["candidates"][0]["content"]["parts"][0]["text"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("missing gemini text"))
-            }
-            "anthropic" => {
-                let key = resolve_provider_key(cfg)
-                    .ok_or_else(|| anyhow::anyhow!("missing ANTHROPIC_API_KEY"))?;
-                let resp = self
-                    .http
-                    .post("https://api.anthropic.com/v1/messages")
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01")
-                    .json(&json!({
-                        "model": cfg.model,
-                        "max_tokens": 1024,
-                        "temperature": cfg.temperature,
-                        "system": sys,
-                        "messages": [{"role": "user", "content": prompt}]
-                    }))
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("anthropic status {}", resp.status());
-                }
-                let val: Value = resp.json().await?;
-                val["content"][0]["text"]
-                    .as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| anyhow::anyhow!("missing anthropic content text"))
-            }
+        let prov = cfg.provider.to_ascii_lowercase();
+        let base = provider_base(cfg);
+        let key = resolve_byom_api_key(&self.data_dir, cfg);
+        if key.is_none() && requires_key(&prov) {
+            bail!("missing API key for {prov}");
+        }
+        let key = key.unwrap_or_default();
+        let url = match prov.as_str() {
+            "ollama" => format!("{base}/api/chat"),
+            "lmstudio" | "openai" | "openrouter" => format!("{}/chat/completions", openai_base(&base)),
+            "gemini" => format!("{base}/v1beta/models/{}:generateContent", cfg.model),
+            "anthropic" => format!("{base}/v1/messages"),
             other => {
                 warn!("unsupported memory provider '{other}', using deterministic mode");
                 bail!("unsupported provider {other}")
             }
+        };
+        let send = |body: Value| {
+            let mut req = self.http.post(&url).json(&body);
+            if effort(cfg) != "off" {
+                req = req.timeout(Duration::from_secs(120));
+            }
+            match prov.as_str() {
+                "gemini" => req = req.header("x-goog-api-key", &key),
+                "anthropic" => {
+                    req = req.header("x-api-key", &key).header("anthropic-version", "2023-06-01")
+                }
+                _ => req = with_bearer(req, &key),
+            }
+            async move { req.send().await.map_err(|e| e.without_url()) }
+        };
+        let mut body = provider_body(cfg, prompt, schema);
+        let mut resp = send(body.clone()).await?;
+        if prov == "ollama" && resp.status().as_u16() == 400 && body["think"] == true {
+            // Ollama refuses `think` on models that cannot think, such as qwen2.5-coder.
+            body.as_object_mut().expect("body is an object").remove("think");
+            resp = send(body).await?;
         }
+        if !resp.status().is_success() {
+            bail!("{prov} status {}", resp.status());
+        }
+        let val: Value = resp.json().await?;
+        let text = match prov.as_str() {
+            "ollama" => val["message"]["content"].as_str(),
+            "gemini" => val["candidates"][0]["content"]["parts"]
+                .as_array()
+                .and_then(|parts| parts.iter().filter(|p| p["thought"] != true).find_map(|p| p["text"].as_str())),
+            // With thinking on, the first content block is the thinking, not the answer.
+            "anthropic" => val["content"]
+                .as_array()
+                .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
+                .and_then(|b| b["text"].as_str()),
+            _ => val["choices"][0]["message"]["content"].as_str(),
+        };
+        text.map(str::to_string)
+            .ok_or_else(|| anyhow::anyhow!("no text in the {prov} response"))
     }
 }
 
-fn resolve_provider_key(cfg: &MemoryConfig) -> Option<String> {
-    if let Some(env_name) = &cfg.api_key_env {
-        if let Ok(v) = std::env::var(env_name) {
-            if !v.is_empty() {
-                return Some(v);
+const SYSTEM_PROMPT: &str = "You are Skein's memory distillation engine. Return ONLY valid raw JSON matching the schema with zero markdown fences or chatter.";
+
+fn effort(cfg: &MemoryConfig) -> String {
+    normalize_reasoning_effort(&cfg.reasoning_effort)
+}
+
+fn preset_base_url(provider: &str) -> String {
+    byom_provider_presets()[provider]["default_base_url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn requires_key(provider: &str) -> bool {
+    byom_provider_presets()[provider]["requires_api_key"] == true
+}
+
+/// The configured URL, or the provider's own when a hosted provider still has none (or Ollama's).
+fn provider_base(cfg: &MemoryConfig) -> String {
+    let prov = cfg.provider.to_ascii_lowercase();
+    let url = cfg.base_url.trim().trim_end_matches('/');
+    if requires_key(&prov) && (url.is_empty() || url.contains(":11434")) {
+        return preset_base_url(&prov);
+    }
+    url.to_string()
+}
+
+fn openai_base(base: &str) -> String {
+    if base.ends_with("/v1") {
+        base.to_string()
+    } else {
+        format!("{base}/v1")
+    }
+}
+
+fn with_bearer(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuilder {
+    if key.is_empty() {
+        req
+    } else {
+        req.bearer_auth(key)
+    }
+}
+
+/// The base URL to use when only the provider was changed.
+pub(crate) fn base_url_after_switch(next: &MemoryConfig) -> String {
+    let prov = next.provider.to_ascii_lowercase();
+    let is_hosted_default = byom_provider_presets()
+        .as_object()
+        .into_iter()
+        .flatten()
+        .any(|(_, p)| p["requires_api_key"] == true && p["default_base_url"] == next.base_url.as_str());
+    if requires_key(&prov) || (is_hosted_default && prov == "lmstudio") {
+        preset_base_url(&prov)
+    } else if is_hosted_default && prov == "ollama" {
+        MemoryConfig::default().base_url
+    } else {
+        next.base_url.clone()
+    }
+}
+
+/// A saved key is only ever sent to the address it was saved for. Otherwise anyone who can edit
+/// the settings could point the Hub at their own server and collect the key.
+pub(crate) fn check_base_url(
+    data_dir: &Path,
+    current: &MemoryConfig,
+    next: &MemoryConfig,
+    new_key: Option<&str>,
+) -> std::result::Result<(), String> {
+    let prov = next.provider.to_ascii_lowercase();
+    let url = provider_base(next);
+    if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err("base_url must start with http:// or https://".to_string());
+    }
+    let same = current.provider.eq_ignore_ascii_case(&prov) && provider_base(current) == url;
+    if same || new_key.is_some() || !requires_key(&prov) || url == preset_base_url(&prov) {
+        return Ok(());
+    }
+    if has_byom_api_key(data_dir, next) {
+        return Err(format!("enter the {prov} API key again to use it with {url}"));
+    }
+    Ok(())
+}
+
+/// Builds the request body, including how each provider spells the reasoning effort.
+fn provider_body(cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Value {
+    let effort = effort(cfg);
+    let on = effort != "off";
+    let model = cfg.model.to_ascii_lowercase();
+    let budget = match effort.as_str() {
+        "low" => 512,
+        "medium" => 2048,
+        "high" => 8192,
+        _ => 0,
+    };
+    let messages = json!([
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": prompt}
+    ]);
+    match cfg.provider.to_ascii_lowercase().as_str() {
+        "ollama" => {
+            let mut body = json!({
+                "model": cfg.model,
+                "stream": false,
+                "format": schema,
+                "options": { "temperature": cfg.temperature, "num_ctx": cfg.num_ctx },
+                "messages": messages
+            });
+            if on || cfg.disable_thinking {
+                body["think"] = json!(on);
             }
+            body
+        }
+        "gemini" => {
+            let mut gen = json!({
+                "temperature": cfg.temperature,
+                "responseMimeType": "application/json"
+            });
+            if model.contains("2.5") {
+                // 2.5 Pro cannot stop thinking; 128 is the least it accepts.
+                let least = if model.contains("pro") { 128 } else { 0 };
+                gen["thinkingConfig"] = json!({ "thinkingBudget": budget.max(least) });
+            } else if model.starts_with("gemini-") && !model.starts_with("gemini-1") && !model.starts_with("gemini-2") {
+                // Gemini 3 and later take a level, and cannot be switched off.
+                gen["thinkingConfig"] = json!({ "thinkingLevel": if on { effort.as_str() } else { "low" } });
+            }
+            json!({
+                "contents": [{"parts": [{"text": format!("{SYSTEM_PROMPT}\n\n{prompt}")}]}],
+                "generationConfig": gen
+            })
+        }
+        "anthropic" => {
+            let mut body = json!({
+                "model": cfg.model,
+                "system": SYSTEM_PROMPT,
+                "messages": [{"role": "user", "content": prompt}]
+            });
+            let budget_model = ["claude-3", "-4-0", "-4-1", "-4-2025", "-4-5"].iter().any(|m| model.contains(m));
+            if budget_model && on {
+                let budget = budget.max(1024);
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+                body["max_tokens"] = json!(budget + 2048);
+            } else if budget_model {
+                body["temperature"] = json!(cfg.temperature.min(1.0));
+                body["max_tokens"] = json!(2048);
+            } else {
+                // 4.6 and later: effort replaces the budget, temperature is refused, and several
+                // models always think. Thinking counts toward max_tokens, so leave room for it.
+                body["output_config"] = json!({ "effort": if on { effort.as_str() } else { "low" } });
+                body["max_tokens"] = json!(16000);
+                if on {
+                    body["thinking"] = json!({ "type": "adaptive" });
+                }
+            }
+            body
+        }
+        prov => {
+            let mut body = json!({
+                "model": cfg.model,
+                "response_format": { "type": "json_object" },
+                "messages": messages
+            });
+            // OpenAI's reasoning models refuse a temperature; its other models refuse an effort.
+            let reasons = ["o1", "o3", "o4", "gpt-5"].iter().any(|m| model.starts_with(m)) && !model.contains("chat");
+            if prov != "openai" || !reasons {
+                body["temperature"] = json!(cfg.temperature);
+            }
+            if on && (prov != "openai" || reasons) {
+                body["reasoning_effort"] = json!(effort);
+            }
+            body
         }
     }
-    let fallback_env = match cfg.provider.to_ascii_lowercase().as_str() {
-        "openai" => "OPENAI_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
-        "gemini" => "GEMINI_API_KEY",
-        "anthropic" => "ANTHROPIC_API_KEY",
-        _ => return None,
-    };
-    std::env::var(fallback_env).ok().filter(|v| !v.is_empty())
 }
 
 fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
@@ -786,4 +831,72 @@ pub fn format_session_start_context(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn body(provider: &str, model: &str, effort: &str) -> Value {
+        let cfg = MemoryConfig {
+            provider: provider.into(),
+            model: model.into(),
+            reasoning_effort: effort.into(),
+            disable_thinking: effort == "off",
+            ..Default::default()
+        };
+        provider_body(&cfg, "p", &json!({}))
+    }
+
+    #[test]
+    fn effort_is_spelled_the_way_each_provider_accepts() {
+        for (model, effort, want) in [
+            ("gemini-2.5-flash", "off", 0),
+            ("gemini-2.5-flash", "low", 512),
+            ("gemini-2.5-flash", "medium", 2048),
+            ("gemini-2.5-flash", "high", 8192),
+            ("gemini-2.5-pro", "off", 128),
+        ] {
+            let b = body("gemini", model, effort);
+            assert_eq!(b["generationConfig"]["thinkingConfig"]["thinkingBudget"], want, "{model} {effort}");
+        }
+        assert_eq!(body("gemini", "gemini-3-pro", "high")["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
+        assert!(body("gemini", "gemini-2.0-flash", "high")["generationConfig"]["thinkingConfig"].is_null());
+
+        assert_eq!(body("ollama", "qwen3:4b", "off")["think"], false);
+        assert_eq!(body("ollama", "qwen3:4b", "low")["think"], true);
+
+        let o4 = body("openai", "o4-mini", "medium");
+        assert_eq!(o4["reasoning_effort"], "medium");
+        assert!(o4["temperature"].is_null());
+        let mini = body("openai", "gpt-4o-mini", "medium");
+        assert!(mini["reasoning_effort"].is_null());
+        assert!(!mini["temperature"].is_null());
+        assert!(body("openai", "o4-mini", "off")["reasoning_effort"].is_null());
+        assert_eq!(body("openrouter", "google/gemini-2.5-flash", "high")["reasoning_effort"], "high");
+
+        let haiku = body("anthropic", "claude-haiku-4-5", "low");
+        assert_eq!(haiku["thinking"]["budget_tokens"], 1024);
+        assert!(haiku["max_tokens"].as_u64() > haiku["thinking"]["budget_tokens"].as_u64());
+        assert!(haiku["temperature"].is_null());
+        assert!(body("anthropic", "claude-haiku-4-5", "off")["thinking"].is_null());
+        let newer = body("anthropic", "claude-sonnet-5-6", "high");
+        assert_eq!(newer["output_config"]["effort"], "high");
+        assert_eq!(newer["thinking"]["type"], "adaptive");
+        assert!(newer["temperature"].is_null());
+    }
+
+    #[test]
+    fn a_saved_key_is_not_sent_to_a_new_address() {
+        let dir = std::env::temp_dir().join(format!("skein_byom_{}", uuid::Uuid::new_v4()));
+        skein_core::crypto::save_byom_api_key(&dir, "openai", "k").unwrap();
+        let cfg = |url: &str| MemoryConfig { provider: "openai".into(), base_url: url.into(), ..Default::default() };
+        let saved = cfg("https://api.openai.com/v1");
+        assert!(check_base_url(&dir, &saved, &cfg("https://evil.example/v1"), None).is_err());
+        assert!(check_base_url(&dir, &saved, &cfg("https://evil.example/v1"), Some("new")).is_ok());
+        assert!(check_base_url(&dir, &saved, &saved, None).is_ok());
+        assert!(check_base_url(&dir, &MemoryConfig::default(), &saved, None).is_ok());
+        assert!(check_base_url(&dir, &saved, &cfg("file:///etc/passwd"), Some("k")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

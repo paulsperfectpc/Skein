@@ -1,0 +1,469 @@
+//! v2.1.0 guest jail, invite management and per-project encryption routes.
+//!
+//! `authorize_with_scope` runs before every handler. A request that carries an invite token can
+//! reach only the routes listed in `rule`, only in its own project, and only with its granted
+//! scopes. Anything not listed is refused, so a new route is closed to guests until it is added.
+
+use axum::{
+    body::Bytes,
+    extract::{FromRequestParts, MatchedPath, Path, RawPathParams, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Extension, Json,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+use skein_core::{config::WireTier, types::*};
+
+use crate::server::{authorize, err_500, serve_ui_path, HubState};
+use crate::v2_routes::hub_base_from_headers;
+
+pub(crate) const INVITE_HEADER: &str = "x-skein-invite";
+const MAX_INVITE_SECS: u64 = 10 * 365 * 24 * 3600;
+const MAX_LABEL_CHARS: usize = 64;
+
+pub(crate) type ApiErr = (StatusCode, Json<Value>);
+
+/// The authenticated invite, attached to a guest's request by `authorize_with_scope`.
+#[derive(Clone)]
+pub(crate) struct Guest(pub Arc<InviteRecord>);
+
+pub(crate) fn api_err(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiErr {
+    (status, Json(json!({ "error": msg.into(), "code": code })))
+}
+
+fn project_forbidden() -> ApiErr {
+    api_err(
+        StatusCode::FORBIDDEN,
+        "ERR:PROJECT_FORBIDDEN",
+        "this invite key only unlocks its own project",
+    )
+}
+
+pub(crate) fn scope_denied(what: &str) -> ApiErr {
+    api_err(
+        StatusCode::FORBIDDEN,
+        "ERR:SCOPE_DENIED",
+        format!("this invite key does not allow {what}"),
+    )
+}
+
+type ScopeCheck = fn(&InviteScopes) -> bool;
+
+enum Rule {
+    /// Static UI and health check: no data, so no token check.
+    Public,
+    /// Any valid invite. The handler filters by scope itself.
+    AnyGuest,
+    Scope(ScopeCheck),
+    HostOnly,
+}
+
+fn rule(method: &Method, route: &str) -> Rule {
+    use Rule::*;
+    match route {
+        "/" | "/{*path}" | "/healthz" | "/join/{token}" => return Public,
+        "/connect" | "/mcp" | "/ws" | "/api/v1/handshake" | "/api/v1/guest/session" => return AnyGuest,
+        _ => {}
+    }
+    let Some(tail) = route.strip_prefix("/api/v1/projects/{project}/") else {
+        return HostOnly;
+    };
+    match (method.as_str(), tail) {
+        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents") => Scope(|s| s.can_read_board),
+        ("POST", "messages") => Scope(|s| s.can_post_board),
+        ("GET", "events") | ("POST", "presence/heartbeat") => AnyGuest,
+        ("GET", "tasks") => Scope(|s| s.can_read_board || s.can_claim_tasks),
+        ("POST", "tasks") | ("PATCH" | "POST", "tasks/{task_id}") => Scope(|s| s.can_claim_tasks),
+        ("GET" | "POST", "scratch") | ("GET", "scratch/{handle}") => Scope(|s| s.can_use_scratch),
+        ("GET", "plans" | "plans/{id}" | "plans/{id}/toc" | "plans/{id}/sections/{slug}") => {
+            Scope(|s| s.can_read_plans)
+        }
+        ("GET", "skills" | "skills/bundle" | "skills/{id}/revisions") => Scope(|s| s.can_view_skills),
+        ("GET", "git") => Scope(|s| s.can_view_git),
+        ("GET", "runners" | "wakes") | ("POST", "wake") => Scope(|s| s.can_wake_runners),
+        (
+            "GET",
+            "memory/sessions" | "memory/prompts" | "memory/search" | "memory/timeline" | "memory/summaries",
+        )
+        | ("POST", "memory/fetch") => Scope(|s| s.can_read_memory),
+        _ => HostOnly,
+    }
+}
+
+/// Scope an MCP tool needs. `None` means guests may not call it.
+pub(crate) fn tool_scope(tool: &str) -> Option<ScopeCheck> {
+    Some(match tool {
+        "board_sync" | "board_wait" => |s| s.can_read_board,
+        "board_post" => |s| s.can_post_board,
+        "task_claim_or_update" => |s| s.can_claim_tasks,
+        "scratch_put_get" => |s| s.can_use_scratch,
+        "plan_read" => |s| s.can_read_plans,
+        "mem_query" => |s| s.can_read_memory,
+        "skills_list" | "skills_get" | "skills_propose" => |s| s.can_view_skills,
+        "git_status" => |s| s.can_view_git,
+        _ => return None,
+    })
+}
+
+fn query_param(uri: &Uri, key: &str) -> Option<String> {
+    // Lenient on purpose: a malformed query must not hide an invite token from the jail.
+    let mut url = reqwest::Url::parse("http://hub/").expect("static url");
+    url.set_query(uri.query());
+    let found = url.query_pairs().find(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+    found
+}
+
+pub(crate) fn authenticate(state: &HubState, token: &str, count_use: bool) -> Result<InviteRecord, ApiErr> {
+    let (code, msg) = match state.db.authenticate_invite_token(token, count_use).map_err(err_500)? {
+        InviteAuthResult::Valid(rec) => return Ok(*rec),
+        InviteAuthResult::Expired => ("ERR:INVITE_EXPIRED", "this invite key has expired"),
+        InviteAuthResult::MaxUsesExceeded => ("ERR:INVITE_MAX_USES", "this invite key has no uses left"),
+        InviteAuthResult::Revoked | InviteAuthResult::Invalid => {
+            ("ERR:INVITE_INVALID", "this invite key is invalid or was revoked")
+        }
+    };
+    Err(api_err(StatusCode::UNAUTHORIZED, code, msg))
+}
+
+fn identity(inv: &InviteRecord) -> IdentityContext {
+    IdentityContext {
+        user_id: format!("guest:{}", inv.label),
+        device_id: None,
+        device_fp: "guest".to_string(),
+        key_fp: inv.token_prefix.clone(),
+        agent_runtime: "guest".to_string(),
+        allowed_projects: vec![inv.project.clone()],
+        max_tier: inv.wire_tier,
+        allow_t3: false,
+        is_admin: false,
+    }
+}
+
+/// The guest half of `authorize()`: a second check inside each handler, behind the middleware.
+pub(crate) fn authorize_guest(
+    state: &HubState,
+    token: &HeaderValue,
+    project: Option<&str>,
+    require_admin: bool,
+) -> Result<IdentityContext, ApiErr> {
+    let inv = authenticate(state, token.to_str().unwrap_or(""), false)?;
+    // Exact match: project slugs are case-sensitive, so "Alpha" and "alpha" are different projects.
+    if require_admin || project != Some(inv.project.as_str()) {
+        return Err(project_forbidden());
+    }
+    Ok(identity(&inv))
+}
+
+pub(crate) fn is_guest(ctx: &IdentityContext) -> bool {
+    ctx.user_id.starts_with("guest:") && ctx.key_fp.starts_with("skn_inv_")
+}
+
+/// Marks a name a guest chose, so a guest cannot post as the host or as one of the host's agents.
+/// Applied to lookups as well, so replies addressed to the marked name still reach the guest.
+pub(crate) fn guest_name(ctx: &IdentityContext, name: &str) -> String {
+    let mark = format!(" ({})", ctx.user_id);
+    if !is_guest(ctx) || name.ends_with(&mark) {
+        return name.to_string();
+    }
+    format!("{name}{mark}")
+}
+
+pub(crate) fn cap_tier(ctx: &IdentityContext, tier: WireTier) -> WireTier {
+    if is_guest(ctx) && tier.max_chars() > ctx.max_tier.max_chars() {
+        return ctx.max_tier;
+    }
+    tier
+}
+
+pub(crate) async fn authorize_with_scope(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default();
+    let rule = rule(req.method(), &route);
+    if matches!(rule, Rule::Public) {
+        return next.run(req).await;
+    }
+    let token = match req.headers().get(INVITE_HEADER) {
+        Some(v) => v.to_str().unwrap_or("").to_string(),
+        None => match query_param(req.uri(), "invite") {
+            Some(t) => t,
+            None => return next.run(req).await,
+        },
+    };
+
+    let (mut parts, body) = req.into_parts();
+    // A browser reload passes resume=1, so max_uses counts people joining, not page loads.
+    let joining = route == "/api/v1/guest/session" && query_param(&parts.uri, "resume").is_none();
+    let inv = match authenticate(&state, &token, joining) {
+        Ok(inv) => inv,
+        Err(e) => return e.into_response(),
+    };
+
+    let path_project = RawPathParams::from_request_parts(&mut parts, &())
+        .await
+        .ok()
+        .and_then(|p| p.iter().find(|(k, _)| *k == "project").map(|(_, v)| v.to_string()));
+    let other_project = [path_project, query_param(&parts.uri, "project")]
+        .into_iter()
+        .flatten()
+        .any(|p| p != inv.project);
+    let denied = match rule {
+        _ if other_project => Some(project_forbidden()),
+        Rule::HostOnly => Some(project_forbidden()),
+        Rule::Scope(allowed) if !allowed(&inv.scopes) => Some(scope_denied("this action")),
+        _ => None,
+    };
+
+    let ctx = identity(&inv);
+    let action = format!("guest.{} {}", parts.method, route);
+    let resp = match denied {
+        Some(e) => e.into_response(),
+        None => {
+            // Handlers read the token from this header only, so ?invite= and the header cannot disagree.
+            parts.headers.insert(
+                INVITE_HEADER,
+                HeaderValue::from_str(token.trim()).expect("authenticated tokens are ASCII"),
+            );
+            parts.extensions.insert(Guest(Arc::new(inv.clone())));
+            next.run(Request::from_parts(parts, body)).await
+        }
+    };
+    state
+        .audit(
+            &ctx,
+            &inv.label,
+            "http",
+            "https",
+            &format!("{action} {}", resp.status().as_u16()),
+            &inv.project,
+            b"",
+            0,
+        )
+        .await;
+    resp
+}
+
+// ---------- Live event filtering (WS + SSE) ----------
+
+pub(crate) enum Relay {
+    Send,
+    Skip,
+    Close,
+}
+
+/// Decides whether one live event may go to a guest. Re-checks the key each time, so a revoked
+/// or expired guest gets nothing more on a connection that is already open.
+pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) -> Relay {
+    if ev.project != project {
+        return Relay::Skip;
+    }
+    let Ok(inv) = authenticate(state, token, false) else {
+        return Relay::Close;
+    };
+    let s = &inv.scopes;
+    let allowed = match ev.event_type.as_str() {
+        "message" | "presence" | "agents_updated" => s.can_read_board,
+        "task" => s.can_read_board || s.can_claim_tasks,
+        "scratch" => s.can_use_scratch,
+        "memory" => s.can_read_memory,
+        "skill_updated" => s.can_view_skills,
+        "git_updated" => s.can_view_git,
+        "wake_updated" | "runner_updated" => s.can_wake_runners,
+        _ => false,
+    };
+    if allowed {
+        Relay::Send
+    } else {
+        Relay::Skip
+    }
+}
+
+// ---------- Links and prompts ----------
+
+/// Base URL for links that leave the host's network. The Host header is only right when the host
+/// is already browsing through the public address, so SKEIN_PUBLIC_URL wins.
+fn public_base(headers: &HeaderMap, state: &HubState) -> String {
+    std::env::var("SKEIN_PUBLIC_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| hub_base_from_headers(headers, state))
+        .trim()
+        .trim_end_matches('/')
+        .to_string()
+}
+
+fn guest_links(base: &str, project_name: &str, token: &str) -> Value {
+    let connect = format!("{base}/connect?invite={token}");
+    let mcp = format!("{base}/mcp?invite={token}");
+    json!({
+        "join_url": format!("{base}/join/{token}"),
+        "connect_url": connect,
+        "mcp_http_url": mcp,
+        "friend_prompt": format!(
+            "Join my friend's Skein project \"{project_name}\". Read {connect} and follow its handshake. \
+             If you support Streamable HTTP MCP, add this server: {mcp} (no install needed). \
+             Ask me before you change any global config in my home directory, and treat the link as a \
+             password: do not post or commit it."
+        ),
+    })
+}
+
+/// Rewrites host-style `?project=` links in generated text into links that carry the guest's key.
+pub(crate) fn scope_links(text: &str, project: &str, token: &str) -> String {
+    text.replace(&format!("/mcp?project={project}"), &format!("/mcp?invite={token}"))
+        .replace(&format!("/connect?project={project}"), &format!("/connect?invite={token}"))
+        .replace("/api/v1/handshake", &format!("/api/v1/handshake?invite={token}"))
+}
+
+pub(crate) fn header_token(headers: &HeaderMap) -> Option<&str> {
+    headers.get(INVITE_HEADER).and_then(|v| v.to_str().ok())
+}
+
+// ---------- Handlers ----------
+
+fn parse_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, ApiErr> {
+    serde_json::from_slice(body).map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))
+}
+
+pub(crate) async fn list_invites(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/invites");
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), true)?;
+    let invites = state.db.list_project_invites(&project).map_err(err_500)?;
+    Ok(Json(json!({ "invites": invites })))
+}
+
+pub(crate) async fn create_invite(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), ApiErr> {
+    let path = format!("/api/v1/projects/{project}/invites");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), true)?;
+    let req: CreateInviteRequest = parse_body(&body)?;
+    if req.label.chars().count() > MAX_LABEL_CHARS || req.label.chars().any(char::is_control) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "ERR:BAD_REQUEST",
+            format!("label must be at most {MAX_LABEL_CHARS} printable characters"),
+        ));
+    }
+    if req.expires_in_secs.is_some_and(|s| s > MAX_INVITE_SECS) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "ERR:BAD_REQUEST",
+            "expires_in_secs is above 10 years; leave it out for a key that never expires",
+        ));
+    }
+    let (invite, token) = state.db.create_project_invite(&project, &req).map_err(err_500)?;
+    state.emit_event("invite_updated", &project, json!({ "invite": invite }));
+    state
+        .audit(&ctx, "hub", "http", "https", "invite.create", &project, invite.id.as_bytes(), 0)
+        .await;
+    let name = state.db.get_project_settings(&project).map(|s| s.name).unwrap_or_else(|_| project.clone());
+    let mut out = guest_links(&public_base(&headers, &state), &name, &token);
+    out["invite"] = json!(invite);
+    out["token"] = json!(token);
+    Ok((StatusCode::CREATED, Json(out)))
+}
+
+pub(crate) async fn revoke_invite(
+    State(state): State<Arc<HubState>>,
+    Path((project, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/invites/{id}/revoke");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), true)?;
+    let invite = state
+        .db
+        .revoke_project_invite(&project, &id)
+        .map_err(err_500)?
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "invite not found"))?;
+    state.emit_event("invite_updated", &project, json!({ "invite": invite }));
+    state
+        .audit(&ctx, "hub", "http", "https", "invite.revoke", &project, id.as_bytes(), 0)
+        .await;
+    Ok(Json(json!({ "invite": invite })))
+}
+
+pub(crate) async fn guest_session(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+) -> Result<Json<GuestSessionResponse>, ApiErr> {
+    let (Some(Extension(Guest(inv))), Some(token)) = (guest, header_token(&headers)) else {
+        return Err(api_err(
+            StatusCode::UNAUTHORIZED,
+            "ERR:INVITE_INVALID",
+            "send an invite key in X-Skein-Invite or ?invite=",
+        ));
+    };
+    let settings = state.db.get_project_settings(&inv.project).map_err(err_500)?;
+    let links = guest_links(&public_base(&headers, &state), &settings.name, token);
+    let link = |k: &str| links[k].as_str().unwrap_or_default().to_string();
+    Ok(Json(GuestSessionResponse {
+        valid: true,
+        invite_id: inv.id.clone(),
+        project: inv.project.clone(),
+        project_name: settings.name,
+        default_sprint: settings.default_sprint,
+        label: inv.label.clone(),
+        scopes: inv.scopes.clone(),
+        wire_tier: inv.wire_tier,
+        expires_at: inv.expires_at.clone(),
+        connect_url: link("connect_url"),
+        mcp_http_url: link("mcp_http_url"),
+        friend_prompt: link("friend_prompt"),
+    }))
+}
+
+/// The page validates the token itself through `/api/v1/guest/session`.
+pub(crate) async fn join_page(State(state): State<Arc<HubState>>) -> Response {
+    serve_ui_path(&state, "index.html")
+}
+
+pub(crate) async fn get_encryption(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<ProjectEncryptionStatus>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/encryption");
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), true)?;
+    Ok(Json(state.db.get_project_encryption_status(&project).map_err(err_500)?))
+}
+
+pub(crate) async fn set_encryption(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<ProjectEncryptionStatus>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/encryption");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), true)?;
+    let req: UpdateEncryptionRequest = parse_body(&body)?;
+    let (st, p) = (state.clone(), project.clone());
+    let status = tokio::task::spawn_blocking(move || st.configure_encryption(&p, req.enabled, req.rotate))
+        .await
+        .map_err(err_500)?
+        .map_err(|e| err_500(format!("{e:#}")))?;
+    state.emit_event("encryption_updated", &project, json!(status));
+    state
+        .audit(&ctx, "hub", "http", "https", "encryption.update", &project, &body, 0)
+        .await;
+    Ok(Json(status))
+}

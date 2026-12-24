@@ -13,7 +13,7 @@ use axum::{
     http::{header, HeaderMap, Method, StatusCode},
     response::IntoResponse,
     routing::{delete, get, patch, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -31,6 +31,7 @@ use skein_core::{
     types::*,
 };
 
+use crate::guest::{self, api_err, guest_name, is_guest, Guest};
 use crate::mcp_http::{get_mcp_info, post_mcp};
 use crate::server::{authorize, err_500, HubState};
 
@@ -114,7 +115,7 @@ pub fn v2_router() -> Router<Arc<HubState>> {
         .route("/api/v1/memory/test", post(test_memory_connection))
 }
 
-fn hub_base_from_headers(headers: &HeaderMap, state: &HubState) -> String {
+pub(crate) fn hub_base_from_headers(headers: &HeaderMap, state: &HubState) -> String {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
         let proto = headers
             .get("x-forwarded-proto")
@@ -136,21 +137,30 @@ struct ConnectQuery {
 async fn get_connect_prompt(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Query(q): Query<ConnectQuery>,
 ) -> impl IntoResponse {
-    let project = q.project.unwrap_or_else(|| "default".to_string());
+    let project = guest
+        .map(|g| g.0 .0.project.clone())
+        .or(q.project)
+        .unwrap_or_else(|| "default".to_string());
     let base = hub_base_from_headers(&headers, &state);
-    let text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"));
+    let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"));
+    if let Some(token) = guest::header_token(&headers) {
+        text = guest::scope_links(&text, &project, token);
+    }
     ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text)
 }
 
 async fn post_handshake(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Json(mut req): Json<HandshakeRequest>,
 ) -> std::result::Result<Json<HandshakeResponse>, (StatusCode, Json<Value>)> {
+    let guest = guest.map(|g| g.0 .0);
     if req.project.trim().is_empty() {
-        req.project = "default".to_string();
+        req.project = guest.as_ref().map_or("default", |g| g.project.as_str()).to_string();
     }
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let sec_mode = state.config.read().unwrap().security.mode;
@@ -163,8 +173,12 @@ async fn post_handshake(
         Some(&req.project),
         false,
     );
+    if guest.is_some() {
+        auth_res.as_ref().map_err(Clone::clone)?;
+    }
     let requires_approval = sec_mode == SecurityMode::Strict && auth_res.is_err();
     let ctx = auth_res.unwrap_or_else(|_| IdentityContext::open_dev());
+    req.agent_name = guest_name(&ctx, &req.agent_name);
 
     let base = hub_base_from_headers(&headers, &state);
     let (status, passed, missing, next_action) =
@@ -190,14 +204,15 @@ async fn post_handshake(
         .db
         .list_skills(&req.project, None, None)
         .unwrap_or_default();
-    if existing_skills.is_empty() {
+    if existing_skills.is_empty() && guest.is_none() {
         let _ = state
             .db
             .bootstrap_project_skills(&req.project, &[], None, false);
     }
 
     let is_ready = status == "ready" || status == "ready_http_mcp";
-    if is_ready {
+    // The roster is the host's: a guest's agent must not rename or enable entries in it.
+    if is_ready && guest.is_none() {
         let _ = state.db.upsert_project_agent(
             &req.project,
             &ProjectAgentInput {
@@ -224,8 +239,7 @@ async fn post_handshake(
             .filter(|s| skill_matches_runtime(s, &canon))
             .collect();
         let latest_summary = state
-            .db
-            .list_summaries(&req.project, 1)
+            .summaries(&req.project, 1)
             .ok()
             .and_then(|mut v| v.pop());
         let tasks = state
@@ -233,8 +247,7 @@ async fn post_handshake(
             .list_tasks(&req.project, Some(&settings.default_sprint), None, None)
             .unwrap_or_default();
         let unread_messages = state
-            .db
-            .list_message_index(&req.project, Some(&settings.default_sprint), 0, Some(&req.agent_name), 20)
+            .message_index(&req.project, Some(&settings.default_sprint), 0, Some(&req.agent_name), 20)
             .unwrap_or_default();
         let git_summary = state
             .db
@@ -243,7 +256,7 @@ async fn post_handshake(
             .as_ref()
             .and_then(git_overview_to_summary);
 
-        Some(CarryoverBundle {
+        let mut carry = CarryoverBundle {
             project: req.project.clone(),
             sprint: settings.default_sprint,
             agents_md_block: bundle.agents_md_block,
@@ -252,7 +265,26 @@ async fn post_handshake(
             tasks,
             unread_messages,
             git_summary,
-        })
+        };
+        if let Some(scopes) = guest.as_ref().map(|g| &g.scopes) {
+            if !scopes.can_view_skills {
+                carry.agents_md_block.clear();
+                carry.skills.clear();
+            }
+            if !scopes.can_read_memory {
+                carry.latest_summary = None;
+            }
+            if !scopes.can_read_board {
+                carry.unread_messages.clear();
+                if !scopes.can_claim_tasks {
+                    carry.tasks.clear();
+                }
+            }
+            if !scopes.can_view_git {
+                carry.git_summary = None;
+            }
+        }
+        Some(carry)
     } else {
         None
     };
@@ -276,14 +308,20 @@ async fn post_handshake(
         .await;
 
     let mcp_http_url = format!("{}/mcp?project={}", base.trim_end_matches('/'), req.project);
-    Ok(Json(HandshakeResponse {
+    let mut resp = HandshakeResponse {
         handshake: record,
         next_action,
         universal_prompt: build_universal_connect_prompt(&base, &req.project),
         gui_app_prompt: build_gui_app_mcp_prompt(&base, &req.project, "AI App"),
         mcp_http_url,
-        carryover_bundle,
-    }))
+        carryover_bundle: None,
+    };
+    if let Some(token) = guest::header_token(&headers) {
+        let text = serde_json::to_string(&resp).map_err(err_500)?;
+        resp = serde_json::from_str(&guest::scope_links(&text, &req.project, token)).map_err(err_500)?;
+    }
+    resp.carryover_bundle = carryover_bundle;
+    Ok(Json(resp))
 }
 
 async fn list_handshakes(
@@ -655,7 +693,7 @@ async fn evolve_skills(
     let path = format!("/api/v1/projects/{project}/skills/evolve");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let _ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
-    let summaries = state.db.list_summaries(&project, 1).unwrap_or_default();
+    let summaries = state.summaries(&project, 1).unwrap_or_default();
     let latest_sum = summaries.first();
     let recent_items = state
         .db
@@ -663,11 +701,13 @@ async fn evolve_skills(
         .unwrap_or_default();
     let obs_ids: Vec<i64> = recent_items.iter().map(|i| i.id).collect();
     let (obs, _, _) = state
-        .db
-        .fetch_memory_records(&MemoryFetchRequest {
-            observation_ids: obs_ids,
-            ..Default::default()
-        })
+        .fetch_memory(
+            &project,
+            &MemoryFetchRequest {
+                observation_ids: obs_ids,
+                ..Default::default()
+            },
+        )
         .unwrap_or_default();
 
     let (evolved, mode, note) = maybe_auto_evolve_skills(
@@ -906,7 +946,8 @@ async fn create_wake(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    Json(req): Json<CreateWakeRequest>,
+    guest: Option<Extension<Guest>>,
+    Json(mut req): Json<CreateWakeRequest>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/wake");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
@@ -916,6 +957,10 @@ async fn create_wake(
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "wake prompt cannot be empty", "code": "ERR:BAD_WAKE"})),
         ));
+    }
+    req.requested_by = guest_name(&ctx, &req.requested_by);
+    if let Some(Extension(Guest(inv))) = &guest {
+        req.post_to_board &= inv.scopes.can_post_board;
     }
 
     let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
@@ -944,26 +989,29 @@ async fn create_wake(
         let clean = redact_sensitive(&req.prompt);
         let tok = count_tokens(&clean);
         let wire_tier = state.config.read().unwrap().wire.default_tier;
-        if let Ok((_is_new, msg)) = state.db.insert_message(
-            &project,
-            &req.sprint,
-            &req.requested_by,
-            "human",
-            &req.target_agent,
-            "question",
-            "WAKE",
-            None,
-            wire_tier,
-            &clean,
-            None,
-            tok,
-            0,
-            None,
-            None,
-        ) {
-            if let Some(nats) = &state.nats {
-                let _ = nats.publish_board_msg(&msg).await;
-            }
+        let sender_type = if is_guest(&ctx) { "guest" } else { "human" };
+        let stored = state
+            .store_message(&project, &clean, |text| {
+                state.db.insert_message(
+                    &project,
+                    &req.sprint,
+                    &req.requested_by,
+                    sender_type,
+                    &req.target_agent,
+                    "question",
+                    "WAKE",
+                    None,
+                    wire_tier,
+                    text,
+                    None,
+                    tok,
+                    0,
+                    None,
+                    None,
+                )
+            })
+            .await;
+        if let Ok((_is_new, msg)) = stored {
             state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
             posted_msg = Some(msg);
         }
@@ -1170,19 +1218,31 @@ async fn test_memory_connection(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     Json(req): Json<MemoryTestRequest>,
-) -> std::result::Result<Json<MemoryTestResponse>, (StatusCode, Json<Value>)> {
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let _ctx = authorize(&state, &headers, &Method::POST, "/api/v1/memory/test", &body_bytes, None, false)?;
-    let mut mem_cfg = state.config.read().unwrap().memory.clone();
-    if let Some(p) = req.provider.filter(|s| !s.trim().is_empty()) {
+    let given = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let saved = state.config.read().unwrap().memory.clone();
+    let mut mem_cfg = saved.clone();
+    if let Some(p) = given(req.provider) {
         mem_cfg.provider = p;
     }
-    if let Some(u) = req.base_url.filter(|s| !s.trim().is_empty()) {
+    if let Some(u) = given(req.base_url) {
         mem_cfg.base_url = u;
+    } else if mem_cfg.provider != saved.provider {
+        mem_cfg.base_url = crate::byom::base_url_after_switch(&mem_cfg);
     }
-    if let Some(m) = req.model.filter(|s| !s.trim().is_empty()) {
+    if let Some(m) = given(req.model) {
         mem_cfg.model = m;
     }
-    let res = state.byom.test_connection(&mem_cfg).await;
-    Ok(Json(res))
+    if let Some(e) = given(req.reasoning_effort) {
+        mem_cfg.reasoning_effort = skein_core::config::normalize_reasoning_effort(&e);
+    }
+    let api_key = given(req.api_key);
+    crate::byom::check_base_url(&state.data_dir, &saved, &mem_cfg, api_key.as_deref())
+        .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
+    let res = state.byom.test_connection(&mem_cfg, api_key.as_deref()).await;
+    let mut out = serde_json::to_value(res).map_err(err_500)?;
+    out["reasoning_effort"] = json!(mem_cfg.reasoning_effort);
+    Ok(Json(out))
 }
