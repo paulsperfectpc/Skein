@@ -1461,7 +1461,7 @@ impl AuthPrincipal {
     pub fn can_access_project(&self, project: &str) -> bool {
         match self {
             Self::Host(ctx) => ctx.can_access_project(project),
-            Self::Guest { invite, .. } => invite.project.eq_ignore_ascii_case(project),
+            Self::Guest { invite, .. } => invite.project == project,
         }
     }
 

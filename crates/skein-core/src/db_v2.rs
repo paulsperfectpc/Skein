@@ -1644,8 +1644,13 @@ impl SkeinDb {
                 }
             }
         }
-        if rec.max_uses > 0 && rec.use_count >= rec.max_uses {
-            return Ok(InviteAuthResult::MaxUsesExceeded);
+        if rec.max_uses > 0 {
+            if increment_use && rec.use_count >= rec.max_uses {
+                return Ok(InviteAuthResult::MaxUsesExceeded);
+            }
+            if !increment_use && rec.use_count > rec.max_uses {
+                return Ok(InviteAuthResult::MaxUsesExceeded);
+            }
         }
 
         let now_s = now.to_rfc3339();
@@ -1784,9 +1789,10 @@ impl SkeinDb {
         )?))
     }
 
-    /// Enables, disables, or rotates per-project AES-256-GCM envelope encryption.
-    /// When rotating an existing DEK, automatically re-seals existing `ENC:v1:` DB rows and returns
-    /// `EncryptionConfigOutcome` (with `old_dek` / `new_dek`) so the Hub can also re-seal on-disk scratch blobs if needed.
+    /// Enables, disables, or rotates per-project AES-256-GCM envelope encryption atomically.
+    /// When rotating an existing DEK, re-seals ALL `ENC:v1:` DB rows (messages, observations,
+    /// user_prompts, sessions, session_summaries) AND saves the new wrapped DEK inside a SINGLE
+    /// SQLite transaction; any decryption failure aborts and rolls back so zero rows are orphaned.
     pub fn configure_project_encryption(
         &self,
         project: &str,
@@ -1794,7 +1800,29 @@ impl SkeinDb {
         enabled: bool,
         rotate: bool,
     ) -> Result<EncryptionConfigOutcome> {
-        let existing = self.get_project_key(project)?;
+        let _ = self.ensure_project(project, None, WireTier::T1, "")?;
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let tx = conn.unchecked_transaction()?;
+
+        let existing: Option<ProjectKeyRecord> = tx
+            .query_row(
+                "SELECT project, enabled, key_fingerprint, wrapped_dek_b64, created_at, updated_at
+                 FROM project_keys WHERE project = ?1",
+                params![project],
+                |r| {
+                    Ok(ProjectKeyRecord {
+                        project: r.get(0)?,
+                        enabled: r.get::<_, i64>(1)? != 0,
+                        key_fingerprint: r.get(2)?,
+                        wrapped_dek_b64: r.get(3)?,
+                        created_at: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+
         let existing_dek = match &existing {
             Some(rec) if !rec.wrapped_dek_b64.trim().is_empty() => {
                 Some(crate::crypto::unwrap_dek(master_key, &rec.wrapped_dek_b64)?)
@@ -1802,27 +1830,61 @@ impl SkeinDb {
             _ => None,
         };
 
-        let (rec, old_dek_out, new_dek_out) = if rotate || (enabled && existing_dek.is_none()) {
-            let new_dek = crate::crypto::generate_dek();
-            let fp = crate::crypto::key_fingerprint(&new_dek);
-            let wrapped = crate::crypto::wrap_dek(master_key, &new_dek)?;
-            if let Some(old_dek) = existing_dek {
-                let _ = self.reencrypt_project_db_rows(project, &old_dek, &new_dek)?;
-            }
-            let saved = self.upsert_project_key(project, enabled, &fp, &wrapped)?;
-            (saved, existing_dek, Some(new_dek))
-        } else if let Some(prev) = existing {
-            let saved = self.upsert_project_key(
+        let (final_enabled, fp, wrapped, old_dek_out, new_dek_out) =
+            if rotate || (enabled && existing_dek.is_none()) {
+                let new_dek = crate::crypto::generate_dek();
+                let fp = crate::crypto::key_fingerprint(&new_dek);
+                let wrapped = crate::crypto::wrap_dek(master_key, &new_dek)?;
+                if let Some(old_dek) = existing_dek {
+                    reencrypt_project_db_rows_tx(&tx, project, &old_dek, &new_dek)?;
+                }
+                (enabled, fp, wrapped, existing_dek, Some(new_dek))
+            } else if let Some(prev) = &existing {
+                (
+                    enabled,
+                    prev.key_fingerprint.clone(),
+                    prev.wrapped_dek_b64.clone(),
+                    None,
+                    existing_dek,
+                )
+            } else {
+                (false, String::new(), String::new(), None, None)
+            };
+
+        tx.execute(
+            "INSERT INTO project_keys (project, enabled, key_fingerprint, wrapped_dek_b64, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(project) DO UPDATE SET
+               enabled = excluded.enabled,
+               key_fingerprint = excluded.key_fingerprint,
+               wrapped_dek_b64 = excluded.wrapped_dek_b64,
+               updated_at = excluded.updated_at",
+            params![
                 project,
-                enabled,
-                &prev.key_fingerprint,
-                &prev.wrapped_dek_b64,
-            )?;
-            (saved, None, existing_dek)
-        } else {
-            let saved = self.upsert_project_key(project, false, "", "")?;
-            (saved, None, None)
-        };
+                if final_enabled { 1 } else { 0 },
+                fp,
+                wrapped,
+                now
+            ],
+        )?;
+
+        let rec = tx.query_row(
+            "SELECT project, enabled, key_fingerprint, wrapped_dek_b64, created_at, updated_at
+             FROM project_keys WHERE project = ?1",
+            params![project],
+            |r| {
+                Ok(ProjectKeyRecord {
+                    project: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    key_fingerprint: r.get(2)?,
+                    wrapped_dek_b64: r.get(3)?,
+                    created_at: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            },
+        )?;
+
+        tx.commit()?;
 
         Ok(EncryptionConfigOutcome {
             status: ProjectEncryptionStatus {
@@ -1837,7 +1899,9 @@ impl SkeinDb {
         })
     }
 
-    /// Re-seals existing `ENC:v1:` rows in `messages` and `observations` for a project under a rotated DEK.
+    /// Atomically re-seals all existing `ENC:v1:` text fields across messages and all 4 memory tables
+    /// (`messages`, `observations`, `user_prompts`, `sessions`, `session_summaries`).
+    /// Aborts and rolls back if any sealed value fails to decrypt with `old_dek`.
     pub fn reencrypt_project_db_rows(
         &self,
         project: &str,
@@ -1845,46 +1909,9 @@ impl SkeinDb {
         new_dek: &[u8; 32],
     ) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
-        let mut updated = 0usize;
-
-        let msg_rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, text FROM messages WHERE project = ?1 AND text LIKE 'ENC:v1:%'",
-            )?;
-            let iter = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            iter.filter_map(|r| r.ok()).collect()
-        };
-        for (id, sealed) in msg_rows {
-            if let Ok(plain) = crate::crypto::open_text(old_dek, &sealed) {
-                if let Ok(resealed) = crate::crypto::seal_text(new_dek, &plain) {
-                    conn.execute(
-                        "UPDATE messages SET text = ?1 WHERE id = ?2",
-                        params![resealed, id],
-                    )?;
-                    updated += 1;
-                }
-            }
-        }
-
-        let obs_rows: Vec<(i64, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, narrative FROM observations WHERE project = ?1 AND narrative LIKE 'ENC:v1:%'",
-            )?;
-            let iter = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            iter.filter_map(|r| r.ok()).collect()
-        };
-        for (id, sealed) in obs_rows {
-            if let Ok(plain) = crate::crypto::open_text(old_dek, &sealed) {
-                if let Ok(resealed) = crate::crypto::seal_text(new_dek, &plain) {
-                    conn.execute(
-                        "UPDATE observations SET narrative = ?1 WHERE id = ?2",
-                        params![resealed, id],
-                    )?;
-                    updated += 1;
-                }
-            }
-        }
-
+        let tx = conn.unchecked_transaction()?;
+        let updated = reencrypt_project_db_rows_tx(&tx, project, old_dek, new_dek)?;
+        tx.commit()?;
         Ok(updated)
     }
 
@@ -2042,6 +2069,141 @@ impl SkeinDb {
     }
 }
 
+fn reencrypt_field(val: &str, old_dek: &[u8; 32], new_dek: &[u8; 32]) -> Result<(String, bool)> {
+    if !val.starts_with(crate::crypto::ENC_TEXT_PREFIX) {
+        return Ok((val.to_string(), false));
+    }
+    let plain = crate::crypto::open_text(old_dek, val)?;
+    let resealed = crate::crypto::seal_text(new_dek, &plain)?;
+    Ok((resealed, true))
+}
+
+fn reencrypt_project_db_rows_tx(
+    tx: &rusqlite::Transaction<'_>,
+    project: &str,
+    old_dek: &[u8; 32],
+    new_dek: &[u8; 32],
+) -> Result<usize> {
+    let mut updated = 0usize;
+
+    // 1. messages.text
+    let msg_rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, text FROM messages WHERE project = ?1 AND text LIKE 'ENC:v1:%'",
+        )?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, sealed) in msg_rows {
+        let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
+        tx.execute("UPDATE messages SET text = ?1 WHERE id = ?2", params![resealed, id])?;
+        updated += 1;
+    }
+
+    // 2. observations.{title, subtitle, narrative}
+    let obs_rows: Vec<(i64, String, Option<String>, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, title, subtitle, narrative FROM observations
+             WHERE project = ?1
+               AND (title LIKE 'ENC:v1:%' OR subtitle LIKE 'ENC:v1:%' OR narrative LIKE 'ENC:v1:%')",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, title, subtitle, narrative) in obs_rows {
+        let (new_title, c1) = reencrypt_field(&title, old_dek, new_dek)?;
+        let (new_sub, c2) = match subtitle {
+            Some(s) => {
+                let (ns, c) = reencrypt_field(&s, old_dek, new_dek)?;
+                (Some(ns), c)
+            }
+            None => (None, false),
+        };
+        let (new_nar, c3) = reencrypt_field(&narrative, old_dek, new_dek)?;
+        if c1 || c2 || c3 {
+            tx.execute(
+                "UPDATE observations SET title = ?1, subtitle = ?2, narrative = ?3 WHERE id = ?4",
+                params![new_title, new_sub, new_nar, id],
+            )?;
+            updated += 1;
+        }
+    }
+
+    // 3. user_prompts.prompt_text
+    let prompt_rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, prompt_text FROM user_prompts WHERE project = ?1 AND prompt_text LIKE 'ENC:v1:%'",
+        )?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, sealed) in prompt_rows {
+        let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
+        tx.execute(
+            "UPDATE user_prompts SET prompt_text = ?1 WHERE id = ?2",
+            params![resealed, id],
+        )?;
+        updated += 1;
+    }
+
+    // 4. sessions.initial_prompt
+    let sess_rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, initial_prompt FROM sessions WHERE project = ?1 AND initial_prompt LIKE 'ENC:v1:%'",
+        )?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, sealed) in sess_rows {
+        let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
+        tx.execute(
+            "UPDATE sessions SET initial_prompt = ?1 WHERE id = ?2",
+            params![resealed, id],
+        )?;
+        updated += 1;
+    }
+
+    // 5. session_summaries.{request, investigated, learned, completed, next_steps}
+    let sum_rows: Vec<(i64, String, String, String, String, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT id, request, investigated, learned, completed, next_steps FROM session_summaries
+             WHERE project = ?1
+               AND (request LIKE 'ENC:v1:%' OR investigated LIKE 'ENC:v1:%'
+                    OR learned LIKE 'ENC:v1:%' OR completed LIKE 'ENC:v1:%'
+                    OR next_steps LIKE 'ENC:v1:%')",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, req, inv, lrn, cmp, nxt) in sum_rows {
+        let (n_req, c1) = reencrypt_field(&req, old_dek, new_dek)?;
+        let (n_inv, c2) = reencrypt_field(&inv, old_dek, new_dek)?;
+        let (n_lrn, c3) = reencrypt_field(&lrn, old_dek, new_dek)?;
+        let (n_cmp, c4) = reencrypt_field(&cmp, old_dek, new_dek)?;
+        let (n_nxt, c5) = reencrypt_field(&nxt, old_dek, new_dek)?;
+        if c1 || c2 || c3 || c4 || c5 {
+            tx.execute(
+                "UPDATE session_summaries SET request = ?1, investigated = ?2, learned = ?3, completed = ?4, next_steps = ?5 WHERE id = ?6",
+                params![n_req, n_inv, n_lrn, n_cmp, n_nxt, id],
+            )?;
+            updated += 1;
+        }
+    }
+
+    Ok(updated)
+}
+
 fn compute_invite_status(
     expires_at: Option<&str>,
     revoked_at: Option<&str>,
@@ -2059,7 +2221,7 @@ fn compute_invite_status(
             }
         }
     }
-    if max_uses > 0 && use_count >= max_uses {
+    if max_uses > 0 && use_count > max_uses {
         return "expired".to_string();
     }
     "active".to_string()
@@ -2369,7 +2531,7 @@ mod tests {
             InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 0),
             other => panic!("expected Valid, got {other:?}"),
         }
-        // Session calls increment up to max_uses (2)
+        // Session calls increment up to max_uses (2); steady-state calls keep working for active guest!
         match db.authenticate_invite_token(&raw_tok, true).unwrap() {
             InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 1),
             other => panic!("expected Valid, got {other:?}"),
@@ -2378,10 +2540,24 @@ mod tests {
             InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 2),
             other => panic!("expected Valid, got {other:?}"),
         }
+        // Steady-state (increment_use=false) still allowed when use_count == max_uses!
+        match db.authenticate_invite_token(&raw_tok, false).unwrap() {
+            InviteAuthResult::Valid(rec) => assert_eq!(rec.use_count, 2),
+            other => panic!("expected steady-state Valid at max_uses, got {other:?}"),
+        }
+        // New entry (increment_use=true) is blocked once use_count >= max_uses!
         assert!(matches!(
-            db.authenticate_invite_token(&raw_tok, false).unwrap(),
+            db.authenticate_invite_token(&raw_tok, true).unwrap(),
             InviteAuthResult::MaxUsesExceeded
         ));
+
+        // Exact case-sensitive project jail check on AuthPrincipal
+        let guest = AuthPrincipal::Guest {
+            ctx: IdentityContext::open_dev(),
+            invite: Box::new(inv.clone()),
+        };
+        assert!(guest.can_access_project("alpha"));
+        assert!(!guest.can_access_project("Alpha"));
 
         // Second invite: revoke immediately -> Revoked
         let (inv2, raw2) = db
@@ -2424,14 +2600,42 @@ mod tests {
         assert!(out1.old_dek.is_none());
         let dek1 = out1.new_dek.unwrap();
 
-        // Seal a message with dek1, disable encryption -> write DEK is None, read DEK still Some(dek1)!
-        let sealed = crate::crypto::seal_text(&dek1, "top secret").unwrap();
+        // Seal rows across ALL 5 tables (messages, observations, user_prompts, sessions, session_summaries)
+        let sealed_msg = crate::crypto::seal_text(&dek1, "top secret msg").unwrap();
+        let sealed_nar = crate::crypto::seal_text(&dek1, "top secret narrative").unwrap();
+        let sealed_prm = crate::crypto::seal_text(&dek1, "top secret prompt").unwrap();
+        let sealed_init = crate::crypto::seal_text(&dek1, "top secret initial").unwrap();
+        let sealed_sum = crate::crypto::seal_text(&dek1, "top secret learned").unwrap();
         {
             let conn = db.conn.lock().unwrap();
             conn.execute(
                 "INSERT INTO messages (project, sprint, sender, recipient, kind, tier, text, created_at)
                  VALUES ('beta', 's1', 'Host', 'All', 'handoff', 'T1', ?1, '2026-12-24T00:00:00Z')",
-                params![sealed],
+                params![sealed_msg],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, initial_prompt, started_at_epoch)
+                 VALUES ('cs-beta', 'ms-beta', 'beta', 'claude', 'Claude', ?1, 1700000000)",
+                params![sealed_init],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO user_prompts (content_session_id, project, prompt_number, prompt_text, created_at_epoch)
+                 VALUES ('cs-beta', 'beta', 1, ?1, 1700000001)",
+                params![sealed_prm],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO observations (memory_session_id, project, agent_name, type, title, narrative, created_at_epoch)
+                 VALUES ('ms-beta', 'beta', 'Claude', 'note', 'T', ?1, 1700000002)",
+                params![sealed_nar],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO session_summaries (memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch)
+                 VALUES ('ms-beta', 'beta', 'req', 'inv', ?1, 'cmp', 'nxt', 1700000003)",
+                params![sealed_sum],
             )
             .unwrap();
         }
@@ -2443,7 +2647,7 @@ mod tests {
         let read_dek = db.get_project_dek_for_read("beta", &master).unwrap().unwrap();
         assert_eq!(read_dek, dek1);
 
-        // Rotate DEK -> re-encrypts messages transparently so dek2 decrypts the row!
+        // Rotate DEK -> atomically re-encrypts ALL 5 tables so dek2 decrypts every row!
         let out2 = db
             .configure_project_encryption("beta", &master, true, true)
             .unwrap();
@@ -2451,12 +2655,70 @@ mod tests {
         assert_ne!(out2.status.key_fingerprint, out1.status.key_fingerprint);
         assert_eq!(out2.old_dek.unwrap(), dek1);
         let dek2 = out2.new_dek.unwrap();
-        let stored_text: String = {
+        {
             let conn = db.conn.lock().unwrap();
-            conn.query_row("SELECT text FROM messages WHERE project = 'beta'", [], |r| r.get(0))
-                .unwrap()
-        };
-        assert_eq!(crate::crypto::open_text(&dek2, &stored_text).unwrap(), "top secret");
+            let s_msg: String = conn.query_row("SELECT text FROM messages WHERE project = 'beta'", [], |r| r.get(0)).unwrap();
+            let s_nar: String = conn.query_row("SELECT narrative FROM observations WHERE project = 'beta'", [], |r| r.get(0)).unwrap();
+            let s_prm: String = conn.query_row("SELECT prompt_text FROM user_prompts WHERE project = 'beta'", [], |r| r.get(0)).unwrap();
+            let s_init: String = conn.query_row("SELECT initial_prompt FROM sessions WHERE project = 'beta'", [], |r| r.get(0)).unwrap();
+            let s_sum: String = conn.query_row("SELECT learned FROM session_summaries WHERE project = 'beta'", [], |r| r.get(0)).unwrap();
+            assert_eq!(crate::crypto::open_text(&dek2, &s_msg).unwrap(), "top secret msg");
+            assert_eq!(crate::crypto::open_text(&dek2, &s_nar).unwrap(), "top secret narrative");
+            assert_eq!(crate::crypto::open_text(&dek2, &s_prm).unwrap(), "top secret prompt");
+            assert_eq!(crate::crypto::open_text(&dek2, &s_init).unwrap(), "top secret initial");
+            assert_eq!(crate::crypto::open_text(&dek2, &s_sum).unwrap(), "top secret learned");
+        }
+
+        // Corrupt ENC:v1 row MUST abort rotation atomically and preserve dek2!
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO messages (project, sprint, sender, recipient, kind, tier, text, created_at)
+                 VALUES ('beta', 's1', 'Host', 'All', 'handoff', 'T1', 'ENC:v1:corrupt:payload', '2026-12-24T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(db.configure_project_encryption("beta", &master, true, true).is_err());
+        assert_eq!(
+            db.get_project_encryption_status("beta").unwrap().key_fingerprint,
+            out2.status.key_fingerprint
+        );
+        assert_eq!(db.get_project_dek_for_read("beta", &master).unwrap().unwrap(), dek2);
+    }
+
+    #[test]
+    fn import_from_claude_mem_is_idempotent_and_preserves_timestamps() {
+        let tmp = std::env::temp_dir().join(format!("skein_idem_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_path = tmp.join("claude-mem.db");
+        {
+            let c = rusqlite::Connection::open(&src_path).unwrap();
+            c.execute_batch(
+                r#"
+                CREATE TABLE sdk_sessions (content_session_id TEXT, memory_session_id TEXT, project TEXT, user_prompt TEXT, started_at_epoch INTEGER, status TEXT, prompt_counter INTEGER);
+                CREATE TABLE user_prompts (content_session_id TEXT, prompt_number INTEGER, prompt_text TEXT, created_at_epoch INTEGER);
+                CREATE TABLE observations (memory_session_id TEXT, project TEXT, type TEXT, title TEXT, subtitle TEXT, facts TEXT, narrative TEXT, concepts TEXT, files_read TEXT, files_modified TEXT, prompt_number INTEGER, discovery_tokens INTEGER, created_at_epoch INTEGER);
+                CREATE TABLE session_summaries (memory_session_id TEXT, project TEXT, request TEXT, investigated TEXT, learned TEXT, completed TEXT, next_steps TEXT, created_at_epoch INTEGER);
+                INSERT INTO sdk_sessions VALUES ('cs-9', 'ms-9', 'proj-x', 'hello', 1700000100, 'completed', 1);
+                INSERT INTO user_prompts VALUES ('cs-9', 1, 'hello prompt', 1700000200);
+                INSERT INTO observations VALUES ('ms-9', 'proj-x', 'note', 'Title', NULL, '[]', 'Body', '[]', '[]', '[]', 1, 10, 1700000300);
+                INSERT INTO session_summaries VALUES ('ms-9', 'proj-x', 'r', 'i', 'l', 'c', 'n', 1700000400);
+                "#,
+            )
+            .unwrap();
+        }
+        let db = SkeinDb::open_in_memory().unwrap();
+        assert_eq!(db.import_from_claude_mem(&src_path).unwrap(), (1, 1, 1, 1));
+        // Second import must be 100% idempotent (0 new rows inserted)!
+        assert_eq!(db.import_from_claude_mem(&src_path).unwrap(), (0, 0, 0, 0));
+        let prompts = db.list_prompts("proj-x", None, 10).unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0].created_at_epoch, 1700000200);
+        let sums = db.list_summaries("proj-x", 10).unwrap();
+        assert_eq!(sums.len(), 1);
+        assert_eq!(sums[0].created_at_epoch, 1700000400);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
