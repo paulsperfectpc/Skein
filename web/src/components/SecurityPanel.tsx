@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'preact/hooks';
 import { api, getStoredAuth, setStoredAuth } from '../api';
 import type { AuditEvent, DeviceRecord, WireTier } from '../types';
 import { copyText, formatBytes, formatTimeAgo } from '../utils';
+import { ConfirmButton } from './ui';
 
 interface SecurityPanelProps {
   project: string;
@@ -113,27 +114,27 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
         apiKey: res.api_key,
         natsJwt: res.nats_jwt,
       });
-      onNotify(`Approved device "${dev.device_name}"`, 'ok');
+      onNotify(`${dev.device_name} may connect now`, 'ok');
       await refresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Approve failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not approve it', 'error');
     }
   }
 
   async function handleRevoke(dev: DeviceRecord) {
     try {
       await api.revokeDevice(dev.id);
-      onNotify(`Revoked device "${dev.device_name}"`, 'ok');
+      onNotify(`${dev.device_name} can no longer connect`, 'ok');
       await refresh();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Revoke failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not remove it', 'error');
     }
   }
 
   function saveAuthHeaders(e: Event) {
     e.preventDefault();
     setStoredAuth(apiKeyInput.trim(), deviceFpInput.trim());
-    onNotify('Updated X-Skein-Key / X-Device-FP headers for dashboard requests', 'ok');
+    onNotify('Saved the key for this browser', 'ok');
     void refresh();
   }
 
@@ -143,31 +144,26 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       <section class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">
-              Security, Device Allowlist &amp; Fingerprinted Audit
-              <span
-                class={`badge ${securityMode === 'strict' ? 'badge-green' : 'badge-amber'}`}
-              >
-                mode: {securityMode || 'open'}
-              </span>
-              {pendingDevices.length > 0 && (
-                <span class="badge badge-rose">{pendingDevices.length} pending approval</span>
-              )}
-            </h2>
+            <h2 class="card-title">Who can use this Hub</h2>
             <p class="card-subtitle">
-              Phase-5 Trust &amp; Access Controls: Ed25519 NKeys/JWTs, device enrollment allowlist,
-              `X-Skein-Key` + `X-Device-FP` HTTPS enforcement, and append-only fingerprinted audit
-              logging.
+              {securityMode === 'strict' ? (
+                'Every computer and browser needs a key.'
+              ) : (
+                <>
+                  Anyone on your network can use this Hub without a key. Start it with <code>--strict</code> to
+                  ask for one.
+                </>
+              )}
             </p>
           </div>
           <button class="btn btn-sm" type="button" onClick={() => void refresh()} disabled={loading}>
-            {loading ? 'Refreshing…' : '↻ Refresh'}
+            {loading ? 'Refreshing…' : 'Refresh'}
           </button>
         </div>
 
         <form onSubmit={saveAuthHeaders} class="form-grid" style="align-items:end">
           <div class="field">
-            <label>Dashboard `X-Skein-Key` (for Strict Trust Mode)</label>
+            <label>Key for this browser</label>
             <input
               class="input mono"
               type="password"
@@ -177,17 +173,17 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
             />
           </div>
           <div class="field">
-            <label>Dashboard `X-Device-FP` (SHA-256 device fingerprint)</label>
+            <label>Fingerprint of this device</label>
             <input
               class="input mono"
-              placeholder="64-char hex fingerprint"
+              placeholder="64 characters"
               value={deviceFpInput}
               onInput={(e) => setDeviceFpInput((e.target as HTMLInputElement).value)}
             />
           </div>
           <div style="display:flex;gap:8px">
             <button class="btn btn-primary" type="submit">
-              Save Auth Headers
+              Save
             </button>
             <button
               class="btn"
@@ -196,10 +192,10 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                 setApiKeyInput('');
                 setDeviceFpInput('');
                 setStoredAuth('', '');
-                onNotify('Cleared stored dashboard auth headers', 'info');
+                onNotify('Removed the key from this browser', 'info');
               }}
             >
-              Clear
+              Remove
             </button>
           </div>
         </form>
@@ -207,33 +203,33 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
 
       {/* One-Time Issued Credentials Modal/Banner */}
       {issuedCreds && (
-        <section class="card" style="border-color:var(--green)">
+        <section class="card">
           <div class="card-header">
-            <h3 class="card-title" style="color:var(--green)">
-              ✓ Issued Credentials for {issuedCreds.deviceName}
+            <h3 class="card-title">
+              Key for {issuedCreds.deviceName}. Copy it now, it is shown once.
             </h3>
             <button class="btn btn-sm" type="button" onClick={() => setIssuedCreds(null)}>
-              Dismiss
+              Done
             </button>
           </div>
           <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <strong>API Key (`X-Skein-Key`):</strong>
+              <strong>Key</strong>
               <code class="mono">{issuedCreds.apiKey}</code>
               <button
                 class="btn btn-sm"
                 type="button"
                 onClick={async () => {
                   await copyText(issuedCreds.apiKey);
-                  onNotify('Copied API key', 'ok');
+                  onNotify('Copied the key', 'ok');
                 }}
               >
-                Copy Key
+                Copy
               </button>
             </div>
             {issuedCreds.natsJwt && (
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-                <strong>NATS JWT:</strong>
+                <strong>Token for NATS</strong>
                 <code class="mono" style="word-break:break-all">
                   {issuedCreds.natsJwt.slice(0, 64)}…
                 </code>
@@ -242,10 +238,10 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                   type="button"
                   onClick={async () => {
                     await copyText(issuedCreds.natsJwt);
-                    onNotify('Copied NATS JWT', 'ok');
+                    onNotify('Copied the token', 'ok');
                   }}
                 >
-                  Copy JWT
+                  Copy
                 </button>
               </div>
             )}
@@ -257,18 +253,15 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       <section class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">
-              Pending Devices ({pendingDevices.length})
-            </h3>
+            <h3 class="card-title">Computers asking for access</h3>
             <p class="card-subtitle">
-              Workstations requesting access via `skein enroll` wait here until approved with project
-              &amp; wire-tier scope or revoked.
+              A computer appears here after <code>skein enroll</code>.
             </p>
           </div>
         </div>
 
         {pendingDevices.length === 0 ? (
-          <div class="empty-state">No pending device enrollment requests.</div>
+          <div class="empty-state">Nobody is asking.</div>
         ) : (
           <div class="task-list">
             {pendingDevices.map((dev) => {
@@ -279,16 +272,16 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                       <span style="font-weight:700">{dev.device_name}</span>
                       <span class="badge">{dev.agent_runtime}</span>
-                      <span class="badge badge-amber">pending</span>
+
                     </div>
                     <span class="mono" style="font-size:11px;color:var(--text-dim)">
-                      fp:{dev.device_fp.slice(0, 16)}… · {formatTimeAgo(dev.created_at)}
+                      {dev.device_fp.slice(0, 16)}, {formatTimeAgo(dev.created_at)}
                     </span>
                   </div>
 
                   {dev.public_nkey && (
                     <div class="mono" style="font-size:11px;color:var(--text-muted);margin-bottom:8px">
-                      NKey: {dev.public_nkey}
+                      {dev.public_nkey}
                     </div>
                   )}
 
@@ -297,7 +290,8 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                       <input
                         class="input mono"
                         style="width:160px"
-                        placeholder="Projects (* or a,b)"
+                        aria-label="Projects, separated by commas. A star means all."
+                        placeholder="Projects, * for all"
                         value={sc.projects}
                         onInput={(e) =>
                           updateScope(dev.id, { projects: (e.target as HTMLInputElement).value })
@@ -312,10 +306,10 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                           })
                         }
                       >
-                        <option value="T0">T0 SIGIL</option>
-                        <option value="T1">T1 TERSE</option>
-                        <option value="T2">T2 COMPACT</option>
-                        <option value="T3">T3 FULL</option>
+                        <option value="T0">80 characters</option>
+                        <option value="T1">280 characters</option>
+                        <option value="T2">800 characters</option>
+                        <option value="T3">8,000 characters</option>
                       </select>
                       <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px">
                         <input
@@ -327,7 +321,7 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                             })
                           }
                         />
-                        allow_t3
+                        Allow long messages
                       </label>
                     </div>
 
@@ -337,14 +331,14 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                         type="button"
                         onClick={() => void handleApprove(dev)}
                       >
-                        Approve &amp; Issue Key
+                        Approve
                       </button>
                       <button
                         class="btn btn-sm btn-danger"
                         type="button"
                         onClick={() => void handleRevoke(dev)}
                       >
-                        Deny / Revoke
+                        Refuse
                       </button>
                     </div>
                   </div>
@@ -358,21 +352,21 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       {/* All Devices Table */}
       <section class="card">
         <div class="card-header">
-          <h3 class="card-title">Enrolled &amp; Revoked Devices ({devices.length})</h3>
+          <h3 class="card-title">Computers</h3>
         </div>
         {devices.length === 0 ? (
-          <div class="empty-state">No devices enrolled yet.</div>
+          <div class="empty-state">No computer has asked for a key yet.</div>
         ) : (
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Device</th>
+                  <th>Computer</th>
                   <th>Status</th>
-                  <th>Fingerprint (`X-Device-FP`)</th>
-                  <th>Scope</th>
-                  <th>Tier</th>
-                  <th>Actions</th>
+                  <th>Fingerprint</th>
+                  <th>Projects</th>
+                  <th>Longest message</th>
+                  <th><span class="visually-hidden">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -404,8 +398,7 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                       {(d.projects || ['*']).join(', ')}
                     </td>
                     <td>
-                      <span class="badge">{d.wire_tier || 'T1'}</span>
-                      {d.allow_t3 && <span class="badge badge-amber"> T3</span>}
+                      {d.allow_t3 ? 'Long' : { T0: '80', T1: '280', T2: '800', T3: '8,000' }[d.wire_tier || 'T1']}
                     </td>
                     <td>
                       <div style="display:flex;gap:5px">
@@ -419,13 +412,11 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                           </button>
                         )}
                         {d.status !== 'revoked' && (
-                          <button
-                            class="btn btn-sm btn-danger"
-                            type="button"
-                            onClick={() => void handleRevoke(d)}
-                          >
-                            Revoke
-                          </button>
+                          <ConfirmButton
+                            label="Remove access"
+                            ask="It then needs a new key."
+                            onConfirm={() => void handleRevoke(d)}
+                          />
                         )}
                       </div>
                     </td>
@@ -441,44 +432,44 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       <section class="card">
         <div class="card-header">
           <div>
-            <h3 class="card-title">Fingerprinted Audit Log ({filteredAudit.length})</h3>
+            <h3 class="card-title">Audit log</h3>
             <p class="card-subtitle">
-              Append-only trail of auth, device enrollment, guardrail trips, task claims, scratch,
-              and memory actions.
+              Sign-ins, approvals, refusals and changes. Entries cannot be edited.
             </p>
           </div>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
             <input
               class="input"
               style="width:200px"
-              placeholder="Filter action, agent, fp, IP…"
+              aria-label="Search the audit log"
+              placeholder="Search"
               value={auditFilter}
               onInput={(e) => setAuditFilter((e.target as HTMLInputElement).value)}
             />
             <button
-              class={`btn btn-sm ${auditScopeAll ? 'btn-primary' : ''}`}
+              class="btn btn-sm"
               type="button"
               onClick={() => setAuditScopeAll(!auditScopeAll)}
             >
-              {auditScopeAll ? 'Scope: All Projects' : `Scope: ${project}`}
+              {auditScopeAll ? 'Show only this project' : 'Show all projects'}
             </button>
           </div>
         </div>
 
         {filteredAudit.length === 0 ? (
-          <div class="empty-state">No audit events recorded yet.</div>
+          <div class="empty-state">Nothing recorded yet.</div>
         ) : (
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>UTC Timestamp</th>
+                  <th>Time (UTC)</th>
                   <th>Action</th>
-                  <th>Agent / Runtime</th>
-                  <th>Device / Key FP</th>
-                  <th>Transport / IP</th>
+                  <th>Who</th>
+                  <th>Computer and key</th>
+                  <th>From</th>
                   <th>Project</th>
-                  <th>Payload / Tokens</th>
+                  <th>Size</th>
                 </tr>
               </thead>
               <tbody>
@@ -495,7 +486,7 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                           ev.action.includes('reject') ||
                           ev.action.includes('circuit')
                             ? 'badge-rose'
-                            : 'badge-accent'
+                            : ''
                         }`}
                       >
                         {ev.action}
@@ -510,8 +501,8 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                       )}
                     </td>
                     <td class="mono" style="font-size:11px">
-                      {ev.device_fp ? <div>dev:{ev.device_fp.slice(0, 12)}</div> : null}
-                      {ev.key_fp ? <div>key:{ev.key_fp.slice(0, 12)}</div> : null}
+                      {ev.device_fp ? <div>{ev.device_fp.slice(0, 12)}</div> : null}
+                      {ev.key_fp ? <div>{ev.key_fp.slice(0, 12)}</div> : null}
                       {!ev.device_fp && !ev.key_fp ? '—' : null}
                     </td>
                     <td class="mono" style="font-size:11.5px">
@@ -522,10 +513,10 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                       {ev.project || '*'}
                     </td>
                     <td class="mono" style="font-size:11px">
-                      {ev.payload_sha256 ? <div>sha:{ev.payload_sha256.slice(0, 10)}</div> : null}
+                      {ev.payload_sha256 ? <div>{ev.payload_sha256.slice(0, 10)}</div> : null}
                       <div>
                         {typeof ev.bytes === 'number' ? formatBytes(ev.bytes) : '0 B'}
-                        {typeof ev.tokens === 'number' ? ` · ${ev.tokens}t` : ''}
+                        {typeof ev.tokens === 'number' ? `, ${ev.tokens} tokens` : ''}
                       </div>
                     </td>
                   </tr>

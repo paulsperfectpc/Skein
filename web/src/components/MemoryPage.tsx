@@ -2,18 +2,17 @@ import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { guest } from '../guest';
 import type {
-  HubInfo,
   MemorySearchResult,
   MemorySession,
   Observation,
   SessionSummary,
   UserPrompt,
 } from '../types';
+import { agentName } from '../chat';
 import { formatEpoch, parseJsonArray } from '../utils';
 
 interface MemoryPageProps {
   project: string;
-  info: HubInfo | null;
   onGoSettingsMemory: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
@@ -22,7 +21,6 @@ type MemorySubTab = 'recall' | 'sessions' | 'prompts' | 'observations' | 'summar
 
 export function MemoryPage({
   project,
-  info,
   onGoSettingsMemory,
   onNotify,
 }: MemoryPageProps) {
@@ -80,7 +78,7 @@ export function MemoryPage({
       setSearchResults(res.results || []);
       setSubTab('recall');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Memory search failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not search the memory', 'error');
     } finally {
       setSearching(false);
     }
@@ -105,444 +103,250 @@ export function MemoryPage({
         setFetchedSummaries(fetchRes.value.summaries || []);
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to fetch full record', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not open this entry', 'error');
     }
   }
 
+  const opened = fetchedObs.length + fetchedPrompts.length + fetchedSummaries.length > 0;
   return (
     <div class="page-wrap">
-      {/* Header */}
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">
-            ◈ Memory
-            <span class="badge badge-green" hidden={!!guest()}>
-              BYOM: {info?.byom_provider || 'ollama'} · {info?.byom_model || 'qwen3:4b'} (0 primary
-              tok)
-            </span>
-          </h1>
-          <p class="page-subtitle">
-            Search-first 3-layer progressive recall across sessions, prompts, observations &amp;
-            5-part summaries.
-          </p>
-        </div>
+      <form class="page-header" onSubmit={runSearch}>
+        <input
+          class="input"
+          type="search"
+          style="flex:1;min-width:200px"
+          aria-label="Search the memory"
+          placeholder="What do the agents remember about…"
+          value={query}
+          onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
+        />
+        <select
+          class="select"
+          aria-label="Kind"
+          value={obsType}
+          onChange={(e) => setObsType((e.target as HTMLSelectElement).value)}
+        >
+          <option value="">Every kind</option>
+          <option value="bugfix">Bug fixes</option>
+          <option value="feature">Features</option>
+          <option value="refactor">Refactors</option>
+          <option value="discovery">Discoveries</option>
+          <option value="decision">Decisions</option>
+          <option value="change">Changes</option>
+        </select>
+        <button type="submit" class="btn btn-primary" disabled={searching}>
+          {searching ? 'Searching…' : 'Search'}
+        </button>
+      </form>
 
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn" onClick={() => void loadAll()}>
-            ↻ Refresh
+      <div class="pill-row">
+        {(
+          [
+            ['recall', 'Results'],
+            ['sessions', 'Sessions'],
+            ['prompts', 'Prompts'],
+            ['observations', 'Notes'],
+            ['summaries', 'Summaries'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            class={`filter-pill ${subTab === id ? 'active' : ''}`}
+            aria-pressed={subTab === id}
+            onClick={() => setSubTab(id)}
+          >
+            {label}
           </button>
-          <button type="button" class="btn btn-ghost" hidden={!!guest()} onClick={onGoSettingsMemory}>
-            ⚙ Configure BYOM →
-          </button>
-        </div>
+        ))}
+        <span class="glance-gap" />
+        <button type="button" class="btn btn-ghost btn-sm" onClick={() => void loadAll()}>
+          Refresh
+        </button>
+        <button type="button" class="btn btn-ghost btn-sm" hidden={!!guest()} onClick={onGoSettingsMemory}>
+          Choose the memory model
+        </button>
       </div>
 
-      {/* Prominent Search-First Bar (ZERO BYOM Config Forms!) */}
-      <section class="card" style="display:flex;flex-direction:column;gap:12px">
-        <form onSubmit={runSearch} style="display:flex;gap:8px;flex-wrap:wrap">
-          <input
-            class="input"
-            style="flex:1;min-width:220px;font-size:14px;padding:9px 13px"
-            placeholder="Search project memory (FTS5 across observations, prompts & summaries)…"
-            value={query}
-            onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
-          />
-          <select
-            class="select"
-            value={obsType}
-            onChange={(e) => setObsType((e.target as HTMLSelectElement).value)}
-          >
-            <option value="">All types</option>
-            <option value="bugfix">bugfix</option>
-            <option value="feature">feature</option>
-            <option value="refactor">refactor</option>
-            <option value="discovery">discovery</option>
-            <option value="decision">decision</option>
-            <option value="change">change</option>
-          </select>
-          <button type="submit" class="btn btn-primary" disabled={searching}>
-            {searching ? 'Searching…' : 'Search Memory'}
-          </button>
-        </form>
-
-        <div class="pill-row">
-          {(
-            [
-              ['recall', `Progressive Recall (${searchResults.length})`],
-              ['sessions', `Sessions (${sessions.length})`],
-              ['prompts', `User Prompts (${prompts.length})`],
-              ['observations', `Observations (${observations.length})`],
-              ['summaries', `5-Part Summaries (${summaries.length})`],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              class={`filter-pill ${subTab === id ? 'active' : ''}`}
-              onClick={() => setSubTab(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </section>
-
-      {/* 1. Progressive 3-Layer Recall */}
       {subTab === 'recall' && (
-        <div class="grid-2">
-          <section class="card">
-            <div class="card-header">
-              <h2 class="card-title">Layer 1 — Compact Index</h2>
-              <span class="badge">{searchResults.length} hits</span>
-            </div>
-            {searchResults.length === 0 ? (
-              <div class="empty-state">No memory records matched yet.</div>
-            ) : (
-              <div class="task-list">
-                {searchResults.map((r) => (
-                  <button
-                    key={`${r.kind}-${r.id}`}
-                    type="button"
-                    class="task-row"
-                    style="text-align:left;cursor:pointer;width:100%"
-                    onClick={() => void inspectItem(r)}
-                  >
-                    <span class="badge badge-accent">{r.type || r.kind}</span>
-                    <div style="min-width:0">
-                      <div style="font-weight:600">{r.title}</div>
-                      <div class="task-meta">
-                        <span class="mono">#{r.id}</span>
-                        {r.agent_name && <span>{r.agent_name}</span>}
-                        <span>{formatEpoch(r.created_at_epoch)}</span>
-                      </div>
-                    </div>
-                    <span class="badge">~{r.est_tokens}t</span>
-                  </button>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <section class="card">
-            <div class="card-header">
-              <h2 class="card-title">Layer 2 &amp; 3 — Timeline &amp; Full Record</h2>
-            </div>
-            {fetchedObs.length === 0 &&
-            fetchedPrompts.length === 0 &&
-            fetchedSummaries.length === 0 ? (
+        <div class={searchResults.length || opened ? 'split' : ''}>
+          <section>
+            {searchResults.length === 0 && (
               <div class="empty-state">
-                Click any Layer-1 search hit on the left to inspect its chronological timeline and
-                full observation or summary.
-              </div>
-            ) : (
-              <div style="display:flex;flex-direction:column;gap:12px">
-                {fetchedObs.map((o) => (
-                  <div class="msg-item" key={`obs-${o.id}`}>
-                    <div class="msg-head">
-                      <span style="font-weight:700">{o.title}</span>
-                      <span class="badge badge-accent">{o.type}</span>
-                    </div>
-                    {o.subtitle && (
-                      <div style="font-size:12px;color:var(--text-muted);margin-bottom:5px">
-                        {o.subtitle}
-                      </div>
-                    )}
-                    {o.narrative && <p class="msg-body">{o.narrative}</p>}
-                    {parseJsonArray(o.facts).length > 0 && (
-                      <ul style="margin:8px 0 0 18px;padding:0;font-size:12.5px">
-                        {parseJsonArray(o.facts).map((f, idx) => (
-                          <li key={idx}>{f}</li>
-                        ))}
-                      </ul>
-                    )}
-                    <div class="task-meta">
-                      {parseJsonArray(o.concepts).map((c) => (
-                        <span class="badge" key={c}>
-                          {c}
-                        </span>
-                      ))}
-                      {parseJsonArray(o.files_modified).map((f) => (
-                        <span class="badge badge-amber" key={f}>
-                          M {f}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-
-                {fetchedPrompts.map((p) => (
-                  <div class="msg-item" key={`pr-${p.id}`}>
-                    <div class="msg-head">
-                      <span style="font-weight:700">User Prompt #{p.prompt_number}</span>
-                      <span class="mono" style="font-size:11px">
-                        {formatEpoch(p.created_at_epoch)}
-                      </span>
-                    </div>
-                    <p class="msg-body">{p.prompt_text}</p>
-                  </div>
-                ))}
-
-                {fetchedSummaries.map((s) => (
-                  <div class="msg-item" key={`sm-${s.id}`}>
-                    <div class="msg-head">
-                      <span style="font-weight:700">5-Part Summary #{s.id}</span>
-                      <span class="mono" style="font-size:11px">
-                        {s.memory_session_id}
-                      </span>
-                    </div>
-                    <div class="summary-grid">
-                      <div class="summary-part">
-                        <h5>Request</h5>
-                        <p>{s.request || '—'}</p>
-                      </div>
-                      <div class="summary-part">
-                        <h5>Investigated</h5>
-                        <p>{s.investigated || '—'}</p>
-                      </div>
-                      <div class="summary-part">
-                        <h5>Learned</h5>
-                        <p>{s.learned || '—'}</p>
-                      </div>
-                      <div class="summary-part">
-                        <h5>Completed</h5>
-                        <p>{s.completed || '—'}</p>
-                      </div>
-                      <div class="summary-part">
-                        <h5>Next Steps</h5>
-                        <p>{s.next_steps || '—'}</p>
-                      </div>
-                    </div>
-                  </div>
-                ))}
-
-                {timeline.length > 0 && (
-                  <div>
-                    <div style="font-size:11px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px">
-                      Chronological Neighborhood
-                    </div>
-                    <div class="task-list">
-                      {timeline.map((t) => (
-                        <div class="card-subtle" key={`tl-${t.kind}-${t.id}`} style="padding:7px 10px">
-                          <span class="badge">{t.type || t.kind}</span>{' '}
-                          <span style="font-size:12.5px">{t.title}</span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
+                {query.trim()
+                  ? 'Nothing found. Try fewer words.'
+                  : 'Nothing saved yet. The memory fills up while the agents work.'}
               </div>
             )}
+            <ul class="rows">
+              {searchResults.map((r) => (
+                <li key={`${r.kind}-${r.id}`}>
+                  <button type="button" class="row row-button" onClick={() => void inspectItem(r)}>
+                    <div class="row-main">
+                      <span>{r.title}</span>
+                      <small>
+                        {[r.type || r.kind, r.agent_name && agentName(r.agent_name), formatEpoch(r.created_at_epoch)]
+                          .filter(Boolean)
+                          .join(', ')}
+                      </small>
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </section>
+          <section class="card split-side" aria-live="polite" hidden={!searchResults.length && !opened}>
+            {!opened && <div class="empty-state">Choose a result to read all of it.</div>}
+            <div class="stack">
+              {fetchedObs.map((o) => (
+                <Note key={o.id} note={o} />
+              ))}
+              {fetchedPrompts.map((p) => (
+                <Prompt key={p.id} prompt={p} />
+              ))}
+              {fetchedSummaries.map((x) => (
+                <Summary key={x.id} summary={x} />
+              ))}
+              {timeline.length > 0 && (
+                <div>
+                  <h3 class="card-title">What happened around it</h3>
+                  <ul class="rows">
+                    {timeline.map((t) => (
+                      <li key={`${t.kind}-${t.id}`} class="row">
+                        <div class="row-main">
+                          <span>{t.title}</span>
+                          <small>{t.type || t.kind}</small>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
           </section>
         </div>
       )}
 
-      {/* 2. Sessions */}
       {subTab === 'sessions' && (
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">Captured Sessions ({sessions.length})</h2>
-          </div>
-          {sessions.length === 0 ? (
-            <div class="empty-state">No sessions captured for `{project}` yet.</div>
-          ) : (
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Session</th>
-                    <th>Agent / Runtime</th>
-                    <th>Status</th>
-                    <th>Prompts</th>
-                    <th>Initial Prompt</th>
-                    <th>Started</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {sessions.map((s) => (
-                    <tr key={s.id}>
-                      <td class="mono" style="font-size:12px">
-                        <div>{s.content_session_id}</div>
-                        <button
-                          type="button"
-                          class="btn btn-sm"
-                          style="margin-top:4px"
-                          onClick={() => {
-                            setSelectedSessionFilter(s.content_session_id);
-                            setSubTab('prompts');
-                          }}
-                        >
-                          View Prompts
-                        </button>
-                      </td>
-                      <td>
-                        <div style="font-weight:600">{s.agent_name}</div>
-                        <div class="mono" style="font-size:11px;color:var(--text-muted)">
-                          {s.agent_runtime}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          class={`badge ${
-                            s.status === 'completed' ? 'badge-green' : 'badge-accent'
-                          }`}
-                        >
-                          {s.status}
-                        </span>
-                      </td>
-                      <td class="mono">{s.prompt_counter}</td>
-                      <td style="max-width:340px;font-size:12.5px">{s.initial_prompt || '—'}</td>
-                      <td style="font-size:12px;color:var(--text-muted)">
-                        {formatEpoch(s.started_at_epoch)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* 3. User Prompts */}
-      {subTab === 'prompts' && (
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">
-              User Prompts ({prompts.length})
-              {selectedSessionFilter && (
+        <>
+          {sessions.length === 0 && <div class="empty-state">No sessions saved yet.</div>}
+          <ul class="rows">
+            {sessions.map((x) => (
+              <li key={x.id} class="row">
+                <div class="row-main">
+                  <span>{x.initial_prompt || 'Started without a prompt'}</span>
+                  <small>
+                    {agentName(x.agent_runtime)}, {formatEpoch(x.started_at_epoch)}, {x.prompt_counter}{' '}
+                    {x.prompt_counter === 1 ? 'prompt' : 'prompts'}
+                    {x.status === 'active' && ', not finished'}
+                  </small>
+                </div>
                 <button
                   type="button"
-                  class="btn btn-sm"
-                  onClick={() => setSelectedSessionFilter('')}
+                  class="btn btn-sm btn-ghost"
+                  onClick={() => {
+                    setSelectedSessionFilter(x.content_session_id);
+                    setSubTab('prompts');
+                  }}
                 >
-                  Clear filter: {selectedSessionFilter} ✕
+                  Show prompts
                 </button>
-              )}
-            </h2>
-          </div>
-          {prompts.length === 0 ? (
-            <div class="empty-state">No user prompts recorded yet.</div>
-          ) : (
-            <div class="task-list">
-              {prompts.map((p) => (
-                <div class="msg-item" key={p.id}>
-                  <div class="msg-head">
-                    <span class="badge badge-accent">Prompt #{p.prompt_number}</span>
-                    <span class="mono" style="font-size:11px;color:var(--text-dim)">
-                      session:{p.content_session_id} · {formatEpoch(p.created_at_epoch)}
-                    </span>
-                  </div>
-                  <p class="msg-body">{p.prompt_text}</p>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+              </li>
+            ))}
+          </ul>
+        </>
       )}
 
-      {/* 4. Observations */}
+      {subTab === 'prompts' && (
+        <div class="stack">
+          {selectedSessionFilter && (
+            <div class="pill-row">
+              <span class="quiet">Only one session is shown.</span>
+              <button type="button" class="btn btn-sm" onClick={() => setSelectedSessionFilter('')}>
+                Show all
+              </button>
+            </div>
+          )}
+          {prompts.length === 0 && <div class="empty-state">No prompts saved yet.</div>}
+          {prompts.map((p) => (
+            <Prompt key={p.id} prompt={p} />
+          ))}
+        </div>
+      )}
+
       {subTab === 'observations' && (
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">Structured Observations ({observations.length})</h2>
-          </div>
-          {observations.length === 0 ? (
-            <div class="empty-state">No structured observations extracted yet.</div>
-          ) : (
-            <div class="task-list">
-              {observations.map((o) => (
-                <div class="msg-item" key={o.id}>
-                  <div class="msg-head">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                      <span class="badge badge-accent">{o.type}</span>
-                      <span style="font-weight:700">{o.title}</span>
-                      <span class="badge">{o.agent_name}</span>
-                    </div>
-                    <span class="mono" style="font-size:11px;color:var(--text-dim)">
-                      {o.discovery_tokens} discovery tok · {formatEpoch(o.created_at_epoch)}
-                    </span>
-                  </div>
-                  {o.subtitle && (
-                    <div style="font-size:12px;color:var(--text-muted);margin-bottom:4px">
-                      {o.subtitle}
-                    </div>
-                  )}
-                  {o.narrative && <p class="msg-body">{o.narrative}</p>}
-                  {parseJsonArray(o.facts).length > 0 && (
-                    <ul style="margin:6px 0 0 18px;padding:0;font-size:12.5px">
-                      {parseJsonArray(o.facts).map((f, i) => (
-                        <li key={i}>{f}</li>
-                      ))}
-                    </ul>
-                  )}
-                  <div class="task-meta">
-                    {parseJsonArray(o.concepts).map((c) => (
-                      <span class="badge" key={c}>
-                        {c}
-                      </span>
-                    ))}
-                    {parseJsonArray(o.files_modified).map((f) => (
-                      <span class="badge badge-amber" key={`m-${f}`}>
-                        mod: {f}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+        <div class="stack">
+          {observations.length === 0 && <div class="empty-state">No notes saved yet.</div>}
+          {observations.map((o) => (
+            <Note key={o.id} note={o} />
+          ))}
+        </div>
       )}
 
-      {/* 5. 5-Part Session Summaries */}
       {subTab === 'summaries' && (
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">5-Part Session Summaries ({summaries.length})</h2>
-          </div>
-          {summaries.length === 0 ? (
-            <div class="empty-state">
-              No 5-part session summaries yet — synthesized automatically on Stop / SessionEnd by
-              your BYOM worker.
-            </div>
-          ) : (
-            <div class="task-list">
-              {summaries.map((s) => (
-                <article class="msg-item" key={s.id}>
-                  <div class="msg-head">
-                    <span class="badge badge-green">Summary #{s.id}</span>
-                    <span class="mono" style="font-size:11px;color:var(--text-dim)">
-                      session:{s.memory_session_id} · {formatEpoch(s.created_at_epoch)}
-                    </span>
-                  </div>
-                  <div class="summary-grid">
-                    <div class="summary-part">
-                      <h5>1. Request</h5>
-                      <p>{s.request || '—'}</p>
-                    </div>
-                    <div class="summary-part">
-                      <h5>2. Investigated</h5>
-                      <p>{s.investigated || '—'}</p>
-                    </div>
-                    <div class="summary-part">
-                      <h5>3. Learned</h5>
-                      <p>{s.learned || '—'}</p>
-                    </div>
-                    <div class="summary-part">
-                      <h5>4. Completed</h5>
-                      <p>{s.completed || '—'}</p>
-                    </div>
-                    <div class="summary-part">
-                      <h5>5. Next Steps</h5>
-                      <p>{s.next_steps || '—'}</p>
-                    </div>
-                  </div>
-                </article>
-              ))}
-            </div>
+        <div class="stack">
+          {summaries.length === 0 && (
+            <div class="empty-state">No summaries yet. The memory model writes one when a session ends.</div>
           )}
-        </section>
+          {summaries.map((x) => (
+            <Summary key={x.id} summary={x} />
+          ))}
+        </div>
       )}
     </div>
+  );
+}
+
+function Prompt({ prompt: p }: { prompt: UserPrompt }) {
+  return (
+    <article class="msg-item">
+      <p class="msg-body">{p.prompt_text}</p>
+      <small class="quiet">{formatEpoch(p.created_at_epoch)}</small>
+    </article>
+  );
+}
+
+function Note({ note: o }: { note: Observation }) {
+  const facts = parseJsonArray(o.facts);
+  const files = parseJsonArray(o.files_modified);
+  const topics = parseJsonArray(o.concepts);
+  return (
+    <article class="msg-item">
+      <h3 class="card-title">{o.title}</h3>
+      {o.subtitle && <p class="card-subtitle">{o.subtitle}</p>}
+      {o.narrative && <p class="msg-body">{o.narrative}</p>}
+      {facts.length > 0 && (
+        <ul>
+          {facts.map((f, i) => (
+            <li key={i}>{f}</li>
+          ))}
+        </ul>
+      )}
+      <small class="quiet">
+        {o.type}, {agentName(o.agent_name)}, {formatEpoch(o.created_at_epoch)}
+        {topics.length > 0 && `. About ${topics.join(', ')}`}
+        {files.length > 0 && `. Changed ${files.join(', ')}`}
+      </small>
+    </article>
+  );
+}
+
+function Summary({ summary: x }: { summary: SessionSummary }) {
+  const parts: Array<[string, string]> = [
+    ['Asked for', x.request],
+    ['Looked at', x.investigated],
+    ['Learned', x.learned],
+    ['Finished', x.completed],
+    ['Next', x.next_steps],
+  ];
+  return (
+    <article class="msg-item">
+      <dl class="facts">
+        {parts
+          .filter(([, text]) => text)
+          .map(([label, text]) => [<dt key={label}>{label}</dt>, <dd key={`${label}-text`}>{text}</dd>])}
+      </dl>
+      <small class="quiet">{formatEpoch(x.created_at_epoch)}</small>
+    </article>
   );
 }

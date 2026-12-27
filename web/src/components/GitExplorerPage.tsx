@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
 import { guest } from '../guest';
-import type { GitCommit, GitOverview } from '../types';
-import { copyText, formatTimeAgo } from '../utils';
+import { agentName } from '../chat';
+import type { GitBranch, GitCommit, GitOverview } from '../types';
+import { copyText, formatTimeAgo, runtimeMeta } from '../utils';
 
 interface GitExplorerPageProps {
   project: string;
@@ -11,16 +12,6 @@ interface GitExplorerPageProps {
   onGoSettingsGit: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
-
-const LANE_COLORS = [
-  '#38bdf8', // Lane 0: main / default branch trunk
-  '#34d399', // Lane 1
-  '#a78bfa', // Lane 2
-  '#fbbf24', // Lane 3
-  '#fb7185', // Lane 4
-  '#22d3ee', // Lane 5
-  '#f97316', // Lane 6
-];
 
 interface MetroNode {
   commit: GitCommit;
@@ -38,8 +29,13 @@ interface MetroEdge {
   color: string;
 }
 
-function buildMetroGraph(commits: GitCommit[], defaultBranch: string) {
+function buildMetroGraph(commits: GitCommit[], defaultBranch: string, branches: GitBranch[]) {
   const laneOrder: string[] = [defaultBranch || 'main'];
+  // A branch has the color of the agent that works on it.
+  const laneColor = (lane: number): string => {
+    const owner = branches.find((b) => b.name === laneOrder[lane])?.owner_agent;
+    return lane > 0 && owner ? runtimeMeta(owner).color : 'var(--text-dim)';
+  };
   const getLaneIndex = (name: string): number => {
     const clean = (name || defaultBranch || 'main').replace(/^origin\//, '').replace(/^HEAD -> /, '');
     const existing = laneOrder.indexOf(clean);
@@ -64,7 +60,7 @@ function buildMetroGraph(commits: GitCommit[], defaultBranch: string) {
     }
     if (!hint) hint = defaultBranch || 'main';
     const lane = getLaneIndex(hint);
-    const color = LANE_COLORS[lane % LANE_COLORS.length];
+    const color = laneColor(lane);
     const node: MetroNode = {
       commit: c,
       row: idx,
@@ -96,7 +92,7 @@ function buildMetroGraph(commits: GitCommit[], defaultBranch: string) {
         y1,
         x2,
         y2,
-        color: node.lane === target.lane ? node.color : node.color,
+        color: node.color,
       });
     }
   }
@@ -109,6 +105,7 @@ function buildMetroGraph(commits: GitCommit[], defaultBranch: string) {
     nodes,
     edges,
     laneOrder,
+    laneColor,
     laneSpacing,
     rowHeight,
     padX,
@@ -118,6 +115,9 @@ function buildMetroGraph(commits: GitCommit[], defaultBranch: string) {
     svgHeight,
   };
 }
+
+/** Git marks the checked out branch as "HEAD -> name". */
+const refNames = (c: GitCommit) => (c.refs || []).map((r) => r.replace(/^HEAD -> /, ''));
 
 function safeRepoHref(url: string): string | null {
   const trimmed = (url || '').trim();
@@ -143,8 +143,8 @@ export function GitExplorerPage({
   const defaultBranch = git?.default_branch || 'main';
 
   const metro = useMemo(
-    () => buildMetroGraph(commits, defaultBranch),
-    [commits, defaultBranch]
+    () => buildMetroGraph(commits, defaultBranch, branches),
+    [commits, defaultBranch, branches]
   );
 
   const activeCommit = useMemo(() => {
@@ -159,11 +159,11 @@ export function GitExplorerPage({
       const res = await api.refreshGitPrs(project);
       if (res.git) onGitUpdated(res.git);
       onNotify(
-        res.note || (res.github_fetched ? 'Refreshed PRs & CI from GitHub' : 'Git status refreshed'),
+        res.note || (res.github_fetched ? 'Pull requests are up to date' : 'Up to date'),
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'GitHub PR refresh failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not reach GitHub', 'error');
     } finally {
       setRefreshing(false);
     }
@@ -175,166 +175,82 @@ export function GitExplorerPage({
     onNotify(`Copied: ${cmd}`, 'ok');
   }
 
-  const healthState = git?.health_state || 'empty';
-  const healthLabel =
-    git?.health_label ||
-    (healthState === 'clean'
-      ? 'All Clean & Synced'
-      : healthState === 'dirty'
-      ? `${git?.dirty_summary?.total || 0} Unsaved Edits`
-      : healthState === 'ahead'
-      ? 'Ready to Push'
-      : healthState === 'behind'
-      ? 'Updates Available'
-      : 'No Git Snapshot Synced Yet');
-
-  const healthSubtitle =
-    healthState === 'clean'
-      ? 'Every tracked workstation is clean and up to date with its remote branch.'
-      : healthState === 'dirty'
-      ? `${git?.dirty_summary?.modified || 0} modified · ${git?.dirty_summary?.staged || 0} staged · ${
-          git?.dirty_summary?.untracked || 0
-        } untracked files across synced workstations.`
-      : healthState === 'ahead'
-      ? 'You have local commits ready to push upstream.'
-      : healthState === 'behind'
-      ? 'Remote has new commits — pull before branching or merging.'
-      : 'Run `skein git sync` in your repo (or let Skein hooks push automatically on session start/stop).';
+  const dirty = git?.dirty_summary;
+  const files = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
+  const [health, advice] = (
+    {
+      clean: ['Everything is saved and up to date', ''],
+      dirty: [
+        `${files(dirty?.total || 0)} not committed yet`,
+        `${dirty?.modified || 0} changed, ${dirty?.staged || 0} staged, ${dirty?.untracked || 0} new.`,
+      ],
+      ahead: ['Commits are waiting to be pushed', ''],
+      behind: ['GitHub has newer commits', 'Pull before you branch or merge.'],
+    } as Record<string, [string, string]>
+  )[git?.health_state || ''] || [git?.health_label || 'No repo connected yet', ''];
 
   const repoHref = safeRepoHref(git?.remote_url || '');
 
   return (
     <div class="page-wrap">
-      {/* Header */}
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">
-            ⎇ Repo / Git
-            <span class="badge">Read-Only Explorer</span>
-          </h1>
-          <p class="card-subtitle">
-            Visual multi-machine branch metro-map, plain-English repo health, and open PRs —
-            powered by client-pushed snapshots (works even on remote Docker / Portainer hubs).
-          </p>
-        </div>
-
-        {!guest() && (<div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button type="button" class="btn" onClick={() => void copySyncCmd()}>
-            📋 Copy `skein git sync`
-          </button>
-          <button
-            type="button"
-            class="btn"
-            onClick={() => void handleRefreshPrs()}
-            disabled={refreshing}
-          >
-            {refreshing ? 'Refreshing PRs…' : '↻ Refresh PRs & CI'}
-          </button>
-          <button type="button" class="btn btn-ghost" onClick={onGoSettingsGit}>
-            ⚙ Repo Settings
-          </button>
-        </div>)}
-      </div>
-
-      {/* Plain-English Health Banner */}
-      <section class={`health-banner health-${healthState}`}>
-        <div style="display:flex;align-items:center;gap:12px">
-          <span
-            class={`dot ${
-              healthState === 'clean'
-                ? 'dot-green'
-                : healthState === 'dirty'
-                ? 'dot-amber'
-                : healthState === 'behind'
-                ? 'dot-rose'
-                : healthState === 'ahead'
-                ? 'dot-active'
-                : 'dot-dim'
-            }`}
-            style="width:12px;height:12px"
-          />
+      {git?.connected && (
+        <div class="page-header">
           <div>
-            <div style="font-weight:750;font-size:16px">{healthLabel}</div>
-            <div style="font-size:12.5px;color:var(--text-muted)">{healthSubtitle}</div>
+            <h2 class="page-title">{health}</h2>
+            <p class="page-subtitle">
+              {advice}{' '}
+              {repoHref ? (
+                <a href={repoHref} target="_blank" rel="noopener noreferrer">
+                  {git.repo_name}
+                </a>
+              ) : (
+                git.repo_name
+              )}
+              , checked {formatTimeAgo(git.updated_at)}
+            </p>
           </div>
-        </div>
-
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-          {git?.repo_name &&
-            (repoHref ? (
-              <a
-                href={repoHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                class="badge badge-accent"
-              >
-                ↗ {git.repo_name}
-              </a>
-            ) : (
-              <span class="badge badge-accent">{git.repo_name}</span>
-            ))}
-          <span class="badge">default: {defaultBranch}</span>
-          <span class="badge">{branches.length} branches</span>
-          <span class="badge">{openPrs.length} open PRs</span>
-          {git?.updated_at && (
-            <span style="font-size:11.5px;color:var(--text-dim)">
-              synced {formatTimeAgo(git.updated_at)}
-            </span>
+          {!guest() && (
+            <div class="pill-row">
+              <button type="button" class="btn" onClick={() => void handleRefreshPrs()} disabled={refreshing}>
+                {refreshing ? 'Checking…' : 'Check GitHub'}
+              </button>
+              <button type="button" class="btn btn-ghost" onClick={onGoSettingsGit}>
+                Repo settings
+              </button>
+            </div>
           )}
         </div>
-      </section>
+      )}
 
       {/* Friendly Empty State for Blank / Unlinked Folders */}
       {!git?.connected && commits.length === 0 && branches.length === 0 ? (
-        <section class="card" style="text-align:center;padding:36px 24px">
-          <div style="font-size:28px;margin-bottom:8px">⎇</div>
-          <h2 style="margin:0 0 6px;font-size:18px">No Git Repository Synced Yet</h2>
-          <p style="margin:0 auto 18px;max-width:540px;color:var(--text-muted);font-size:13.5px">
-            Because Skein Hub can run anywhere (local laptop, Portainer, or a remote VPS), your
-            workstation pushes lightweight ~2 KB read-only git snapshots in under 25 ms — with all
-            embedded credentials scrubbed automatically.
+        <section class="empty-state">
+          <h2>No repo connected yet</h2>
+          <p>
+            A computer with the repo reports its branches and commits here. This happens by itself
+            when a connected agent starts there. To do it now, run this in the repo folder:
           </p>
-          <pre
-            class="prompt-box"
-            style="max-width:460px;margin:0 auto 14px;text-align:left"
-          >{`# Inside your project repository:
-skein git sync --project ${project}`}</pre>
-          <div
-            style="display:flex;justify-content:center;gap:8px;flex-wrap:wrap"
-            hidden={!!guest()}
-          >
-            <button type="button" class="btn btn-primary" onClick={() => void copySyncCmd()}>
-              Copy Sync Command
-            </button>
-            <button type="button" class="btn" onClick={onGoSettingsGit}>
-              Configure Repo URL / GitHub PAT →
-            </button>
-          </div>
+          <pre class="prompt-box">{`skein git sync --project ${project}`}</pre>
+          {!guest() && (
+            <div class="pill-row" style="justify-content:center">
+              <button type="button" class="btn btn-primary" onClick={() => void copySyncCmd()}>
+                Copy command
+              </button>
+              <button type="button" class="btn" onClick={onGoSettingsGit}>
+                Repo settings
+              </button>
+            </div>
+          )}
         </section>
       ) : (
         <>
-          {/* Interactive SVG Branch Metro-Map */}
-          <section class="card">
+          <section>
             <div class="card-header">
-              <div>
-                <h2 class="card-title">Interactive Branch Metro-Map</h2>
-                <p class="card-subtitle">
-                  Hover or click any commit dot to inspect its SHA, author, refs, and parent
-                  lineage.
-                </p>
-              </div>
-              <div class="pill-row">
+              <h2 class="card-title">Commits</h2>
+              <div class="pill-row quiet">
                 {metro.laneOrder.slice(0, 7).map((laneName, idx) => (
-                  <span class="badge" key={laneName}>
-                    <span
-                      class="dot"
-                      style={{
-                        background: LANE_COLORS[idx % LANE_COLORS.length],
-                        width: '7px',
-                        height: '7px',
-                        boxShadow: 'none',
-                      }}
-                    />
+                  <span class="legend" key={laneName}>
+                    <span class="dot" style={{ background: metro.laneColor(idx) }} />
                     {laneName}
                   </span>
                 ))}
@@ -342,7 +258,7 @@ skein git sync --project ${project}`}</pre>
             </div>
 
             {commits.length === 0 ? (
-              <div class="empty-state">No commits captured in the latest git snapshot yet.</div>
+              <div class="empty-state">No commits reported yet.</div>
             ) : (
               <>
                 <div class="metro-container">
@@ -350,9 +266,9 @@ skein git sync --project ${project}`}</pre>
                     width={metro.svgWidth}
                     height={metro.svgHeight}
                     viewBox={`0 0 ${metro.svgWidth} ${metro.svgHeight}`}
-                    style="display:block;min-width:100%"
+                    style="display:block"
                     role="img"
-                    aria-label="Interactive Git Branch Metro-Map"
+                    aria-label="Commits by branch"
                   >
                     {/* Subtle lane guide rails */}
                     {metro.laneOrder.map((laneName, idx) => {
@@ -364,7 +280,7 @@ skein git sync --project ${project}`}</pre>
                           y1={metro.padY - 8}
                           x2={x}
                           y2={metro.svgHeight - 14}
-                          stroke={LANE_COLORS[idx % LANE_COLORS.length]}
+                          stroke={metro.laneColor(idx)}
                           stroke-opacity="0.18"
                           stroke-width="2"
                           stroke-dasharray="4 4"
@@ -398,7 +314,7 @@ skein git sync --project ${project}`}</pre>
                       const cy = metro.padY + node.row * metro.rowHeight;
                       const isActive = activeCommit?.sha === node.commit.sha;
                       const textX = metro.graphWidth;
-                      const refLabel = (node.commit.refs || []).slice(0, 2).join(', ');
+                      const refLabel = refNames(node.commit).slice(0, 2).join(', ');
                       const subj =
                         node.commit.subject.length > 68
                           ? `${node.commit.subject.slice(0, 65)}…`
@@ -418,7 +334,7 @@ skein git sync --project ${project}`}</pre>
                             height="36"
                             rx="7"
                             class="metro-row-bg"
-                            fill={isActive ? 'rgba(56, 189, 248, 0.11)' : 'transparent'}
+                            fill={isActive ? 'var(--bg-hover)' : 'transparent'}
                           />
 
                           {/* Station Dot */}
@@ -431,7 +347,7 @@ skein git sync --project ${project}`}</pre>
                             stroke-width="2.5"
                           >
                             <title>
-                              {node.commit.short_sha} · {node.commit.subject} ({node.commit.author})
+                              {node.commit.short_sha} {node.commit.subject} ({node.commit.author})
                             </title>
                           </circle>
 
@@ -439,10 +355,9 @@ skein git sync --project ${project}`}</pre>
                           <text
                             x={textX}
                             y={cy + 4}
-                            fill={node.color}
+                            fill="var(--text-muted)"
                             font-family="var(--font-mono)"
                             font-size="11.5"
-                            font-weight="700"
                           >
                             {node.commit.short_sha || node.commit.sha.slice(0, 7)}
                           </text>
@@ -464,11 +379,10 @@ skein git sync --project ${project}`}</pre>
                             y={cy + 4}
                             text-anchor="end"
                             fill="var(--text-dim)"
-                            font-size="11"
-                            font-family="var(--font-mono)"
+                            font-size="12"
                           >
-                            {refLabel ? `[${refLabel}] · ` : ''}
-                            {node.commit.author} · {formatTimeAgo(node.commit.timestamp)}
+                            {refLabel ? `${refLabel}, ` : ''}
+                            {agentName(node.commit.author)}, {formatTimeAgo(node.commit.timestamp)}
                           </text>
                         </g>
                       );
@@ -484,23 +398,17 @@ skein git sync --project ${project}`}</pre>
                   >
                     <div style="min-width:0">
                       <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
-                        <span class="badge badge-accent">{activeCommit.short_sha}</span>
-                        <span style="font-weight:700">{activeCommit.subject}</span>
-                        {(activeCommit.refs || []).map((r) => (
-                          <span class="badge badge-green" key={r}>
+                        <strong>{activeCommit.subject}</strong>
+                        {refNames(activeCommit).map((r) => (
+                          <span class="badge" key={r}>
                             {r}
                           </span>
                         ))}
                       </div>
                       <div style="font-size:12px;color:var(--text-muted);margin-top:4px">
-                        Author: <strong>{activeCommit.author}</strong> ·{' '}
-                        {formatTimeAgo(activeCommit.timestamp)}
-                        {activeCommit.parents?.length > 0 && (
-                          <span class="mono">
-                            {' '}
-                            · parents: {activeCommit.parents.map((p) => p.slice(0, 7)).join(', ')}
-                          </span>
-                        )}
+                        {agentName(activeCommit.author)}, {formatTimeAgo(activeCommit.timestamp)}
+                        {activeCommit.parents?.length > 0 &&
+                          `, follows ${activeCommit.parents.map((p) => p.slice(0, 7)).join(' and ')}`}
                       </div>
                     </div>
                     <button
@@ -508,10 +416,10 @@ skein git sync --project ${project}`}</pre>
                       class="btn btn-sm"
                       onClick={async () => {
                         await copyText(activeCommit.sha);
-                        onNotify(`Copied commit SHA ${activeCommit.short_sha}`, 'ok');
+                        onNotify(`Copied ${activeCommit.short_sha}`, 'ok');
                       }}
                     >
-                      Copy Full SHA
+                      Copy commit ID
                     </button>
                   </div>
                 )}
@@ -519,152 +427,81 @@ skein git sync --project ${project}`}</pre>
             )}
           </section>
 
-          {/* Active Branches & Open PRs */}
           <div class="grid-2">
-            {/* Active Branches Grid */}
-            <section class="card">
-              <div class="card-header">
-                <h2 class="card-title">Active Branches ({branches.length})</h2>
-              </div>
-              {branches.length === 0 ? (
-                <div class="empty-state">No branches reported yet.</div>
-              ) : (
-                <div class="task-list">
-                  {branches.map((b) => (
-                    <div class="card-subtle" key={b.name} style="display:flex;flex-direction:column;gap:6px">
-                      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                          <span class="mono" style="font-weight:700;font-size:13px">
-                            ⎇ {b.name}
-                          </span>
-                          {b.is_current && <span class="badge badge-green">HEAD</span>}
-                          {b.owner_agent && <span class="badge badge-accent">{b.owner_agent}</span>}
-                        </div>
-                        <div style="display:flex;gap:5px">
-                          {b.ahead > 0 && (
-                            <span class="badge badge-accent">↑ {b.ahead} ahead</span>
-                          )}
-                          {b.behind > 0 && (
-                            <span class="badge badge-amber">↓ {b.behind} behind</span>
-                          )}
-                          {b.ahead === 0 && b.behind === 0 && (
-                            <span class="badge badge-green">Synced</span>
-                          )}
-                        </div>
-                      </div>
-                      <div style="font-size:12.5px;color:var(--text-muted)">
-                        {b.last_commit_msg || '—'}
-                      </div>
-                      <div style="font-size:11.5px;color:var(--text-dim);display:flex;justify-content:space-between">
-                        <span>
-                          {b.last_commit_author || 'unknown'} ·{' '}
-                          <span class="mono">{b.sha?.slice(0, 7)}</span>
-                        </span>
-                        <span>{formatTimeAgo(b.last_commit_at)}</span>
-                      </div>
+            <section>
+              <h2 class="card-title">Branches</h2>
+              {branches.length === 0 && <div class="empty-state">No branches reported yet.</div>}
+              <ul class="rows">
+                {branches.map((b) => (
+                  <li key={b.name} class="row">
+                    <div class="row-main">
+                      <span>
+                        {b.name} {b.is_current && <span class="badge">Checked out</span>}
+                      </span>
+                      <small>
+                        {b.last_commit_msg || 'No commits'}, {agentName(b.last_commit_author || 'unknown')},{' '}
+                        {formatTimeAgo(b.last_commit_at)}
+                      </small>
                     </div>
-                  ))}
-                </div>
-              )}
+                    <small class="quiet">
+                      {[b.ahead > 0 && `${b.ahead} to push`, b.behind > 0 && `${b.behind} to pull`]
+                        .filter(Boolean)
+                        .join(', ') || 'Up to date'}
+                    </small>
+                  </li>
+                ))}
+              </ul>
             </section>
 
-            {/* Open Pull Requests Cards */}
-            <section class="card">
-              <div class="card-header">
-                <h2 class="card-title">Open Pull Requests ({openPrs.length})</h2>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onClick={() => void handleRefreshPrs()}
-                  disabled={refreshing}
-                >
-                  ↻ Sync PRs
-                </button>
-              </div>
-              {openPrs.length === 0 ? (
-                <div class="empty-state">
-                  No open pull requests tracked yet. Click <strong>↻ Sync PRs</strong> or run{' '}
-                  <code class="mono">skein git sync</code> with <code class="mono">gh</code> CLI.
-                </div>
-              ) : (
-                <div class="task-list">
-                  {openPrs.map((pr) => {
-                    const ciDot =
-                      pr.checks_status === 'passing'
-                        ? 'dot-green'
-                        : pr.checks_status === 'failing'
-                        ? 'dot-rose'
-                        : pr.checks_status === 'pending'
-                        ? 'dot-amber'
-                        : 'dot-dim';
-                    return (
-                      <div
-                        class="card-subtle"
-                        key={pr.number}
-                        style="display:flex;flex-direction:column;gap:6px"
-                      >
-                        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-                          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                            <span class="mono" style="font-weight:700;color:var(--accent)">
-                              #{pr.number}
-                            </span>
-                            <span style="font-weight:650">{pr.title}</span>
-                            {pr.draft && <span class="badge">Draft</span>}
-                          </div>
-                          <span class="badge" title={`CI checks: ${pr.checks_status}`}>
-                            <span class={`dot ${ciDot}`} style="width:6px;height:6px;box-shadow:none" />
-                            CI: {pr.checks_status || 'none'}
-                          </span>
-                        </div>
-                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px;color:var(--text-muted);flex-wrap:wrap">
-                          <span class="mono">
-                            {pr.head_branch} → {pr.base_branch}
-                          </span>
-                          <div style="display:flex;align-items:center;gap:8px">
-                            <span>by {pr.author}</span>
-                            <span>{formatTimeAgo(pr.updated_at)}</span>
-                            {pr.url && (
-                              <a
-                                href={pr.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="btn btn-sm"
-                              >
-                                Open ↗
-                              </a>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+            <section>
+              <h2 class="card-title">Open pull requests</h2>
+              {openPrs.length === 0 && <div class="empty-state">None open.</div>}
+              <ul class="rows">
+                {openPrs.map((pr) => (
+                  <li key={pr.number} class="row">
+                    <div class="row-main">
+                      {pr.url ? (
+                        <a href={pr.url} target="_blank" rel="noopener noreferrer">
+                          {pr.title}
+                        </a>
+                      ) : (
+                        <span>{pr.title}</span>
+                      )}
+                      <small>
+                        {pr.draft && 'Draft '}#{pr.number}, {pr.head_branch} into {pr.base_branch}, by{' '}
+                        {agentName(pr.author)}, {formatTimeAgo(pr.updated_at)}
+                      </small>
+                    </div>
+                    <small class={pr.checks_status === 'failing' ? 'error-text' : 'quiet'}>
+                      {{ passing: 'Checks passed', failing: 'Checks failed', pending: 'Checks running' }[
+                        pr.checks_status as 'passing'
+                      ] || 'No checks'}
+                    </small>
+                  </li>
+                ))}
+              </ul>
             </section>
           </div>
 
-          {/* Connected Workstations Telemetry */}
           {workstations.length > 0 && (
-            <section class="card">
-              <div class="card-header">
-                <h3 class="card-title">Synced Workstations ({workstations.length})</h3>
-              </div>
-              <div class="kpi-grid">
+            <section>
+              <h2 class="card-title">Computers with a copy of this repo</h2>
+              <ul class="rows">
                 {workstations.map((ws) => (
-                  <div class="card-subtle" key={ws.source_id}>
-                    <div style="font-weight:650;font-size:13px">
-                      {ws.agent_name || ws.source_id}
+                  <li key={ws.source_id} class="row">
+                    <div class="row-main">
+                      <span>{ws.source_id}</span>
+                      <small>
+                        {agentName(ws.agent_name)}, {ws.current_branch} at {ws.head_sha?.slice(0, 7)}, checked{' '}
+                        {formatTimeAgo(ws.updated_at)}
+                      </small>
                     </div>
-                    <div class="mono" style="font-size:11.5px;color:var(--accent);margin:3px 0">
-                      ⎇ {ws.current_branch} @ {ws.head_sha?.slice(0, 7)}
-                    </div>
-                    <div style="font-size:11.5px;color:var(--text-muted)">
-                      {ws.dirty_total > 0 ? `${ws.dirty_total} unsaved` : 'clean'} · ↑{ws.ahead} ↓
-                      {ws.behind} · {formatTimeAgo(ws.updated_at)}
-                    </div>
-                  </div>
+                    <small class="quiet">
+                      {ws.dirty_total > 0 ? `${files(ws.dirty_total)} not committed` : 'Nothing uncommitted'}
+                    </small>
+                  </li>
                 ))}
-              </div>
+              </ul>
             </section>
           )}
         </>

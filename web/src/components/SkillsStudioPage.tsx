@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
 import { guest } from '../guest';
-import type { ProjectAgent, ProjectSkill, SkillBundle, SkillRevision } from '../types';
+import type { ProjectSkill, SkillBundle, SkillRevision } from '../types';
 import {
   AGENT_CATALOG,
   computeLineDiff,
@@ -10,22 +10,19 @@ import {
   renderMarkdownSafe,
   runtimeMeta,
 } from '../utils';
+import { ConfirmButton, Dialog, DialogHeader } from './ui';
 
 interface SkillsStudioPageProps {
   project: string;
-  projectAgents: ProjectAgent[];
   skills: ProjectSkill[];
   onRefreshSkills: () => Promise<void>;
-  onOpenConnect: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
 export function SkillsStudioPage({
   project,
-  projectAgents,
   skills,
   onRefreshSkills,
-  onOpenConnect,
   onNotify,
 }: SkillsStudioPageProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'proposed' | 'pinned'>('all');
@@ -117,7 +114,7 @@ export function SkillsStudioPage({
           author: 'user',
           change_reason: formReason.trim() || 'Created in Skills Studio',
         });
-        onNotify(`Created skill "${formTitle.trim()}"`, 'ok');
+        onNotify(`Added ${formTitle.trim()}`, 'ok');
       } else if (editingSkill) {
         await api.patchSkill(project, editingSkill.id, {
           title: formTitle.trim(),
@@ -129,12 +126,12 @@ export function SkillsStudioPage({
           change_reason: formReason.trim() || 'Edited in Skills Studio',
           author: 'user',
         });
-        onNotify(`Saved skill "${formTitle.trim()}"`, 'ok');
+        onNotify(`Saved ${formTitle.trim()}`, 'ok');
       }
       setEditingSkill(null);
       await onRefreshSkills();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not save skill', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not save the skill', 'error');
     } finally {
       setSavingSkill(false);
     }
@@ -145,9 +142,9 @@ export function SkillsStudioPage({
     try {
       const res = await api.bootstrapSkills(project, { force: false });
       await onRefreshSkills();
-      onNotify(`Bootstrapped ${res.created_count} starter skill(s) for active agents`, 'ok');
+      onNotify(res.created_count ? `Added ${res.created_count} starter skills` : 'You already have all starter skills', 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Bootstrap failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not add the starter skills', 'error');
     } finally {
       setBusyAction(false);
     }
@@ -163,7 +160,7 @@ export function SkillsStudioPage({
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Evolution failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not update the skills', 'error');
     } finally {
       setBusyAction(false);
     }
@@ -176,7 +173,7 @@ export function SkillsStudioPage({
       setBundlePreview(bundle);
       setBundleFileTab('AGENTS.md');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to compile AGENTS.md preview', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not show what agents get', 'error');
     } finally {
       setBusyAction(false);
     }
@@ -195,7 +192,7 @@ export function SkillsStudioPage({
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Pin toggle failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not change the pin', 'error');
     }
   }
 
@@ -207,9 +204,9 @@ export function SkillsStudioPage({
         author: 'user',
       });
       await onRefreshSkills();
-      onNotify(`Approved "${sk.title}" → active`, 'ok');
+      onNotify(`Approved ${sk.title}`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Approve failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not approve it', 'error');
     }
   }
 
@@ -217,9 +214,9 @@ export function SkillsStudioPage({
     try {
       await api.deleteSkill(project, sk.id);
       await onRefreshSkills();
-      onNotify(`Deleted skill "${sk.title}"`, 'ok');
+      onNotify(`Deleted ${sk.title}`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Delete failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not delete it', 'error');
     }
   }
 
@@ -232,7 +229,7 @@ export function SkillsStudioPage({
       setRevisions(list);
       setSelectedRev(list[0] || null);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not load revisions', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not load the versions', 'error');
       setRevisions([]);
       setSelectedRev(null);
     } finally {
@@ -245,9 +242,9 @@ export function SkillsStudioPage({
       await api.revertSkill(project, sk.id, version, 'user');
       await onRefreshSkills();
       setHistorySkill(null);
-      onNotify(`Reverted "${sk.title}" back to v${version}`, 'ok');
+      onNotify(`Brought back version ${version} of ${sk.title}`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Revert failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not bring it back', 'error');
     }
   }
 
@@ -272,102 +269,27 @@ export function SkillsStudioPage({
 
   return (
     <div class="page-wrap">
-      {/* Header */}
       <div class="page-header">
-        <div>
-          <h1 class="page-title">
-            ⚡ Skills &amp; Agents Studio
-            <span class="badge">{skills.length} skills</span>
-            {proposedCount > 0 && (
-              <span class="badge badge-amber">{proposedCount} awaiting approval</span>
-            )}
-          </h1>
-          <p class="page-subtitle">
-            Canonical skills compiled safely into <code class="mono">AGENTS.md</code> managed fences
-            + native <code class="mono">.agents/</code>, <code class="mono">.claude/</code> &amp;{' '}
-            <code class="mono">.gemini/</code> playbooks.
-          </p>
-        </div>
-
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button
-            type="button"
-            class="btn"
-            onClick={() => void handlePreviewBundle()}
-            disabled={busyAction}
-          >
-            👁 Preview AGENTS.md
-          </button>
-          <button
-            type="button"
-            class="btn"
-            hidden={!!guest()}
-            onClick={() => void handleBootstrap()}
-            disabled={busyAction}
-          >
-            Bootstrap Starter Pack
-          </button>
-          <button
-            type="button"
-            class="btn"
-            hidden={!!guest()}
-            onClick={() => void handleEvolve()}
-            disabled={busyAction}
-          >
-            ✦ Evolve Now
-          </button>
-          <button type="button" class="btn btn-primary" hidden={!!guest()} onClick={openNewSkill}>
-            + New Skill
-          </button>
-        </div>
-      </div>
-
-      {/* Active Project Agents Roster Bar */}
-      <section class="card">
-        <div class="card-header" style="margin-bottom:8px">
-          <div>
-            <h2 class="card-title">Active Project Agents ({projectAgents.filter((a) => a.enabled).length})</h2>
-            <p class="card-subtitle">
-              Swap or add agents anytime — every skill, task, memory &amp; git snapshot carries over
-              100%.
-            </p>
-          </div>
-          <button type="button" class="btn btn-sm btn-accent" hidden={!!guest()} onClick={onOpenConnect}>
-            + Connect / Swap Agent
-          </button>
-        </div>
-
+        <p class="page-subtitle">Instructions the agents here follow.</p>
         <div class="pill-row">
-          {projectAgents.length === 0 ? (
-            <span style="font-size:12.5px;color:var(--text-muted)">
-              No specific agents registered yet — click <strong>+ Connect / Swap Agent</strong> to
-              pick your team.
-            </span>
-          ) : (
-            projectAgents.map((ag) => {
-              const meta = runtimeMeta(ag.runtime);
-              return (
-                <span class="badge" key={ag.runtime} style="padding:4px 10px;font-size:12px">
-                  <span
-                    class="dot"
-                    style={{
-                      background:
-                        ag.presence_status === 'active'
-                          ? 'var(--green)'
-                          : ag.runner_online
-                          ? 'var(--amber)'
-                          : meta.color,
-                      boxShadow: 'none',
-                    }}
-                  />
-                  <strong>{ag.display_name || meta.label}</strong>
-                  <span style="color:var(--text-dim)">{ag.preferred_tier}</span>
-                </span>
-              );
-            })
+          <button type="button" class="btn btn-ghost" onClick={() => void handlePreviewBundle()} disabled={busyAction}>
+            See what agents get
+          </button>
+          {!guest() && (
+            <>
+              <button type="button" class="btn btn-ghost" onClick={() => void handleBootstrap()} disabled={busyAction}>
+                Add starter skills
+              </button>
+              <button type="button" class="btn btn-ghost" onClick={() => void handleEvolve()} disabled={busyAction}>
+                Learn from recent work
+              </button>
+              <button type="button" class="btn btn-primary" onClick={openNewSkill}>
+                New skill
+              </button>
+            </>
           )}
         </div>
-      </section>
+      </div>
 
       {/* Filter Bar */}
       <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap">
@@ -376,8 +298,8 @@ export function SkillsStudioPage({
             [
               ['all', `All (${skills.length})`],
               ['active', `Active (${skills.filter((s) => s.status === 'active').length})`],
-              ['proposed', `Proposed (${proposedCount})`],
-              ['pinned', `📌 Pinned (${skills.filter((s) => s.pinned).length})`],
+              ['proposed', `Waiting for approval (${proposedCount})`],
+              ['pinned', `Pinned (${skills.filter((s) => s.pinned).length})`],
             ] as const
           ).map(([id, label]) => (
             <button
@@ -393,13 +315,14 @@ export function SkillsStudioPage({
 
         <select
           class="select"
+          aria-label="Show skills for"
           value={agentFilter}
           onChange={(e) => setAgentFilter((e.target as HTMLSelectElement).value)}
         >
-          <option value="all">Target: All Agents</option>
+          <option value="all">For any agent</option>
           {AGENT_CATALOG.map((a) => (
             <option key={a.id} value={a.id}>
-              Target: {a.short}
+              For {a.short}
             </option>
           ))}
         </select>
@@ -407,124 +330,68 @@ export function SkillsStudioPage({
 
       {/* Skills Grid */}
       {filteredSkills.length === 0 ? (
-        <section class="card empty-state">
-          No skills match this filter. Click <strong>Bootstrap Starter Pack</strong> or{' '}
-          <strong>+ New Skill</strong> to get started.
-        </section>
+        <div class="empty-state">No skills here. Add the starter skills, or write your own.</div>
       ) : (
-        <div class="grid-2">
+        <ul class="rows">
           {filteredSkills.map((sk) => (
-            <article class="card" key={sk.id} style="display:flex;flex-direction:column;gap:10px">
-              <div class="card-header" style="margin-bottom:0">
-                <div style="min-width:0">
-                  <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
-                    <h3 class="card-title">{sk.title}</h3>
-                    <span class="badge badge-accent">v{sk.version}</span>
-                    {sk.pinned && <span class="badge badge-amber">📌 Pinned</span>}
-                    {sk.status === 'proposed' && (
-                      <span class="badge badge-amber">Proposed</span>
-                    )}
-                  </div>
-                  <div class="mono" style="font-size:11px;color:var(--text-dim);margin-top:2px">
-                    {sk.slug} · {sk.trigger_mode} · {sk.source} · {formatTimeAgo(sk.updated_at)}
-                  </div>
-                </div>
+            <li class="row skill" key={sk.id}>
+              <div class="row-main">
+                <span>
+                  <strong>{sk.title}</strong> {sk.pinned && <span class="badge">Pinned</span>}{' '}
+                  {sk.status === 'proposed' && <span class="badge badge-amber">Waiting for approval</span>}
+                </span>
+                <p class="card-subtitle">{sk.description}</p>
+                <small>
+                  {{
+                    always_on: 'Always on',
+                    on_demand: 'Used when relevant',
+                    file_glob: `Used for ${(sk.file_globs || []).join(', ') || 'some files'}`,
+                  }[sk.trigger_mode as 'always_on'] || sk.trigger_mode}
+                  , for{' '}
+                  {(sk.target_agents || ['*'])
+                    .map((t) => (t === '*' ? 'every agent' : runtimeMeta(t).short))
+                    .join(', ')}
+                  . Version {sk.version}, {formatTimeAgo(sk.updated_at)}
+                </small>
+                <details>
+                  <summary>Read it</summary>
+                  <div class="card-subtle md-view" dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(sk.body_md) }} />
+                </details>
               </div>
-
-              <p style="margin:0;font-size:13px;color:var(--text-muted)">{sk.description}</p>
-
-              <div class="pill-row">
-                {(sk.target_agents || ['*']).map((t) => (
-                  <span class="badge" key={t}>
-                    {t === '*' ? 'Universal (*)' : runtimeMeta(t).short}
-                  </span>
-                ))}
-                {(sk.file_globs || []).map((g) => (
-                  <span class="badge badge-accent" key={g}>
-                    {g}
-                  </span>
-                ))}
-              </div>
-
-              <div
-                class="card-subtle md-view"
-                style="max-height:170px;overflow-y:auto;font-size:12.5px"
-                dangerouslySetInnerHTML={{ __html: renderMarkdownSafe(sk.body_md) }}
-              />
-
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-top:auto">
-                <div style="display:flex;gap:6px;flex-wrap:wrap">
-                  {sk.status === 'proposed' && !guest() && (
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-accent"
-                      onClick={() => void handleApproveProposed(sk)}
-                    >
-                      ✓ Approve
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    hidden={!!guest()}
-                    onClick={() => openEditSkill(sk)}
-                  >
-                    Edit
+              <div class="row-actions">
+                {sk.status === 'proposed' && !guest() && (
+                  <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleApproveProposed(sk)}>
+                    Approve
                   </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void openHistory(sk)}
-                  >
-                    Diff / Revert
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    hidden={!!guest()}
-                    onClick={() => void handleTogglePin(sk)}
-                  >
-                    {sk.pinned ? 'Unpin' : '📌 Pin'}
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  class="btn btn-sm btn-danger"
-                  hidden={!!guest()}
-                  onClick={() => void handleDeleteSkill(sk)}
-                >
-                  Delete
+                )}
+                <button type="button" class="btn btn-sm btn-ghost" onClick={() => void openHistory(sk)}>
+                  Versions
                 </button>
+                {!guest() && (
+                  <>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={() => void handleTogglePin(sk)}>
+                      {sk.pinned ? 'Unpin' : 'Pin'}
+                    </button>
+                    <button type="button" class="btn btn-sm btn-ghost" onClick={() => openEditSkill(sk)}>
+                      Edit
+                    </button>
+                    <ConfirmButton label="Delete" ask="Delete for good?" onConfirm={() => void handleDeleteSkill(sk)} />
+                  </>
+                )}
               </div>
-            </article>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
 
       {/* Compiled AGENTS.md & Native Files Preview Modal */}
       {bundlePreview && (
-        <div class="modal-backdrop" onClick={() => setBundlePreview(null)}>
-          <div class="modal" style="max-width:820px" onClick={(e) => e.stopPropagation()}>
-            <div class="card-header">
-              <div>
-                <h3 class="card-title">
-                  Compiled Universal Harness Preview
-                  <span class="badge badge-green">{bundlePreview.skill_count} skills</span>
-                </h3>
-                <p class="card-subtitle">
-                  Only content inside <code class="mono">&lt;!-- SKEIN:MANAGED:START/END --&gt;</code>{' '}
-                  is synced — your custom notes are never overwritten.
-                </p>
-              </div>
-              <button
-                type="button"
-                class="icon-btn"
-                onClick={() => setBundlePreview(null)}
-              >
-                ✕
-              </button>
-            </div>
+        <Dialog label="What agents get" wide onClose={() => setBundlePreview(null)}>
+            <DialogHeader
+              title="What agents get"
+              subtitle={`${bundlePreview.skill_count} skills, written into the files each tool reads. Skein only changes its own section and never your text.`}
+              onClose={() => setBundlePreview(null)}
+            />
 
             <div class="pill-row" style="margin-bottom:12px">
               <button
@@ -532,7 +399,7 @@ export function SkillsStudioPage({
                 class={`filter-pill ${bundleFileTab === 'AGENTS.md' ? 'active' : ''}`}
                 onClick={() => setBundleFileTab('AGENTS.md')}
               >
-                AGENTS.md (Managed Fence)
+                AGENTS.md
               </button>
               {(bundlePreview.files || []).map((f) => (
                 <button
@@ -558,7 +425,7 @@ export function SkillsStudioPage({
                   </pre>
                   <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
                     <span class="mono" style="font-size:11.5px;color:var(--text-dim)">
-                      Run locally: skein skills sync --project {project}
+                      skein skills sync --project {project}
                     </span>
                     <button
                       type="button"
@@ -568,39 +435,28 @@ export function SkillsStudioPage({
                         onNotify(`Copied ${bundleFileTab}`, 'ok');
                       }}
                     >
-                      Copy Content
+                      Copy
                     </button>
                   </div>
                 </>
               );
             })()}
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Version History, Diff & 1-Click Revert Modal */}
       {historySkill && (
-        <div class="modal-backdrop" onClick={() => setHistorySkill(null)}>
-          <div class="modal" style="max-width:820px" onClick={(e) => e.stopPropagation()}>
-            <div class="card-header">
-              <div>
-                <h3 class="card-title">
-                  History &amp; Diff — {historySkill.title}
-                  <span class="badge badge-accent">current v{historySkill.version}</span>
-                </h3>
-                <p class="card-subtitle">
-                  Compare any past revision against the current version and revert in 1 click.
-                </p>
-              </div>
-              <button type="button" class="icon-btn" onClick={() => setHistorySkill(null)}>
-                ✕
-              </button>
-            </div>
+        <Dialog label={`Versions of ${historySkill.title}`} wide onClose={() => setHistorySkill(null)}>
+            <DialogHeader
+              title={historySkill.title}
+              subtitle={`Compare an older version with the current one, version ${historySkill.version}.`}
+              onClose={() => setHistorySkill(null)}
+            />
 
             {loadingRev ? (
-              <div class="empty-state">Loading skill revision history…</div>
+              <div class="empty-state">Loading…</div>
             ) : revisions.length === 0 ? (
-              <div class="empty-state">No previous revisions stored yet.</div>
+              <div class="empty-state">There are no older versions.</div>
             ) : (
               <div style="display:flex;flex-direction:column;gap:12px">
                 <div class="pill-row">
@@ -611,7 +467,7 @@ export function SkillsStudioPage({
                       class={`filter-pill ${selectedRev?.id === r.id ? 'active' : ''}`}
                       onClick={() => setSelectedRev(r)}
                     >
-                      v{r.version} · {r.author} · {formatTimeAgo(r.created_at)}
+                      Version {r.version}, {formatTimeAgo(r.created_at)}
                     </button>
                   ))}
                 </div>
@@ -620,10 +476,10 @@ export function SkillsStudioPage({
                   <>
                     <div class="card-subtle" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
                       <div style="font-size:12.5px">
-                        <strong>Comparing v{selectedRev.version} → current v{historySkill.version}</strong>
+                        <strong>What changed since version {selectedRev.version}</strong>
                         {selectedRev.change_reason && (
                           <div style="color:var(--text-muted);font-size:12px">
-                            Reason: {selectedRev.change_reason}
+                            {selectedRev.change_reason}
                           </div>
                         )}
                       </div>
@@ -634,7 +490,7 @@ export function SkillsStudioPage({
                         disabled={selectedRev.version === historySkill.version}
                         onClick={() => void handleRevert(historySkill, selectedRev.version)}
                       >
-                        ↺ Revert to v{selectedRev.version}
+                        Bring back version {selectedRev.version}
                       </button>
                     </div>
 
@@ -650,22 +506,16 @@ export function SkillsStudioPage({
                 )}
               </div>
             )}
-          </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Create / Edit Skill Modal */}
       {editingSkill && (
-        <div class="modal-backdrop" onClick={() => setEditingSkill(null)}>
-          <div class="modal" style="max-width:680px" onClick={(e) => e.stopPropagation()}>
-            <div class="card-header">
-              <h3 class="card-title">
-                {editingSkill === 'new' ? '+ Create Project Skill' : `Edit Skill: ${editingSkill.title}`}
-              </h3>
-              <button type="button" class="icon-btn" onClick={() => setEditingSkill(null)}>
-                ✕
-              </button>
-            </div>
+        <Dialog label="Skill" onClose={() => setEditingSkill(null)}>
+            <DialogHeader
+              title={editingSkill === 'new' ? 'New skill' : editingSkill.title}
+              onClose={() => setEditingSkill(null)}
+            />
 
             <form onSubmit={saveSkillForm} style="display:flex;flex-direction:column;gap:12px">
               <div class="form-grid">
@@ -674,16 +524,16 @@ export function SkillsStudioPage({
                   <input
                     class="input"
                     required
-                    placeholder="Rust Workspace Guardrails"
+                    placeholder="Database changes"
                     value={formTitle}
                     onInput={(e) => setFormTitle((e.target as HTMLInputElement).value)}
                   />
                 </div>
                 <div class="field">
-                  <label>Slug (optional)</label>
+                  <label>Short name (optional)</label>
                   <input
                     class="input mono"
-                    placeholder="rust-workspace-guardrails"
+                    placeholder="database-changes"
                     disabled={editingSkill !== 'new'}
                     value={formSlug}
                     onInput={(e) => setFormSlug((e.target as HTMLInputElement).value)}
@@ -692,11 +542,11 @@ export function SkillsStudioPage({
               </div>
 
               <div class="field">
-                <label>Description</label>
+                <label>When should agents use it?</label>
                 <input
                   class="input"
                   required
-                  placeholder="When and why agents should apply this skill"
+                  placeholder="Before changing a table"
                   value={formDesc}
                   onInput={(e) => setFormDesc((e.target as HTMLInputElement).value)}
                 />
@@ -704,19 +554,19 @@ export function SkillsStudioPage({
 
               <div class="form-grid">
                 <div class="field">
-                  <label>Trigger Mode</label>
+                  <label>Use it</label>
                   <select
                     class="select"
                     value={formTrigger}
                     onChange={(e) => setFormTrigger((e.target as HTMLSelectElement).value)}
                   >
-                    <option value="always_on">always_on (compiled into AGENTS.md)</option>
-                    <option value="on_demand">on_demand (loaded when relevant)</option>
-                    <option value="file_glob">file_glob (matched by file patterns)</option>
+                    <option value="always_on">Always</option>
+                    <option value="on_demand">When it is relevant</option>
+                    <option value="file_glob">For certain files</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label>File Globs (comma-separated, optional)</label>
+                  <label>Files, separated by commas</label>
                   <input
                     class="input mono"
                     placeholder="crates/**/*.rs, web/src/**/*.tsx"
@@ -727,14 +577,14 @@ export function SkillsStudioPage({
               </div>
 
               <div class="field">
-                <label>Target Agents</label>
+                <label>For</label>
                 <div class="pill-row">
                   <button
                     type="button"
                     class={`filter-pill ${formTargets.includes('*') ? 'active' : ''}`}
                     onClick={() => toggleFormTarget('*')}
                   >
-                    Universal (*)
+                    Every agent
                   </button>
                   {AGENT_CATALOG.map((a) => (
                     <button
@@ -750,7 +600,7 @@ export function SkillsStudioPage({
               </div>
 
               <div class="field">
-                <label>Skill Markdown Body (≤ 4,000 chars recommended)</label>
+                <label>Instructions (Markdown, best under 4,000 characters)</label>
                 <textarea
                   class="textarea mono"
                   style="min-height:170px;font-size:12.5px"
@@ -761,10 +611,10 @@ export function SkillsStudioPage({
               </div>
 
               <div class="field">
-                <label>Change Reason (logged in revision history)</label>
+                <label>Why this change? (optional)</label>
                 <input
                   class="input"
-                  placeholder="e.g. Added strict API contract check"
+                  placeholder="Shown in the list of versions"
                   value={formReason}
                   onInput={(e) => setFormReason((e.target as HTMLInputElement).value)}
                 />
@@ -775,12 +625,11 @@ export function SkillsStudioPage({
                   Cancel
                 </button>
                 <button type="submit" class="btn btn-primary" disabled={savingSkill}>
-                  {savingSkill ? 'Saving…' : 'Save Skill'}
+                  {savingSkill ? 'Saving…' : 'Save skill'}
                 </button>
               </div>
             </form>
-          </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

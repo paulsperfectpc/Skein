@@ -4,6 +4,7 @@ import { ApiError, api } from '../api';
 import { expiresIn, findInvite, getInvite, setGuest, setInvite } from '../guest';
 import type { GuestSession } from '../types';
 import { copyText } from '../utils';
+import { Dialog, DialogHeader } from './ui';
 
 /** Everything under /join: asks for a key if there is none, then opens the one shared project. */
 export function GuestRoom() {
@@ -98,7 +99,7 @@ export function GuestBanner({ session }: { session: GuestSession }) {
   }, []);
   return (
     <div class="guest-banner" role="status">
-      Guest Session · {session.label} · {expiresIn(session.expires_at)}
+      You are a guest here, {session.label}. Your access {session.expires_at ? expiresIn(session.expires_at) : 'does not expire'}.
     </div>
   );
 }
@@ -119,20 +120,12 @@ export function GuestConnectModal({
     { label: 'Instructions page', text: session.connect_url },
   ];
   return (
-    <div class="modal-backdrop" onClick={onClose}>
-      <div class="modal" role="dialog" aria-label="Connect My Agent" onClick={(e) => e.stopPropagation()}>
-        <div class="card-header">
-          <div>
-            <h2 class="card-title">Connect My Agent</h2>
-            <p class="card-subtitle">
-              Paste the prompt into Claude, Codex, Gemini or Cursor. Your agent gets the same access
-              as you, only in {session.project_name}.
-            </p>
-          </div>
-          <button type="button" class="icon-btn" onClick={onClose} aria-label="Close">
-            ✕
-          </button>
-        </div>
+    <Dialog label="Connect my agent" onClose={onClose}>
+      <DialogHeader
+        title="Connect my agent"
+        subtitle={`Paste the prompt into Claude, Codex, Gemini or Cursor. Your agent gets the same access as you, only in ${session.project_name}.`}
+        onClose={onClose}
+      />
         {blocks.map((b) => (
           <div key={b.label} style="margin-bottom:14px">
             <div class="card-header" style="margin-bottom:6px">
@@ -152,7 +145,6 @@ export function GuestConnectModal({
           </div>
         ))}
         <div class="warning-banner">These contain your guest key. Do not post or commit them.</div>
-      </div>
-    </div>
+    </Dialog>
   );
 }

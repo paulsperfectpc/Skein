@@ -19,13 +19,15 @@ export const can = (scope: keyof InviteScopes) => !current || current.scopes[sco
 /** Views the current user may open. For the host that is all of them. */
 export function allowedViews(): ActiveView[] {
   const views: Array<[ActiveView, boolean]> = [
-    ['overview', !guest()],
-    ['workspace', true],
+    ['home', true],
+    ['files', can('can_use_scratch')],
     ['git', can('can_view_git')],
     ['memory', can('can_read_memory')],
     ['skills', can('can_view_skills')],
     ['plans', can('can_read_plans')],
     ['settings', !guest()],
+    ['projects', !guest()],
+    ['global', !guest()],
   ];
   return views.filter(([, ok]) => ok).map(([view]) => view);
 }

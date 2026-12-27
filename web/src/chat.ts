@@ -1,0 +1,204 @@
+import type { Conversation, Message, ProjectAgent, WakeRequest, WakeRunner, WorkStep } from './types';
+import { displayHandle, extractScratchHandles, runtimeMeta } from './utils.ts';
+
+/** What happens to a message sent to this agent: read now, wakes it, or waits for its next start. */
+export type Reach = 'awake' | 'wakes' | 'waits';
+
+export interface Agent {
+  /** One agent on one computer, such as "claude@studio-mac". */
+  id: string;
+  name: string;
+  runtime: string;
+  computer: string;
+  reach: Reach;
+  configured: boolean;
+  /** Milliseconds, 0 when it was never seen. */
+  lastSeen: number;
+  conversation?: Conversation | null;
+}
+
+export interface ChatMessage {
+  key: string;
+  mine: boolean;
+  person: boolean;
+  sender: string;
+  runtime: string;
+  /** Not said by anyone: an agent started a new conversation. */
+  line: boolean;
+  /** Names of the agents it was sent to. Empty means everyone. */
+  to: string[];
+  text: string;
+  /** The wake it answers, to look up how the agent got there. */
+  wakeId: string;
+  /** The Hub cut this message. The whole text is stored under this handle. */
+  cutHandle: string;
+  files: string[];
+  at: number;
+}
+
+export const runtimeOf = (name: string) => runtimeMeta(name).id;
+export const isPerson = (m: Message) => m.sender_type === 'human' || m.sender_type === 'guest';
+export const isOnline = (r: WakeRunner) => r.is_online !== false && r.status !== 'offline';
+const isEveryone = (name: string) => /^(all|everyone|\*)?$/i.test(name.trim());
+
+/** "Claude Code / Desktop" is a product name, "Claude" is who you are talking to. */
+export function agentName(raw: string, agents: Agent[] = []): string {
+  const known = agents.find((a) => a.id.toLowerCase() === raw.toLowerCase());
+  if (known) return known.name;
+  const meta = runtimeMeta(raw);
+  const [plain, computer] = raw.toLowerCase().split('@');
+  const generic = plain === meta.id || plain === meta.label.toLowerCase() || plain === `${meta.id}-code`;
+  if (!generic) return raw;
+  return computer && agents.some((a) => a.name === meta.short) ? `${meta.short} on ${computer}` : meta.short;
+}
+
+const REACH: Record<ProjectAgent['state'], Reach> = { awake: 'awake', wakeable: 'wakes', offline: 'waits' };
+
+/** Everyone who works or ever worked in the project, one entry per agent and computer. */
+export function toAgents(roster: ProjectAgent[]): Agent[] {
+  const list = roster.map((a) => ({
+    id: a.agent_id,
+    name: agentName(a.display_name || a.runtime),
+    runtime: runtimeOf(a.runtime),
+    computer: a.computer,
+    reach: REACH[a.state],
+    configured: a.configured && a.enabled,
+    lastSeen: Date.parse(a.last_seen_at || '') || 0,
+    conversation: a.conversation,
+  }));
+  // The computer only matters when the name alone does not say who is meant.
+  const twice = (a: Agent) => a.computer && list.some((b) => b.id !== a.id && b.name === a.name);
+  return list.map((a) => (twice(a) ? { ...a, name: `${a.name} on ${a.computer}` } : a));
+}
+
+/** Removes what the Hub puts around a message: the tag, the cut mark, and the list of files. */
+function cleanText(m: Message): string {
+  let text = m.text;
+  if (m.tag && text.startsWith(`[${m.tag}]`)) text = text.slice(m.tag.length + 2);
+  if (m.spilled_handle) text = text.replace(/body:#?o\w+.*$/s, '');
+  return text.replace(/\n+Files:(\s+#o[a-f0-9]+)+\s*$/i, '').trim();
+}
+
+/**
+ * Splits the board into the conversation (people, and agents talking to people or to everyone)
+ * and the rest (agents talking to each other, repeats, system notes), which goes to the activity log.
+ */
+export function splitMessages(
+  messages: Message[],
+  isMe: (m: Message) => boolean,
+  agents: Agent[] = []
+): { chat: ChatMessage[]; internal: Message[] } {
+  const people = new Set(['user', 'human', 'you']);
+  for (const m of messages) if (isPerson(m)) people.add(m.sender.toLowerCase());
+
+  const isLine = (m: Message) => m.sender_type === 'system' && m.tag === 'CONVERSATION';
+  const inChat = (m: Message) =>
+    isPerson(m) ||
+    isLine(m) ||
+    (m.sender_type !== 'system' &&
+      (isEveryone(m.recipient) || people.has(m.recipient.toLowerCase())));
+
+  // Before v3, a computer posted an agent's output also when the agent had already answered itself.
+  const isRepeat = (i: number) => {
+    if (messages[i].tag !== 'WAKE-REPLY' || messages[i].wake_id) return false;
+    const runtime = runtimeOf(messages[i].sender);
+    for (let j = i - 1; j >= 0; j--) {
+      const m = messages[j];
+      if (isPerson(m)) {
+        if (isEveryone(m.recipient) || runtimeOf(m.recipient) === runtime) return false;
+      } else if (inChat(m) && m.tag !== 'WAKE-REPLY' && runtimeOf(m.sender) === runtime) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const chat: ChatMessage[] = [];
+  const internal: Message[] = [];
+  messages.forEach((m, i) => {
+    if (!inChat(m) || isRepeat(i)) {
+      internal.push(m);
+      return;
+    }
+    const person = isPerson(m);
+    const cutHandle = m.spilled_handle ? displayHandle(m.spilled_handle) : '';
+    chat.push({
+      key: String(m.id),
+      mine: isMe(m),
+      person,
+      // Before v3, guests were stored as "Alex (inv_123)".
+      sender: person ? m.sender.replace(/ \([^)]*\)$/, '') : agentName(m.sender_agent_id || m.sender, agents),
+      runtime: runtimeOf(m.sender_agent_id || m.sender),
+      line: isLine(m),
+      to: person && !isEveryone(m.recipient) ? m.recipient.split(', ').map((r) => agentName(r, agents)) : [],
+      text: cleanText(m),
+      wakeId: (!person && m.wake_id) || '',
+      cutHandle,
+      files: [...new Set([...(m.attachments || []).map(displayHandle), ...extractScratchHandles(m.text)])].filter(
+        (h) => h !== cutHandle
+      ),
+      at: Date.parse(m.created_at) || 0,
+    });
+  });
+  return { chat, internal };
+}
+
+const WAKE_LIMIT_MS = 15 * 60_000; // Without news for this long, a computer is not going to answer.
+
+/** One line per agent that is starting, working, or failed to start. */
+export function wakeLines(
+  wakes: WakeRequest[],
+  chat: ChatMessage[],
+  agents: Agent[],
+  now = Date.now()
+): Array<{ id: string; agent: string; runtime: string; name: string; doing: 'waking up' | 'working' | 'failed'; text: string }> {
+  const latest = new Map<string, WakeRequest>();
+  for (const w of wakes) {
+    const agent = w.target_agent_id || w.target_agent;
+    const known = latest.get(agent);
+    if (!known || Date.parse(w.created_at) > Date.parse(known.created_at)) latest.set(agent, w);
+  }
+  const lastChat = chat.length ? chat[chat.length - 1].at : 0;
+  const lines = Array.from(latest, ([agent, w]) => {
+    const name = isEveryone(agent) ? 'An agent' : agentName(agent, agents);
+    const updated = Date.parse(w.updated_at) || 0;
+    const recent = now - updated < WAKE_LIMIT_MS;
+    const line = (doing: 'waking up' | 'working' | 'failed', text = `${name} is ${doing}`) => [
+      { id: w.id, agent, runtime: runtimeOf(agent), name, doing, text },
+    ];
+    const talk = agents.find((a) => a.id === agent)?.conversation?.state;
+    if (talk === 'working') return line('working');
+    if (w.status === 'failed' || w.status === 'rejected') {
+      if (updated < lastChat) return [];
+      return line('failed', `${name} could not start${w.result_note ? `: ${w.result_note}` : ''}`);
+    }
+    if (recent && w.status === 'running') return line('working');
+    if (recent && (w.status === 'dispatched' || (w.status === 'queued' && w.runner_id))) {
+      // Its program is still open, so there is nothing to wait for.
+      return line(talk === 'ready' ? 'working' : 'waking up');
+    }
+    return [];
+  });
+  return lines.flat();
+}
+
+/** Later steps win: they are the same step, further along. */
+export const mergeSteps = (a: WorkStep[], b: WorkStep[]): WorkStep[] =>
+  [...new Map([...a, ...b].map((s) => [s.n, s])).values()].sort((x, y) => x.n - y.n);
+
+const TOOLS: Array<[RegExp, string, string]> = [
+  [/web|url|fetch/i, 'Looking up', 'Looked up'],
+  [/read|view/i, 'Reading', 'Read'],
+  [/edit|write|replace|patch/i, 'Changing', 'Changed'],
+  [/bash|command|shell/i, 'Running', 'Ran'],
+  [/grep|glob|search|find|list/i, 'Searching', 'Searched'],
+];
+
+/** Every tool has its own names for the same few things, so this says them in plain words. */
+export function stepText(s: WorkStep): { does: string; what: string } {
+  if (s.kind !== 'tool') return { does: s.text || 'Thinking', what: '' };
+  const tool = s.tool || 'a tool';
+  const known = s.text && !tool.startsWith('mcp__') ? TOOLS.find(([names]) => names.test(tool)) : undefined;
+  if (known) return { does: known[s.done ? 2 : 1], what: s.text };
+  return { does: `${s.done ? 'Used' : 'Using'} ${tool.replace(/^mcp__/, '').replace(/__/g, ' ')}`, what: s.text };
+}

@@ -3,6 +3,7 @@ import { api } from '../api';
 import { expiresIn } from '../guest';
 import type { CreatedInvite, Invite, InviteScopes, ProjectEncryption, WireTier } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
+import { ConfirmButton } from './ui';
 
 interface SharePanelProps {
   project: string;
@@ -111,7 +112,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
 
   async function copy(text: string, what: string) {
     const ok = await copyText(text);
-    onNotify(ok ? `Copied ${what}` : `Select the ${what} and copy it`, ok ? 'ok' : 'info');
+    onNotify(ok ? `Copied ${what}` : 'Copying is blocked here. Select the text instead.', ok ? 'ok' : 'info');
   }
 
   return (
@@ -127,14 +128,14 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
 
       <form class="card" onSubmit={create} style="display:flex;flex-direction:column;gap:14px">
         <div>
-          <h2 class="card-title">Share with Friends</h2>
+          <h2 class="card-title">Invite someone</h2>
           <p class="card-subtitle">
-            Creates a key that opens only <strong>{project}</strong>, with the permissions you pick.
+            They get a link that opens only this project, with the permissions you choose.
           </p>
         </div>
         <div class="form-grid">
           <div class="field">
-            <label for="share-label">Friend's name</label>
+            <label for="share-label">Name</label>
             <input
               id="share-label"
               class="input"
@@ -146,7 +147,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
             />
           </div>
           <div class="field">
-            <label for="share-expiry">Key stops working after</label>
+            <label for="share-expiry">The link stops working after</label>
             <select
               id="share-expiry"
               class="select"
@@ -161,7 +162,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
             </select>
           </div>
           <div class="field">
-            <label for="share-uses">Times it can be joined (0 = no limit)</label>
+            <label for="share-uses">How often it can be used (0 means no limit)</label>
             <input
               id="share-uses"
               class="input mono"
@@ -179,13 +180,13 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
               value={tier}
               onChange={(e) => setTier((e.target as HTMLSelectElement).value as WireTier)}
             >
-              <option value="T0">T0 · 80 characters</option>
-              <option value="T1">T1 · 280 characters</option>
-              <option value="T2">T2 · 800 characters</option>
+              <option value="T0">80 characters</option>
+              <option value="T1">280 characters</option>
+              <option value="T2">800 characters</option>
             </select>
           </div>
           <div class="field">
-            <label for="share-address">Public address of this Hub (optional)</label>
+            <label for="share-address">Address of this Hub from outside (optional)</label>
             <input
               id="share-address"
               class="input mono"
@@ -206,7 +207,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
           </div>
         </div>
         <fieldset class="scope-grid">
-          <legend>What this friend can do</legend>
+          <legend>They can</legend>
           {SCOPES.map((s) => (
             <label key={s.id}>
               <input
@@ -226,14 +227,14 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
           </div>
         )}
         <button type="submit" class="btn btn-primary" disabled={busy} style="align-self:flex-start">
-          Create Guest Key
+          Create link
         </button>
       </form>
 
       {created && (
         <section class="card" aria-live="polite">
-          <h2 class="card-title">Key ready for {created.invite.label}</h2>
-          <p class="card-subtitle">Copy it now. The key is not stored, so it cannot be shown again.</p>
+          <h2 class="card-title">The link for {created.invite.label} is ready</h2>
+          <p class="card-subtitle">Copy it now. It is not stored, so it cannot be shown again.</p>
           <pre class="prompt-box">{link}</pre>
           {isPrivateHost(link) && (
             <div class="warning-banner" style="margin:10px 0">
@@ -242,15 +243,15 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
             </div>
           )}
           <div class="pill-row" style="margin-top:10px">
-            <button type="button" class="btn btn-primary" onClick={() => void copy(link, 'guest link')}>
-              Copy Guest Link
+            <button type="button" class="btn btn-primary" onClick={() => void copy(link, 'the link')}>
+              Copy link
             </button>
             <button
               type="button"
-              class="btn btn-accent"
-              onClick={() => void copy(publicText(created.friend_prompt), 'friend agent prompt')}
+              class="btn"
+              onClick={() => void copy(publicText(created.friend_prompt), 'the prompt')}
             >
-              Copy Friend Agent Prompt
+              Copy a prompt for their agent
             </button>
           </div>
         </section>
@@ -258,33 +259,40 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
 
       <section class="card">
         <h2 class="card-title">
-          Guest keys <span class="badge">{invites.filter((i) => i.status === 'active').length} active</span>
+          People with a link
         </h2>
         {invites.length === 0 && <div class="empty-state">Nobody has been invited yet.</div>}
         {invites.map((inv) => (
           <div class="card-subtle invite-row" key={inv.id}>
             <div>
               <strong>{inv.label}</strong>{' '}
-              <span class={`badge ${inv.status === 'active' ? 'badge-green' : ''}`}>{inv.status}</span>
+              {inv.status !== 'active' && <span class="badge">{inv.status}</span>}{' '}
               {inv.scopes.can_wake_runners && <span class="badge badge-amber">can start agents</span>}
               <div class="card-subtitle">
-                <span class="mono">{inv.token_prefix}…</span> · {expiresIn(inv.expires_at)} · joined{' '}
-                {inv.use_count}
-                {inv.max_uses > 0 ? ` of ${inv.max_uses}` : ''} time(s) ·{' '}
-                {inv.last_used_at ? `last seen ${formatTimeAgo(inv.last_used_at)}` : 'not used yet'}
+                {[
+                  inv.last_used_at ? `Last seen ${formatTimeAgo(inv.last_used_at)}` : 'Not used yet',
+                  `used ${inv.use_count}${inv.max_uses > 0 ? ` of ${inv.max_uses}` : ''} times`,
+                  expiresIn(inv.expires_at),
+                  `starts with ${inv.token_prefix}`,
+                ].join(', ')}
               </div>
             </div>
             {inv.status === 'active' && (
-              <button type="button" class="btn btn-sm btn-danger" disabled={busy} onClick={() => void kick(inv)}>
-                Kick
-              </button>
+              <div class="row-actions">
+                <ConfirmButton
+                  label="Remove access"
+                  ask="Their link stops working."
+                  disabled={busy}
+                  onConfirm={() => void kick(inv)}
+                />
+              </div>
             )}
           </div>
         ))}
       </section>
 
       <section class="card">
-        <h2 class="card-title">Encryption for this project</h2>
+        <h2 class="card-title">Encryption</h2>
         <label class="switch-row">
           <input
             type="checkbox"
@@ -298,11 +306,11 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
               });
             }}
           />
-          Encrypt what is saved on this Hub's disk (AES-256-GCM)
+          Encrypt messages and files on the Hub's disk
         </label>
         <p class="card-subtitle">
           Covers new messages, prompts, session summaries and shared files. Tasks, plans, skills, file
-          names and memory titles stay readable on disk so that search keeps working. Kicking a guest
+          names and memory titles stay readable on disk so that search keeps working. Removing a guest
           never affects your own access.
           {encryption?.enabled && (
             <>

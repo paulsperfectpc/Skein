@@ -1,6 +1,5 @@
 export type WireTier = 'T0' | 'T1' | 'T2' | 'T3';
 export type TaskStatus = 'pending' | 'in_progress' | 'done' | 'blocked';
-export type PresenceStatus = 'active' | 'idle' | 'paused_quota' | 'offline';
 export type ObservationType =
   | 'bugfix'
   | 'feature'
@@ -19,24 +18,21 @@ export type AgentRuntime =
   | string;
 
 export type ActiveView =
-  | 'overview'
-  | 'workspace'
+  | 'home'
+  | 'files'
   | 'git'
   | 'memory'
   | 'skills'
   | 'plans'
-  | 'settings';
+  /** Settings of the open project. */
+  | 'settings'
+  | 'projects'
+  /** Settings of the whole Hub. */
+  | 'global';
 
-export type SettingsSection =
-  | 'general'
-  | 'wake'
-  | 'skills'
-  | 'git'
-  | 'scratch'
-  | 'wire'
-  | 'memory'
-  | 'sharing'
-  | 'security';
+export type ProjectSection = 'general' | 'agents' | 'sharing' | 'git' | 'skills' | 'activity';
+export type GlobalSection = 'computers' | 'memory' | 'storage' | 'limits' | 'security' | 'usage';
+export type SettingsSection = ProjectSection | GlobalSection;
 
 export interface HealthResponse {
   ok: boolean;
@@ -50,6 +46,8 @@ export interface HubInfo {
   version: string;
   nats_url: string;
   security_mode: 'open' | 'strict' | string;
+  /** Set when anyone who can reach the Hub may use it. */
+  security_warning?: string;
   wire_tier: WireTier;
   auto_spill: boolean;
   scratch_max_bytes: number;
@@ -85,39 +83,38 @@ export interface Message {
   project?: string;
   sprint?: string;
   sender: string;
-  sender_type?: 'agent' | 'human' | 'system' | string;
+  sender_agent_id?: string;
+  sender_type?: 'agent' | 'human' | 'guest' | 'system' | string;
   recipient: string;
   kind?: string;
   tag?: string;
   task_id?: string | null;
   tier?: WireTier;
   text: string;
+  /** Handles of the files sent with it. */
+  attachments?: string[];
+  /** The wake this message answers. */
+  wake_id?: string;
   spilled_handle?: string | null;
   tokens_actual?: number;
   tokens_saved?: number;
   reply_to?: number | string | null;
+  request_id?: string | null;
   created_at: string;
 }
 
-export interface PostMessagePayload {
+export interface SendPayload {
   sprint: string;
+  /** Agent ids, or "*" for everyone. */
+  targets: string[];
   sender: string;
-  sender_type: 'agent' | 'human';
-  recipient: string;
-  kind: string;
-  tag?: string;
-  task_id?: string | null;
-  tier?: WireTier;
   text: string;
-  reply_to?: number | null;
-  request_id?: string;
+  files: string[];
 }
 
-export interface PostMessageResponse {
+export interface SendResponse {
   message: Message;
-  spilled_handle?: string | null;
-  tokens_actual?: number;
-  tokens_saved?: number;
+  deliveries: Array<{ agent_id: string; status: 'delivered' | 'waking' | 'queued'; wake_id?: string }>;
 }
 
 export interface Task {
@@ -135,17 +132,6 @@ export interface Task {
   sort_order: number;
   revision: number;
   updated_at: string;
-}
-
-export interface PresenceEntry {
-  agent_id: string;
-  status: PresenceStatus;
-  model?: string;
-  runtime?: string;
-  current_task?: string;
-  wire_tier?: WireTier;
-  last_seen?: string;
-  updated_at?: string;
 }
 
 export interface AgentMetrics {
@@ -195,6 +181,8 @@ export interface ScratchObject {
   key?: string;
   project?: string;
   filename: string;
+  /** "overflow" is the body of a message that was too long, not a file someone shared. */
+  kind: 'file' | 'overflow';
   raw_bytes: number;
   stored_bytes?: number;
   size_bytes?: number;
@@ -501,15 +489,31 @@ export interface OverviewResponse {
   recent_skill_updates: RecentSkillUpdate[];
 }
 
+/** What an agent still remembers, and what it is doing. */
+export interface Conversation {
+  id: string;
+  /** "ready" means its program is still open, "saved" that it continues from disk. */
+  state: 'working' | 'ready' | 'saved';
+  last_activity_at: string;
+  /** Missing when conversations never end by themselves. */
+  ends_at?: string | null;
+  running?: string[];
+}
+
 export interface ProjectAgent {
   project: string;
+  /** One agent on one computer, such as "claude@studio-mac". */
+  agent_id: string;
+  computer: string;
+  configured: boolean;
+  state: 'awake' | 'wakeable' | 'offline';
+  last_seen_at?: string;
+  conversation?: Conversation | null;
   runtime: AgentRuntime;
   display_name: string;
   role_hint: string;
   enabled: boolean;
   preferred_tier: WireTier;
-  presence_status?: PresenceStatus;
-  runner_online?: boolean;
   added_at: string;
 }
 
@@ -689,6 +693,7 @@ export interface WakeRequest {
   project: string;
   sprint: string;
   target_agent: string;
+  target_agent_id?: string;
   runner_id: string;
   requested_by: string;
   prompt: string;
@@ -699,10 +704,14 @@ export interface WakeRequest {
   updated_at: string;
 }
 
-export interface WakeResponse {
-  wake: WakeRequest;
-  message?: Message | null;
-  runner_matched: boolean;
+/** One thing an agent thought or did while it worked on an answer. */
+export interface WorkStep {
+  /** Counts up. The same number again replaces the step. */
+  n: number;
+  kind: 'thinking' | 'tool' | 'text';
+  tool?: string;
+  text: string;
+  done: boolean;
 }
 
 export interface ProjectSettings {
@@ -734,7 +743,7 @@ export interface WsEnvelope {
   type:
     | 'message'
     | 'task'
-    | 'presence'
+    | 'agent_activity'
     | 'metrics'
     | 'scratch'
     | 'memory'

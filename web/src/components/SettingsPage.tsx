@@ -1,17 +1,19 @@
+import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
+import { type Agent, agentName, isOnline, runtimeOf } from '../chat';
 import type {
   AgentRuntime,
   HubInfo,
   MemoryConfig,
   MemoryImportCounts,
   MemoryTestResponse,
+  OverviewProjectSummary,
   ProjectAgent,
   ProjectSettings,
   ReasoningEffort,
   ScratchConfig,
   SettingsSection,
-  WakeRequest,
   WakeRunner,
   WireConfig,
   WireTier,
@@ -28,20 +30,24 @@ import {
 } from '../utils';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
+import { Strand } from './ui';
 
 interface SettingsPageProps {
+  /** "project" shows the open project's settings, "global" the settings of the whole Hub. */
+  scope: 'project' | 'global';
   project: string;
+  projects: OverviewProjectSummary[];
   info: HubInfo | null;
   section: SettingsSection;
+  agents: Agent[];
   projectAgents: ProjectAgent[];
-  runners: WakeRunner[];
-  wakes: WakeRequest[];
   scratchConfig: ScratchConfig | null;
   inviteTick: number;
+  activity: ComponentChildren;
+  usage: ComponentChildren;
   onSelectSection: (s: SettingsSection) => void;
   onAgentsChanged: (agents: ProjectAgent[]) => void;
   onRefreshScratch: () => Promise<void>;
-  onRefreshRunnersAndWakes: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onOpenConnect: () => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
@@ -56,7 +62,7 @@ const QUOTA_PRESETS = [
   { label: '256 MiB', bytes: 256 * MIB },
   { label: '512 MiB', bytes: 512 * MIB },
   { label: '1 GiB', bytes: 1 * GIB },
-  { label: '2 GiB (Default)', bytes: 2 * GIB },
+  { label: '2 GiB (default)', bytes: 2 * GIB },
   { label: '5 GiB', bytes: 5 * GIB },
   { label: '10 GiB', bytes: 10 * GIB },
   { label: '25 GiB', bytes: 25 * GIB },
@@ -66,7 +72,7 @@ const QUOTA_PRESETS = [
 const TTL_OPTIONS = [
   { label: '1 hour', secs: 3600 },
   { label: '24 hours', secs: 86400 },
-  { label: '72 hours (Default)', secs: 259200 },
+  { label: '3 days (default)', secs: 259200 },
   { label: '7 days', secs: 604800 },
   { label: '30 days', secs: 2592000 },
 ];
@@ -74,13 +80,13 @@ const TTL_OPTIONS = [
 const EFFORTS: ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 
 const PROVIDERS = [
-  { id: 'ollama', label: 'Ollama (Local · Recommended)' },
-  { id: 'lmstudio', label: 'LM Studio (Local OpenAI-compatible)' },
-  { id: 'gemini', label: 'Google Gemini API' },
+  { id: 'ollama', label: 'Ollama, on this machine (recommended)' },
+  { id: 'lmstudio', label: 'LM Studio, on this machine' },
+  { id: 'gemini', label: 'Google Gemini' },
   { id: 'openrouter', label: 'OpenRouter' },
-  { id: 'openai', label: 'OpenAI API' },
-  { id: 'anthropic', label: 'Anthropic API (Separate Key)' },
-  { id: 'deterministic', label: 'Deterministic (Tier-0 · Zero LLM)' },
+  { id: 'openai', label: 'OpenAI' },
+  { id: 'anthropic', label: 'Anthropic' },
+  { id: 'deterministic', label: 'No model, simple rules only' },
 ];
 
 function bytesToSlider(bytes: number): number {
@@ -93,31 +99,68 @@ function sliderToBytes(pos: number): number {
   return Math.max(256 * MIB, Math.round(raw / (64 * MIB)) * (64 * MIB));
 }
 
-const SECTIONS: Array<{ id: SettingsSection; icon: string; label: string }> = [
-  { id: 'general', icon: '◈', label: 'General & Agents' },
-  { id: 'wake', icon: '⚡', label: 'Remote Wake & Runners' },
-  { id: 'skills', icon: '✦', label: 'Skills & Harness' },
-  { id: 'git', icon: '⎇', label: 'Git & Repos' },
-  { id: 'scratch', icon: '◫', label: 'Scratch Storage' },
-  { id: 'wire', icon: '▤', label: 'Wire Guardrails' },
-  { id: 'memory', icon: '◉', label: 'Memory & BYOM' },
-  { id: 'sharing', icon: '⇄', label: 'Share with Friends' },
-  { id: 'security', icon: '🛡', label: 'Security & Audit' },
+const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; label: string }>> = {
+  project: [
+    { id: 'general', label: 'General' },
+    { id: 'agents', label: 'Agents' },
+    { id: 'sharing', label: 'Sharing' },
+    { id: 'git', label: 'Repo and token' },
+    { id: 'skills', label: 'Skill rules' },
+    { id: 'activity', label: 'Activity log' },
+  ],
+  global: [
+    { id: 'computers', label: 'Computers' },
+    { id: 'memory', label: 'Memory model' },
+    { id: 'storage', label: 'Storage' },
+    { id: 'limits', label: 'Message limits' },
+    { id: 'security', label: 'Security and audit' },
+    { id: 'usage', label: 'Usage' },
+  ],
+};
+
+const TIERS: Array<{ id: WireTier; label: string }> = [
+  { id: 'T0', label: 'Very short, 80 characters' },
+  { id: 'T1', label: 'Short, 280 characters (default)' },
+  { id: 'T2', label: 'Medium, 800 characters' },
+  { id: 'T3', label: 'Long, 8,000 characters' },
 ];
 
+const REACH = { awake: 'Awake', wakes: 'Asleep, wakes when you send', waits: 'Offline' };
+const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
+
+function Field({ label, children }: { label: ComponentChildren; children: ComponentChildren }) {
+  return (
+    <label class="field">
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function Check({ on, set, children }: { on: boolean; set: (v: boolean) => void; children: ComponentChildren }) {
+  return (
+    <label class="switch-row">
+      <input type="checkbox" checked={on} onChange={(e) => set((e.target as HTMLInputElement).checked)} />
+      <span>{children}</span>
+    </label>
+  );
+}
+
 export function SettingsPage({
+  scope,
   project,
+  projects,
   info,
   section,
+  agents,
   projectAgents,
-  runners,
-  wakes,
   scratchConfig,
   inviteTick,
+  activity,
+  usage,
   onSelectSection,
   onAgentsChanged,
   onRefreshScratch,
-  onRefreshRunnersAndWakes,
   onRefreshAll,
   onOpenConnect,
   onNotify,
@@ -144,12 +187,41 @@ export function SettingsPage({
 
   // Roster toggles
   const [selectedRuntimes, setSelectedRuntimes] = useState<AgentRuntime[]>(() =>
-    projectAgents.filter((a) => a.enabled).map((a) => a.runtime)
+    [...new Set(projectAgents.filter((a) => a.configured && a.enabled).map((a) => a.runtime))]
   );
   const [savingAgents, setSavingAgents] = useState(false);
 
-  // Remote Wake OS Helper Tab
-  const [wakeOsTab, setWakeOsTab] = useState<'macos' | 'windows' | 'linux' | 'mesh'>('macos');
+  // Computers
+  const [computers, setComputers] = useState<WakeRunner[] | null>(null);
+  const [system, setSystem] = useState<'macos' | 'windows' | 'linux' | 'mesh'>(
+    /win/i.test(navigator.platform) ? 'windows' : /linux/i.test(navigator.platform) ? 'linux' : 'macos'
+  );
+  const [setupProject, setSetupProject] = useState(project);
+
+  // shortcut: one request per project, until the Hub can list all computers at once.
+  async function loadComputers() {
+    const lists = await Promise.all(
+      projects.map((p) => api.listRunners(p.slug).then((r) => r.runners || [], () => []))
+    );
+    setComputers([...new Map(lists.flat().map((r) => [r.runner_id, r])).values()]);
+  }
+  const [idleHours, setIdleHours] = useState<number | null>(null);
+  const showComputers = scope === 'global' && section === 'computers';
+  useEffect(() => {
+    if (showComputers) {
+      void loadComputers();
+      api.getConversationConfig().then((c) => setIdleHours(c.conversation_idle_hours), () => {});
+    }
+  }, [showComputers, projects.length]);
+
+  async function saveIdleHours(hours: number) {
+    try {
+      setIdleHours((await api.updateConversationConfig(hours)).conversation_idle_hours);
+      onNotify('Saved', 'ok');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not save this', 'error');
+    }
+  }
 
   // Wire Guardrails (Hub-level)
   const [wireConfig, setWireConfig] = useState<WireConfig>({
@@ -190,7 +262,7 @@ export function SettingsPage({
   const [memTestResult, setMemTestResult] = useState<MemoryTestResponse | null>(null);
 
   useEffect(() => {
-    setSelectedRuntimes(projectAgents.filter((a) => a.enabled).map((a) => a.runtime));
+    setSelectedRuntimes([...new Set(projectAgents.filter((a) => a.configured && a.enabled).map((a) => a.runtime))]);
   }, [projectAgents]);
 
   useEffect(() => {
@@ -220,7 +292,7 @@ export function SettingsPage({
         github_token?: string;
       }
     >,
-    toastLabel = 'Saved project settings'
+    toastLabel = 'Saved'
   ) {
     setSavingSettings(true);
     try {
@@ -230,7 +302,7 @@ export function SettingsPage({
       onNotify(toastLabel, 'ok');
       void onRefreshAll();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save settings', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not save the settings', 'error');
     } finally {
       setSavingSettings(false);
     }
@@ -251,7 +323,7 @@ export function SettingsPage({
       });
       const res = await api.replaceProjectAgents(project, payload);
       onAgentsChanged(res.agents || []);
-      onNotify(`Saved ${res.agents.length} active agent(s) with 100% context carryover`, 'ok');
+      onNotify('Saved the agents of this project', 'ok');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not update agents', 'error');
     } finally {
@@ -261,7 +333,7 @@ export function SettingsPage({
 
   async function saveScratchQuota() {
     if (targetBytes < 256 * MIB) {
-      onNotify('Minimum scratch quota floor is 256 MiB.', 'error');
+      onNotify('The smallest possible size is 256 MiB.', 'error');
       return;
     }
     setSavingScratch(true);
@@ -272,11 +344,11 @@ export function SettingsPage({
       });
       await onRefreshScratch();
       onNotify(
-        `Resized Scratch Workspace live to ${formatBytes(targetBytes)} (TTL ${formatTtl(targetTtl)})`,
+        `Files may now use up to ${formatBytes(targetBytes)}`,
         'ok'
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Scratch resize failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not change the storage size', 'error');
     } finally {
       setSavingScratch(false);
     }
@@ -286,18 +358,11 @@ export function SettingsPage({
     e.preventDefault();
     setSavingWire(true);
     try {
-      const [hubUpdated] = await Promise.all([
-        api.updateWireConfig(wireConfig),
-        api.updateProjectSettings(project, {
-          wire_tier: settings.wire_tier,
-          auto_spill: settings.auto_spill,
-        }),
-      ]);
-      setWireConfig(hubUpdated);
-      onNotify('Updated Wire Guardrails & Circuit Breaker settings', 'ok');
+      setWireConfig(await api.updateWireConfig(wireConfig));
+      onNotify('Saved the message limits', 'ok');
       void onRefreshAll();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Could not save wire config', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not save the message limits', 'error');
     } finally {
       setSavingWire(false);
     }
@@ -342,10 +407,10 @@ export function SettingsPage({
       setMemConfig(updated);
       setSavedMem(updated);
       setApiKey('');
-      onNotify(`Saved BYOM worker: ${updated.provider} (${updated.model})`, 'ok');
+      onNotify('Saved the memory model', 'ok');
       void onRefreshAll();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to save BYOM settings', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not save the memory model', 'error');
     } finally {
       setSavingMem(false);
     }
@@ -363,12 +428,6 @@ export function SettingsPage({
         api_key: apiKey.trim() || undefined,
       });
       setMemTestResult(res);
-      onNotify(
-        res.ok
-          ? `BYOM reachable (${res.latency_ms} ms): ${res.detail}`
-          : `BYOM check failed: ${res.detail}`,
-        res.ok ? 'ok' : 'error'
-      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Connection test failed';
       setMemTestResult({
@@ -407,1169 +466,800 @@ export function SettingsPage({
   const natsUrl = info?.nats_url || 'nats://127.0.0.1:4222';
   const usagePct = currentMax > 0 ? Math.min(100, (usedBytes / currentMax) * 100) : 0;
 
-  const osSetupCommands: Record<'macos' | 'windows' | 'linux' | 'mesh', { title: string; cmd: string; note: string }> = {
-    macos: {
-      title: 'macOS (Outbound skein runner + LaunchAgent)',
-      note: 'Opens an outbound connection to your Hub — zero inbound ports, zero SSH keys on the server, and strict local folder/agent allowlist in ~/.skein/runner.toml.',
-      cmd: `# In the project folder:
-skein connect ${origin} --nats ${natsUrl}
-skein runner init --project ${project} --path "$PWD"
+  const connect = `skein connect ${origin} --nats ${natsUrl}
+skein runner init --project ${setupProject} --path "$PWD"
 
 # Start now and at every login (remove with: skein runner uninstall-service)
-skein runner install-service`,
+skein runner install-service`;
+  const setup: Record<typeof system, { note: string; cmd: string }> = {
+    macos: {
+      note: 'Run this in Terminal, in the project folder. The computer calls the Hub, so no port has to be opened on it.',
+      cmd: connect,
     },
     windows: {
-      title: 'Windows 11 & Windows Server (Outbound skein runner + Scheduled Task)',
-      note: 'Run inside your interactive Windows user session so both CLI agents (claude/codex/agy) and GUI desktop notifications work cleanly with zero OpenSSH exposure.',
-      cmd: `# PowerShell, in the project folder:
-skein connect ${origin} --nats ${natsUrl}
-skein runner init --project ${project} --path "$PWD"
-
-# Start now and at every logon (remove with: skein runner uninstall-service)
-skein runner install-service`,
+      note: 'Run this in PowerShell, in the project folder, signed in as the user who works with the agents.',
+      cmd: connect,
     },
     linux: {
-      title: 'Linux Desktop / Workstation (Outbound skein runner + systemd --user)',
-      note: 'Uses a systemd user unit, so it needs no root privileges and no open SSH ports.',
-      cmd: `# In the project folder:
-skein connect ${origin} --nats ${natsUrl}
-skein runner init --project ${project} --path "$PWD"
-
-# Start now and at every login (remove with: skein runner uninstall-service)
-skein runner install-service
+      note: 'Run this in the project folder. It needs no root access.',
+      cmd: `${connect}
 
 # Optional: keep it running while you are logged out
 loginctl enable-linger`,
     },
     mesh: {
-      title: 'Self-Hosted Cloud / VPS (Tailscale, NetBird, or WireGuard Mesh)',
-      note: 'Never expose raw NATS port 4222 to the public internet! Join your VPS + desktops to a private Tailscale/NetBird/WireGuard mesh, or point skein runner at HTTPS/WSS behind Caddy/Traefik.',
-      cmd: `# Recommended: bind Hub/NATS to your private Tailscale/NetBird/WireGuard interface
-# Example runner.toml pointing at a private mesh host:
-#   hub_url  = "https://skein.your-tailnet.ts.net"
-#   nats_url = "nats://100.x.y.z:4222"   # Private mesh IP only!
-# Full Tailscale, NetBird, WireGuard & hardened optional SSH guides: docs/REMOTE_WAKE_SECURITY.md`,
+      note: 'Put the server and your computers on one private network (Tailscale, NetBird or WireGuard). Never open port 4222 to the internet. The full guide is docs/REMOTE_WAKE_SECURITY.md.',
+      cmd: `# runner.toml on each computer, with the server's private address:
+hub_url  = "https://skein.your-tailnet.ts.net"
+nats_url = "nats://100.x.y.z:4222"`,
     },
   };
 
+  const skillCommands = `skein install --claude --codex --gemini --antigravity --vscode
+skein skills sync --project ${project}
+skein doctor --project ${project}`;
+
+  const roster = [...new Set([...agents.map((a) => a.runtime), ...AGENT_CATALOG.map((c) => String(c.id))])].map(
+    (runtime) => {
+      const here = agents.filter((a) => a.runtime === runtime);
+      return { runtime, name: here.length === 1 ? here[0].name : agentName(runtime), here };
+    }
+  );
+  const picked = selectedRuntimes.map(runtimeOf);
+
   return (
-    <div class="page-wrap">
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">
-            ⚙ Settings
-            <span class="badge badge-accent">{project}</span>
-          </h1>
-          <p class="page-subtitle">
-            All project configuration, remote wake runners, storage quotas, wire guardrails, BYOM
-            summarizers, and security controls in one calm hub.
-          </p>
-        </div>
-      </div>
+    <div class="page-wrap settings">
+      <nav class="settings-nav" aria-label="Settings">
+        {SECTIONS[scope].map((s) => (
+          <button
+            key={s.id}
+            type="button"
+            class="settings-nav-btn"
+            aria-current={section === s.id ? 'page' : undefined}
+            onClick={() => onSelectSection(s.id)}
+          >
+            {s.label}
+          </button>
+        ))}
+      </nav>
 
-      <div class="two-col-sidebar">
-        {/* Left Settings Navigation */}
-        <aside class="card" style="padding:10px">
-          <nav class="settings-nav" aria-label="Settings Sections">
-            {SECTIONS.map((s) => (
-              <button
-                key={s.id}
-                type="button"
-                class={`settings-nav-btn ${section === s.id ? 'active' : ''}`}
-                onClick={() => onSelectSection(s.id)}
-              >
-                <span style="width:18px;text-align:center">{s.icon}</span>
-                <span>{s.label}</span>
-              </button>
-            ))}
-          </nav>
-        </aside>
-
-        {/* Right Active Settings Section */}
-        <div style="display:flex;flex-direction:column;gap:16px;min-width:0">
-          {/* 1. General & Agents */}
-          {section === 'general' && (
-            <>
-              <section class="card">
-                <div class="card-header">
-                  <div>
-                    <h2 class="card-title">General Project Settings</h2>
-                    <p class="card-subtitle">
-                      Metadata &amp; stack hints used to keep skills and summaries razor-sharp.
-                    </p>
-                  </div>
-                </div>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void saveProjectSettings(
-                      {
-                        name: settings.name,
-                        default_sprint: settings.default_sprint,
-                        description: settings.description,
-                        detected_stack: settings.detected_stack,
-                      },
-                      'Saved General settings'
-                    );
-                  }}
-                  style="display:flex;flex-direction:column;gap:12px"
-                >
-                  <div class="form-grid">
-                    <div class="field">
-                      <label>Display Name</label>
-                      <input
-                        class="input"
-                        value={settings.name}
-                        onInput={(e) =>
-                          setSettings({ ...settings, name: (e.target as HTMLInputElement).value })
-                        }
-                      />
-                    </div>
-                    <div class="field">
-                      <label>Default Sprint</label>
-                      <input
-                        class="input mono"
-                        value={settings.default_sprint}
-                        onInput={(e) =>
-                          setSettings({
-                            ...settings,
-                            default_sprint: (e.target as HTMLInputElement).value,
-                          })
-                        }
-                      />
-                    </div>
-                  </div>
-
-                  <div class="field">
-                    <label>Project Description</label>
-                    <textarea
-                      class="textarea"
-                      style="min-height:68px"
-                      value={settings.description}
-                      onInput={(e) =>
+      <div class="settings-body">
+        {section === 'general' && (
+          <form
+            class="card stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveProjectSettings({
+                name: settings.name,
+                default_sprint: settings.default_sprint,
+                description: settings.description,
+                detected_stack: settings.detected_stack,
+              });
+            }}
+          >
+            <h2 class="card-title">General</h2>
+            <div class="form-grid">
+              <Field label="Name">
+                <input
+                  class="input"
+                  value={settings.name}
+                  onInput={(e) => setSettings({ ...settings, name: (e.target as HTMLInputElement).value })}
+                />
+              </Field>
+              <Field label="Sprint that opens first">
+                <input
+                  class="input"
+                  value={settings.default_sprint}
+                  onInput={(e) =>
+                    setSettings({ ...settings, default_sprint: (e.target as HTMLInputElement).value })
+                  }
+                />
+              </Field>
+            </div>
+            <Field label="What is this project about? Agents read this.">
+              <textarea
+                class="textarea"
+                value={settings.description}
+                onInput={(e) =>
+                  setSettings({ ...settings, description: (e.target as HTMLTextAreaElement).value })
+                }
+              />
+            </Field>
+            <fieldset class="plain">
+              <legend>Built with</legend>
+              <div class="pill-row">
+                {STACK_PRESETS.map((st) => {
+                  const on = (settings.detected_stack || []).includes(st);
+                  return (
+                    <button
+                      key={st}
+                      type="button"
+                      class={`filter-pill ${on ? 'active' : ''}`}
+                      aria-pressed={on}
+                      onClick={() =>
                         setSettings({
                           ...settings,
-                          description: (e.target as HTMLTextAreaElement).value,
+                          detected_stack: on
+                            ? settings.detected_stack.filter((x) => x !== st)
+                            : [...(settings.detected_stack || []), st],
                         })
                       }
-                    />
-                  </div>
-
-                  <div class="field">
-                    <label>Detected Stack Tags</label>
-                    <div class="pill-row">
-                      {STACK_PRESETS.map((st) => {
-                        const on = (settings.detected_stack || []).includes(st);
-                        return (
-                          <button
-                            key={st}
-                            type="button"
-                            class={`filter-pill ${on ? 'active' : ''}`}
-                            onClick={() =>
-                              setSettings({
-                                ...settings,
-                                detected_stack: on
-                                  ? settings.detected_stack.filter((x) => x !== st)
-                                  : [...(settings.detected_stack || []), st],
-                              })
-                            }
-                          >
-                            {st}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div style="display:flex;justify-content:flex-end">
-                    <button type="submit" class="btn btn-primary" disabled={savingSettings}>
-                      {savingSettings ? 'Saving…' : 'Save General Settings'}
-                    </button>
-                  </div>
-                </form>
-              </section>
-
-              <section class="card">
-                <div class="card-header">
-                  <div>
-                    <h2 class="card-title">Active Project Agents</h2>
-                    <p class="card-subtitle">
-                      Switch agents anytime — 100% of tasks, comms, memory, scratch, git snapshots
-                      &amp; skills carry over automatically.
-                    </p>
-                  </div>
-                  <button type="button" class="btn btn-sm btn-accent" onClick={onOpenConnect}>
-                    + Connect / Swap Modal
-                  </button>
-                </div>
-
-                <div class="agent-pick-grid" style="margin-bottom:12px">
-                  {AGENT_CATALOG.map((agent) => {
-                    const active = selectedRuntimes.includes(agent.id);
-                    return (
-                      <button
-                        key={agent.id}
-                        type="button"
-                        class={`agent-pick-card ${active ? 'selected' : ''}`}
-                        onClick={() =>
-                          setSelectedRuntimes((prev) =>
-                            prev.includes(agent.id)
-                              ? prev.filter((x) => x !== agent.id)
-                              : [...prev, agent.id]
-                          )
-                        }
-                      >
-                        <div style="display:flex;justify-content:space-between;align-items:center">
-                          <span style="font-weight:650">{agent.short}</span>
-                          <span class="mono" style="font-size:11px;color:var(--accent)">
-                            {active ? '✓ Active' : '+ Add'}
-                          </span>
-                        </div>
-                        <span style="font-size:11.5px;color:var(--text-muted)">{agent.tagline}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div style="display:flex;justify-content:flex-end">
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    disabled={savingAgents}
-                    onClick={() => void saveAgents()}
-                  >
-                    {savingAgents ? 'Syncing Roster…' : 'Save Active Agents'}
-                  </button>
-                </div>
-              </section>
-            </>
-          )}
-
-          {/* 2. Remote Wake & Runners */}
-          {section === 'wake' && (
-            <>
-              <section class="card">
-                <div class="card-header">
-                  <div>
-                    <h2 class="card-title">
-                      ⚡ Connected Outbound Runners ({runners.length})
-                    </h2>
-                    <p class="card-subtitle">
-                      Outbound <code class="mono">skein runner</code> daemons let you wake idle CLI
-                      or GUI agents from Workspace with <strong>zero inbound SSH</strong> and a
-                      strict local allowlist.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() => void onRefreshRunnersAndWakes()}
-                  >
-                    ↻ Refresh
-                  </button>
-                </div>
-
-                {runners.length === 0 ? (
-                  <div class="card-subtle empty-state">
-                    No <code class="mono">skein runner</code> connected for{' '}
-                    <code class="mono">{project}</code> yet. Follow the OS setup helper below to
-                    connect a Mac, Windows 11/Server, or Linux machine in 30 seconds.
-                  </div>
-                ) : (
-                  <div class="table-wrap">
-                    <table class="data-table">
-                      <thead>
-                        <tr>
-                          <th>Runner</th>
-                          <th>Status</th>
-                          <th>OS / Transport</th>
-                          <th>Allowed Agents</th>
-                          <th>Allowed Projects</th>
-                          <th>Heartbeat</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {runners.map((r) => {
-                          const online = r.is_online !== false && r.status !== 'offline';
-                          return (
-                            <tr key={r.runner_id}>
-                              <td>
-                                <div style="font-weight:650">{r.name}</div>
-                                <div class="mono" style="font-size:11px;color:var(--text-dim)">
-                                  {r.runner_id}
-                                </div>
-                              </td>
-                              <td>
-                                <span
-                                  class={`badge ${
-                                    online
-                                      ? r.status === 'busy'
-                                        ? 'badge-amber'
-                                        : 'badge-green'
-                                      : 'badge-rose'
-                                  }`}
-                                >
-                                  {online ? r.status : 'offline'}
-                                </span>
-                              </td>
-                              <td class="mono" style="font-size:12px">
-                                {r.os} · {r.transport}
-                              </td>
-                              <td>
-                                <div class="pill-row">
-                                  {(r.agents || []).map((ag) => (
-                                    <span class="badge" key={ag}>
-                                      {ag}
-                                    </span>
-                                  ))}
-                                </div>
-                              </td>
-                              <td class="mono" style="font-size:12px">
-                                {(r.projects || []).join(', ') || '*'}
-                              </td>
-                              <td style="font-size:12px;color:var(--text-muted)">
-                                {formatTimeAgo(r.last_heartbeat)}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-
-              {/* OS Setup Helper */}
-              <section class="card">
-                <div class="card-header">
-                  <div>
-                    <h3 class="card-title">Outbound `skein runner` OS Setup Helper</h3>
-                    <p class="card-subtitle">
-                      Safe <code class="mono">argv</code>-only spawning (zero{' '}
-                      <code class="mono">sh -c</code>/<code class="mono">cmd /c</code>), local{' '}
-                      <code class="mono">runner.toml</code> directory/agent allowlist, and full{' '}
-                      <code class="mono">SKEIN_AUDIT</code> logging. See{' '}
-                      <code class="mono">docs/REMOTE_WAKE_SECURITY.md</code> for complete guides.
-                    </p>
-                  </div>
-                </div>
-
-                <div class="pill-row" style="margin-bottom:12px">
-                  {(
-                    [
-                      ['macos', 'macOS'],
-                      ['windows', 'Windows 11 / Server'],
-                      ['linux', 'Linux'],
-                      ['mesh', 'Cloud (Tailscale / NetBird / WG)'],
-                    ] as const
-                  ).map(([id, label]) => (
-                    <button
-                      key={id}
-                      type="button"
-                      class={`filter-pill ${wakeOsTab === id ? 'active' : ''}`}
-                      onClick={() => setWakeOsTab(id)}
                     >
-                      {label}
+                      {st}
                     </button>
-                  ))}
-                </div>
-
-                <div style="display:flex;flex-direction:column;gap:8px">
-                  <div style="font-weight:650;font-size:13.5px">
-                    {osSetupCommands[wakeOsTab].title}
-                  </div>
-                  <div style="font-size:12.5px;color:var(--text-muted)">
-                    {osSetupCommands[wakeOsTab].note}
-                  </div>
-                  <pre class="prompt-box">{osSetupCommands[wakeOsTab].cmd}</pre>
-                  <div style="display:flex;justify-content:flex-end">
-                    <button
-                      type="button"
-                      class="btn btn-sm btn-primary"
-                      onClick={() =>
-                        void copySnippet(
-                          osSetupCommands[wakeOsTab].cmd,
-                          osSetupCommands[wakeOsTab].title
-                        )
-                      }
-                    >
-                      📋 Copy Setup Commands
-                    </button>
-                  </div>
-                </div>
-              </section>
-
-              {/* Wake History Log */}
-              <section class="card">
-                <div class="card-header">
-                  <h3 class="card-title">Recent Wake Requests ({wakes.length})</h3>
-                </div>
-                {wakes.length === 0 ? (
-                  <div class="empty-state">
-                    No wake requests dispatched yet. Use <strong>⚡ Send &amp; Wake</strong> in
-                    Workspace to summon an agent!
-                  </div>
-                ) : (
-                  <div class="table-wrap">
-                    <table class="data-table">
-                      <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>Target</th>
-                          <th>Status</th>
-                          <th>Prompt</th>
-                          <th>Runner / Note</th>
-                          <th>Updated</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {wakes.map((w) => (
-                          <tr key={w.id}>
-                            <td class="mono" style="font-size:11.5px">
-                              {w.id}
-                            </td>
-                            <td style="font-weight:650">@{w.target_agent}</td>
-                            <td>
-                              <span
-                                class={`badge ${
-                                  w.status === 'completed'
-                                    ? 'badge-green'
-                                    : w.status === 'rejected' || w.status === 'failed'
-                                    ? 'badge-rose'
-                                    : 'badge-amber'
-                                }`}
-                              >
-                                {w.status}
-                              </span>
-                            </td>
-                            <td style="max-width:260px;font-size:12.5px">
-                              {w.prompt.slice(0, 120)}
-                              {w.prompt.length > 120 ? '…' : ''}
-                            </td>
-                            <td style="font-size:12px;color:var(--text-muted)">
-                              {w.runner_id && <div class="mono">{w.runner_id}</div>}
-                              <div>{w.result_note || '—'}</div>
-                            </td>
-                            <td style="font-size:11.5px;color:var(--text-dim)">
-                              {formatTimeAgo(w.updated_at)}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </section>
-            </>
-          )}
-
-          {/* 3. Skills & Harness */}
-          {section === 'skills' && (
-            <section class="card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">Skills &amp; Universal Harness</h2>
-                  <p class="card-subtitle">
-                    Controls how Skein evolves skills asynchronously (0 primary quota burn) and
-                    compiles <code class="mono">AGENTS.md</code> managed fences.
-                  </p>
-                </div>
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void saveProjectSettings(
-                    {
-                      skill_evolve_mode: settings.skill_evolve_mode,
-                      sync_agents_md: settings.sync_agents_md,
-                      auto_bootstrap_skills: settings.auto_bootstrap_skills,
-                    },
-                    'Saved Skills & Harness settings'
                   );
-                }}
-                style="display:flex;flex-direction:column;gap:14px"
-              >
-                <div class="field">
-                  <label>Skill Evolution Mode</label>
-                  <select
-                    class="select"
-                    value={settings.skill_evolve_mode}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        skill_evolve_mode: (e.target as HTMLSelectElement).value,
-                      })
-                    }
-                  >
-                    <option value="auto">Auto — automatically apply refinements (skip pinned)</option>
-                    <option value="suggest">Suggest — create Proposed skills for 1-click review</option>
-                    <option value="manual">Manual — evolve only when triggered explicitly</option>
-                  </select>
-                </div>
+                })}
+              </div>
+            </fieldset>
+            <button type="submit" class="btn btn-primary form-save" disabled={savingSettings}>
+              {savingSettings ? 'Saving…' : 'Save'}
+            </button>
+          </form>
+        )}
 
-                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-                  <input
-                    type="checkbox"
-                    checked={settings.sync_agents_md}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        sync_agents_md: (e.target as HTMLInputElement).checked,
-                      })
-                    }
-                  />
-                  <span>
-                    Compile managed <code class="mono">&lt;!-- SKEIN:MANAGED:START/END --&gt;</code>{' '}
-                    fence in <code class="mono">AGENTS.md</code> (never overwrites user text)
-                  </span>
-                </label>
-
-                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-                  <input
-                    type="checkbox"
-                    checked={settings.auto_bootstrap_skills}
-                    onChange={(e) =>
-                      setSettings({
-                        ...settings,
-                        auto_bootstrap_skills: (e.target as HTMLInputElement).checked,
-                      })
-                    }
-                  />
-                  <span>Auto-bootstrap per-agent starter skills when adding new runtimes</span>
-                </label>
-
-                <div class="field">
-                  <label>CLI Wiring &amp; Antigravity Native Installer</label>
-                  <pre class="prompt-box">{`skein install --claude --codex --gemini --antigravity --vscode
-skein skills sync --project ${project}
-skein doctor --project ${project}`}</pre>
-                </div>
-
-                <div style="display:flex;justify-content:space-between;align-items:center">
-                  <button
-                    type="button"
-                    class="btn btn-sm"
-                    onClick={() =>
-                      void copySnippet(
-                        `skein install --claude --codex --gemini --antigravity --vscode && skein skills sync --project ${project}`,
-                        'CLI install command'
+        {section === 'agents' && (
+          <section class="card">
+            <div class="card-header">
+              <div>
+                <h2 class="card-title">Agents</h2>
+                <p class="card-subtitle">
+                  Everyone who works here or ever did. Tasks, files, memory and skills stay when you
+                  switch.
+                </p>
+              </div>
+              <button type="button" class="btn" onClick={onOpenConnect}>
+                Connect an agent
+              </button>
+            </div>
+            <ul class="rows">
+              {roster.map((a) => (
+                <li key={a.runtime} class="row">
+                  <Strand runtime={a.runtime} reach={(a.here.find((h) => h.reach !== 'waits') || a.here[0])?.reach || 'waits'} />
+                  <div class="row-main">
+                    <span>{a.name}</span>
+                    {!a.here.length && <small>Never worked here</small>}
+                    {a.here.map((h) => (
+                      <small key={h.id}>
+                        {h.computer && `${h.computer}: `}
+                        {REACH[h.reach]}
+                        {h.lastSeen > 0 && `. Last worked here ${formatTimeAgo(h.lastSeen)}`}
+                      </small>
+                    ))}
+                  </div>
+                  <Check
+                    on={picked.includes(a.runtime)}
+                    set={(on) =>
+                      setSelectedRuntimes(
+                        on
+                          ? [...selectedRuntimes, a.runtime]
+                          : selectedRuntimes.filter((r) => runtimeOf(r) !== a.runtime)
                       )
                     }
                   >
-                    📋 Copy Install Command
-                  </button>
-                  <button type="submit" class="btn btn-primary" disabled={savingSettings}>
-                    {savingSettings ? 'Saving…' : 'Save Skills Settings'}
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
+                    <span class="visually-hidden">{a.name} </span>Works here
+                  </Check>
+                </li>
+              ))}
+            </ul>
+            <button
+              type="button"
+              class="btn btn-primary form-save"
+              style="margin-top:16px"
+              disabled={savingAgents}
+              onClick={() => void saveAgents()}
+            >
+              {savingAgents ? 'Saving…' : 'Save'}
+            </button>
+          </section>
+        )}
 
-          {/* 4. Git & Repos */}
-          {section === 'git' && (
-            <section class="card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">Git &amp; Repo Integration</h2>
-                  <p class="card-subtitle">
-                    Remote URLs are always credential-scrubbed. Optional read-only GitHub PATs are
-                    stored hub-locally and NEVER returned in API responses.
-                  </p>
-                </div>
-                {settings.github_token_configured && (
-                  <span class="badge badge-green">✓ GitHub PAT Configured</span>
-                )}
-              </div>
+        {section === 'sharing' && (
+          <SharePanel
+            project={project}
+            securityMode={info?.security_mode || 'open'}
+            inviteTick={inviteTick}
+            onNotify={onNotify}
+          />
+        )}
 
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  void saveProjectSettings(
-                    {
-                      git_remote_url: settings.git_remote_url,
-                      git_default_branch: settings.git_default_branch,
-                      ...(githubPatInput.trim() ? { github_token: githubPatInput.trim() } : {}),
-                    },
-                    'Saved Git & Repo settings'
-                  );
-                }}
-                style="display:flex;flex-direction:column;gap:14px"
-              >
-                <div class="form-grid">
-                  <div class="field">
-                    <label>Git Remote URL (public or private GitHub repo)</label>
-                    <input
-                      class="input mono"
-                      placeholder="https://github.com/owner/repo"
-                      value={settings.git_remote_url}
-                      onInput={(e) =>
-                        setSettings({
-                          ...settings,
-                          git_remote_url: (e.target as HTMLInputElement).value,
-                        })
-                      }
-                    />
-                  </div>
-                  <div class="field">
-                    <label>Default Branch (Metro-Map Trunk)</label>
-                    <input
-                      class="input mono"
-                      placeholder="main"
-                      value={settings.git_default_branch}
-                      onInput={(e) =>
-                        setSettings({
-                          ...settings,
-                          git_default_branch: (e.target as HTMLInputElement).value,
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div class="field">
-                  <label>
-                    Optional Read-Only GitHub PAT (for private PR/CI status refresh — leave blank
-                    for public repos or to keep existing token)
-                  </label>
-                  <input
-                    class="input mono"
-                    type="password"
-                    autocomplete="off"
-                    placeholder={
-                      settings.github_token_configured
-                        ? '•••••••• (already configured — enter new token to replace)'
-                        : 'github_pat_... (read-only Pull Requests & Checks scope)'
-                    }
-                    value={githubPatInput}
-                    onInput={(e) => setGithubPatInput((e.target as HTMLInputElement).value)}
-                  />
-                </div>
-
-                <div class="card-subtle" style="font-size:12.5px">
-                  <strong>Multi-Machine Sync Tip:</strong> Run{' '}
-                  <code class="mono">skein git sync --project {project}</code> from any workstation
-                  (also runs automatically on <code class="mono">SessionStart</code> /{' '}
-                  <code class="mono">Stop</code> hooks in &lt;25 ms).
-                </div>
-
-                <div style="display:flex;justify-content:flex-end">
-                  <button type="submit" class="btn btn-primary" disabled={savingSettings}>
-                    {savingSettings ? 'Saving…' : 'Save Git Settings'}
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
-
-          {/* 5. Scratch Storage (Quota Slider + TTL moved cleanly here!) */}
-          {section === 'scratch' && (
-            <section class="card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">
-                    Scratch Storage Quota &amp; TTL
-                    <span class="badge badge-accent">{formatBytes(currentMax)} cap</span>
-                  </h2>
-                  <p class="card-subtitle">
-                    Dedicated decoupled <code class="mono">skein_scratch</code> volume (`zstd` +
-                    SHA-256). Resize live from 256 MiB up to 64 GiB with zero data wipe — shrinking
-                    gracefully LRU-evicts oldest unpinned artifacts.
-                  </p>
-                </div>
-                <span class="mono" style="font-size:13px;font-weight:700">
-                  {formatBytes(usedBytes)} / {formatBytes(currentMax)} ({usagePct.toFixed(1)}%)
-                </span>
-              </div>
-
-              <div class="progress-track" style="height:9px;margin-bottom:16px">
-                <div
-                  class={`progress-fill ${usagePct > 85 ? 'warn' : ''}`}
-                  style={{ width: `${usagePct}%` }}
+        {section === 'git' && (
+          <form
+            class="card stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveProjectSettings({
+                git_remote_url: settings.git_remote_url,
+                git_default_branch: settings.git_default_branch,
+                ...(githubPatInput.trim() ? { github_token: githubPatInput.trim() } : {}),
+              });
+            }}
+          >
+            <div>
+              <h2 class="card-title">Repo and token</h2>
+              <p class="card-subtitle">
+                Skein only reads. Computers report the state of the repo when an agent starts or
+                stops there. To do it by hand, run{' '}
+                <code>skein git sync --project {project}</code>.
+              </p>
+            </div>
+            <div class="form-grid">
+              <Field label="Address of the repo">
+                <input
+                  class="input"
+                  placeholder="https://github.com/owner/repo"
+                  value={settings.git_remote_url}
+                  onInput={(e) =>
+                    setSettings({ ...settings, git_remote_url: (e.target as HTMLInputElement).value })
+                  }
                 />
-              </div>
+              </Field>
+              <Field label="Main branch">
+                <input
+                  class="input"
+                  placeholder="main"
+                  value={settings.git_default_branch}
+                  onInput={(e) =>
+                    setSettings({ ...settings, git_default_branch: (e.target as HTMLInputElement).value })
+                  }
+                />
+              </Field>
+            </div>
+            <Field
+              label={
+                <>
+                  GitHub token, only needed for private repos{' '}
+                  {settings.github_token_configured && <span class="badge badge-green">Saved</span>}
+                </>
+              }
+            >
+              <input
+                class="input"
+                type="password"
+                autocomplete="off"
+                placeholder={
+                  settings.github_token_configured ? 'Paste a new token to replace the saved one' : 'github_pat_…'
+                }
+                value={githubPatInput}
+                onInput={(e) => setGithubPatInput((e.target as HTMLInputElement).value)}
+              />
+            </Field>
+            <p class="card-subtitle">
+              Read access to pull requests and checks is enough. The token stays on the Hub and is
+              never shown again.
+            </p>
+            <button type="submit" class="btn btn-primary form-save" disabled={savingSettings}>
+              {savingSettings ? 'Saving…' : 'Save'}
+            </button>
+          </form>
+        )}
 
-              <div style="display:flex;flex-direction:column;gap:14px">
+        {section === 'skills' && (
+          <form
+            class="card stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void saveProjectSettings({
+                skill_evolve_mode: settings.skill_evolve_mode,
+                sync_agents_md: settings.sync_agents_md,
+                auto_bootstrap_skills: settings.auto_bootstrap_skills,
+              });
+            }}
+          >
+            <h2 class="card-title">Skill rules</h2>
+            <Field label="When Skein learns something new from a session">
+              <select
+                class="select"
+                value={settings.skill_evolve_mode}
+                onChange={(e) =>
+                  setSettings({ ...settings, skill_evolve_mode: (e.target as HTMLSelectElement).value })
+                }
+              >
+                <option value="auto">Update the skills, except pinned ones</option>
+                <option value="suggest">Suggest a change and wait for my approval</option>
+                <option value="manual">Do nothing until I ask</option>
+              </select>
+            </Field>
+            <Check on={settings.sync_agents_md} set={(v) => setSettings({ ...settings, sync_agents_md: v })}>
+              Keep Skein's section of <code>AGENTS.md</code> up to date. Your own text in that file is
+              never changed.
+            </Check>
+            <Check
+              on={settings.auto_bootstrap_skills}
+              set={(v) => setSettings({ ...settings, auto_bootstrap_skills: v })}
+            >
+              Give new agents starter skills
+            </Check>
+            <div>
+              <p class="card-subtitle" style="margin-bottom:8px">
+                To set up the agents on a computer by hand, run this in the project folder:
+              </p>
+              <pre class="prompt-box">{skillCommands}</pre>
+            </div>
+            <div class="form-save pill-row">
+              <button type="button" class="btn" onClick={() => void copySnippet(skillCommands, 'the commands')}>
+                Copy commands
+              </button>
+              <button type="submit" class="btn btn-primary" disabled={savingSettings}>
+                {savingSettings ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {section === 'activity' && activity}
+
+        {section === 'computers' && (
+          <>
+            <section class="card">
+              <div class="card-header">
                 <div>
-                  <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px">
-                    <span style="color:var(--text-muted)">
-                      Live Quota Slider (256 MiB – 64 GiB)
-                    </span>
-                    <span class="mono" style="font-weight:700;color:var(--accent)">
-                      Target: {formatBytes(targetBytes)}
-                    </span>
-                  </div>
-                  <input
-                    type="range"
-                    class="quota-slider"
-                    min="0"
-                    max="1000"
-                    value={bytesToSlider(targetBytes)}
-                    onInput={(e) => {
-                      const next = sliderToBytes(Number((e.target as HTMLInputElement).value));
-                      setTargetBytes(next);
-                      setCustomGb((next / GIB).toFixed(2));
-                    }}
-                  />
+                  <h2 class="card-title">Computers</h2>
+                  <p class="card-subtitle">
+                    Agents can only be woken on these computers, in the folders you allowed there.
+                  </p>
                 </div>
-
-                <div class="pill-row">
-                  {QUOTA_PRESETS.map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      class={`filter-pill ${targetBytes === p.bytes ? 'active' : ''}`}
-                      onClick={() => {
-                        setTargetBytes(p.bytes);
-                        setCustomGb((p.bytes / GIB).toFixed(2));
-                      }}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
+                <button type="button" class="btn" onClick={() => void loadComputers()}>
+                  Refresh
+                </button>
+              </div>
+              {computers && !computers.length && (
+                <div class="empty-state">
+                  No computer is connected yet. Follow the steps below on the one your agents run on.
                 </div>
+              )}
+              <ul class="rows">
+                {(computers || []).map((r) => (
+                  <li key={r.runner_id} class="row">
+                    <div class="row-main">
+                      <span>{r.name}</span>
+                      <small>
+                        {SYSTEMS[r.os] || r.os}, can wake {(r.agents || []).map((a) => agentName(a)).join(', ') || 'nobody'} in{' '}
+                        {(r.projects || []).join(', ') || 'every project'}
+                      </small>
+                    </div>
+                    <small class="quiet">
+                      {isOnline(r)
+                        ? r.status === 'busy'
+                          ? 'Working'
+                          : 'Connected'
+                        : `Last seen ${formatTimeAgo(r.last_heartbeat)}`}
+                    </small>
+                  </li>
+                ))}
+              </ul>
+            </section>
 
-                <div class="form-grid" style="align-items:end">
-                  <div class="field">
-                    <label>Custom Quota (GiB)</label>
-                    <input
-                      class="input mono"
-                      type="number"
-                      step="0.25"
-                      min="0.25"
-                      value={customGb}
-                      onInput={(e) => {
-                        const val = (e.target as HTMLInputElement).value;
-                        setCustomGb(val);
-                        const num = parseFloat(val);
-                        if (Number.isFinite(num) && num >= 0.25) {
-                          setTargetBytes(Math.round(num * GIB));
-                        }
-                      }}
-                    />
-                  </div>
-                  <div class="field">
-                    <label>Default Artifact TTL</label>
+            {idleHours !== null && (
+              <section class="card stack">
+                <div>
+                  <h2 class="card-title">Conversations</h2>
+                  <p class="card-subtitle">
+                    A woken agent remembers what you talked about, also after its program closed or the computer
+                    restarted. After a quiet time it starts fresh with a short summary.
+                  </p>
+                </div>
+                <Field label="Start fresh after">
+                  <select
+                    class="select"
+                    value={String(idleHours)}
+                    onChange={(e) => void saveIdleHours(Number((e.target as HTMLSelectElement).value))}
+                  >
+                    <option value="1">1 hour without a message</option>
+                    <option value="8">8 hours without a message (default)</option>
+                    <option value="24">24 hours without a message</option>
+                    <option value="0">Only when I say so</option>
+                  </select>
+                </Field>
+              </section>
+            )}
+
+            <section class="card stack">
+              <h2 class="card-title">Connect a computer</h2>
+              <div class="form-grid">
+                <Field label="System">
+                  <select
+                    class="select"
+                    value={system}
+                    onChange={(e) => setSystem((e.target as HTMLSelectElement).value as typeof system)}
+                  >
+                    <option value="macos">Mac</option>
+                    <option value="windows">Windows</option>
+                    <option value="linux">Linux</option>
+                    <option value="mesh">The Hub is on a rented server</option>
+                  </select>
+                </Field>
+                {system !== 'mesh' && (
+                  <Field label="Project">
                     <select
                       class="select"
-                      value={String(targetTtl)}
-                      onChange={(e) => setTargetTtl(Number((e.target as HTMLSelectElement).value))}
+                      value={setupProject}
+                      onChange={(e) => setSetupProject((e.target as HTMLSelectElement).value)}
                     >
-                      {TTL_OPTIONS.map((o) => (
-                        <option key={o.secs} value={String(o.secs)}>
-                          {o.label}
+                      {projects.map((p) => (
+                        <option key={p.slug} value={p.slug}>
+                          {p.name}
                         </option>
                       ))}
                     </select>
-                  </div>
-                  <div style="display:flex;justify-content:flex-end">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={savingScratch}
-                      onClick={() => void saveScratchQuota()}
-                    >
-                      {savingScratch ? 'Applying Resize…' : 'Apply Quota & TTL'}
-                    </button>
-                  </div>
-                </div>
+                  </Field>
+                )}
               </div>
+              <p class="card-subtitle">{setup[system].note}</p>
+              <pre class="prompt-box">{setup[system].cmd}</pre>
+              <button
+                type="button"
+                class="btn btn-primary form-save"
+                onClick={() => void copySnippet(setup[system].cmd, 'the commands')}
+              >
+                Copy commands
+              </button>
             </section>
-          )}
+          </>
+        )}
 
-          {/* 6. Wire Guardrails */}
-          {section === 'wire' && (
-            <section class="card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">Wire Guardrails &amp; Circuit Breaker</h2>
-                  <p class="card-subtitle">
-                    Compiled-in verbosity caps (<code class="mono">T0–T3</code>), automatic scratch
-                    spilling, and runaway loop protection.
-                  </p>
-                </div>
+        {section === 'memory' && (
+          <>
+            <form class="card stack" onSubmit={saveByom}>
+              <div>
+                <h2 class="card-title">Memory model</h2>
+                <p class="card-subtitle">
+                  This model writes the summaries agents read when they start. It is separate from
+                  your coding agents, so their quota is not touched.
+                </p>
+              </div>
+              <div class="form-grid">
+                <Field label="Where it runs">
+                  <select
+                    class="select"
+                    value={memConfig.provider}
+                    onChange={(e) => selectProvider((e.target as HTMLSelectElement).value)}
+                  >
+                    {PROVIDERS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+                {memConfig.provider !== 'deterministic' && (
+                  <>
+                    <Field label="Address">
+                      <input
+                        class="input"
+                        value={memConfig.base_url}
+                        placeholder="http://127.0.0.1:11434"
+                        onInput={(e) =>
+                          setMemConfig({ ...memConfig, base_url: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                    </Field>
+                    <Field label="Model">
+                      <input
+                        class="input"
+                        list="memory-models"
+                        value={memConfig.model}
+                        placeholder="qwen3:4b"
+                        onInput={(e) =>
+                          setMemConfig({ ...memConfig, model: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                    </Field>
+                    <datalist id="memory-models">
+                      {(preset?.models || []).map((m) => (
+                        <option key={m} value={m} />
+                      ))}
+                    </datalist>
+                    <Field label="Most tokens per day">
+                      <input
+                        class="input"
+                        type="number"
+                        min="0"
+                        step="10000"
+                        value={memConfig.daily_token_cap}
+                        onInput={(e) =>
+                          setMemConfig({
+                            ...memConfig,
+                            daily_token_cap: Number((e.target as HTMLInputElement).value) || 0,
+                          })
+                        }
+                      />
+                    </Field>
+                    {preset?.supports_effort !== false && (
+                      <Field label="Thinking">
+                        <select
+                          class="select"
+                          value={memConfig.reasoning_effort}
+                          onChange={(e) =>
+                            setMemConfig({
+                              ...memConfig,
+                              reasoning_effort: (e.target as HTMLSelectElement).value as ReasoningEffort,
+                            })
+                          }
+                        >
+                          {EFFORTS.map((level) => (
+                            <option key={level} value={level}>
+                              {level[0].toUpperCase() + level.slice(1)}
+                            </option>
+                          ))}
+                        </select>
+                      </Field>
+                    )}
+                  </>
+                )}
               </div>
 
-              <form onSubmit={saveWireGuardrails} style="display:flex;flex-direction:column;gap:14px">
-                <div class="form-grid">
-                  <div class="field">
-                    <label>Project Default Wire Tier</label>
-                    <select
-                      class="select"
-                      value={settings.wire_tier}
-                      onChange={(e) => {
-                        const t = (e.target as HTMLSelectElement).value as WireTier;
-                        setSettings({ ...settings, wire_tier: t });
-                        setWireConfig({ ...wireConfig, default_tier: t });
-                      }}
-                    >
-                      <option value="T0">T0 SIGIL (≤ 80 chars)</option>
-                      <option value="T1">T1 TERSE (≤ 280 chars · Default)</option>
-                      <option value="T2">T2 COMPACT (≤ 800 chars)</option>
-                      <option value="T3">T3 FULL (≤ 8,000 chars)</option>
-                    </select>
-                  </div>
-
-                  <div class="field">
-                    <label>Max Agent Messages / 5 min (Loop Breaker)</label>
+              {memConfig.provider !== 'deterministic' && (
+                <div class="field">
+                  <label for="byom-key">
+                    API key{' '}
+                    {keySaved ? (
+                      <span class="badge badge-green">Saved</span>
+                    ) : (
+                      !preset?.requires_api_key && '(usually not needed on your own machine)'
+                    )}
+                  </label>
+                  <div style="display:flex;gap:8px">
                     <input
-                      class="input mono"
-                      type="number"
-                      min="3"
-                      max="500"
-                      value={wireConfig.max_msgs_per_5min}
-                      onInput={(e) =>
-                        setWireConfig({
-                          ...wireConfig,
-                          max_msgs_per_5min: Number((e.target as HTMLInputElement).value) || 15,
-                        })
-                      }
+                      id="byom-key"
+                      class="input"
+                      style="flex:1;min-width:0"
+                      type="password"
+                      autocomplete="new-password"
+                      value={apiKey}
+                      placeholder={keySaved ? 'Paste a new key to replace the saved one' : 'Paste your key'}
+                      onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
                     />
+                    {keySaved && (
+                      <button
+                        type="button"
+                        class="btn btn-danger"
+                        disabled={savingMem}
+                        onClick={() => void saveByom(null, '')}
+                      >
+                        Remove key
+                      </button>
+                    )}
                   </div>
-
-                  <div class="field">
-                    <label>Max Wire Tokens / Hour</label>
-                    <input
-                      class="input mono"
-                      type="number"
-                      min="250"
-                      step="250"
-                      value={wireConfig.max_tokens_per_hour}
-                      onInput={(e) =>
-                        setWireConfig({
-                          ...wireConfig,
-                          max_tokens_per_hour: Number((e.target as HTMLInputElement).value) || 2500,
-                        })
-                      }
-                    />
-                  </div>
-
-                  <div class="field">
-                    <label>Circuit Cooldown (seconds)</label>
-                    <input
-                      class="input mono"
-                      type="number"
-                      min="10"
-                      max="600"
-                      value={wireConfig.cooldown_secs}
-                      onInput={(e) =>
-                        setWireConfig({
-                          ...wireConfig,
-                          cooldown_secs: Number((e.target as HTMLInputElement).value) || 60,
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-
-                <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-                  <input
-                    type="checkbox"
-                    checked={settings.auto_spill}
-                    onChange={(e) => {
-                      const val = (e.target as HTMLInputElement).checked;
-                      setSettings({ ...settings, auto_spill: val });
-                      setWireConfig({ ...wireConfig, auto_spill: val });
-                    }}
-                  />
-                  <span>
-                    <strong>Auto-Spill oversized agent posts</strong> to Scratch Pool as{' '}
-                    <code class="mono">#o&lt;handle&gt;</code> stubs (when off, returns{' '}
-                    <code class="mono">422 ERR:MAX_CHARS</code>)
-                  </span>
-                </label>
-
-                <div style="display:flex;justify-content:flex-end">
-                  <button type="submit" class="btn btn-primary" disabled={savingWire}>
-                    {savingWire ? 'Saving Guardrails…' : 'Save Wire Guardrails'}
-                  </button>
-                </div>
-              </form>
-            </section>
-          )}
-
-          {/* 7. Memory & BYOM (+ Live Test Connection!) */}
-          {section === 'memory' && (
-            <section class="card">
-              <div class="card-header">
-                <div>
-                  <h2 class="card-title">Memory &amp; BYOM Summarizer</h2>
-                  <p class="card-subtitle">
-                    Offload background memory extraction &amp; skill evolution to Ollama, LM Studio,
-                    separate APIs, or Deterministic Tier-0 — <strong>0 primary coding quota</strong>{' '}
-                    burned!
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  class="btn btn-accent"
-                  disabled={testingMem}
-                  onClick={() => void runByomTest()}
-                >
-                  {testingMem ? 'Testing…' : '⚡ Test Connection'}
-                </button>
-              </div>
-
-              {memTestResult && (
-                <div
-                  class={memTestResult.ok ? 'info-banner' : 'warning-banner'}
-                  style="margin-bottom:14px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"
-                >
-                  <span>
-                    <strong>{memTestResult.ok ? '✓ Connected' : '✕ Connection Failed'}</strong> (
-                    {memTestResult.provider} · {memTestResult.model}) — {memTestResult.detail}
-                  </span>
-                  {memTestResult.latency_ms > 0 && (
-                    <span class="badge badge-green">{memTestResult.latency_ms} ms</span>
-                  )}
+                  <span class="card-subtitle">Encrypted on the Hub and never shown again.</span>
                 </div>
               )}
 
-              <form onSubmit={saveByom} style="display:flex;flex-direction:column;gap:14px">
-                <div class="form-grid">
-                  <div class="field">
-                    <label>Provider</label>
-                    <select
-                      class="select"
-                      value={memConfig.provider}
-                      onChange={(e) => selectProvider((e.target as HTMLSelectElement).value)}
-                    >
-                      {PROVIDERS.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div class="field">
-                    <label>Base URL</label>
+              <details>
+                <summary>Advanced</summary>
+                <div class="stack" style="margin-top:12px">
+                  <Check
+                    on={memConfig.enable_vectors}
+                    set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}
+                  >
+                    Also search memory by meaning, not only by words
+                  </Check>
+                  <Field label="Model for search by meaning">
                     <input
-                      class="input mono"
-                      value={memConfig.base_url}
-                      placeholder="http://127.0.0.1:11434"
-                      onInput={(e) =>
-                        setMemConfig({ ...memConfig, base_url: (e.target as HTMLInputElement).value })
-                      }
-                    />
-                  </div>
-
-                  <div class="field">
-                    <label>Model</label>
-                    <input
-                      class="input mono"
-                      value={memConfig.model}
-                      placeholder="qwen3:4b"
-                      onInput={(e) =>
-                        setMemConfig({ ...memConfig, model: (e.target as HTMLInputElement).value })
-                      }
-                    />
-                  </div>
-
-                  <div class="field">
-                    <label>Daily Token Cap</label>
-                    <input
-                      class="input mono"
-                      type="number"
-                      min="0"
-                      step="10000"
-                      value={memConfig.daily_token_cap}
-                      onInput={(e) =>
-                        setMemConfig({
-                          ...memConfig,
-                          daily_token_cap: Number((e.target as HTMLInputElement).value) || 0,
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-
-                {preset && preset.models.length > 0 && (
-                  <div>
-                    <div class="card-subtitle" style="margin-bottom:6px">
-                      Suggested models, or type any other above:
-                    </div>
-                    <div class="pill-row">
-                      {preset.models.map((model) => (
-                        <button
-                          key={model}
-                          type="button"
-                          class={`filter-pill mono ${memConfig.model === model ? 'active' : ''}`}
-                          onClick={() => setMemConfig({ ...memConfig, model })}
-                        >
-                          {model}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {preset?.supports_effort !== false && (
-                  <fieldset class="scope-grid" style="grid-template-columns:repeat(4,auto);justify-content:start">
-                    <legend>Effort</legend>
-                    {EFFORTS.map((level) => (
-                      <label key={level}>
-                        <input
-                          type="radio"
-                          name="byom-effort"
-                          checked={memConfig.reasoning_effort === level}
-                          onChange={() => setMemConfig({ ...memConfig, reasoning_effort: level })}
-                        />
-                        {level[0].toUpperCase() + level.slice(1)}
-                      </label>
-                    ))}
-                  </fieldset>
-                )}
-
-                {memConfig.provider !== 'deterministic' && (
-                  <div class="field">
-                    <label for="byom-key">
-                      API key{' '}
-                      {keySaved ? (
-                        <span class="badge badge-green">key saved</span>
-                      ) : (
-                        !preset?.requires_api_key && '(not needed for most local setups)'
-                      )}
-                    </label>
-                    <div style="display:flex;gap:8px">
-                      <input
-                        id="byom-key"
-                        class="input mono"
-                        style="flex:1"
-                        type="password"
-                        autocomplete="new-password"
-                        value={apiKey}
-                        placeholder={keySaved ? 'Paste a new key to replace the saved one' : 'Paste your key'}
-                        onInput={(e) => setApiKey((e.target as HTMLInputElement).value)}
-                      />
-                      {keySaved && (
-                        <button
-                          type="button"
-                          class="btn btn-danger"
-                          disabled={savingMem}
-                          onClick={() => void saveByom(null, '')}
-                        >
-                          Remove Key
-                        </button>
-                      )}
-                    </div>
-                    <span class="card-subtitle">
-                      Encrypted on the Hub and never shown again, not even here.
-                    </span>
-                  </div>
-                )}
-
-                <div class="form-grid" style="align-items:end">
-                  <div class="field">
-                    <label>Optional Embedding Model (`sqlite-vec`)</label>
-                    <input
-                      class="input mono"
+                      class="input"
                       value={memConfig.embedding_model}
                       placeholder="nomic-embed-text"
                       onInput={(e) =>
-                        setMemConfig({
-                          ...memConfig,
-                          embedding_model: (e.target as HTMLInputElement).value,
-                        })
+                        setMemConfig({ ...memConfig, embedding_model: (e.target as HTMLInputElement).value })
                       }
                     />
-                  </div>
-                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-                    <input
-                      type="checkbox"
-                      checked={memConfig.enable_vectors}
-                      onChange={(e) =>
-                        setMemConfig({
-                          ...memConfig,
-                          enable_vectors: (e.target as HTMLInputElement).checked,
-                        })
-                      }
-                    />
-                    Enable semantic vector search (`sqlite-vec`)
-                  </label>
-                </div>
-
-                <div class="warning-banner">
-                  <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
-                    <input
-                      type="checkbox"
-                      checked={memConfig.allow_oauth_bridge}
-                      onChange={(e) =>
-                        setMemConfig({
-                          ...memConfig,
-                          allow_oauth_bridge: (e.target as HTMLInputElement).checked,
-                        })
-                      }
-                    />
-                    Allow interactive OAuth CLI bridge (OFF by default — burns primary coding
-                    subscription quota!)
-                  </label>
-                </div>
-
-                <div style="display:flex;justify-content:flex-end;gap:8px">
-                  <button
-                    type="button"
-                    class="btn"
-                    disabled={testingMem}
-                    onClick={() => void runByomTest()}
+                  </Field>
+                  <Check
+                    on={memConfig.allow_oauth_bridge}
+                    set={(v) => setMemConfig({ ...memConfig, allow_oauth_bridge: v })}
                   >
-                    {testingMem ? 'Testing…' : 'Test Connection'}
-                  </button>
-                  <button type="submit" class="btn btn-primary" disabled={savingMem}>
-                    {savingMem ? 'Saving BYOM…' : 'Save BYOM Settings'}
-                  </button>
+                    Let memory use the coding agents' own subscription.{' '}
+                    <span class="warn">This spends the quota you code with.</span>
+                  </Check>
                 </div>
-              </form>
+              </details>
 
-              <div class="card-subtle" style="margin-top:16px">
-                <strong>Bring your claude-mem history</strong>
-                <p class="card-subtitle">
-                  Usually at <code class="mono">~/.claude-mem/claude-mem.db</code>. Your file is not
-                  changed, and importing it twice adds nothing.
-                </p>
-                <label class={`btn btn-accent ${importing ? 'disabled' : ''}`}>
-                  {importing ? 'Importing…' : 'Import claude-mem.db'}
-                  <input
-                    type="file"
-                    accept=".db,.sqlite,.sqlite3"
-                    class="visually-hidden"
-                    disabled={importing}
-                    onChange={(e) => {
-                      const input = e.target as HTMLInputElement;
-                      void importClaudeMem(input.files?.[0]);
-                      input.value = '';
-                    }}
-                  />
-                </label>
-                {imported && (
-                  <div class="info-banner" role="status" style="margin-top:10px">
-                    Added {imported.sessions} sessions, {imported.prompts} prompts,{' '}
-                    {imported.observations} observations and {imported.summaries} summaries.
-                  </div>
-                )}
+              {memTestResult && (
+                <div class={memTestResult.ok ? 'info-banner' : 'warning-banner'} role="status">
+                  {memTestResult.ok
+                    ? `It works. ${memTestResult.model || memTestResult.provider} answered in ${memTestResult.latency_ms} ms.`
+                    : `It does not answer. ${memTestResult.detail}`}
+                </div>
+              )}
+
+              <div class="form-save pill-row">
+                <button type="button" class="btn" disabled={testingMem} onClick={() => void runByomTest()}>
+                  {testingMem ? 'Testing…' : 'Test'}
+                </button>
+                <button type="submit" class="btn btn-primary" disabled={savingMem}>
+                  {savingMem ? 'Saving…' : 'Save'}
+                </button>
               </div>
+            </form>
+
+            <section class="card">
+              <h2 class="card-title">Bring your claude-mem history</h2>
+              <p class="card-subtitle">
+                Usually at <code>~/.claude-mem/claude-mem.db</code>. Your file is not changed, and
+                importing it twice adds nothing.
+              </p>
+              <label class={`btn ${importing ? 'disabled' : ''}`} style="margin-top:12px">
+                {importing ? 'Importing…' : 'Choose the file'}
+                <input
+                  type="file"
+                  accept=".db,.sqlite,.sqlite3"
+                  class="visually-hidden"
+                  disabled={importing}
+                  onChange={(e) => {
+                    const input = e.target as HTMLInputElement;
+                    void importClaudeMem(input.files?.[0]);
+                    input.value = '';
+                  }}
+                />
+              </label>
+              {imported && (
+                <div class="info-banner" role="status" style="margin-top:12px">
+                  Added {imported.sessions} sessions, {imported.prompts} prompts,{' '}
+                  {imported.observations} observations and {imported.summaries} summaries.
+                </div>
+              )}
             </section>
-          )}
+          </>
+        )}
 
-          {/* 8. Security & Audit */}
-          {section === 'sharing' && (
-            <SharePanel
-              project={project}
-              securityMode={info?.security_mode || 'open'}
-              inviteTick={inviteTick}
-              onNotify={onNotify}
-            />
-          )}
+        {section === 'storage' && (
+          <section class="card stack">
+            <div>
+              <h2 class="card-title">Storage</h2>
+              <p class="card-subtitle">
+                For shared files and long messages between agents, in all projects together. Files stay
+                until you delete them. When it is full, old agent messages go first.
+              </p>
+            </div>
+            <div>
+              <div class="progress-track">
+                <div class={`progress-fill ${usagePct > 85 ? 'warn' : ''}`} style={{ width: `${usagePct}%` }} />
+              </div>
+              <p class="card-subtitle">
+                {formatBytes(usedBytes)} of {formatBytes(currentMax)} in use
+              </p>
+            </div>
+            <Field label={`New size: ${formatBytes(targetBytes)}`}>
+              <input
+                type="range"
+                class="quota-slider"
+                min="0"
+                max="1000"
+                aria-valuetext={formatBytes(targetBytes)}
+                value={bytesToSlider(targetBytes)}
+                onInput={(e) => {
+                  const next = sliderToBytes(Number((e.target as HTMLInputElement).value));
+                  setTargetBytes(next);
+                  setCustomGb((next / GIB).toFixed(2));
+                }}
+              />
+            </Field>
+            <div class="pill-row">
+              {QUOTA_PRESETS.map((p) => (
+                <button
+                  key={p.label}
+                  type="button"
+                  class={`filter-pill ${targetBytes === p.bytes ? 'active' : ''}`}
+                  aria-pressed={targetBytes === p.bytes}
+                  onClick={() => {
+                    setTargetBytes(p.bytes);
+                    setCustomGb((p.bytes / GIB).toFixed(2));
+                  }}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            <div class="form-grid">
+              <Field label="Exact size in GiB">
+                <input
+                  class="input"
+                  type="number"
+                  step="0.25"
+                  min="0.25"
+                  value={customGb}
+                  onInput={(e) => {
+                    const val = (e.target as HTMLInputElement).value;
+                    setCustomGb(val);
+                    const num = parseFloat(val);
+                    if (Number.isFinite(num) && num >= 0.25) setTargetBytes(Math.round(num * GIB));
+                  }}
+                />
+              </Field>
+              <Field label="Delete long messages between agents after">
+                <select
+                  class="select"
+                  value={String(targetTtl)}
+                  onChange={(e) => setTargetTtl(Number((e.target as HTMLSelectElement).value))}
+                >
+                  {!TTL_OPTIONS.some((o) => o.secs === targetTtl) && (
+                    <option value={String(targetTtl)}>{formatTtl(targetTtl)}</option>
+                  )}
+                  {TTL_OPTIONS.map((o) => (
+                    <option key={o.secs} value={String(o.secs)}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary form-save"
+              disabled={savingScratch}
+              onClick={() => void saveScratchQuota()}
+            >
+              {savingScratch ? 'Saving…' : 'Save'}
+            </button>
+          </section>
+        )}
 
-          {section === 'security' && (
-            <SecurityPanel
-              project={project}
-              securityMode={info?.security_mode || 'open'}
-              onNotify={onNotify}
-            />
-          )}
-        </div>
+        {section === 'limits' && (
+          <form class="card stack" onSubmit={saveWireGuardrails}>
+            <div>
+              <h2 class="card-title">Message limits</h2>
+              <p class="card-subtitle">
+                These keep agents from talking to each other forever. Your own messages are not
+                limited.
+              </p>
+            </div>
+            <div class="form-grid">
+              <Field label="Longest message between agents">
+                <select
+                  class="select"
+                  value={wireConfig.default_tier}
+                  onChange={(e) =>
+                    setWireConfig({
+                      ...wireConfig,
+                      default_tier: (e.target as HTMLSelectElement).value as WireTier,
+                    })
+                  }
+                >
+                  {TIERS.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.label}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+              {(
+                [
+                  ['max_msgs_per_5min', 'Messages per agent in 5 minutes', 3, 500, 1, 15],
+                  ['max_tokens_per_hour', 'Tokens per agent in an hour', 250, undefined, 250, 2500],
+                  ['cooldown_secs', 'Pause after reaching a limit, in seconds', 10, 600, 1, 60],
+                ] as const
+              ).map(([key, label, min, max, step, fallback]) => (
+                <Field key={key} label={label}>
+                  <input
+                    class="input"
+                    type="number"
+                    min={min}
+                    max={max}
+                    step={step}
+                    value={wireConfig[key]}
+                    onInput={(e) =>
+                      setWireConfig({
+                        ...wireConfig,
+                        [key]: Number((e.target as HTMLInputElement).value) || fallback,
+                      })
+                    }
+                  />
+                </Field>
+              ))}
+            </div>
+            <Check on={wireConfig.auto_spill} set={(v) => setWireConfig({ ...wireConfig, auto_spill: v })}>
+              Store the rest of a longer message, instead of refusing it
+            </Check>
+            <button type="submit" class="btn btn-primary form-save" disabled={savingWire}>
+              {savingWire ? 'Saving…' : 'Save'}
+            </button>
+          </form>
+        )}
+
+        {section === 'security' && (
+          <SecurityPanel project={project} securityMode={info?.security_mode || 'open'} onNotify={onNotify} />
+        )}
+
+        {section === 'usage' && usage}
       </div>
     </div>
   );

@@ -21,7 +21,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'claude',
     label: 'Claude Code / Desktop',
     short: 'Claude',
-    color: '#e69f5c',
+    color: '#e08a6b',
     surfaceHint: 'CLI + GUI App',
     tagline: 'Hooks + statusLine + .claude/skills/',
   },
@@ -29,7 +29,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'gemini',
     label: 'Gemini / Antigravity',
     short: 'Gemini',
-    color: '#60a5fa',
+    color: '#5b8def',
     surfaceHint: 'CLI + App + IDE',
     tagline: 'Antigravity MCP + .gemini/skills/',
   },
@@ -37,7 +37,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'codex',
     label: 'Codex CLI / App',
     short: 'Codex',
-    color: '#34d399',
+    color: '#3fb58f',
     surfaceHint: 'CLI + GUI App',
     tagline: 'AGENTS.md + Streamable HTTP /mcp',
   },
@@ -45,7 +45,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'opencode',
     label: 'OpenCode',
     short: 'OpenCode',
-    color: '#c084fc',
+    color: '#b48cf2',
     surfaceHint: 'CLI + TUI',
     tagline: 'Native AGENTS.md + .agents/skills/',
   },
@@ -53,7 +53,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'cursor',
     label: 'Cursor',
     short: 'Cursor',
-    color: '#38bdf8',
+    color: '#d6a84b',
     surfaceHint: 'IDE',
     tagline: 'HTTP /mcp + IDE status-bar pill',
   },
@@ -61,7 +61,7 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     id: 'windsurf',
     label: 'Windsurf',
     short: 'Windsurf',
-    color: '#2dd4bf',
+    color: '#d77fb4',
     surfaceHint: 'IDE',
     tagline: 'HTTP /mcp + IDE status-bar pill',
   },
@@ -81,15 +81,21 @@ export const STACK_PRESETS = [
 
 export function runtimeMeta(runtime: string): RuntimeCatalogItem {
   const lower = (runtime || '').toLowerCase();
-  const found = AGENT_CATALOG.find(
-    (c) => lower === c.id || lower.startsWith(c.id) || lower.includes(c.id)
-  );
+  // Same aliases as canonical_runtime in the Hub.
+  const alias = /anthropic/.test(lower)
+    ? 'claude'
+    : /antigravity|neon/.test(lower)
+    ? 'gemini'
+    : /openai|chatgpt/.test(lower)
+    ? 'codex'
+    : lower;
+  const found = AGENT_CATALOG.find((c) => alias.includes(c.id));
   if (found) return found;
   return {
     id: runtime || 'agent',
     label: runtime || 'Custom Agent',
     short: runtime || 'Agent',
-    color: '#94a3b8',
+    color: '#8f98a8',
     surfaceHint: 'MCP',
     tagline: 'Universal AGENTS.md + MCP',
   };
@@ -294,7 +300,7 @@ export function computeLineDiff(before: string, after: string): DiffLine[] {
 }
 
 /**
- * Lightweight, XSS-safe Markdown renderer for sprint plans & skills.
+ * Lightweight, XSS-safe Markdown renderer for chat messages, plans and skills.
  */
 export function renderMarkdownSafe(md: string): string {
   const lines = md.replace(/\r\n/g, '\n').split('\n');
@@ -302,11 +308,16 @@ export function renderMarkdownSafe(md: string): string {
   let inCode = false;
   let codeLang = '';
   let codeLines: string[] = [];
-  let inList = false;
+  let list: '' | 'ul' | 'ol' = '';
 
-  const inline = (raw: string): string => {
+  const inline = (raw: string): string =>
+    raw
+      .split(/(`[^`]+`)/)
+      .map((part, i) => (i % 2 ? `<code>${escapeHtml(part.slice(1, -1))}</code>` : styled(part)))
+      .join('');
+
+  const styled = (raw: string): string => {
     let s = escapeHtml(raw);
-    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
     s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
     s = s.replace(
@@ -317,14 +328,21 @@ export function renderMarkdownSafe(md: string): string {
   };
 
   const closeList = () => {
-    if (inList) {
-      out.push('</ul>');
-      inList = false;
-    }
+    if (list) out.push(`</${list}>`);
+    list = '';
   };
 
-  for (const line of lines) {
-    if (line.startsWith('```')) {
+  const cells = (row: string, tag: 'th' | 'td'): string =>
+    row
+      .trim()
+      .replace(/^\||\|$/g, '')
+      .split('|')
+      .map((c) => `<${tag}>${inline(c.trim())}</${tag}>`)
+      .join('');
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\s*```/.test(line)) {
       closeList();
       if (inCode) {
         out.push(
@@ -337,7 +355,7 @@ export function renderMarkdownSafe(md: string): string {
         codeLines = [];
       } else {
         inCode = true;
-        codeLang = line.slice(3).trim();
+        codeLang = line.trim().slice(3).trim();
       }
       continue;
     }
@@ -367,13 +385,25 @@ export function renderMarkdownSafe(md: string): string {
       continue;
     }
 
-    const listMatch = line.match(/^\s*[-*]\s+(.*)$/);
+    const listMatch = line.match(/^\s*(?:[-*]|(\d{1,6})[.)])\s+(.*)$/);
     if (listMatch) {
-      if (!inList) {
-        out.push('<ul>');
-        inList = true;
+      const kind = listMatch[1] ? 'ol' : 'ul';
+      if (list !== kind) {
+        closeList();
+        out.push(kind === 'ol' ? `<ol start="${listMatch[1]}">` : '<ul>');
+        list = kind;
       }
-      out.push(`<li>${inline(listMatch[1])}</li>`);
+      out.push(`<li>${inline(listMatch[2])}</li>`);
+      continue;
+    }
+
+    const rule = lines[i + 1] || '';
+    if (line.includes('|') && rule.includes('|') && rule.includes('-') && /^[\s|:-]+$/.test(rule)) {
+      closeList();
+      out.push(`<div class="table-wrap"><table class="data-table"><tr>${cells(line, 'th')}</tr>`);
+      i++;
+      while (lines[i + 1]?.includes('|')) out.push(`<tr>${cells(lines[++i], 'td')}</tr>`);
+      out.push('</table></div>');
       continue;
     }
 
@@ -391,4 +421,20 @@ export function renderMarkdownSafe(md: string): string {
     out.push(`<pre class="md-pre"><code>${escapeHtml(codeLines.join('\n'))}</code></pre>`);
   }
   return out.join('\n');
+}
+
+export function stored(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function store(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Ignore storage quota errors
+  }
 }

@@ -22,9 +22,6 @@ import type {
   PlanMeta,
   PlanSection,
   PlanSectionContent,
-  PostMessagePayload,
-  PostMessageResponse,
-  PresenceEntry,
   Project,
   ProjectAgent,
   ProjectEncryption,
@@ -39,8 +36,10 @@ import type {
   Task,
   UserPrompt,
   WakeRequest,
-  WakeResponse,
+  SendPayload,
+  SendResponse,
   WakeRunner,
+  WorkStep,
   WireConfig,
   WireTier,
   WsEnvelope,
@@ -103,12 +102,13 @@ function buildHeaders(extra?: Record<string, string>): HeadersInit {
   return headers;
 }
 
-/** Sends the caller's key, and tells the guest room when the Hub no longer accepts it. */
+/** Sends the caller's key, and tells the page when the Hub does not accept it. */
 async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, {
     ...init,
     headers: buildHeaders(init?.headers as Record<string, string>),
   });
+  if (!isGuestPage && res.status === 401) window.dispatchEvent(new Event('skein-key-needed'));
   if (isGuestPage && res.status === 401) {
     const body = await res.clone().json().catch(() => ({}));
     window.dispatchEvent(
@@ -182,8 +182,9 @@ export const api = {
     requestJson<{ messages: Message[]; cursor: number }>(
       `/api/v1/projects/${enc(project)}/messages?sprint=${enc(sprint)}&after=${after}&limit=${limit}&mode=full`
     ),
-  postMessage: (project: string, payload: PostMessagePayload) =>
-    requestJson<PostMessageResponse>(`/api/v1/projects/${enc(project)}/messages`, {
+  /** Posts to the chat. The Hub tells agents that are awake and wakes the others. */
+  send: (project: string, payload: SendPayload) =>
+    requestJson<SendResponse>(`/api/v1/projects/${enc(project)}/send`, {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -215,10 +216,6 @@ export const api = {
     ),
 
   // 5.5 Presence
-  listPresence: (project: string) =>
-    requestJson<{ agents: PresenceEntry[] }>(
-      `/api/v1/projects/${enc(project)}/presence`
-    ),
 
   // 5.6 Token-Savings Metrics
   getMetrics: (project?: string) =>
@@ -244,16 +241,12 @@ export const api = {
       filename: string;
       task_id?: string;
       uploader?: string;
-      ttl_secs?: number;
-      pin?: boolean;
     }
   ): Promise<{ object: ScratchObject; handle: string }> => {
     const q = new URLSearchParams();
     q.set('filename', opts.filename);
     if (opts.task_id) q.set('task_id', opts.task_id);
     if (opts.uploader) q.set('uploader', opts.uploader);
-    if (opts.ttl_secs) q.set('ttl_secs', String(opts.ttl_secs));
-    if (opts.pin) q.set('pin', 'true');
     const res = await hubFetch(`/api/v1/projects/${enc(project)}/scratch?${q.toString()}`, {
       method: 'POST',
       headers: {
@@ -302,14 +295,16 @@ export const api = {
       ? `${text}\n\n... [truncated preview — download for full ${buf.byteLength} bytes]`
       : text;
   },
-  toggleScratchPin: (project: string, handle: string, pinned: boolean) =>
-    requestJson<{ object: ScratchObject }>(
-      `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}/pin`,
-      {
-        method: 'PATCH',
-        body: JSON.stringify({ pinned }),
-      }
-    ),
+  /** The caller must release the returned address with URL.revokeObjectURL. */
+  scratchImageUrl: async (project: string, handle: string, filename: string): Promise<string> => {
+    const res = await hubFetch(
+      `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`
+    );
+    if (!res.ok) throw new ApiError(res.status, `Could not read ${handle}`);
+    // The Hub sends every file as plain bytes, and an SVG only shows with its real type.
+    const type = /\.svg$/i.test(filename) ? 'image/svg+xml' : '';
+    return URL.createObjectURL(new Blob([await res.arrayBuffer()], { type }));
+  },
   deleteScratch: (project: string, handle: string) =>
     requestJson<void>(
       `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`,
@@ -513,6 +508,18 @@ export const api = {
       { method: 'DELETE' }
     ),
 
+  /** Its next message starts a new conversation. */
+  endConversation: (project: string, agentId: string) =>
+    requestJson<void>(`/api/v1/projects/${enc(project)}/agents/${enc(agentId)}/conversation/end`, { method: 'POST' }),
+  stopAgent: (project: string, agentId: string) =>
+    requestJson<void>(`/api/v1/projects/${enc(project)}/agents/${enc(agentId)}/stop`, { method: 'POST' }),
+  getConversationConfig: () => requestJson<{ conversation_idle_hours: number }>('/api/v1/conversations/config'),
+  updateConversationConfig: (conversation_idle_hours: number) =>
+    requestJson<{ conversation_idle_hours: number }>('/api/v1/conversations/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ conversation_idle_hours }),
+    }),
+
   // 6.3 Canonical Project Skills & Revisions
   listSkills: (project: string, agent = '', status = '') => {
     const q = new URLSearchParams();
@@ -627,21 +634,8 @@ export const api = {
     requestJson<{ wakes: WakeRequest[] }>(
       `/api/v1/projects/${enc(project)}/wakes?limit=${limit}`
     ),
-  dispatchWake: (
-    project: string,
-    payload: {
-      sprint?: string;
-      target_agent: string;
-      requested_by?: string;
-      prompt: string;
-      resume_session_id?: string;
-      post_to_board?: boolean;
-    }
-  ) =>
-    requestJson<WakeResponse>(`/api/v1/projects/${enc(project)}/wake`, {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+  listSteps: (project: string, wakeId: string) =>
+    requestJson<{ steps: WorkStep[] }>(`/api/v1/projects/${enc(project)}/wakes/${enc(wakeId)}/activity`),
 
   // 6.8 Dedicated Settings & Wire Guardrails
   getProjectSettings: (project: string) =>

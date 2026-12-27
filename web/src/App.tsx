@@ -1,44 +1,59 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, LiveStreamClient, type LiveTransportState, api } from './api';
+import { type Agent, agentName, mergeSteps, splitMessages, toAgents } from './chat';
+import { ActivityLog } from './components/ActivityLog';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
+import { FilesPage } from './components/FilesPage';
 import { GitExplorerPage } from './components/GitExplorerPage';
 import { GuestBanner, GuestConnectModal } from './components/GuestRoom';
+import { HomePage, type OutgoingMessage } from './components/HomePage';
 import { MemoryPage } from './components/MemoryPage';
 import { NewProjectWizard } from './components/NewProjectWizard';
-import { OverviewPage } from './components/OverviewPage';
 import { PlansPage } from './components/PlansPage';
+import { ProjectsPage } from './components/ProjectsPage';
 import { SettingsPage } from './components/SettingsPage';
 import { SharePanel } from './components/SharePanel';
 import { Sidebar } from './components/Sidebar';
 import { SkillsStudioPage } from './components/SkillsStudioPage';
-import { WorkspacePage } from './components/WorkspacePage';
+import { UsagePanel } from './components/UsagePanel';
+import { Weave } from './components/Weave';
+import { Dialog, DialogHeader, Icon } from './components/ui';
 import { allowedViews, can, guest } from './guest';
 import type {
   ActiveView,
   CreateProjectPayload,
   GitOverview,
+  GlobalSection,
   HandshakeRecord,
   HubInfo,
   Message,
   MetricsSnapshot,
+  OverviewProjectSummary,
   OverviewResponse,
   PlanMeta,
-  PostMessagePayload,
-  PresenceEntry,
   Project,
   ProjectAgent,
   ProjectHandshakesResponse,
+  ProjectSection,
   ProjectSkill,
   ScratchConfig,
   ScratchObject,
-  SettingsSection,
   Task,
   TaskStatus,
   WakeRequest,
-  WakeRunner,
+  WorkStep,
   WsEnvelope,
 } from './types';
-import { copyText, displayHandle } from './utils';
+import { copyText, displayHandle, store, stored } from './utils';
+
+const TABS: Array<{ id: ActiveView; label: string }> = [
+  { id: 'home', label: 'Home' },
+  { id: 'files', label: 'Files' },
+  { id: 'git', label: 'Repo' },
+  { id: 'memory', label: 'Memory' },
+  { id: 'skills', label: 'Skills' },
+  { id: 'plans', label: 'Plans' },
+];
 
 interface Toast {
   id: number;
@@ -58,34 +73,44 @@ function getInitialParam(key: string, fallback: string): string {
 const when = <T,>(ok: boolean, request: () => Promise<T>): Promise<T> =>
   ok ? request() : Promise.reject(new Error('not available to this guest'));
 
-export function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    try {
-      return (localStorage.getItem('skein_theme') as 'dark' | 'light') || 'dark';
-    } catch {
-      return 'dark';
-    }
-  });
+/** Every message of the sprint. The Hub returns the oldest ones first, 500 at most. */
+async function loadMessages(project: string, sprint: string): Promise<Message[]> {
+  const all: Message[] = [];
+  for (;;) {
+    const after = all.length ? Number(all[all.length - 1].id) : 0;
+    const { messages = [] } = await api.listMessages(project, sprint, after, 500);
+    all.push(...messages);
+    if (messages.length < 500) return all;
+  }
+}
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('skein_sidebar_collapsed') === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+export function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>(
+    () =>
+      stored(
+        'skein_theme',
+        window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+      ) as 'dark' | 'light'
+  );
+  const [userName, setUserName] = useState(() => stored('skein_name', 'User') || 'User');
+
+  // On a phone the sidebar covers the page, so it starts closed there.
+  const isPhone = () => window.matchMedia('(max-width: 900px)').matches;
+  const [sidebarOpen, setSidebarOpen] = useState(
+    () => !isPhone() && stored('skein_sidebar_collapsed', 'false') !== 'true'
+  );
 
   const [view, setView] = useState<ActiveView>(() => {
     const views = allowedViews();
-    const v = getInitialParam('view', views[0]) as ActiveView;
-    return views.includes(v) ? v : views[0];
+    const v = getInitialParam('view', views[0]);
+    // Links from before v3 say "overview" and "workspace".
+    return views.includes(v as ActiveView) ? (v as ActiveView) : views[0];
   });
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('general');
+  const [projectSection, setProjectSection] = useState<ProjectSection>('general');
+  const [globalSection, setGlobalSection] = useState<GlobalSection>('computers');
 
   const [info, setInfo] = useState<HubInfo | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
-  const [overviewLoading, setOverviewLoading] = useState(false);
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [project, setProject] = useState<string>(
@@ -97,7 +122,7 @@ export function App() {
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [messages, setMessages] = useState<Message[]>([]);
-  const [presence, setPresence] = useState<PresenceEntry[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [projectAgents, setProjectAgents] = useState<ProjectAgent[]>([]);
   const [skills, setSkills] = useState<ProjectSkill[]>([]);
   const [git, setGit] = useState<GitOverview | null>(null);
@@ -106,8 +131,9 @@ export function App() {
     ProjectHandshakesResponse,
     'handshakes'
   > | null>(null);
-  const [runners, setRunners] = useState<WakeRunner[]>([]);
   const [wakes, setWakes] = useState<WakeRequest[]>([]);
+  /** Steps of agents at work, by wake. */
+  const [work, setWork] = useState<Map<string, WorkStep[]>>(new Map());
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
   const [plans, setPlans] = useState<PlanMeta[]>([]);
   const [scratchConfig, setScratchConfig] = useState<ScratchConfig | null>(null);
@@ -121,8 +147,10 @@ export function App() {
   const [inviteTick, setInviteTick] = useState(0);
   const [scratchPreview, setScratchPreview] = useState<{
     handle: string;
+    name: string;
     loading: boolean;
     content: string;
+    image?: string;
   } | null>(null);
   const [kickoffModal, setKickoffModal] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -138,20 +166,27 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
-    try {
-      localStorage.setItem('skein_theme', theme);
-    } catch {
-      // ignore
-    }
   }, [theme]);
 
+  function toggleTheme() {
+    const next = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    store('skein_theme', next);
+  }
+
+  function showSidebar(open: boolean) {
+    setSidebarOpen(open);
+    if (!isPhone()) store('skein_sidebar_collapsed', String(!open));
+  }
+
+  // Messages must also be visible while a dialog is open, so they go on top of it each time.
+  const toastRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    try {
-      localStorage.setItem('skein_sidebar_collapsed', String(sidebarCollapsed));
-    } catch {
-      // ignore
-    }
-  }, [sidebarCollapsed]);
+    const el = toastRef.current;
+    if (!el?.showPopover) return;
+    if (el.matches(':popover-open')) el.hidePopover();
+    if (toasts.length) el.showPopover();
+  }, [toasts]);
 
   // Keep view/project/sprint synced in URL for deep linking
   useEffect(() => {
@@ -168,15 +203,8 @@ export function App() {
 
   const refreshOverview = useCallback(async () => {
     if (guest()) return;
-    setOverviewLoading(true);
-    try {
-      const data = await api.getOverview();
-      setOverview(data);
-    } catch {
-      // keep existing overview when backend v2 endpoint is warming up
-    } finally {
-      setOverviewLoading(false);
-    }
+    const data = await api.getOverview().catch(() => null);
+    if (data) setOverview(data);
   }, []);
 
   const refreshHandshakes = useCallback(async () => {
@@ -204,13 +232,21 @@ export function App() {
     if (res) setGit(res);
   }, [project]);
 
-  const refreshRunnersAndWakes = useCallback(async () => {
-    const [rRes, wRes] = await Promise.allSettled([
-      api.listRunners(project),
-      api.listWakes(project, 30),
-    ]);
-    if (rRes.status === 'fulfilled') setRunners(rRes.value.runners || []);
-    if (wRes.status === 'fulfilled') setWakes(wRes.value.wakes || []);
+  const refreshAgents = useCallback(async () => {
+    if (!can('can_read_board')) return;
+    const res = await api.listProjectAgents(project).catch(() => null);
+    if (res && current.current.startsWith(`${project}/`)) setProjectAgents(res.agents || []);
+  }, [project]);
+
+  // The Hub does not say when a computer goes offline, so ask now and then.
+  useEffect(() => {
+    const timer = window.setInterval(() => void refreshAgents(), 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshAgents]);
+
+  const refreshWakes = useCallback(async () => {
+    const res = await api.listWakes(project, 30).catch(() => null);
+    if (res) setWakes(res.wakes || []);
   }, [project]);
 
   const refreshScratch = useCallback(async () => {
@@ -229,13 +265,16 @@ export function App() {
     if (res) setPlans(res.plans || []);
   }, [project, sprint]);
 
+  // An answer that arrives after the user has moved on must not replace the new project's data.
+  const current = useRef('');
+  current.current = `${project}/${sprint}`;
+
   const loadWorkspace = useCallback(async () => {
     const [
       infoRes,
       projRes,
       taskRes,
       msgRes,
-      presRes,
       metRes,
       planRes,
       scCfgRes,
@@ -244,15 +283,13 @@ export function App() {
       skillsRes,
       gitRes,
       hsRes,
-      runRes,
       wakeRes,
       ovRes,
     ] = await Promise.allSettled([
       when(!guest(), api.info),
       when(!guest(), api.listProjects),
       when(can('can_read_board') || can('can_claim_tasks'), () => api.listTasks(project, sprint)),
-      when(can('can_read_board'), () => api.listMessages(project, sprint, 0, 150)),
-      when(can('can_read_board'), () => api.listPresence(project)),
+      when(can('can_read_board'), () => loadMessages(project, sprint)),
       when(can('can_read_board'), () => api.getMetrics(project)),
       when(can('can_read_plans'), () => api.listPlans(project, sprint)),
       when(!guest(), api.getScratchConfig),
@@ -261,23 +298,27 @@ export function App() {
       when(can('can_view_skills'), () => api.listSkills(project)),
       when(can('can_view_git'), () => api.getGitOverview(project)),
       when(!guest(), () => api.listHandshakes(project)),
-      when(can('can_wake_runners'), () => api.listRunners(project)),
       when(can('can_wake_runners'), () => api.listWakes(project, 30)),
       when(!guest(), api.getOverview),
     ]);
+    if (current.current !== `${project}/${sprint}`) return;
+    setLoaded(true);
 
     if (infoRes.status === 'fulfilled') setInfo(infoRes.value);
     if (projRes.status === 'fulfilled') {
       const list = projRes.value.projects || [];
       setProjects(list);
-      if (list.length > 0 && !list.some((p) => p.slug === project) && project === 'default') {
-        setProject(list[0].slug);
-        if (list[0].default_sprint) setSprint(list[0].default_sprint);
+      if (project === 'default' && !list.some((p) => p.slug === project)) {
+        const recent = ovRes.status === 'fulfilled' ? ovRes.value.recent_project?.slug : '';
+        const first = list.find((p) => p.slug === recent) || list[0];
+        if (first) {
+          setProject(first.slug);
+          setSprint(first.default_sprint || 's1');
+        }
       }
     }
     if (taskRes.status === 'fulfilled') setTasks(taskRes.value.tasks || []);
-    if (msgRes.status === 'fulfilled') setMessages(msgRes.value.messages || []);
-    if (presRes.status === 'fulfilled') setPresence(presRes.value.agents || []);
+    if (msgRes.status === 'fulfilled') setMessages(msgRes.value);
     if (metRes.status === 'fulfilled') setMetrics(metRes.value);
     if (planRes.status === 'fulfilled') setPlans(planRes.value.plans || []);
     if (scCfgRes.status === 'fulfilled') setScratchConfig(scCfgRes.value);
@@ -294,16 +335,25 @@ export function App() {
         gui_app_prompt: hsRes.value.gui_app_prompt,
       });
     }
-    if (runRes.status === 'fulfilled') setRunners(runRes.value.runners || []);
     if (wakeRes.status === 'fulfilled') setWakes(wakeRes.value.wakes || []);
     if (ovRes.status === 'fulfilled') setOverview(ovRes.value);
   }, [project, sprint]);
 
   useEffect(() => {
+    setLoaded(false);
+    setMessages([]);
+    setTasks([]);
+    setProjectAgents([]);
+    setSkills([]);
+    setGit(null);
+    setWakes([]);
+    setWork(new Map());
+    setPlans([]);
+    setScratchObjects([]);
+    setMetrics(null);
     void loadWorkspace();
   }, [loadWorkspace]);
 
-  // Real-time WebSocket -> SSE fallback subscription (all 14 v1 + v2 event types!)
   useEffect(() => {
     const handleEvent = (env: WsEnvelope) => {
       switch (env.type) {
@@ -328,18 +378,6 @@ export function App() {
           });
           break;
         }
-        case 'presence': {
-          const entry = env.data as PresenceEntry;
-          if (!entry || !entry.agent_id) return;
-          setPresence((prev) => {
-            const idx = prev.findIndex((p) => p.agent_id === entry.agent_id);
-            if (idx === -1) return [...prev, entry];
-            const copy = [...prev];
-            copy[idx] = entry;
-            return copy;
-          });
-          break;
-        }
         case 'metrics': {
           const snap = env.data as MetricsSnapshot;
           if (snap && typeof snap.tokens_saved === 'number') setMetrics(snap);
@@ -360,11 +398,16 @@ export function App() {
               return copy;
             });
             if (hs.status === 'ready' || hs.status === 'ready_http_mcp') {
-              notify(`✓ ${hs.agent_name} completed Skein handshake (${hs.status})`, 'ok');
+              notify(`${agentName(hs.agent_name)} is connected`, 'ok');
             }
           } else {
             void refreshHandshakes();
           }
+          break;
+        }
+        case 'agent_activity': {
+          const { wake_id, steps } = env.data as { wake_id: string; steps: WorkStep[] };
+          setWork((prev) => new Map(prev).set(wake_id, mergeSteps(prev.get(wake_id) || [], steps)));
           break;
         }
         case 'wake_updated': {
@@ -377,35 +420,24 @@ export function App() {
               copy[idx] = wake;
               return copy;
             });
-            if (wake.status === 'running') {
-              notify(`⚡ ${wake.target_agent} is now running`, 'info');
-            } else if (wake.status === 'completed') {
-              notify(`✓ ${wake.target_agent} wake completed`, 'ok');
-            } else if (wake.status === 'rejected' || wake.status === 'failed') {
-              notify(
-                `Wake ${wake.status} for ${wake.target_agent}: ${wake.result_note || 'see Runners'}`,
-                'error'
-              );
+            // Home says so in the chat already.
+            const home = new URL(window.location.href).searchParams.get('view') === 'home';
+            if ((wake.status === 'rejected' || wake.status === 'failed') && !home) {
+              notify(`${agentName(wake.target_agent)} could not start. ${wake.result_note}`, 'error');
             }
           } else {
-            void refreshRunnersAndWakes();
+            void refreshWakes();
           }
           break;
         }
-        case 'runner_updated': {
-          void refreshRunnersAndWakes();
+        case 'runner_updated':
+        case 'agents_updated': {
+          void refreshAgents();
           break;
         }
         case 'skill_updated': {
           void refreshSkills();
           void refreshOverview();
-          break;
-        }
-        case 'agents_updated': {
-          api
-            .listProjectAgents(project)
-            .then((r) => setProjectAgents(r.agents || []))
-            .catch(() => {});
           break;
         }
         case 'git_updated': {
@@ -422,7 +454,7 @@ export function App() {
           break;
         }
         case 'device': {
-          notify('Device enrollment or security status updated', 'info');
+          notify('A computer asked for access, or its access changed. See Security in Settings.', 'info');
           break;
         }
         default:
@@ -438,7 +470,8 @@ export function App() {
     sprint,
     refreshScratch,
     refreshHandshakes,
-    refreshRunnersAndWakes,
+    refreshAgents,
+    refreshWakes,
     refreshSkills,
     refreshGit,
     refreshOverview,
@@ -446,11 +479,17 @@ export function App() {
     notify,
   ]);
 
-  function selectProject(slug: string, nextView?: ActiveView) {
-    setProject(slug);
-    const found = projects.find((p) => p.slug === slug);
-    if (found?.default_sprint) setSprint(found.default_sprint);
-    if (nextView) setView(nextView);
+  function selectView(next: ActiveView) {
+    setView(next);
+    if (isPhone()) setSidebarOpen(false);
+  }
+
+  function selectProject(slug: string, nextView: ActiveView = 'home') {
+    if (slug !== project) {
+      setProject(slug);
+      setSprint(projects.find((p) => p.slug === slug)?.default_sprint || 's1');
+    }
+    selectView(nextView);
   }
 
   async function handleCreateProject(
@@ -463,12 +502,10 @@ export function App() {
       setProjects(list.projects || []);
       setProject(payload.slug);
       setSprint(payload.default_sprint || 's1');
-      setView('workspace');
+      selectView('home');
       const count = res.skills_bootstrapped ?? 0;
       notify(
-        count > 0
-          ? `Created "${payload.name || payload.slug}" & bootstrapped ${count} starter skills`
-          : `Created project "${payload.slug}"`,
+        `Created ${payload.name || payload.slug}${count > 0 ? ` with ${count} starter skills` : ''}`,
         'ok'
       );
       if (openConnectAfter) setShowConnectModal(true);
@@ -485,12 +522,12 @@ export function App() {
       setKickoffModal(brief);
       notify(
         copied
-          ? `Copied dynamic Kickoff Brief (${project}/${sprint})`
-          : `Kickoff Brief ready (${project}/${sprint})`,
+          ? 'Copied the project brief'
+          : 'The project brief is ready to copy',
         'ok'
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Failed to generate Kickoff Brief', 'error');
+      notify(err instanceof Error ? err.message : 'Could not write the project brief', 'error');
     }
   }
 
@@ -501,10 +538,9 @@ export function App() {
         expected_revision: task.revision,
       });
       setTasks((prev) => prev.map((t) => (t.id === task.id ? res.task : t)));
-      notify(`${task.id} → ${nextStatus} (CAS rev ${res.task.revision})`, 'ok');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        notify(`CAS conflict on ${task.id} — reloading latest state`, 'error');
+        notify(`Someone else just changed ${task.id}. Check it and try again.`, 'error');
         const fresh = await api.listTasks(project, sprint).catch(() => null);
         if (fresh) setTasks(fresh.tasks || []);
       } else {
@@ -537,190 +573,245 @@ export function App() {
         copy[idx] = res.task;
         return copy;
       });
-      notify(`Saved task ${res.task.id}`, 'ok');
+      notify(`Added ${res.task.id}`, 'ok');
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to save task', 'error');
     }
   }
 
-  async function handlePostMessage(payload: PostMessagePayload) {
-    try {
-      const res = await api.postMessage(project, payload);
-      if (res.message) {
-        setMessages((prev) =>
-          prev.some((m) => String(m.id) === String(res.message.id)) ? prev : [...prev, res.message]
-        );
-      }
-      if (res.spilled_handle) {
-        notify(
-          `Auto-spilled oversized body to ${displayHandle(res.spilled_handle)} (+${
-            res.tokens_saved ?? 0
-          } tok saved)`,
-          'ok'
-        );
-        void refreshScratch();
-      } else {
-        notify(
-          `Sent (${res.tokens_actual ?? 0} tok${
-            res.tokens_saved ? `, +${res.tokens_saved} saved` : ''
-          })`,
-          'ok'
-        );
-      }
-      api.getMetrics(project).then(setMetrics).catch(() => {});
-    } catch (err) {
-      if (err instanceof ApiError && err.code) {
-        notify(`${err.code}: ${err.message}`, 'error');
-      } else {
-        notify(err instanceof Error ? err.message : 'Message post failed', 'error');
-      }
-    }
-  }
+  const agents = useMemo(() => toAgents(projectAgents), [projectAgents]);
+  const { chat, internal } = useMemo(
+    () =>
+      splitMessages(
+        messages,
+        (m) =>
+          guest()
+            ? m.sender_type === 'guest' && m.sender.replace(/ \([^)]*\)$/, '') === guest()!.label
+            : m.sender_type === 'human',
+        agents
+      ),
+    [messages, agents]
+  );
 
-  async function handleSendAndWake(targetAgent: string, prompt: string) {
+  /** False means nothing was sent. */
+  async function handleSend({ text, files, to }: OutgoingMessage): Promise<boolean> {
     try {
-      const res = await api.dispatchWake(project, {
+      const { message } = await api.send(project, {
         sprint,
-        target_agent: targetAgent,
-        requested_by: guest()?.label || 'User',
-        prompt,
-        post_to_board: true,
+        targets: to.length ? to.map((a) => a.id) : ['*'],
+        sender: guest()?.label || userName,
+        text,
+        files,
       });
-      if (res.wake) {
-        setWakes((prev) => [res.wake, ...prev.filter((w) => w.id !== res.wake.id)]);
-      }
-      if (res.message) {
-        setMessages((prev) =>
-          prev.some((m) => String(m.id) === String(res.message!.id))
-            ? prev
-            : [...prev, res.message!]
-        );
-      }
-      notify(
-        res.runner_matched
-          ? `⚡ Waking @${targetAgent} via connected skein runner (${res.wake.id})`
-          : `Queued wake for @${targetAgent} (no online runner yet — posted to board)`,
-        res.runner_matched ? 'ok' : 'info'
-      );
+      setMessages((prev) => (prev.some((m) => String(m.id) === String(message.id)) ? prev : [...prev, message]));
+      return true;
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Wake dispatch failed', 'error');
+      notify(`Not sent. ${err instanceof Error ? err.message : 'The Hub did not answer'}`, 'error');
+      return false;
     }
   }
 
-  async function openScratchPreview(handle: string) {
-    setScratchPreview({ handle, loading: true, content: '' });
+  async function handleAgent(agent: Agent, action: 'fresh' | 'stop') {
     try {
-      const content = await api.fetchScratchPreview(project, handle);
-      setScratchPreview({ handle, loading: false, content });
+      if (action === 'fresh') await api.endConversation(project, agent.id);
+      else await api.stopAgent(project, agent.id);
+      notify(action === 'fresh' ? `${agent.name} starts fresh with your next message` : `Stopped ${agent.name}`, 'ok');
     } catch (err) {
+      notify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error');
+    }
+    await refreshAgents();
+  }
+
+  /** Returns the short names of the files that arrived. */
+  async function handleUpload(files: File[]): Promise<string[]> {
+    const handles: string[] = [];
+    for (const file of files) {
+      try {
+        const res = await api.uploadScratch(project, file, {
+          filename: file.name,
+          uploader: guest()?.label || userName,
+        });
+        handles.push(displayHandle(res.handle));
+      } catch (err) {
+        notify(`Could not add ${file.name}. ${err instanceof Error ? err.message : ''}`, 'error');
+      }
+    }
+    await refreshScratch();
+    return handles;
+  }
+
+  async function openFile(handle: string) {
+    const name =
+      scratchObjects.find((o) => displayHandle(o.handle) === displayHandle(handle))?.filename || '';
+    setScratchPreview({ handle, name, loading: true, content: '' });
+    try {
+      const preview = /\.(png|jpe?g|gif|webp|avif|svg)$/i.test(name)
+        ? { image: await api.scratchImageUrl(project, handle, name), content: '' }
+        : { content: await api.fetchScratchPreview(project, handle) };
+      setScratchPreview({ handle, name, loading: false, ...preview });
+    } catch {
       setScratchPreview({
         handle,
+        name,
         loading: false,
-        content: err instanceof Error ? err.message : 'Unable to preview artifact.',
+        content: 'This file is no longer on the Hub.',
       });
     }
   }
 
-  const currentProjectObj = projects.find((p) => p.slug === project);
-  const currentProjectName = guest()?.project_name || currentProjectObj?.name || project;
-  const defaultTier = guest()?.wire_tier || info?.wire_tier || 'T1';
-  const proposedSkillCount = skills.filter((s) => s.status === 'proposed').length;
-  const activeTaskCount = tasks.filter((t) => t.status !== 'done').length;
+  function closePreview() {
+    if (scratchPreview?.image) URL.revokeObjectURL(scratchPreview.image);
+    setScratchPreview(null);
+  }
+
+  const projectName =
+    guest()?.project_name || projects.find((p) => p.slug === project)?.name || project;
+  const summaries: OverviewProjectSummary[] = useMemo(() => {
+    const known = new Map((overview?.projects_summary || []).map((p) => [p.slug, p]));
+    return projects
+      .map(
+        (p) =>
+          known.get(p.slug) || {
+            slug: p.slug,
+            name: p.name,
+            default_sprint: p.default_sprint,
+            last_activity_at: p.created_at,
+            tasks_done: 0,
+            tasks_total: 0,
+            active_agents: [],
+            skills_count: 0,
+            online_runners: 0,
+            git_summary: null,
+          }
+      )
+      .sort((a, b) => b.last_activity_at.localeCompare(a.last_activity_at));
+  }, [projects, overview]);
+  const proposedSkills = skills.filter((s) => s.status === 'proposed').length;
+  const inProject = view !== 'projects' && view !== 'global';
+  const title = view === 'projects' ? 'All projects' : view === 'global' ? 'Settings' : projectName;
+  useEffect(() => {
+    document.title = `${title} | Skein`;
+  }, [title]);
 
   return (
     <div class="app-shell">
-      <Sidebar
-        view={view}
-        collapsed={sidebarCollapsed}
-        mobileOpen={mobileMenuOpen}
-        theme={theme}
-        info={info}
-        projects={projects}
-        project={project}
-        transport={transport}
-        metrics={metrics}
-        git={git}
-        proposedSkillCount={proposedSkillCount}
-        activeTaskCount={activeTaskCount}
-        onSelectView={setView}
-        onSelectProject={(slug) => selectProject(slug)}
-        onOpenNewProject={() => setShowNewProject(true)}
-        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-        onCloseMobile={() => setMobileMenuOpen(false)}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-      />
+      <Weave runtimes={agents.filter((a) => a.configured).map((a) => a.runtime)} />
+      {sidebarOpen && (
+        <>
+          <div class="mobile-backdrop" onClick={() => showSidebar(false)} />
+          <Sidebar
+            view={view}
+            theme={theme}
+            info={info}
+            projects={summaries}
+            project={project}
+            projectName={projectName}
+            transport={transport}
+            userName={userName}
+            onRename={(name) => {
+              setUserName(name || 'User');
+              store('skein_name', name || 'User');
+            }}
+            onSelectView={selectView}
+            onSelectProject={(slug) => selectProject(slug)}
+            onOpenNewProject={() => setShowNewProject(true)}
+            onClose={() => showSidebar(false)}
+            onToggleTheme={toggleTheme}
+            onOpenSecurity={() => {
+              setGlobalSection('security');
+              selectView('global');
+            }}
+          />
+        </>
+      )}
 
       <div class="main-stage">
         {guest() && <GuestBanner session={guest()!} />}
-        {/* Mobile Top Header */}
-        <header class="mobile-topbar">
-          <button
-            type="button"
-            class="icon-btn"
-            onClick={() => setMobileMenuOpen(true)}
-            aria-label="Open navigation menu"
-          >
-            ☰
-          </button>
-          <span style="font-weight:700;font-size:15px">
-            Skein · <span style="color:var(--accent)">{currentProjectName}</span>
-          </span>
-          <button
-            type="button"
-            class="btn btn-sm btn-primary"
-            onClick={() => setShowConnectModal(true)}
-          >
-            + Agent
-          </button>
+        <header class="topbar">
+          {!sidebarOpen && (
+            <button type="button" class="icon-btn" aria-label="Show sidebar" onClick={() => showSidebar(true)}>
+              <Icon name="panel" />
+            </button>
+          )}
+          <h1 class="topbar-title clip">{title}</h1>
+          {inProject && (
+            <>
+              <nav class="tabs" aria-label="Project">
+                {TABS.filter((t) => allowedViews().includes(t.id)).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    class="tab"
+                    aria-current={view === t.id ? 'page' : undefined}
+                    onClick={() => setView(t.id)}
+                  >
+                    {t.label}
+                    {t.id === 'skills' && proposedSkills > 0 && (
+                      <span class="tab-count" title={`${proposedSkills} waiting for your approval`}>
+                        {proposedSkills}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </nav>
+              {!guest() && (
+                <div class="topbar-actions">
+                  <button type="button" class="btn btn-ghost" onClick={() => setShowShareModal(true)}>
+                    <Icon name="share" size={17} />
+                    Share
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost"
+                    aria-current={view === 'settings' ? 'page' : undefined}
+                    aria-label="Project settings"
+                    title="Project settings"
+                    onClick={() => setView('settings')}
+                  >
+                    <Icon name="gear" size={17} />
+                  </button>
+                </div>
+              )}
+            </>
+          )}
         </header>
 
-        <main>
-          {view === 'overview' && (
-            <OverviewPage
-              overview={overview}
-              projects={projects}
-              currentProject={project}
-              metrics={metrics}
-              loading={overviewLoading}
-              onRefresh={() => void refreshOverview()}
-              onOpenProject={(slug, nextView = 'workspace') => selectProject(slug, nextView)}
-              onOpenNewProject={() => setShowNewProject(true)}
+        <main class={view === 'home' ? 'main-home' : 'main-page'}>
+          {view === 'home' && (
+            <HomePage
+              key={project}
+              project={project}
+              projectName={projectName}
+              sprint={sprint}
+              agents={agents}
+              chat={chat}
+              wakes={wakes}
+              work={work}
+              tasks={tasks}
+              git={git}
+              files={scratchObjects}
+              loaded={loaded}
+              transport={transport}
+              onSelectSprint={setSprint}
+              onSend={handleSend}
+              onAgent={handleAgent}
+              onUpload={handleUpload}
+              onOpenFile={(h) => void openFile(h)}
               onOpenConnect={() => setShowConnectModal(true)}
+              onGoGit={() => setView('git')}
+              onSetTask={handleCycleTask}
+              onCreateTask={handleCreateTask}
             />
           )}
 
-          {view === 'workspace' && (
-            <WorkspacePage
+          {view === 'files' && (
+            <FilesPage
               project={project}
-              projectName={currentProjectName}
-              sprint={sprint}
-              defaultTier={defaultTier}
-              autoSpill={info?.auto_spill ?? true}
-              transport={transport}
-              tasks={tasks}
-              messages={messages}
-              presence={presence}
-              projectAgents={projectAgents}
-              runners={runners}
-              wakes={wakes}
-              metrics={metrics}
-              git={git}
-              scratchConfig={scratchConfig}
-              scratchObjects={scratchObjects}
-              onSelectSprint={setSprint}
-              onOpenConnect={() => setShowConnectModal(true)}
-              onOpenShare={() => setShowShareModal(true)}
-              onGoGit={() => setView('git')}
-              onGoSettings={(sec = 'scratch') => {
-                setSettingsSection(sec);
-                setView('settings');
-              }}
-              onCycleTask={handleCycleTask}
-              onCreateTask={handleCreateTask}
-              onPostMessage={handlePostMessage}
-              onSendAndWake={handleSendAndWake}
-              onRefreshScratch={refreshScratch}
-              onOpenScratch={(h) => void openScratchPreview(h)}
+              objects={scratchObjects}
+              loaded={loaded}
+              onUpload={handleUpload}
+              onRefresh={refreshScratch}
+              onOpenFile={(h) => void openFile(h)}
               onNotify={notify}
             />
           )}
@@ -731,7 +822,7 @@ export function App() {
               git={git}
               onGitUpdated={setGit}
               onGoSettingsGit={() => {
-                setSettingsSection('git');
+                setProjectSection('git');
                 setView('settings');
               }}
               onNotify={notify}
@@ -741,10 +832,9 @@ export function App() {
           {view === 'memory' && (
             <MemoryPage
               project={project}
-              info={info}
               onGoSettingsMemory={() => {
-                setSettingsSection('memory');
-                setView('settings');
+                setGlobalSection('memory');
+                setView('global');
               }}
               onNotify={notify}
             />
@@ -753,10 +843,8 @@ export function App() {
           {view === 'skills' && (
             <SkillsStudioPage
               project={project}
-              projectAgents={projectAgents}
               skills={skills}
               onRefreshSkills={refreshSkills}
-              onOpenConnect={() => setShowConnectModal(true)}
               onNotify={notify}
             />
           )}
@@ -771,29 +859,58 @@ export function App() {
             />
           )}
 
-          {view === 'settings' && (
+          {view === 'projects' && (
+            <ProjectsPage
+              projects={summaries}
+              onOpen={(slug) => selectProject(slug)}
+              onNew={() => setShowNewProject(true)}
+            />
+          )}
+
+          {(view === 'settings' || view === 'global') && (
             <SettingsPage
+              key={`${view}-${project}`}
+              scope={view === 'global' ? 'global' : 'project'}
               project={project}
+              projects={summaries}
               info={info}
-              section={settingsSection}
+              section={view === 'global' ? globalSection : projectSection}
+              agents={agents}
               projectAgents={projectAgents}
-              runners={runners}
-              wakes={wakes}
               scratchConfig={scratchConfig}
               inviteTick={inviteTick}
-              onSelectSection={setSettingsSection}
+              onSelectSection={(s) =>
+                view === 'global'
+                  ? setGlobalSection(s as GlobalSection)
+                  : setProjectSection(s as ProjectSection)
+              }
               onAgentsChanged={setProjectAgents}
               onRefreshScratch={refreshScratch}
-              onRefreshRunnersAndWakes={refreshRunnersAndWakes}
               onRefreshAll={loadWorkspace}
               onOpenConnect={() => setShowConnectModal(true)}
               onNotify={notify}
+              activity={
+                <ActivityLog
+                  project={project}
+                  internal={internal}
+                  wakes={wakes}
+                  objects={scratchObjects}
+                  onOpenFile={(h) => void openFile(h)}
+                />
+              }
+              usage={
+                <UsagePanel
+                  overview={overview}
+                  metrics={metrics}
+                  projectName={projectName}
+                  onOpenSkills={(slug) => selectProject(slug, 'skills')}
+                />
+              }
             />
           )}
         </main>
       </div>
 
-      {/* + New Project Wizard Modal */}
       {showNewProject && (
         <NewProjectWizard
           onClose={() => setShowNewProject(false)}
@@ -801,7 +918,6 @@ export function App() {
         />
       )}
 
-      {/* + Connect / Swap Agent Modal (Universal Prompt + GUI App /mcp + Live Checklist) */}
       {showConnectModal && guest() && (
         <GuestConnectModal
           session={guest()!}
@@ -809,121 +925,84 @@ export function App() {
           onNotify={notify}
         />
       )}
-      {showShareModal && (
-        <div class="modal-backdrop" onClick={() => setShowShareModal(false)}>
-          <div
-            class="modal"
-            role="dialog"
-            aria-label="Share with Friends"
-            style="max-width:820px"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div style="display:flex;justify-content:flex-end">
-              <button
-                type="button"
-                class="icon-btn"
-                aria-label="Close"
-                onClick={() => setShowShareModal(false)}
-              >
-                ✕
-              </button>
-            </div>
-            <SharePanel
-              project={project}
-              securityMode={info?.security_mode || 'open'}
-              inviteTick={inviteTick}
-              onNotify={notify}
-            />
-          </div>
-        </div>
-      )}
       {showConnectModal && !guest() && (
         <ConnectAgentModal
           project={project}
-          sprint={sprint}
-          projectAgents={projectAgents}
+          projectName={projectName}
           handshakes={handshakes}
           handshakeMeta={handshakeMeta}
-          defaultTier={info?.wire_tier || 'T1'}
           onClose={() => setShowConnectModal(false)}
           onRefreshHandshakes={refreshHandshakes}
-          onAgentsChanged={setProjectAgents}
           onCopyKickoff={handleCopyKickoff}
           onNotify={notify}
         />
       )}
 
-      {/* Scratch Artifact Preview Modal */}
+      {showShareModal && (
+        <Dialog label={`Share ${projectName}`} wide onClose={() => setShowShareModal(false)}>
+          <DialogHeader title={`Share ${projectName}`} onClose={() => setShowShareModal(false)} />
+          <SharePanel
+            project={project}
+            securityMode={info?.security_mode || 'open'}
+            inviteTick={inviteTick}
+            onNotify={notify}
+          />
+        </Dialog>
+      )}
+
       {scratchPreview && (
-        <div class="modal-backdrop" onClick={() => setScratchPreview(null)}>
-          <div class="modal" onClick={(e) => e.stopPropagation()}>
-            <div class="card-header">
-              <h3 class="card-title mono">Scratch Artifact {displayHandle(scratchPreview.handle)}</h3>
-              <div style="display:flex;gap:6px">
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  onClick={() =>
-                    api
-                      .downloadScratch(project, scratchPreview.handle)
-                      .catch((err: Error) => notify(err.message, 'error'))
-                  }
-                >
-                  Download Raw
-                </button>
-                <button
-                  type="button"
-                  class="icon-btn"
-                  onClick={() => setScratchPreview(null)}
-                >
-                  ✕
-                </button>
-              </div>
-            </div>
-            {scratchPreview.loading ? (
-              <div class="empty-state">Fetching artifact from Scratch Workspace…</div>
-            ) : (
-              <pre class="prompt-box" style="max-height:60vh">
-                {scratchPreview.content}
-              </pre>
-            )}
-          </div>
-        </div>
+        <Dialog label={scratchPreview.name || 'Whole message'} wide onClose={closePreview}>
+          <DialogHeader
+            title={/^spill[_-]/.test(scratchPreview.name) ? 'Whole message' : scratchPreview.name || 'File'}
+            onClose={closePreview}
+          >
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={() =>
+                api
+                  .downloadScratch(project, scratchPreview.handle)
+                  .catch((err: Error) => notify(err.message, 'error'))
+              }
+            >
+              Download
+            </button>
+          </DialogHeader>
+          {scratchPreview.loading ? (
+            <div class="empty-state">Opening…</div>
+          ) : scratchPreview.image ? (
+            <img class="preview-image" src={scratchPreview.image} alt={scratchPreview.name} />
+          ) : scratchPreview.content.includes('\0') ? (
+            <div class="empty-state">This kind of file cannot be shown here. Download it to open it.</div>
+          ) : (
+            <pre class="prompt-box preview-text">{scratchPreview.content}</pre>
+          )}
+        </Dialog>
       )}
 
-      {/* Dynamic Kickoff Brief Modal */}
       {kickoffModal !== null && (
-        <div class="modal-backdrop" onClick={() => setKickoffModal(null)}>
-          <div class="modal" onClick={(e) => e.stopPropagation()}>
-            <div class="card-header">
-              <h3 class="card-title">
-                Dynamic Kickoff Brief ({project} / {sprint})
-              </h3>
-              <div style="display:flex;gap:6px">
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  onClick={async () => {
-                    await copyText(kickoffModal);
-                    notify('Copied Kickoff Brief', 'ok');
-                  }}
-                >
-                  Copy Again
-                </button>
-                <button type="button" class="icon-btn" onClick={() => setKickoffModal(null)}>
-                  ✕
-                </button>
-              </div>
-            </div>
-            <pre class="prompt-box" style="max-height:60vh">
-              {kickoffModal}
-            </pre>
-          </div>
-        </div>
+        <Dialog label="Project brief" wide onClose={() => setKickoffModal(null)}>
+          <DialogHeader
+            title="Project brief"
+            subtitle="Paste this into an agent to bring it up to date."
+            onClose={() => setKickoffModal(null)}
+          >
+            <button
+              type="button"
+              class="btn btn-sm"
+              onClick={async () => {
+                await copyText(kickoffModal);
+                notify('Copied the project brief', 'ok');
+              }}
+            >
+              Copy
+            </button>
+          </DialogHeader>
+          <pre class="prompt-box preview-text">{kickoffModal}</pre>
+        </Dialog>
       )}
 
-      {/* Toast Stack */}
-      <div class="toast-stack" aria-live="polite">
+      <div class="toast-stack" popover="manual" ref={toastRef} aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} class={`toast toast-${t.kind}`}>
             {t.text}

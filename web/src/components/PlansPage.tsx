@@ -117,9 +117,9 @@ export function PlansPage({
       });
       await onUploaded();
       if (res.plan?.id) setSelectedPlanId(res.plan.id);
-      onNotify(`Uploaded plan "${title}" (${ext.toUpperCase()})`, 'ok');
+      onNotify(`Added ${title}`, 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Plan upload failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not add the plan', 'error');
     } finally {
       setUploading(false);
     }
@@ -141,9 +141,9 @@ export function PlansPage({
       setUploadContent('');
       setUploadTitle('');
       setShowEditor(false);
-      onNotify(`Saved sprint plan (${uploadFormat.toUpperCase()})`, 'ok');
+      onNotify('Added the plan', 'ok');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Plan upload failed', 'error');
+      onNotify(err instanceof Error ? err.message : 'Could not add the plan', 'error');
     } finally {
       setUploading(false);
     }
@@ -151,40 +151,8 @@ export function PlansPage({
 
   return (
     <div class="page-wrap">
-      <div class="page-header">
-        <div>
-          <h1 class="page-title">
-            ▤ Plans
-            <span class="badge">{plans.length}</span>
-          </h1>
-          <p class="page-subtitle">
-            Drop <code class="mono">.md</code> or <code class="mono">.html</code> sprint plans —
-            indexed by heading TOC so agents load only the sections they need.
-          </p>
-        </div>
-
-        {!guest() && (<div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button
-            type="button"
-            class="btn"
-            onClick={() => document.getElementById('plan-file-input-v2')?.click()}
-          >
-            Upload File
-          </button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            onClick={() => setShowEditor((s) => !s)}
-          >
-            {showEditor ? 'Close Editor' : '+ Paste Plan'}
-          </button>
-        </div>)}
-      </div>
-
-      {/* Compact Drag-and-Drop Strip */}
       <div
-        hidden={!!guest()}
-        class={`dropzone ${dragging ? 'dragging' : ''}`}
+        class={`page-header ${dragging ? 'dragging' : ''}`}
         onDragOver={(e) => {
           e.preventDefault();
           setDragging(true);
@@ -196,8 +164,22 @@ export function PlansPage({
           const file = e.dataTransfer?.files?.[0];
           if (file) void ingestFile(file);
         }}
-        onClick={() => document.getElementById('plan-file-input-v2')?.click()}
       >
+        <p class="page-subtitle">Agents open only the sections they need, so long plans are fine.</p>
+        {!guest() && (
+          <div class="pill-row">
+            <button type="button" class="btn" onClick={() => setShowEditor((s) => !s)}>
+              {showEditor ? 'Close' : 'Write a plan'}
+            </button>
+            <button
+              type="button"
+              class="btn btn-primary"
+              onClick={() => document.getElementById('plan-file-input-v2')?.click()}
+            >
+              {uploading ? 'Adding…' : 'Add a file'}
+            </button>
+          </div>
+        )}
         <input
           id="plan-file-input-v2"
           type="file"
@@ -209,12 +191,6 @@ export function PlansPage({
             (e.target as HTMLInputElement).value = '';
           }}
         />
-        <div style="font-weight:650">
-          {uploading ? 'Indexing plan TOC…' : 'Drop a .md or .html sprint plan here'}
-        </div>
-        <div style="font-size:12px;color:var(--text-muted)">
-          Target: <span class="mono">{project}/{uploadSprint}</span>
-        </div>
       </div>
 
       {showEditor && (
@@ -222,11 +198,11 @@ export function PlansPage({
           <form onSubmit={handleManualUpload} style="display:flex;flex-direction:column;gap:10px">
             <div class="form-grid">
               <div class="field">
-                <label>Plan Title</label>
+                <label>Title</label>
                 <input
                   class="input"
                   required
-                  placeholder="Sprint 2 Master Plan"
+                  placeholder="Spring release"
                   value={uploadTitle}
                   onInput={(e) => setUploadTitle((e.target as HTMLInputElement).value)}
                 />
@@ -257,7 +233,7 @@ export function PlansPage({
               class="textarea mono"
               style="min-height:150px"
               required
-              placeholder="# Sprint Plan&#10;## 1. Objectives&#10;..."
+              placeholder="# Goal"
               value={uploadContent}
               onInput={(e) => setUploadContent((e.target as HTMLTextAreaElement).value)}
             />
@@ -266,7 +242,7 @@ export function PlansPage({
                 Cancel
               </button>
               <button type="submit" class="btn btn-sm btn-primary" disabled={uploading}>
-                {uploading ? 'Indexing…' : 'Upload & Index'}
+                {uploading ? 'Saving…' : 'Save plan'}
               </button>
             </div>
           </form>
@@ -275,13 +251,10 @@ export function PlansPage({
 
       {/* Clean TOC Sidebar + Section Reader */}
       <div class="two-col-sidebar">
-        <aside class="card">
-          <div class="card-header">
-            <h2 class="card-title">Plans ({plans.length})</h2>
-          </div>
+        <aside>
           {plans.length === 0 ? (
             <div class="empty-state" style="padding:16px 8px">
-              No plans uploaded yet.
+              No plans yet.
             </div>
           ) : (
             <div style="display:flex;flex-direction:column;gap:5px;margin-bottom:14px">
@@ -296,9 +269,6 @@ export function PlansPage({
                   <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                     {p.title}
                   </span>
-                  <span class="mono" style="font-size:10.5px;color:var(--text-dim)">
-                    {p.format.toUpperCase()}
-                  </span>
                 </button>
               ))}
             </div>
@@ -306,9 +276,7 @@ export function PlansPage({
 
           {toc.length > 0 && (
             <>
-              <div style="font-size:11px;font-weight:700;color:var(--text-dim);text-transform:uppercase;margin:8px 0 6px">
-                Sections
-              </div>
+              <h3 class="nav-label">Sections</h3>
               <div style="display:flex;flex-direction:column;gap:3px">
                 {toc.map((s) => (
                   <button
@@ -331,9 +299,6 @@ export function PlansPage({
                     <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
                       {s.heading}
                     </span>
-                    <span class="mono" style="font-size:10px;color:var(--text-dim)">
-                      ~{s.est_tokens}t
-                    </span>
                   </button>
                 ))}
               </div>
@@ -347,8 +312,7 @@ export function PlansPage({
               <h2 class="card-title">{activePlan ? activePlan.title : 'Select a plan'}</h2>
               {activePlan && (
                 <p class="card-subtitle">
-                  sprint:{activePlan.sprint} · {activePlan.format.toUpperCase()} ·{' '}
-                  {formatTimeAgo(activePlan.created_at)}
+                  Sprint {activePlan.sprint}, added {formatTimeAgo(activePlan.created_at)}
                 </p>
               )}
             </div>
@@ -356,18 +320,20 @@ export function PlansPage({
               <div style="display:flex;gap:6px">
                 <button
                   type="button"
-                  class={`btn btn-sm ${viewMode === 'section' ? 'btn-primary' : ''}`}
+                  class={`filter-pill ${viewMode === 'section' ? 'active' : ''}`}
+                  aria-pressed={viewMode === 'section'}
                   onClick={() => setViewMode('section')}
                   disabled={toc.length === 0}
                 >
-                  Section View
+                  One section
                 </button>
                 <button
                   type="button"
-                  class={`btn btn-sm ${viewMode === 'full' ? 'btn-primary' : ''}`}
+                  class={`filter-pill ${viewMode === 'full' ? 'active' : ''}`}
+                  aria-pressed={viewMode === 'full'}
                   onClick={() => setViewMode('full')}
                 >
-                  Full Plan
+                  Whole plan
                 </button>
               </div>
             )}
@@ -376,7 +342,7 @@ export function PlansPage({
           {loadingPlan ? (
             <div class="empty-state">Loading plan…</div>
           ) : !activePlan ? (
-            <div class="empty-state">Upload a Markdown or HTML sprint plan to browse it here.</div>
+            <div class="empty-state">Add a Markdown or HTML file, or write a plan here.</div>
           ) : activePlan.format === 'html' && viewMode === 'full' ? (
             <iframe
               title={activePlan.title}

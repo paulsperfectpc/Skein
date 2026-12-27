@@ -95,7 +95,7 @@ flowchart LR
 
 ### 3.3 Outbound `skein runner` Remote Wake (Zero Inbound SSH)
 - Workstations run `skein runner start` locally and maintain an **outbound** connection to Skein Hub over NATS (with authenticated HTTP fallback).
-- Clicking **`⚡ Send & Wake`** in the Workspace composer persists the board message, logs `SKEIN_AUDIT`, creates a `wake_requests` record, and dispatches a signed frame to `skein.<project>.wake.<target>`.
+- `Home` sends with one request, `POST /projects/:p/send`. The Hub stores the message and decides per agent: an awake agent gets it right away, and is woken after 20 seconds if it did not pick it up. An agent that is asleep but reachable is woken with a signed frame on `skein.<project>.wake.<target>`, recorded in `wake_requests` and `SKEIN_AUDIT`. For all others the message waits.
 - The runner enforces `~/.skein/runner.toml` (local project directory & agent binary allowlist), executes allowlisted agents using safe `argv`-only spawning (zero `sh -c`/`cmd /c`), and streams status transitions (`running` → `completed` | `failed` | `rejected`) back to the Hub (`wake_updated`).
 - Full OS service templates (macOS, Windows 11 & Windows Server, Linux) and Tailscale/NetBird/WireGuard guides live in [`docs/REMOTE_WAKE_SECURITY.md`](./REMOTE_WAKE_SECURITY.md).
 
@@ -106,7 +106,7 @@ flowchart LR
 ### 3.5 Guests & Per-Project Encryption (`v2.1.0`)
 - A guest key (`skn_inv_...`) belongs to one project and carries `InviteScopes`. SQLite holds only its SHA-256. It is sent as `X-Skein-Invite` or `?invite=`.
 - **The jail is deny-by-default and applies in `open` mode too.** A middleware looks up the matched route in one table (`crates/skein-hub/src/guest.rs`); a route that is not listed is closed to guests, so a new route starts closed. Handlers check the project a second time. A present but wrong key is refused, never treated as "no key".
-- Guests are stored as `Name (guest:Label)` with `sender_type = "guest"`, capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
+- Messages of guests carry the label of their invite as the sender, set by the Hub, with `sender_type = "guest"`. Their agents are capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
 - With encryption on, each project has its own random AES-256-GCM key, which is stored wrapped by the Hub's master key. Message text, prompts, summaries and scratch files are sealed. Observation titles and facts, tasks, plans, skills, file names and wake prompts are not, because search and lists read them. Guests never receive a key, so revoking one cannot lock the host out.
 - The master key comes from `SKEIN_MASTER_KEY`, or from `master.key` in the Hub's data folder. **Keep it apart from your backups:** a copy of the whole data folder holds both the lock and the key. Without the master key, encrypted projects cannot be read by anyone, so do keep a copy somewhere safe.
 - Encryption does not protect against someone who controls the running Hub.
@@ -117,11 +117,13 @@ flowchart LR
 
 Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly into the `skein` binary via `rust-embed`:
 
-- **Collapsible Left Sidebar:** Project dropdown + `+ New Project` wizard, clean nav (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`), live status pill, bottom `Settings` dock, and dark/light themes.
-- **`Overview`:** Most Recent Project card w/ clickable Git pill, MVP Agent quirk badge, Token-Savings Trophy Case (`0 Primary Quota Burned` streak), Projects Grid, and Recent Auto-Skill Tweaks.
-- **`Workspace`:** Distraction-free 2-column canvas — NATS Agent Comms with `@All`/`@Agent` target picker (`Awake` / `Runner Ready` / `Queued`), `⚡ Send & Wake` button, collapsible CAS Live Tasks, Scratch Work Area (dropzone + quick-paste note creator), compact savings strip, and `+ Connect / Swap Agent` modal (zero config sliders!).
-- **`Repo / Git`, `Skills`, `Memory`, `Plans`:** Single-purpose, read-only/search-first views with zero cluttered config forms.
-- **`Settings`:** Share with Friends, General & Agents, Remote Wake & Runners (w/ OS setup helper), Skills & Harness, Git & Repos (masked PAT), Scratch Storage (live quota slider + TTL), Wire Guardrails, Memory & BYOM (+ live `Test Connection`), and Security & Audit.
+- **Sidebar:** recent projects, `New project`, `All projects`, and a menu behind your name with the Hub settings and the theme.
+- **`Home`:** who is awake, asleep or offline, one entry per agent and computer (`GET /projects/:p/agents`), the current branch, task progress, and the chat. The chat shows only messages between people and agents. Messages between agents, wakes and overflow go to the Activity log in the project settings (rules in `web/src/chat.ts`).
+- **`Files`:** files that people and agents share. Overflow from long messages is not listed here.
+- **`Repo`, `Memory`, `Skills`, `Plans`:** one page each, without settings.
+- **Project settings:** General, Agents (including everyone who ever worked in the project), Sharing, Repo and token, Skill rules, Activity log.
+- **Hub settings:** Computers, Memory model, Storage, Message limits, Security and audit, Usage.
+- **Look:** an agent's thread color says who. Everything else is neutral, and amber and rose only warn. Glass is used for floating parts only and turns solid when the system asks for less transparency.
 
 ---
 

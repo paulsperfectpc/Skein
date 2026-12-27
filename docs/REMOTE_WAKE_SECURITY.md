@@ -11,7 +11,7 @@ Traditional remote-execution tools push SSH private keys onto a central server a
 Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 
 ```text
-  Web UI / Phone / iPad ──▶ Skein Hub (POST /api/v1/projects/:p/wake)
+  Web UI / Phone / iPad ──▶ Skein Hub (POST /api/v1/projects/:p/send)
                                 │  • Persists wake_requests + posts to SKEIN_BOARD
                                 │  • Logs fingerprinted SKEIN_AUDIT event
                                 │  • Publishes signed wake frame (NATS / HTTP-SSE)
@@ -33,7 +33,7 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 ### Built-In Security Invariants
 1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Hub cannot override this policy or execute arbitrary shell commands.
 2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` passes prompts directly as `argv` arguments to allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) — never through a shell interpreter.
-3. **Strict Trust Enrollment & 1-Click Revocation:** When Skein Hub runs with `SKEIN_SECURITY_MODE=strict`, runners enroll via `skein enroll`, wait for admin approval in **Settings → Security & Audit**, and can be revoked immediately if a laptop is lost or retired.
+3. **Strict Trust Enrollment & 1-Click Revocation:** When Skein Hub runs with `SKEIN_SECURITY_MODE=strict`, runners enroll via `skein enroll`, wait for admin approval in **Settings → Security and audit**, and can be revoked immediately if a laptop is lost or retired.
 4. **Concurrency & Rate Guardrails:** `max_concurrent_wakes` and `wake_timeout_secs` in `runner.toml` prevent runaway wake storms or hung subprocesses.
 5. **Fingerprinted Audit Trail:** Every wake dispatch, runner execution, and rejection is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp`, target agent, and prompt SHA-256.
 
@@ -89,7 +89,7 @@ move or update the `skein` binary to another folder, or install an agent CLI in 
 | Windows 11 & Server | Scheduled Task `Skein Runner`, at logon, interactive, hidden window | `schtasks /Query /TN "Skein Runner" /V /FO LIST` |
 | Linux | `~/.config/systemd/user/skein-runner.service` | `journalctl --user -u skein-runner -f` |
 
-Confirm that the runner shows as **Online** in **Settings → Remote Wake & Runners**.
+Confirm that the computer shows as **Connected** in **Settings → Computers**.
 
 - **Linux, logged out:** user services stop when you log out. `loginctl enable-linger` keeps them.
 - **Windows Server without a logged-in user:** a logon task does not run there. Use a dedicated
@@ -198,4 +198,4 @@ Restrict `authorized_keys` further with key options (`restrict,command="..."`) a
 - [ ] `~/.skein/runner.toml` allowlists only the exact project paths and agent binaries you trust.
 - [ ] `SKEIN_SECURITY_MODE=strict` enabled on any VPS or shared network Hub, with every runner approved in **Settings → Security & Audit**.
 - [ ] NATS (`4222`) is bound exclusively to loopback, LAN, or a private Tailscale/NetBird/WireGuard interface.
-- [ ] Periodic audit review in **Settings → Security & Audit** (`wake`, `runner`, `handshake`, `auth` events).
+- [ ] Periodic audit review in **Settings → Security and audit** (`wake`, `runner`, `handshake`, `auth` events).
