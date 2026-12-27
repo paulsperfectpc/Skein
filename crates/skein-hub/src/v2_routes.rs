@@ -144,7 +144,7 @@ async fn get_connect_prompt(
         .map(|g| g.0 .0.project.clone())
         .or(q.project)
         .unwrap_or_else(|| "default".to_string());
-    let base = guest::public_base(&headers, &state);
+    let base = guest::caller_base(&headers, &state);
     let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"));
     if let Some(token) = guest::header_token(&headers) {
         text = guest::scope_links(&text, &project, token);
@@ -180,7 +180,7 @@ async fn post_handshake(
     let ctx = auth_res.unwrap_or_else(|_| IdentityContext::open_dev());
     req.agent_name = guest_name(&ctx, &req.agent_name);
 
-    let base = guest::public_base(&headers, &state);
+    let base = guest::caller_base(&headers, &state);
     let (status, passed, missing, next_action) =
         evaluate_handshake(&base, env!("CARGO_PKG_VERSION"), &req, requires_approval);
 
@@ -332,7 +332,7 @@ async fn list_handshakes(
     let path = format!("/api/v1/projects/{project}/handshakes");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let list = state.db.list_handshakes(&project).map_err(err_500)?;
-    let base = guest::public_base(&headers, &state);
+    let base = guest::caller_base(&headers, &state);
     let b = base.trim_end_matches('/');
     Ok(Json(json!({
         "handshakes": list,

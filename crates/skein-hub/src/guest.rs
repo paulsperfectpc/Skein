@@ -306,7 +306,7 @@ pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) 
 
 /// Base URL for links that leave the host's network. The Host header is only right when the host
 /// is already browsing through the public address, so SKEIN_PUBLIC_URL wins.
-pub(crate) fn public_base(headers: &HeaderMap, state: &HubState) -> String {
+fn public_base(headers: &HeaderMap, state: &HubState) -> String {
     std::env::var("SKEIN_PUBLIC_URL")
         .ok()
         .filter(|u| !u.trim().is_empty())
@@ -314,6 +314,15 @@ pub(crate) fn public_base(headers: &HeaderMap, state: &HubState) -> String {
         .trim()
         .trim_end_matches('/')
         .to_string()
+}
+
+/// Base URL to hand back to the caller. The host's own agents keep the address they came in on: a
+/// proxy that admits only guests would refuse them at the public one.
+pub(crate) fn caller_base(headers: &HeaderMap, state: &HubState) -> String {
+    match header_token(headers) {
+        Some(_) => public_base(headers, state),
+        None => hub_base_from_headers(headers, state),
+    }
 }
 
 fn guest_links(base: &str, project_name: &str, token: &str) -> Value {
