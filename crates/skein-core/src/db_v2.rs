@@ -142,6 +142,7 @@ impl SkeinDb {
                 requested_by      TEXT NOT NULL DEFAULT 'User',
                 prompt            TEXT NOT NULL,
                 resume_session_id TEXT NOT NULL DEFAULT '',
+                fork_session      INTEGER NOT NULL DEFAULT 0,
                 status            TEXT NOT NULL DEFAULT 'queued',
                 result_note       TEXT NOT NULL DEFAULT '',
                 created_at        TEXT NOT NULL,
@@ -210,6 +211,10 @@ impl SkeinDb {
         );
         let _ = conn.execute(
             "ALTER TABLE wake_requests ADD COLUMN target_agent_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wake_requests ADD COLUMN fork_session INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -1380,8 +1385,8 @@ impl SkeinDb {
             conn.execute(
                 "INSERT INTO wake_requests
                  (id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                  resume_session_id, status, result_note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', ?11, ?11)",
+                  resume_session_id, fork_session, status, result_note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?12)",
                 params![
                     id,
                     project,
@@ -1392,6 +1397,7 @@ impl SkeinDb {
                     req.requested_by,
                     req.prompt,
                     req.resume_session_id,
+                    if req.fork_session { 1 } else { 0 },
                     status,
                     now
                 ],
@@ -1407,6 +1413,7 @@ impl SkeinDb {
             requested_by: req.requested_by.clone(),
             prompt: req.prompt.clone(),
             resume_session_id: req.resume_session_id.clone(),
+            fork_session: req.fork_session,
             status: status.to_string(),
             result_note: String::new(),
             created_at: now.clone(),
@@ -1418,7 +1425,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                    resume_session_id, status, result_note, created_at, updated_at
+                    resume_session_id, fork_session, status, result_note, created_at, updated_at
              FROM wake_requests WHERE project = ?1 ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project, limit as i64], row_to_wake)?;
@@ -1429,7 +1436,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                    resume_session_id, status, result_note, created_at, updated_at
+                    resume_session_id, fork_session, status, result_note, created_at, updated_at
              FROM wake_requests
              WHERE status IN ('queued', 'dispatched')
                AND (runner_id = '' OR runner_id = ?1)
@@ -1470,7 +1477,7 @@ impl SkeinDb {
         let row = conn
             .query_row(
                 "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                        resume_session_id, status, result_note, created_at, updated_at
+                        resume_session_id, fork_session, status, result_note, created_at, updated_at
                  FROM wake_requests WHERE id = ?1",
                 params![wake_id],
                 row_to_wake,
@@ -1677,7 +1684,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
-                    m.sender, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
              WHERE d.project = ?1 AND LOWER(d.agent_id) = LOWER(?2) AND d.status = 'delivered'
@@ -1685,7 +1692,7 @@ impl SkeinDb {
         )?;
         let items: Vec<DeliveryRecord> = stmt
             .query_map(params![project, agent_id], |r| {
-                let att_s: String = r.get(7)?;
+                let att_s: String = r.get(8)?;
                 Ok(DeliveryRecord {
                     id: r.get(0)?,
                     message_id: r.get(1)?,
@@ -1693,12 +1700,13 @@ impl SkeinDb {
                     sprint: r.get(3)?,
                     agent_id: r.get(4)?,
                     sender: r.get(5)?,
-                    text: r.get(6)?,
+                    sender_type: r.get(6)?,
+                    text: r.get(7)?,
                     files: serde_json::from_str(&att_s).unwrap_or_default(),
-                    status: r.get(8)?,
-                    wake_id: r.get(9)?,
-                    fallback_after_epoch: r.get(10)?,
-                    created_at: r.get(11)?,
+                    status: r.get(9)?,
+                    wake_id: r.get(10)?,
+                    fallback_after_epoch: r.get(11)?,
+                    created_at: r.get(12)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1720,7 +1728,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
-                    m.sender, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
              WHERE d.status = 'delivered'
@@ -1730,7 +1738,7 @@ impl SkeinDb {
         )?;
         let items = stmt
             .query_map(params![now_epoch], |r| {
-                let att_s: String = r.get(7)?;
+                let att_s: String = r.get(8)?;
                 Ok(DeliveryRecord {
                     id: r.get(0)?,
                     message_id: r.get(1)?,
@@ -1738,12 +1746,13 @@ impl SkeinDb {
                     sprint: r.get(3)?,
                     agent_id: r.get(4)?,
                     sender: r.get(5)?,
-                    text: r.get(6)?,
+                    sender_type: r.get(6)?,
+                    text: r.get(7)?,
                     files: serde_json::from_str(&att_s).unwrap_or_default(),
-                    status: r.get(8)?,
-                    wake_id: r.get(9)?,
-                    fallback_after_epoch: r.get(10)?,
-                    created_at: r.get(11)?,
+                    status: r.get(9)?,
+                    wake_id: r.get(10)?,
+                    fallback_after_epoch: r.get(11)?,
+                    created_at: r.get(12)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -2735,10 +2744,11 @@ fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {
         requested_by: r.get(6)?,
         prompt: r.get(7)?,
         resume_session_id: r.get(8)?,
-        status: r.get(9)?,
-        result_note: r.get(10)?,
-        created_at: r.get(11)?,
-        updated_at: r.get(12)?,
+        fork_session: r.get::<_, i64>(9)? != 0,
+        status: r.get(10)?,
+        result_note: r.get(11)?,
+        created_at: r.get(12)?,
+        updated_at: r.get(13)?,
     })
 }
 
@@ -2922,6 +2932,7 @@ mod tests {
                     requested_by: "Paul".into(),
                     prompt: "Check failing test".into(),
                     resume_session_id: "".into(),
+                    fork_session: false,
                     post_to_board: true,
                 },
                 &runner.runner_id,

@@ -903,6 +903,7 @@ struct MessagesQuery {
     after: Option<i64>,
     to: Option<String>,
     audience: Option<String>,
+    q: Option<String>,
     limit: Option<usize>,
     mode: Option<String>,
 }
@@ -920,9 +921,30 @@ async fn list_messages(
     let limit = q.limit.unwrap_or(100);
     let cursor = state.db.max_message_id(&project).unwrap_or(0);
     if q.mode.as_deref() == Some("index") {
-        let items = state
-            .message_index(&project, q.sprint.as_deref(), after, to.as_deref(), limit)
+        let msgs = state
+            .messages_filtered(
+                &project,
+                q.sprint.as_deref(),
+                after,
+                to.as_deref(),
+                q.audience.as_deref(),
+                q.q.as_deref(),
+                limit,
+            )
             .map_err(err_500)?;
+        let items: Vec<MessageIndexItem> = msgs
+            .into_iter()
+            .map(|m| MessageIndexItem {
+                id: m.id,
+                sender: m.sender,
+                recipient: m.recipient,
+                tag: m.tag,
+                task_id: m.task_id,
+                preview: skein_core::guardrails::preview_words(&m.text, 10),
+                est_tokens: m.tokens_actual,
+                created_at: m.created_at,
+            })
+            .collect();
         return Ok(Json(json!({ "messages": items, "cursor": cursor, "mode": "index" })));
     }
     let msgs = state
@@ -932,6 +954,7 @@ async fn list_messages(
             after,
             to.as_deref(),
             q.audience.as_deref(),
+            q.q.as_deref(),
             limit,
         )
         .map_err(err_500)?;

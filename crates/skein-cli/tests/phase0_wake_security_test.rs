@@ -177,6 +177,7 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
             requested_by: "Attacker".into(),
             prompt: "SHOULD_NEVER_RUN_UNSIGNED".into(),
             resume_session_id: "".into(),
+            fork_session: false,
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "".into(),

@@ -468,8 +468,221 @@ async fn phase1b_two_agents_heartbeat_everyone_send_resume_single_reply_and_dura
         .unwrap();
     assert_eq!(files_after["objects"].as_array().unwrap().len(), 1);
 
+    // 8. Claude's 2 asks: (a) Hub sets sender to invite label for guests in POST /send (cannot spoof!),
+    //    and (b) GET /messages?q= performs full-text search across chat messages!
+    let inv_resp: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/invites"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"label": "Alex"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let guest_tok = inv_resp["token"].as_str().unwrap();
+
+    let guest_send: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Invite", guest_tok)
+        .json(&json!({
+            "targets": ["claude@testmac"],
+            "sender": "Paul", // spoof attempt MUST be overridden by Hub with invite label "Alex"
+            "text": "Unique searchable phrase: kaleidoscope-zebra"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(guest_send["message"]["sender"], "Alex");
+    assert_eq!(guest_send["message"]["sender_type"], "guest");
+    // Guest lacks can_wake_runners -> claude@testmac is queued, NOT waking!
+    assert_eq!(guest_send["deliveries"][0]["status"], "queued");
+    assert!(guest_send["deliveries"][0]["wake_id"].is_null());
+
+    let search_hits: Value = http
+        .get(format!(
+            "{base}/api/v1/projects/{project}/messages?audience=chat&q=kaleidoscope+zebra"
+        ))
+        .header("X-Skein-Key", &admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let hit_arr = search_hits["messages"].as_array().unwrap();
+    assert_eq!(hit_arr.len(), 1);
+    assert_eq!(hit_arr[0]["sender"], "Alex");
+
+    // 9. Draft 5 Rule 4 + agy resume + guest session isolation:
+    //    (a) Record a session for gemini@testmac (currently awake) and heartbeat claude@testmac as awake too.
+    let agy_hook_resp = http
+        .post(format!("{base}/api/v1/projects/{project}/memory/hooks/session_start"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "session_id": "conv-agy-77",
+            "agent_id": "gemini@testmac",
+            "agent_name": "Gemini",
+            "agent_runtime": "antigravity",
+            "computer": "testmac",
+            "prompt_text": "Testing agy conversation resume"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(agy_hook_resp.status().is_success());
+    let hb_resp = http
+        .post(format!("{base}/api/v1/projects/{project}/presence/heartbeat"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "agent_id": "claude@testmac",
+            "runtime": "claude",
+            "computer": "testmac",
+            "status": "awake"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(hb_resp.status().is_success());
+
+    //    (b) Waking an agent that is STILL OPEN in a terminal (Rule 4):
+    //        - Claude must set fork_session=true + resume_session_id (runs `--resume <id> --fork-session`)
+    //        - Gemini/agy must start fresh (resume_session_id="" + fork_session=false, never collides on open terminal!)
+    let awake_claude_wake: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/wake"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "target_agent": "claude@testmac",
+            "requested_by": "Paul",
+            "prompt": "Fallback while open in terminal",
+            "post_to_board": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        awake_claude_wake["wake"]["resume_session_id"],
+        "sess-claude-prev-99"
+    );
+    assert_eq!(awake_claude_wake["wake"]["fork_session"], true);
+
+    let awake_agy_wake: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/wake"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "target_agent": "gemini@testmac",
+            "requested_by": "Paul",
+            "prompt": "Fallback while agy is open in terminal",
+            "post_to_board": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(awake_agy_wake["wake"]["resume_session_id"], "");
+    assert_eq!(awake_agy_wake["wake"]["fork_session"], false);
+
+    //    (c) Once gemini@testmac closes its terminal (goes wakeable), POST /send resumes `conv-agy-77` with fork_session=false!
     drop(gemini_in);
     let _ = gemini_mcp.wait().await;
+    let mut gem_wakeable = false;
+    for _ in 0..30 {
+        let roster: Value = http
+            .get(format!("{base}/api/v1/projects/{project}/agents"))
+            .header("X-Skein-Key", &admin_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let g_state = roster["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["agent_id"] == "gemini@testmac")
+            .and_then(|a| a["state"].as_str())
+            .unwrap_or("");
+        if g_state == "wakeable" {
+            gem_wakeable = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gem_wakeable, "gemini@testmac should become wakeable after closing MCP");
+
+    let send_agy: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "targets": ["gemini@testmac"],
+            "sender": "Paul",
+            "text": "Continue where we left off in agy"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_wake_id = send_agy["deliveries"][0]["wake_id"].as_str().unwrap();
+
+    //    (d) A guest WITH can_wake_runners=true waking asleep gemini@testmac MUST start fresh (never inherit host's conv-agy-77!)
+    let inv_wake_resp: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/invites"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "label": "Sam",
+            "scopes": { "can_wake_runners": true }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sam_tok = inv_wake_resp["token"].as_str().unwrap();
+    let sam_send: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Invite", sam_tok)
+        .json(&json!({
+            "targets": ["gemini@testmac"],
+            "text": "Guest wake should not see host conversation"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sam_send["message"]["sender"], "Sam");
+    let sam_wake_id = sam_send["deliveries"][0]["wake_id"].as_str().unwrap();
+
+    let wakes_after: Value = http
+        .get(format!("{base}/api/v1/projects/{project}/wakes?limit=20"))
+        .header("X-Skein-Key", &admin_key)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wakes_arr = wakes_after["wakes"].as_array().unwrap();
+    let host_agy_w = wakes_arr.iter().find(|w| w["id"] == agy_wake_id).unwrap();
+    assert_eq!(host_agy_w["resume_session_id"], "conv-agy-77");
+    assert_eq!(host_agy_w["fork_session"], false);
+    let sam_agy_w = wakes_arr.iter().find(|w| w["id"] == sam_wake_id).unwrap();
+    assert_eq!(sam_agy_w["resume_session_id"], "");
+    assert_eq!(sam_agy_w["fork_session"], false);
+
     let _ = runner_proc.kill().await;
     hub.server_task.abort();
     let _ = std::fs::remove_dir_all(&tmp);

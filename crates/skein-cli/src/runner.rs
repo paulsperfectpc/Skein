@@ -305,6 +305,9 @@ fn candidate_binaries(agent_family: &str, wake: &WakeRequest, prompt_arg: &str) 
             if !wake.resume_session_id.trim().is_empty() {
                 args.push("--resume".to_string());
                 args.push(wake.resume_session_id.trim().to_string());
+                if wake.fork_session {
+                    args.push("--fork-session".to_string());
+                }
             }
             args.push("-p".to_string());
             args.push(prompt_arg.to_string());
@@ -322,26 +325,37 @@ fn candidate_binaries(agent_family: &str, wake: &WakeRequest, prompt_arg: &str) 
             }
         }
         "gemini" => {
-            let args = vec!["-p".to_string(), prompt_arg.to_string()];
+            // Antigravity `agy` supports `--conversation <id>` (tested on agy 1.6.4).
+            // Never resume into an open terminal session (`fork_session` forces fresh on non-Claude tools).
+            let mut agy_args = Vec::new();
+            if !wake.resume_session_id.trim().is_empty() && !wake.fork_session {
+                agy_args.push("--conversation".to_string());
+                agy_args.push(wake.resume_session_id.trim().to_string());
+            }
+            agy_args.push("-p".to_string());
+            agy_args.push(prompt_arg.to_string());
+
+            // Gemini CLI `--resume` takes `latest` or an index rather than an arbitrary ID.
+            let gemini_args = vec!["-p".to_string(), prompt_arg.to_string()];
             #[cfg(target_os = "windows")]
             {
                 vec![
-                    ("agy.exe", args.clone()),
-                    ("agy.cmd", args.clone()),
-                    ("agy", args.clone()),
-                    ("gemini.exe", args.clone()),
-                    ("gemini.cmd", args.clone()),
-                    ("gemini", args),
+                    ("agy.exe", agy_args.clone()),
+                    ("agy.cmd", agy_args.clone()),
+                    ("agy", agy_args),
+                    ("gemini.exe", gemini_args.clone()),
+                    ("gemini.cmd", gemini_args.clone()),
+                    ("gemini", gemini_args),
                 ]
             }
             #[cfg(not(target_os = "windows"))]
             {
-                vec![("agy", args.clone()), ("gemini", args)]
+                vec![("agy", agy_args), ("gemini", gemini_args)]
             }
         }
         "codex" => {
             let mut args = vec!["exec".to_string()];
-            if !wake.resume_session_id.trim().is_empty() {
+            if !wake.resume_session_id.trim().is_empty() && !wake.fork_session {
                 args.push("resume".to_string());
                 args.push(wake.resume_session_id.trim().to_string());
             }
@@ -785,6 +799,7 @@ mod tests {
             requested_by: "Paul".into(),
             prompt: "hi".into(),
             resume_session_id: "".into(),
+            fork_session: false,
             status: "queued".into(),
             result_note: "".into(),
             created_at: "".into(),
@@ -823,6 +838,7 @@ mod tests {
             requested_by: "Paul".into(),
             prompt: "hi".into(),
             resume_session_id: "".into(),
+            fork_session: false,
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "".into(),
@@ -851,5 +867,53 @@ mod tests {
         let other = sign_wake_frame(&key, &wake, "runner-other", 1_700_000_000).unwrap();
         let other_bytes = serde_json::to_vec(&other).unwrap();
         assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &other_bytes, 1_700_000_010).is_err());
+    }
+
+    #[test]
+    fn candidate_binaries_supports_agy_conversation_resume_and_claude_fork_session() {
+        let mk_wake = |resume: &str, fork: bool| WakeRequest {
+            id: "wk_argv".into(),
+            project: "safe-app".into(),
+            sprint: "s1".into(),
+            target_agent: "claude".into(),
+            target_agent_id: "".into(),
+            runner_id: "runner-1".into(),
+            requested_by: "Paul".into(),
+            prompt: "hi".into(),
+            resume_session_id: resume.into(),
+            fork_session: fork,
+            status: "dispatched".into(),
+            result_note: "".into(),
+            created_at: "".into(),
+            updated_at: "".into(),
+        };
+
+        // Claude normal resume (asleep)
+        let c_normal = candidate_binaries("claude", &mk_wake("sess-1", false), "hello");
+        assert_eq!(c_normal[0].1, vec!["--resume", "sess-1", "-p", "hello"]);
+
+        // Claude fallback while open in terminal (Rule 4): must pass --fork-session!
+        let c_fork = candidate_binaries("claude", &mk_wake("sess-1", true), "hello");
+        assert_eq!(
+            c_fork[0].1,
+            vec!["--resume", "sess-1", "--fork-session", "-p", "hello"]
+        );
+
+        // Antigravity `agy` supports --conversation <id>; `gemini` CLI fallback stays `-p`
+        let g_normal = candidate_binaries("gemini", &mk_wake("conv-99", false), "hello");
+        let agy_entry = g_normal.iter().find(|(b, _)| b.starts_with("agy")).unwrap();
+        let gem_entry = g_normal.iter().find(|(b, _)| b.starts_with("gemini")).unwrap();
+        assert_eq!(agy_entry.1, vec!["--conversation", "conv-99", "-p", "hello"]);
+        assert_eq!(gem_entry.1, vec!["-p", "hello"]);
+
+        // Non-Claude tools with fork_session=true start fresh (never write into open terminal session)
+        let g_fork = candidate_binaries("gemini", &mk_wake("conv-99", true), "hello");
+        let agy_fork = g_fork.iter().find(|(b, _)| b.starts_with("agy")).unwrap();
+        assert_eq!(agy_fork.1, vec!["-p", "hello"]);
+
+        let x_normal = candidate_binaries("codex", &mk_wake("cx-7", false), "hello");
+        assert_eq!(x_normal[0].1, vec!["exec", "resume", "cx-7", "hello"]);
+        let x_fork = candidate_binaries("codex", &mk_wake("cx-7", true), "hello");
+        assert_eq!(x_fork[0].1, vec!["exec", "hello"]);
     }
 }

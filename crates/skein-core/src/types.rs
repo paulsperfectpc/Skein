@@ -1306,6 +1306,8 @@ pub struct CreateWakeRequest {
     pub prompt: String,
     #[serde(default)]
     pub resume_session_id: String,
+    #[serde(default)]
+    pub fork_session: bool,
     #[serde(default = "default_true_v2")]
     pub post_to_board: bool,
 }
@@ -1326,6 +1328,8 @@ pub struct WakeRequest {
     pub requested_by: String,
     pub prompt: String,
     pub resume_session_id: String,
+    #[serde(default)]
+    pub fork_session: bool,
     pub status: String, // queued | dispatched | running | completed | failed | rejected
     pub result_note: String,
     pub created_at: String,
@@ -1388,6 +1392,8 @@ pub struct DeliveryRecord {
     pub sprint: String,
     pub agent_id: String,
     pub sender: String,
+    #[serde(default)]
+    pub sender_type: String,
     pub text: String,
     pub files: Vec<String>,
     pub status: String, // delivered | acked | waking | queued

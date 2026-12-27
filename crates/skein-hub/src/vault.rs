@@ -70,6 +70,42 @@ impl HubState {
         Ok((created, msg))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn messages_filtered(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        after: i64,
+        to: Option<&str>,
+        audience: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let terms: Vec<String> = query
+            .unwrap_or("")
+            .split_whitespace()
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let fetch_limit = if terms.is_empty() { limit } else { 500 };
+        let mut msgs = self
+            .db
+            .list_messages_filtered(project, sprint, after, to, audience, fetch_limit)?;
+        self.open(project, msgs.iter_mut().map(|m| &mut m.text));
+        if !terms.is_empty() {
+            msgs.retain(|m| {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    m.text, m.sender, m.recipient, m.tag
+                )
+                .to_ascii_lowercase();
+                terms.iter().all(|t| haystack.contains(t))
+            });
+            msgs.truncate(limit);
+        }
+        Ok(msgs)
+    }
+
     pub(crate) fn messages(
         &self,
         project: &str,
@@ -78,23 +114,7 @@ impl HubState {
         to: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        self.messages_filtered(project, sprint, after, to, None, limit)
-    }
-
-    pub(crate) fn messages_filtered(
-        &self,
-        project: &str,
-        sprint: Option<&str>,
-        after: i64,
-        to: Option<&str>,
-        audience: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<Message>> {
-        let mut msgs = self
-            .db
-            .list_messages_filtered(project, sprint, after, to, audience, limit)?;
-        self.open(project, msgs.iter_mut().map(|m| &mut m.text));
-        Ok(msgs)
+        self.messages_filtered(project, sprint, after, to, None, None, limit)
     }
 
     /// Same shape as `SkeinDb::list_message_index`, but previews readable text.

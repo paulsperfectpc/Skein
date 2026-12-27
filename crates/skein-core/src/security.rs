@@ -49,6 +49,7 @@ fn wake_canonical_bytes(
         &wake.requested_by,
         &wake.prompt,
         &wake.resume_session_id,
+        wake.fork_session,
     ))?)
 }
 
@@ -314,6 +315,7 @@ mod tests {
             requested_by: "Paul".into(),
             prompt: "Run cargo test".into(),
             resume_session_id: "sess-1".into(),
+            fork_session: false,
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "2026-12-27T00:00:00Z".into(),
@@ -333,6 +335,10 @@ mod tests {
         let mut tampered = frame.clone();
         tampered.wake.prompt = "rm -rf /".into();
         assert!(verify_wake_frame(&key, "runner-mac1", &tampered, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+        // Tampered fork_session flag rejected
+        let mut tampered_fork = frame.clone();
+        tampered_fork.wake.fork_session = true;
+        assert!(verify_wake_frame(&key, "runner-mac1", &tampered_fork, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
         // Empty signature rejected
         let mut unsigned = frame.clone();
         unsigned.sig.clear();

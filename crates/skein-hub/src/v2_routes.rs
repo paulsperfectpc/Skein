@@ -1287,8 +1287,34 @@ async fn list_project_runners(
     Ok(Json(json!({ "runners": runners })))
 }
 
+/// Controls how a wake request handles resuming an existing agent conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WakeResumeMode {
+    /// Normal wake of an asleep agent: continue its latest saved conversation.
+    AutoResume,
+    /// Rule 4 (Draft 5): 20s fallback or wake targeting an agent still open in a terminal.
+    /// Claude uses `--resume <id> --fork-session`; other tools start fresh so two writers
+    /// never collide on one open transcript.
+    FallbackFromOpenTerminal,
+    /// Guest wake or explicit fresh start: never resume the host's conversation.
+    Fresh,
+}
+
+fn is_agent_awake_now(state: &HubState, project: &str, agent_id: &str) -> bool {
+    if agent_id.trim().is_empty() {
+        return false;
+    }
+    let now = chrono::Utc::now().timestamp();
+    let pres = state.presence.read().unwrap();
+    pres.values().any(|p| {
+        p.project == project
+            && now - p.last_seen_epoch <= 45
+            && p.agent_id.eq_ignore_ascii_case(agent_id)
+    })
+}
+
 /// Creates, signs, and dispatches a wake for one concrete target agent (auto-filling `resume_session_id`
-/// from the latest session when empty). Used by `POST /send`, `POST /wake`, and the 20s fallback loop.
+/// according to `resume_mode`). Used by `POST /send`, `POST /wake`, and the 20s fallback loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_signed_wake_for_agent(
     state: &HubState,
@@ -1299,17 +1325,36 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     requested_by: &str,
     prompt: &str,
     explicit_resume: &str,
+    resume_mode: WakeResumeMode,
     runner_opt: Option<&WakeRunner>,
 ) -> anyhow::Result<WakeRequest> {
-    let resume_session_id = if !explicit_resume.trim().is_empty() {
-        explicit_resume.trim().to_string()
-    } else {
-        state
-            .db
-            .latest_session_id_for_agent(project, target_agent_id, target_runtime)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
+    let canon_rt = canonical_runtime(target_runtime);
+    let lookup_resume = || {
+        if !explicit_resume.trim().is_empty() {
+            explicit_resume.trim().to_string()
+        } else {
+            state
+                .db
+                .latest_session_id_for_agent(project, target_agent_id, target_runtime)
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        }
+    };
+    let (resume_session_id, fork_session) = match resume_mode {
+        WakeResumeMode::Fresh => (String::new(), false),
+        WakeResumeMode::AutoResume => (lookup_resume(), false),
+        WakeResumeMode::FallbackFromOpenTerminal => {
+            if canon_rt == "claude" {
+                let sid = lookup_resume();
+                let should_fork = !sid.is_empty();
+                (sid, should_fork)
+            } else {
+                // Non-Claude runtimes lack `--fork-session`: start a fresh conversation rather than
+                // writing into a transcript that is still open in a terminal.
+                (String::new(), false)
+            }
+        }
     };
     let req = CreateWakeRequest {
         sprint: sprint.to_string(),
@@ -1317,6 +1362,7 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         requested_by: requested_by.to_string(),
         prompt: prompt.to_string(),
         resume_session_id,
+        fork_session,
         post_to_board: false,
     };
     let matched_id = runner_opt.map(|r| r.runner_id.as_str()).unwrap_or("");
@@ -1380,13 +1426,18 @@ async fn post_send(
     }
 
     let can_wake = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_wake_runners);
-    let raw_sender = req
-        .sender
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("User");
-    let sender = guest_name(&ctx, raw_sender);
+    // For guests, the Hub authoritatively sets sender to the invite's label (guests cannot spoof or choose sender).
+    let sender = if let Some(Extension(Guest(inv))) = &guest {
+        inv.label.clone()
+    } else {
+        let raw_sender = req
+            .sender
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("User");
+        guest_name(&ctx, raw_sender)
+    };
     let sender_type = if is_guest(&ctx) {
         "guest".to_string()
     } else {
@@ -1557,6 +1608,11 @@ async fn post_send(
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
             deliveries.push(dlv);
         } else if target.state == "wakeable" && can_wake && matched_runner.is_some() {
+            let resume_mode = if is_guest(&ctx) {
+                WakeResumeMode::Fresh
+            } else {
+                WakeResumeMode::AutoResume
+            };
             let wake = dispatch_signed_wake_for_agent(
                 &state,
                 &project,
@@ -1566,6 +1622,7 @@ async fn post_send(
                 &sender,
                 &cleaned,
                 "",
+                resume_mode,
                 matched_runner,
             )
             .await
@@ -1586,6 +1643,11 @@ async fn post_send(
             deliveries.push(dlv);
         } else {
             let wake_id = if can_wake {
+                let resume_mode = if is_guest(&ctx) {
+                    WakeResumeMode::Fresh
+                } else {
+                    WakeResumeMode::AutoResume
+                };
                 let wake = dispatch_signed_wake_for_agent(
                     &state,
                     &project,
@@ -1595,6 +1657,7 @@ async fn post_send(
                     &sender,
                     &cleaned,
                     "",
+                    resume_mode,
                     None,
                 )
                 .await
@@ -1739,6 +1802,7 @@ async fn create_wake(
     }
 
     // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
+    let caller_is_guest = is_guest(&ctx);
     let mut wakes: Vec<WakeRequest> = Vec::new();
     let mut any_matched = false;
     if is_all {
@@ -1754,6 +1818,13 @@ async fn create_wake(
                 let aid = build_agent_id(&rt, &comp);
                 if dispatched_ids.insert(aid.clone()) {
                     any_matched = true;
+                    let mode = if caller_is_guest {
+                        WakeResumeMode::Fresh
+                    } else if req.fork_session || is_agent_awake_now(&state, &project, &aid) {
+                        WakeResumeMode::FallbackFromOpenTerminal
+                    } else {
+                        WakeResumeMode::AutoResume
+                    };
                     let w = dispatch_signed_wake_for_agent(
                         &state,
                         &project,
@@ -1762,7 +1833,8 @@ async fn create_wake(
                         &rt,
                         &req.requested_by,
                         &req.prompt,
-                        &req.resume_session_id,
+                        if caller_is_guest { "" } else { &req.resume_session_id },
+                        mode,
                         Some(runner),
                     )
                     .await
@@ -1772,6 +1844,13 @@ async fn create_wake(
             }
         }
         if wakes.is_empty() {
+            let mode = if caller_is_guest {
+                WakeResumeMode::Fresh
+            } else if req.fork_session {
+                WakeResumeMode::FallbackFromOpenTerminal
+            } else {
+                WakeResumeMode::AutoResume
+            };
             let w = dispatch_signed_wake_for_agent(
                 &state,
                 &project,
@@ -1780,7 +1859,8 @@ async fn create_wake(
                 &req.target_agent,
                 &req.requested_by,
                 &req.prompt,
-                &req.resume_session_id,
+                if caller_is_guest { "" } else { &req.resume_session_id },
+                mode,
                 None,
             )
             .await
@@ -1812,6 +1892,13 @@ async fn create_wake(
         } else {
             String::new()
         };
+        let mode = if caller_is_guest {
+            WakeResumeMode::Fresh
+        } else if req.fork_session || is_agent_awake_now(&state, &project, &target_aid) {
+            WakeResumeMode::FallbackFromOpenTerminal
+        } else {
+            WakeResumeMode::AutoResume
+        };
         let w = dispatch_signed_wake_for_agent(
             &state,
             &project,
@@ -1820,7 +1907,8 @@ async fn create_wake(
             &req.target_agent,
             &req.requested_by,
             &req.prompt,
-            &req.resume_session_id,
+            if caller_is_guest { "" } else { &req.resume_session_id },
+            mode,
             matched_runner,
         )
         .await

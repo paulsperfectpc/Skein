@@ -132,6 +132,14 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                             .iter()
                             .any(|a| a == "*" || skein_core::skills::canonical_runtime(a) == rt)
                 });
+                // Rule 4 (Draft 5): 20s fallback targets an agent that may still be open in a terminal.
+                // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
+                // non-Claude tools start fresh, and guest messages always start fresh.
+                let resume_mode = if dlv.sender_type.eq_ignore_ascii_case("guest") {
+                    crate::v2_routes::WakeResumeMode::Fresh
+                } else {
+                    crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal
+                };
                 if let Ok(wake) = crate::v2_routes::dispatch_signed_wake_for_agent(
                     &state,
                     &dlv.project,
@@ -141,6 +149,7 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     &dlv.sender,
                     &dlv.text,
                     "",
+                    resume_mode,
                     matched,
                 )
                 .await

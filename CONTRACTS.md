@@ -533,6 +533,8 @@ CREATE TABLE IF NOT EXISTS project_keys (
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
 | `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 11-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
 | `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer |
+| `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
+| `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |
 
 ---
 
@@ -557,14 +559,13 @@ CREATE TABLE IF NOT EXISTS project_keys (
   - Response (`201`): `{message: Message (audience="chat"), deliveries: [{id, agent_id, status: "delivered"|"waking"|"queued", wake_id?, fallback_wake_at?}]}`.
   - `targets: ["*"]` expands to every distinct awake/wakeable agent on the roster (or all configured agents if none online).
   - Awake agents get `delivered` + a **20s fallback wake timer** (cancelled automatically when acked via hook pickup, `board_sync`, `GET /api/v1/projects/:p/inbox?agent_id=...`, or `POST /api/v1/projects/:p/deliveries/:id/ack`).
-  - Wakeable agents get an immediate signed wake with `resume_session_id` auto-filled from `sessions`. Guests lacking `can_wake_runners` can still post chat (`can_post_board`) without waking host runners.
-- **Single-Reply Dedupe & Message Audience:**
-  - `Message.audience: "chat" | "internal"` (assigned authoritatively by Hub; filterable via `GET /api/v1/projects/:p/messages?audience=chat|internal|all`).
+  - **Open-terminal safety (Draft 5 Rule 4) & Resume flags:** A 20s fallback wake (or any wake targeting an agent still open in a terminal) never writes into the open session transcript: Claude runs `--resume <id> --fork-session` (`WakeRequest.fork_session = true`, covered by the HMAC wake signature), while non-Claude tools start a fresh conversation. For asleep (`wakeable`) agents, `resume_session_id` is auto-filled from `sessions` and passed as Claude `--resume <id>`, Antigravity `agy --conversation <id>`, or `codex exec resume <id>`.
+  - **Guest authority & isolation:** For guests, the Hub authoritatively sets `sender` to the guest's invite `label` (ignoring any caller-supplied `sender`); guests lacking `can_wake_runners` can still post chat (`can_post_board`) without waking host runners; guests WITH `can_wake_runners` always wake into a fresh conversation (`resume_session_id = ""`, never continuing a host session).
+- **Single-Reply Dedupe, Search & Message Audience:**
+  - `Message.audience: "chat" | "internal"` (assigned authoritatively by Hub; filterable via `GET /api/v1/projects/:p/messages?audience=chat|internal|all&q=<search>` — `?q=` searches decrypted message text, sender, recipient, and tag case-insensitively, working cleanly on both plaintext and encrypted projects).
   - `audience == "chat"` messages (to/from people) are **never cut or spilled at 280 chars** (safety cap `65536` chars). Wire Tiers `T0`–`T3` remain enforced on `audience == "internal"` agent chatter.
   - Runners send optional `stdout_reply` in `POST /api/v1/projects/:p/wakes/:id/status` (`status: "completed"`). The Hub atomically drops `stdout_reply` if the agent already posted during the wake; otherwise posts it once as an uncut `audience: "chat"` reply.
 - **Durable Working Files (`ScratchObject.kind: "file" | "overflow"`):**
   - `kind: "file"` (uploaded files): `ttl_secs = 0`, `expires_at_epoch = 0`, **never expires and never evicted**. If quota is full (after reclaiming any `overflow`), upload is refused with **`507 ERR:STORAGE_FULL`**.
   - `kind: "overflow"` (internal agent auto-spill stubs): retains 72h TTL and LRU eviction strictly among `overflow` rows. Filter via `GET /api/v1/projects/:p/scratch?kind=file|overflow|all`.
 - **New WS / SSE Event:** `delivery_updated` (relayed to guests with `can_read_board`).
-| `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
-| `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |
