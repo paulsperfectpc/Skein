@@ -123,6 +123,10 @@ pub fn v2_router() -> Router<Arc<HubState>> {
             "/api/v1/projects/{project}/wakes/{id}/status",
             post(update_wake_status),
         )
+        .route(
+            "/api/v1/projects/{project}/wakes/{id}/activity",
+            get(get_wake_activity).post(post_wake_activity),
+        )
         // v3 Phase 1b: Unified Send, Agent Inbox & Delivery Acks
         .route("/api/v1/projects/{project}/send", post(post_send))
         .route("/api/v1/projects/{project}/inbox", get(get_agent_inbox))
@@ -2697,6 +2701,137 @@ async fn update_wake_status(
         "reply_message": posted_reply,
         "conversation": updated_conv.as_ref().map(|c| c.to_summary())
     })))
+}
+
+/// Rule 8 ("Show work"): runner posts sanitized thinking/tool/text steps for a wake (at most 1/s).
+/// Hub redacts sensitive patterns, seals step text with the project DEK, stores with 3-day retention,
+/// and broadcasts `agent_activity` (scoped to `owner_key` so guests never see host steps).
+async fn post_wake_activity(
+    State(state): State<Arc<HubState>>,
+    Path((project, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    Json(req): Json<PostWakeActivityRequest>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/wakes/{id}/activity");
+    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let _ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    let Some(wake) = state.db.get_wake_request(&project, &id).map_err(err_500)? else {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "ERR:NOT_FOUND",
+            format!("wake '{id}' not found"),
+        ));
+    };
+    if req.steps.is_empty() {
+        return Ok(Json(json!({ "ok": true, "count": 0 })));
+    }
+
+    let now_s = chrono::Utc::now().to_rfc3339();
+    let mut clean_steps = Vec::with_capacity(req.steps.len().min(50));
+    for raw in req.steps.into_iter().take(50) {
+        let kind = match raw.kind.trim().to_ascii_lowercase().as_str() {
+            "thinking" => "thinking".to_string(),
+            "tool" => "tool".to_string(),
+            _ => "text".to_string(),
+        };
+        let redacted = redact_sensitive(&raw.text);
+        let text: String = if kind == "tool" {
+            // One line for tools, 300 chars at most (Rule 8).
+            redacted
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect()
+        } else {
+            redacted.trim().chars().take(1000).collect()
+        };
+        let tool = raw
+            .tool
+            .map(|t| t.trim().chars().take(64).collect::<String>())
+            .filter(|t| !t.is_empty());
+        let at = if raw.at.trim().is_empty() {
+            now_s.clone()
+        } else {
+            raw.at
+        };
+        clean_steps.push(WakeActivityStep {
+            n: raw.n,
+            kind,
+            tool,
+            text,
+            done: raw.done,
+            at,
+        });
+    }
+
+    {
+        let _no_rotation = state.dek_lock.read().unwrap();
+        let mut sealed_steps = Vec::with_capacity(clean_steps.len());
+        for s in &clean_steps {
+            let mut sc = s.clone();
+            sc.text = state.seal(&project, &s.text).map_err(err_500)?;
+            sealed_steps.push(sc);
+        }
+        state
+            .db
+            .upsert_wake_activity_steps(&project, &id, &sealed_steps)
+            .map_err(err_500)?;
+    }
+
+    let agent_id = if !wake.target_agent_id.is_empty() {
+        wake.target_agent_id.clone()
+    } else {
+        canonical_runtime(&wake.target_agent)
+    };
+    state.emit_event(
+        "agent_activity",
+        &project,
+        json!({
+            "wake_id": id,
+            "agent_id": agent_id,
+            "owner_key": wake.owner_key,
+            "steps": clean_steps
+        }),
+    );
+
+    Ok(Json(json!({ "ok": true, "count": clean_steps.len() })))
+}
+
+/// Rule 8 ("Show work"): returns all stored steps for one wake.
+/// Accessible by the host, and by a guest ONLY for wakes that guest started.
+async fn get_wake_activity(
+    State(state): State<Arc<HubState>>,
+    Path((project, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/wakes/{id}/activity");
+    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let Some(wake) = state.db.get_wake_request(&project, &id).map_err(err_500)? else {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "ERR:NOT_FOUND",
+            format!("wake '{id}' not found"),
+        ));
+    };
+    if let Some(Extension(Guest(inv))) = &guest {
+        let expected_owner = format!("guest:{}", inv.id);
+        if wake.owner_key != expected_owner {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "ERR:FORBIDDEN",
+                "guests may only view activity for wakes they started",
+            ));
+        }
+    }
+    let mut steps = state
+        .db
+        .list_wake_activity_steps(&project, &id)
+        .map_err(err_500)?;
+    state.open(&project, steps.iter_mut().map(|s| &mut s.text));
+    Ok(Json(json!({ "steps": steps })))
 }
 
 // ---------- Dedicated Settings, Wire Config & BYOM Test Connection ----------

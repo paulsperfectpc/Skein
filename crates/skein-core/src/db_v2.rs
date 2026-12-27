@@ -186,6 +186,20 @@ impl SkeinDb {
             );
             CREATE INDEX IF NOT EXISTS idx_rcmd_runner ON runner_commands(runner_id, status, created_at);
 
+            CREATE TABLE IF NOT EXISTS wake_activity_steps (
+                wake_id          TEXT NOT NULL,
+                project          TEXT NOT NULL,
+                n                INTEGER NOT NULL,
+                kind             TEXT NOT NULL,
+                tool             TEXT NOT NULL DEFAULT '',
+                text             TEXT NOT NULL,
+                done             INTEGER NOT NULL DEFAULT 0,
+                at               TEXT NOT NULL,
+                created_at_epoch INTEGER NOT NULL,
+                PRIMARY KEY (wake_id, n)
+            );
+            CREATE INDEX IF NOT EXISTS idx_activity_exp ON wake_activity_steps(created_at_epoch);
+
             CREATE TABLE IF NOT EXISTS agent_last_seen (
                 project          TEXT NOT NULL,
                 agent_id         TEXT NOT NULL,
@@ -1505,6 +1519,20 @@ impl SkeinDb {
         })
     }
 
+    pub fn get_wake_request(&self, project: &str, wake_id: &str) -> Result<Option<WakeRequest>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
+                    resume_session_id, fork_session, conversation_id, owner_key, handoff_context,
+                    status, result_note, created_at, updated_at
+             FROM wake_requests WHERE project = ?1 AND id = ?2",
+            params![project, wake_id],
+            row_to_wake,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     pub fn list_wake_requests(&self, project: &str, limit: usize) -> Result<Vec<WakeRequest>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -2479,6 +2507,82 @@ impl SkeinDb {
         Ok(cmds)
     }
 
+    // ---------- Rule 8 ("Show work"): Wake Activity Steps (3-day retention, encrypted at rest) ----------
+
+    pub fn upsert_wake_activity_steps(
+        &self,
+        project: &str,
+        wake_id: &str,
+        steps: &[WakeActivityStep],
+    ) -> Result<()> {
+        if steps.is_empty() {
+            return Ok(());
+        }
+        let now_ep = Utc::now().timestamp();
+        let conn = self.conn.lock().unwrap();
+        for s in steps {
+            let tool = s.tool.as_deref().unwrap_or("");
+            conn.execute(
+                "INSERT INTO wake_activity_steps
+                 (wake_id, project, n, kind, tool, text, done, at, created_at_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(wake_id, n) DO UPDATE SET
+                   kind = excluded.kind,
+                   tool = excluded.tool,
+                   text = excluded.text,
+                   done = excluded.done,
+                   at = excluded.at",
+                params![
+                    wake_id,
+                    project,
+                    s.n,
+                    s.kind,
+                    tool,
+                    s.text,
+                    if s.done { 1 } else { 0 },
+                    s.at,
+                    now_ep
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list_wake_activity_steps(
+        &self,
+        project: &str,
+        wake_id: &str,
+    ) -> Result<Vec<WakeActivityStep>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT n, kind, tool, text, done, at
+             FROM wake_activity_steps
+             WHERE project = ?1 AND wake_id = ?2
+             ORDER BY n ASC",
+        )?;
+        let rows = stmt.query_map(params![project, wake_id], |r| {
+            let tool_s: String = r.get(2)?;
+            Ok(WakeActivityStep {
+                n: r.get(0)?,
+                kind: r.get(1)?,
+                tool: if tool_s.is_empty() { None } else { Some(tool_s) },
+                text: r.get(3)?,
+                done: r.get::<_, i64>(4)? != 0,
+                at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn prune_expired_wake_activity(&self, cutoff_epoch: i64) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "DELETE FROM wake_activity_steps WHERE created_at_epoch < ?1",
+            params![cutoff_epoch],
+        )?;
+        Ok(n)
+    }
+
     // ---------- Quirky Cross-Project Overview Aggregator ----------
 
     pub fn build_overview(
@@ -3256,6 +3360,23 @@ fn reencrypt_project_db_rows_tx(
     for (id, sealed) in msg_rows {
         let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
         tx.execute("UPDATE messages SET text = ?1 WHERE id = ?2", params![resealed, id])?;
+        updated += 1;
+    }
+
+    // 1b. wake_activity_steps.text
+    let act_rows: Vec<(String, i64, String)> = {
+        let mut stmt = tx.prepare(
+            "SELECT wake_id, n, text FROM wake_activity_steps WHERE project = ?1 AND text LIKE 'ENC:v1:%'",
+        )?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (wid, n, sealed) in act_rows {
+        let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
+        tx.execute(
+            "UPDATE wake_activity_steps SET text = ?1 WHERE wake_id = ?2 AND n = ?3",
+            params![resealed, wid, n],
+        )?;
         updated += 1;
     }
 

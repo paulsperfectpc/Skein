@@ -243,6 +243,9 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     }),
                 );
             }
+
+            // 4. Rule 8 ("Show work"): delete stored activity steps older than 3 days.
+            let _ = state.db.prune_expired_wake_activity(now - 3 * 86_400);
         }
     })
 }

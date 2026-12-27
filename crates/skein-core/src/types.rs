@@ -1448,6 +1448,26 @@ pub struct RunnerConversationStatusRequest {
     pub running: Vec<String>,
 }
 
+/// Rule 8 ("Show work"): one live thinking / tool / text step within a wake.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeActivityStep {
+    pub n: i64,
+    pub kind: String, // thinking | tool | text
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PostWakeActivityRequest {
+    #[serde(default)]
+    pub steps: Vec<WakeActivityStep>,
+}
+
 /// Signed Hub -> Runner control command (e.g. `stop` active job/dev server or `close_warm`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerCommand {

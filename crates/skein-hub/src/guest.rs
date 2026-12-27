@@ -85,7 +85,7 @@ fn rule(method: &Method, route: &str) -> Rule {
         }
         ("GET", "skills" | "skills/bundle" | "skills/{id}/revisions") => Scope(|s| s.can_view_skills),
         ("GET", "git") => Scope(|s| s.can_view_git),
-        ("GET", "runners" | "wakes")
+        ("GET", "runners" | "wakes" | "wakes/{id}/activity")
         | ("POST", "wake" | "agents/{agent_id}/conversation/end" | "agents/{agent_id}/stop") => {
             Scope(|s| s.can_wake_runners)
         }
@@ -297,6 +297,14 @@ pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) 
         "skill_updated" => s.can_view_skills,
         "git_updated" => s.can_view_git,
         "wake_updated" | "runner_updated" => s.can_wake_runners,
+        "agent_activity" => {
+            s.can_wake_runners
+                && ev
+                    .data
+                    .get("owner_key")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|o| o == format!("guest:{}", inv.id))
+        }
         _ => false,
     };
     if allowed {

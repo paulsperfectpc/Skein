@@ -4,7 +4,8 @@
 //! verifies per-runner HMAC-signed wake & stop frames, runs every agent inside its own OS process
 //! group with a 15-minute silence watchdog (no fixed 10-minute wall-clock cap), serializes turns
 //! one writer at a time per conversation, and keeps Claude & Antigravity `agy` warm over
-//! `stream-json` for 10 minutes after an answer (or while background tasks remain running).
+//! `stream-json` for 1 hour after an answer (or while background tasks remain running),
+//! and streams sanitized Rule 8 "Show work" steps (`thinking`/`tool`/`text`, never tool outputs!).
 
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -20,13 +21,15 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 
 use skein_core::config::{expand_tilde, skein_home_dir};
+use skein_core::guardrails::redact_sensitive;
 use skein_core::security::{
     compute_device_fingerprint, verify_runner_command, verify_wake_frame, WAKE_MAX_AGE_SECS,
 };
 use skein_core::skills::{build_agent_id, canonical_runtime, local_computer_slug};
 use skein_core::types::{
-    RunnerCommand, RunnerConversationStatusRequest, RunnerHeartbeatRequest, SignedRunnerCommand,
-    SignedWakeFrame, UpdateWakeStatusRequest, WakeRequest,
+    PostWakeActivityRequest, RunnerCommand, RunnerConversationStatusRequest,
+    RunnerHeartbeatRequest, SignedRunnerCommand, SignedWakeFrame, UpdateWakeStatusRequest,
+    WakeActivityStep, WakeRequest,
 };
 
 use crate::client::SkeinClient;
@@ -55,7 +58,7 @@ pub struct RunnerConfig {
     /// Rule 5 (Draft 5): silence/inactivity timeout in seconds (default 900 = 15 minutes).
     /// Resets on every stdout/stderr line, so long active jobs finish cleanly.
     pub inactivity_timeout_secs: u64,
-    /// Rule 2 (Draft 5): warm idle retention after an answer when no background task runs (default 600 = 10 min).
+    /// Rule 2 (Draft 5): warm idle retention after an answer when no background task runs (default 3600 = 1 hour).
     pub warm_idle_secs: u64,
     pub allow_gui_notify: bool,
     pub projects: BTreeMap<String, AllowedProjectConfig>,
@@ -84,7 +87,7 @@ impl Default for RunnerConfig {
             max_concurrent_wakes: 2,
             wake_timeout_secs: 900,
             inactivity_timeout_secs: 900,
-            warm_idle_secs: 600,
+            warm_idle_secs: 3600,
             allow_gui_notify: true,
             projects: BTreeMap::new(),
         }
@@ -396,10 +399,297 @@ enum StreamSignal {
     },
 }
 
+/// Rule 8 ("Show work"): tracks live thinking/tool/text steps for one wake, never capturing
+/// tool outputs or file contents, and buffers changes for <= 1 req/s batched posting to Hub.
+struct ActivityTracker {
+    project: String,
+    wake_id: String,
+    project_dir: PathBuf,
+    next_n: i64,
+    tool_use_map: HashMap<String, i64>,
+    agy_step_map: HashMap<i64, i64>,
+    all_steps: BTreeMap<i64, WakeActivityStep>,
+    dirty: BTreeMap<i64, WakeActivityStep>,
+}
+
+impl ActivityTracker {
+    fn new(project: String, wake_id: String, project_dir: PathBuf) -> Self {
+        Self {
+            project,
+            wake_id,
+            project_dir,
+            next_n: 1,
+            tool_use_map: HashMap::new(),
+            agy_step_map: HashMap::new(),
+            all_steps: BTreeMap::new(),
+            dirty: BTreeMap::new(),
+        }
+    }
+
+    fn record_step(&mut self, n: i64, kind: &str, tool: Option<String>, text: String, done: bool) {
+        let redacted = redact_sensitive(&text);
+        let clean: String = if kind == "tool" {
+            redacted
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(300)
+                .collect()
+        } else {
+            redacted.trim().chars().take(600).collect()
+        };
+        let step = WakeActivityStep {
+            n,
+            kind: kind.to_string(),
+            tool: tool.filter(|s| !s.trim().is_empty()),
+            text: clean,
+            done,
+            at: Utc::now().to_rfc3339(),
+        };
+        self.all_steps.insert(n, step.clone());
+        self.dirty.insert(n, step);
+    }
+
+    fn alloc_n(&mut self) -> i64 {
+        let n = self.next_n;
+        self.next_n += 1;
+        n
+    }
+
+    fn relativize_path(&self, raw: &str) -> String {
+        let p = Path::new(raw.trim());
+        if let Ok(rel) = p.strip_prefix(&self.project_dir) {
+            let s = rel.display().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        if let (Ok(cp), Ok(cd)) = (p.canonicalize(), self.project_dir.canonicalize()) {
+            if let Ok(rel) = cp.strip_prefix(&cd) {
+                let s = rel.display().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        raw.trim().to_string()
+    }
+
+    /// Produces a single-line <=300c summary of a tool call's target (relative path, command, or pattern).
+    /// NEVER includes file contents, diffs, or tool return values.
+    fn summarize_tool_input(&self, tool_name: &str, input: Option<&Value>) -> String {
+        let Some(obj) = input.and_then(|v| v.as_object()) else {
+            return String::new();
+        };
+        let lower = tool_name.to_ascii_lowercase();
+        let str_field = |keys: &[&str]| -> Option<String> {
+            for k in keys {
+                if let Some(s) = obj.get(*k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+                    return Some(s.to_string());
+                }
+            }
+            None
+        };
+        if matches!(
+            lower.as_str(),
+            "read" | "edit" | "write" | "multiedit" | "notebookedit" | "view_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "edit_file" | "read_file"
+        ) {
+            return str_field(&["file_path", "path", "TargetFile", "AbsolutePath", "Path"])
+                .map(|p| self.relativize_path(&p))
+                .unwrap_or_default();
+        }
+        if matches!(lower.as_str(), "bash" | "run_command" | "shell") {
+            return str_field(&["command", "CommandLine", "cmd"]).unwrap_or_default();
+        }
+        if matches!(lower.as_str(), "grep" | "glob" | "grep_search" | "find_by_name" | "websearch" | "search_web") {
+            let pat = str_field(&["pattern", "query", "Query", "Pattern"]).unwrap_or_default();
+            let path = str_field(&["path", "SearchPath", "SearchDirectory"])
+                .map(|p| self.relativize_path(&p))
+                .unwrap_or_default();
+            return match (pat.is_empty(), path.is_empty()) {
+                (false, false) => format!("{pat} in {path}"),
+                (false, true) => pat,
+                (true, false) => path,
+                (true, true) => String::new(),
+            };
+        }
+        if let Some(p) = str_field(&["file_path", "path", "Path", "url", "Url", "command", "CommandLine", "description"]) {
+            if p.starts_with('/') || p.contains('\\') {
+                return self.relativize_path(&p);
+            }
+            return p;
+        }
+        String::new()
+    }
+
+    fn ingest(&mut self, protocol: StreamProtocol, val: &Value) {
+        match protocol {
+            StreamProtocol::Claude => {
+                let kind = val.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                if kind == "assistant" {
+                    let Some(blocks) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_array())
+                    else {
+                        return;
+                    };
+                    for blk in blocks {
+                        let btype = blk.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                        match btype {
+                            "thinking" => {
+                                let txt = blk
+                                    .get("thinking")
+                                    .or_else(|| blk.get("text"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("")
+                                    .trim();
+                                if !txt.is_empty() {
+                                    let n = self.alloc_n();
+                                    self.record_step(n, "thinking", None, txt.to_string(), true);
+                                }
+                            }
+                            "tool_use" => {
+                                let name = blk
+                                    .get("name")
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("Tool")
+                                    .trim();
+                                let summary = self.summarize_tool_input(name, blk.get("input"));
+                                let n = self.alloc_n();
+                                if let Some(tid) = blk.get("id").and_then(|s| s.as_str()) {
+                                    self.tool_use_map.insert(tid.to_string(), n);
+                                }
+                                self.record_step(n, "tool", Some(name.to_string()), summary, false);
+                            }
+                            "text" => {
+                                let txt = blk.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+                                if !txt.is_empty() {
+                                    let n = self.alloc_n();
+                                    self.record_step(n, "text", None, txt.to_string(), true);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if kind == "user" {
+                    // NEVER inspect `tool_result.content` (can hold file contents & secrets)!
+                    // Only mark the matching `tool_use_id` step as done.
+                    if let Some(blocks) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_array())
+                    {
+                        for blk in blocks {
+                            if blk.get("type").and_then(|s| s.as_str()) == Some("tool_result") {
+                                if let Some(tid) = blk.get("tool_use_id").and_then(|s| s.as_str()) {
+                                    if let Some(&n) = self.tool_use_map.get(tid) {
+                                        if let Some(mut existing) = self.all_steps.get(&n).cloned() {
+                                            existing.done = true;
+                                            existing.at = Utc::now().to_rfc3339();
+                                            self.all_steps.insert(n, existing.clone());
+                                            self.dirty.insert(n, existing);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            StreamProtocol::Agy => {
+                if val.get("event").and_then(|s| s.as_str()) != Some("step_update") {
+                    return;
+                }
+                let Some(su) = val.get("step_update") else {
+                    return;
+                };
+                let step_type = su.get("step_type").and_then(|s| s.as_str()).unwrap_or("");
+                let state_s = su.get("state").and_then(|s| s.as_str()).unwrap_or("");
+                let done = state_s.eq_ignore_ascii_case("DONE");
+                let idx = su.get("step_index").and_then(|x| x.as_i64()).unwrap_or(-1);
+
+                if step_type.eq_ignore_ascii_case("tool") || step_type.contains("tool") {
+                    let tool_name = su
+                        .get("tool_name")
+                        .or_else(|| su.get("tool"))
+                        .or_else(|| su.get("name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("Tool")
+                        .trim();
+                    let summary = su
+                        .get("tool_input")
+                        .or_else(|| su.get("input"))
+                        .or_else(|| su.get("arguments"))
+                        .map(|inp| self.summarize_tool_input(tool_name, Some(inp)))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            su.get("description")
+                                .or_else(|| su.get("summary"))
+                                .and_then(|s| s.as_str())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_default();
+                    let n = if idx >= 0 {
+                        if let Some(&existing_n) = self.agy_step_map.get(&idx) {
+                            existing_n
+                        } else {
+                            let new_n = self.alloc_n();
+                            self.agy_step_map.insert(idx, new_n);
+                            new_n
+                        }
+                    } else {
+                        self.alloc_n()
+                    };
+                    self.record_step(n, "tool", Some(tool_name.to_string()), summary, done);
+                } else {
+                    let think_tok = su
+                        .get("usage")
+                        .and_then(|u| u.get("thinking_tokens"))
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    if think_tok > 0 || step_type.eq_ignore_ascii_case("thinking") {
+                        let key_idx = if idx >= 0 { idx + 100_000 } else { -1 };
+                        let n = if key_idx >= 0 {
+                            if let Some(&existing_n) = self.agy_step_map.get(&key_idx) {
+                                existing_n
+                            } else {
+                                let new_n = self.alloc_n();
+                                self.agy_step_map.insert(key_idx, new_n);
+                                new_n
+                            }
+                        } else {
+                            self.alloc_n()
+                        };
+                        self.record_step(n, "thinking", None, "Thinking".to_string(), done);
+                    }
+                }
+            }
+        }
+    }
+
+    fn mark_all_done(&mut self) {
+        let now = Utc::now().to_rfc3339();
+        for (n, step) in self.all_steps.iter_mut() {
+            if !step.done {
+                step.done = true;
+                step.at = now.clone();
+                self.dirty.insert(*n, step.clone());
+            }
+        }
+    }
+
+    fn take_dirty(&mut self) -> Vec<WakeActivityStep> {
+        std::mem::take(&mut self.dirty).into_values().collect()
+    }
+}
+
 struct WarmShared {
     tool_session_id: Option<String>,
     running_tasks: Vec<String>,
     exited: bool,
+    activity: Option<ActivityTracker>,
 }
 
 struct WarmSession {
@@ -625,6 +915,8 @@ fn stream_candidate_binaries(
                 "stream-json".to_string(),
                 "--output-format".to_string(),
                 "stream-json".to_string(),
+                "--settings".to_string(),
+                r#"{"showThinkingSummaries":true}"#.to_string(),
             ];
             if !sid.is_empty() {
                 args.push("--resume".to_string());
@@ -976,6 +1268,7 @@ async fn spawn_warm_session(
                         .then(|| resume_sid.trim().to_string()),
                     running_tasks: Vec::new(),
                     exited: false,
+                    activity: None,
                 }));
                 let (sig_tx, sig_rx) = mpsc::unbounded_channel();
                 let child_arc = Arc::new(Mutex::new(child));
@@ -1029,6 +1322,12 @@ async fn spawn_warm_session(
                                     saw_stream_json = true;
                                     if let Some(sid) = extract_session_id(protocol, &val) {
                                         shared_r.lock().await.tool_session_id = Some(sid);
+                                    }
+                                    {
+                                        let mut sh = shared_r.lock().await;
+                                        if let Some(ref mut tracker) = sh.activity {
+                                            tracker.ingest(protocol, &val);
+                                        }
                                     }
                                     if let Some(tasks) = parse_background_tasks_event(&val) {
                                         let sid = {
@@ -1184,6 +1483,14 @@ async fn run_stream_turn(
     }
 
     let mut ws = session.unwrap();
+    // Attach a fresh Rule 8 activity tracker for this wake turn
+    {
+        ws.shared.lock().await.activity = Some(ActivityTracker::new(
+            wake.project.clone(),
+            wake.id.clone(),
+            dir.to_path_buf(),
+        ));
+    }
     let prompt_arg = build_wake_prompt(wake, include_handoff && !reused_warm);
     let line = format!("{}\n", ws.protocol.encode_user_line(&prompt_arg));
 
@@ -1204,8 +1511,25 @@ async fn run_stream_turn(
     );
 
     let mut deadline = tokio::time::Instant::now() + inactivity;
+    // Rule 8: flush step updates to Hub at most once per second while working!
+    let mut act_tick = tokio::time::interval(Duration::from_secs(1));
+    act_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let res = loop {
         tokio::select! {
+            _ = act_tick.tick() => {
+                let batch = {
+                    let mut sh = ws.shared.lock().await;
+                    sh.activity.as_mut().map(|tr| (tr.project.clone(), tr.wake_id.clone(), tr.take_dirty()))
+                };
+                if let Some((proj, wid, steps)) = batch {
+                    if !steps.is_empty() {
+                        let _ = rt.client.post_json(
+                            &format!("/api/v1/projects/{proj}/wakes/{wid}/activity"),
+                            &serde_json::to_value(PostWakeActivityRequest { steps }).unwrap_or(json!({})),
+                        ).await;
+                    }
+                }
+            }
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     drop(ws.stdin);
@@ -1233,6 +1557,24 @@ async fn run_stream_turn(
                         deadline = tokio::time::Instant::now() + inactivity;
                     }
                     Some(StreamSignal::TurnResult { text, session_id, is_error, error_msg }) => {
+                        // Final Rule 8 flush (mark any remaining open steps done before clearing tracker)
+                        let final_batch = {
+                            let mut sh = ws.shared.lock().await;
+                            let b = sh.activity.as_mut().map(|tr| {
+                                tr.mark_all_done();
+                                (tr.project.clone(), tr.wake_id.clone(), tr.take_dirty())
+                            });
+                            sh.activity = None;
+                            b
+                        };
+                        if let Some((proj, wid, steps)) = final_batch {
+                            if !steps.is_empty() {
+                                let _ = rt.client.post_json(
+                                    &format!("/api/v1/projects/{proj}/wakes/{wid}/activity"),
+                                    &serde_json::to_value(PostWakeActivityRequest { steps }).unwrap_or(json!({})),
+                                ).await;
+                            }
+                        }
                         let (saved_sid, running) = {
                             let sh = ws.shared.lock().await;
                             (session_id.or_else(|| sh.tool_session_id.clone()), sh.running_tasks.clone())
@@ -2130,6 +2472,8 @@ mod tests {
                 "stream-json",
                 "--output-format",
                 "stream-json",
+                "--settings",
+                r#"{"showThinkingSummaries":true}"#,
                 "--resume",
                 "sess-1"
             ]
@@ -2214,5 +2558,97 @@ mod tests {
         assert_eq!(atext, "PONG2");
         assert_eq!(asid.as_deref(), Some("agy-conv-7"));
         assert!(!aerr);
+    }
+
+    #[test]
+    fn activity_tracker_extracts_steps_without_leaking_tool_outputs() {
+        let mut tr = ActivityTracker::new(
+            "demo".into(),
+            "wk_1".into(),
+            PathBuf::from("/workspace/myproj"),
+        );
+        // Claude thinking + Read tool_use
+        tr.ingest(
+            StreamProtocol::Claude,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "thinking", "thinking": "Inspecting config file"},
+                        {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"file_path": "/workspace/myproj/zones.csv"}}
+                    ]
+                }
+            }),
+        );
+        // tool_result carries a secret password — MUST NEVER appear in any step!
+        tr.ingest(
+            StreamProtocol::Claude,
+            &json!({
+                "type": "user",
+                "message": {
+                    "content": [
+                        {"type": "tool_result", "tool_use_id": "tu_1", "content": "PASSWORD=top_secret_999"}
+                    ]
+                }
+            }),
+        );
+        let steps = tr.take_dirty();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].kind, "thinking");
+        assert_eq!(steps[0].text, "Inspecting config file");
+        assert_eq!(steps[1].kind, "tool");
+        assert_eq!(steps[1].tool.as_deref(), Some("Read"));
+        assert_eq!(steps[1].text, "zones.csv");
+        assert!(steps[1].done, "tool_result must mark step done");
+        assert!(!format!("{steps:?}").contains("top_secret_999"));
+
+        // agy step_update tool ACTIVE -> DONE replaces same `n`, plus thinking_tokens
+        let mut tr_agy = ActivityTracker::new("demo".into(), "wk_2".into(), PathBuf::from("/workspace/myproj"));
+        tr_agy.ingest(
+            StreamProtocol::Agy,
+            &json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_input": {"CommandLine": "npm test"}
+                }
+            }),
+        );
+        tr_agy.ingest(
+            StreamProtocol::Agy,
+            &json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_input": {"CommandLine": "npm test"}
+                }
+            }),
+        );
+        tr_agy.ingest(
+            StreamProtocol::Agy,
+            &json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "usage": {"thinking_tokens": 80}
+                }
+            }),
+        );
+        let asteps = tr_agy.take_dirty();
+        assert_eq!(asteps.len(), 2);
+        assert_eq!(asteps[0].n, 1);
+        assert_eq!(asteps[0].tool.as_deref(), Some("run_command"));
+        assert_eq!(asteps[0].text, "npm test");
+        assert!(asteps[0].done);
+        assert_eq!(asteps[1].kind, "thinking");
+        assert_eq!(asteps[1].text, "Thinking");
     }
 }

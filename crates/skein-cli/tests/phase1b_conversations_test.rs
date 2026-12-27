@@ -116,6 +116,47 @@ for raw in sys.stdin:
             "session_id": sess_id,
             "result": f"Dev server started on pid {{child.pid}}"
         }}), flush=True)
+    elif "SHOW_WORK_CHECK" in content:
+        print(json.dumps({{
+            "type": "assistant",
+            "message": {{
+                "content": [
+                    {{"type": "thinking", "thinking": "Checking zones file and running tests"}},
+                    {{"type": "tool_use", "id": "tu_read1", "name": "Read", "input": {{"file_path": {zones_file:?}}}}}
+                ]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "user",
+            "message": {{
+                "content": [
+                    {{"type": "tool_result", "tool_use_id": "tu_read1", "content": "SECRET_DB_PASS=never_leak_99999"}}
+                ]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "assistant",
+            "message": {{
+                "content": [
+                    {{"type": "tool_use", "id": "tu_bash1", "name": "Bash", "input": {{"command": "npm test"}}}}
+                ]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "user",
+            "message": {{
+                "content": [
+                    {{"type": "tool_result", "tool_use_id": "tu_bash1", "content": "all 42 tests passed"}}
+                ]
+            }}
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "session_id": sess_id,
+            "result": "Checked zones.csv and ran npm test"
+        }}), flush=True)
     else:
         print(json.dumps({{
             "type": "result",
@@ -127,6 +168,7 @@ for raw in sys.stdin:
 "#,
             trace = claude_trace.display().to_string(),
             bg_pid = bg_pid_file.display().to_string(),
+            zones_file = proj_dir.join("zones.csv").display().to_string(),
         ),
     )
     .unwrap();
@@ -1106,6 +1148,112 @@ for raw in sys.stdin:
             .any(|m| m["id"] == bug_f_msg2_id),
         "Bug F: board_sync must include queued multi-target message for codex@studio-mac!"
     );
+
+    // ---------------------------------------------------------------------
+    // 8. Rule 8 ("Show work"): runner posts sanitized steps (thinking + tools),
+    //    never leaks tool_result secrets, seals at rest when encrypted, and
+    //    blocks guests from viewing host wake activity!
+    // ---------------------------------------------------------------------
+    // Enable per-project encryption so we also prove activity steps are encrypted at rest!
+    let enc_on = http
+        .post(format!("{base}/api/v1/projects/{project}/encryption"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"enabled": true}))
+        .send()
+        .await
+        .unwrap();
+    assert!(enc_on.status().is_success());
+
+    let sw_send: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "targets": ["claude@convmac"],
+            "sender": "Sam",
+            "text": "SHOW_WORK_CHECK"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sw_wake_id = sw_send["deliveries"][0]["wake_id"].as_str().unwrap().to_string();
+
+    let mut got_steps = Vec::new();
+    for _ in 0..40 {
+        let act: Value = http
+            .get(format!("{base}/api/v1/projects/{project}/wakes/{sw_wake_id}/activity"))
+            .header("X-Skein-Key", &admin_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = act["steps"].as_array().unwrap();
+        if arr.len() >= 3 && arr.iter().all(|s| s["done"] == true) {
+            got_steps = arr.clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(got_steps.len(), 3, "expected thinking + Read + Bash steps: {got_steps:?}");
+    assert_eq!(got_steps[0]["kind"], "thinking");
+    assert_eq!(got_steps[0]["text"], "Checking zones file and running tests");
+    assert_eq!(got_steps[1]["kind"], "tool");
+    assert_eq!(got_steps[1]["tool"], "Read");
+    assert_eq!(got_steps[1]["text"], "zones.csv");
+    assert_eq!(got_steps[2]["kind"], "tool");
+    assert_eq!(got_steps[2]["tool"], "Bash");
+    assert_eq!(got_steps[2]["text"], "npm test");
+    let serialized_steps = serde_json::to_string(&got_steps).unwrap();
+    assert!(
+        !serialized_steps.contains("never_leak_99999"),
+        "Rule 8: tool output / file password MUST NEVER appear in activity steps!"
+    );
+
+    // Guest WITH can_wake_runners MUST still get 403 on host's wake activity!
+    let guest_host_act = http
+        .get(format!("{base}/api/v1/projects/{project}/wakes/{sw_wake_id}/activity"))
+        .header("X-Skein-Invite", guest_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(guest_host_act.status(), 403, "Rule 8: guest must not view host wake activity");
+
+    // Guest's OWN wake activity IS accessible to that guest!
+    let guest_sw: Value = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Invite", guest_tok)
+        .json(&json!({
+            "targets": ["claude@convmac"],
+            "text": "SHOW_WORK_CHECK"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let guest_wake_id = guest_sw["deliveries"][0]["wake_id"].as_str().unwrap().to_string();
+    let mut guest_got_steps = false;
+    for _ in 0..40 {
+        let resp = http
+            .get(format!("{base}/api/v1/projects/{project}/wakes/{guest_wake_id}/activity"))
+            .header("X-Skein-Invite", guest_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body: Value = resp.json().await.unwrap();
+        if body["steps"].as_array().unwrap().len() >= 3 {
+            guest_got_steps = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    assert!(guest_got_steps, "Rule 8: guest must be able to view steps for their own wake");
 
     let _ = runner_proc.kill().await;
     hub.server_task.abort();
