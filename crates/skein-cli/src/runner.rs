@@ -5,6 +5,7 @@
 //! reports wake lifecycle updates cleanly back to the Hub.
 
 use anyhow::{Context, Result};
+use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,12 +13,14 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 
-use skein_core::config::skein_home_dir;
-use skein_core::security::compute_device_fingerprint;
+use skein_core::config::{expand_tilde, skein_home_dir};
+use skein_core::security::{compute_device_fingerprint, verify_wake_frame, WAKE_MAX_AGE_SECS};
 use skein_core::skills::canonical_runtime;
-use skein_core::types::{RunnerHeartbeatRequest, UpdateWakeStatusRequest, WakeRequest};
+use skein_core::types::{
+    RunnerHeartbeatRequest, SignedWakeFrame, UpdateWakeStatusRequest, WakeRequest,
+};
 
 use crate::client::SkeinClient;
 
@@ -33,6 +36,12 @@ pub struct RunnerConfig {
     pub name: String,
     pub hub_url: String,
     pub nats_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_key_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_key: Option<String>,
     pub max_concurrent_wakes: usize,
     pub wake_timeout_secs: u64,
     pub allow_gui_notify: bool,
@@ -56,6 +65,9 @@ impl Default for RunnerConfig {
             name: format!("{host}-Runner"),
             hub_url: "http://127.0.0.1:8787".to_string(),
             nats_url: "nats://127.0.0.1:4222".to_string(),
+            nats_token: None,
+            wake_key_file: None,
+            wake_key: None,
             max_concurrent_wakes: 2,
             wake_timeout_secs: 600,
             allow_gui_notify: true,
@@ -66,6 +78,108 @@ impl Default for RunnerConfig {
 
 pub fn default_runner_config_path() -> PathBuf {
     skein_home_dir().join("runner.toml")
+}
+
+pub fn default_runner_key_path() -> PathBuf {
+    skein_home_dir().join("runner.key")
+}
+
+pub fn save_runner_key(path: &Path, key: &str) -> Result<()> {
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(path, key.trim())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub fn load_runner_key(cfg: &RunnerConfig) -> Option<String> {
+    if let Ok(v) = std::env::var("SKEIN_WAKE_KEY") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(v) = &cfg.wake_key {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    let path = cfg
+        .wake_key_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_runner_key_path);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+/// Provisions a per-runner wake signing key from the Hub (`POST /api/v1/admin/runners/{id}/key`)
+/// and saves it locally with 0600 permissions.
+pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
+    let path = config_path.unwrap_or_else(default_runner_config_path);
+    let mut cfg = load_runner_config(&path).with_context(|| {
+        format!(
+            "runner config not found at {} — run `skein runner init --project <slug>` first",
+            path.display()
+        )
+    })?;
+    let mut client = SkeinClient::load();
+    client.cfg.hub_url = cfg.hub_url.clone();
+    let fp = compute_device_fingerprint();
+    let resp = client
+        .post_json(
+            &format!("/api/v1/admin/runners/{}/key", cfg.runner_id),
+            &json!({ "name": cfg.name, "device_fp": fp }),
+        )
+        .await?;
+    let wake_key = resp["wake_key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .context("Hub response missing wake_key")?;
+    let key_path = cfg
+        .wake_key_file
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(default_runner_key_path);
+    save_runner_key(&key_path, wake_key)?;
+    cfg.wake_key_file = Some(key_path.display().to_string());
+    if let Some(nt) = resp["nats_token"].as_str().filter(|s| !s.is_empty()) {
+        cfg.nats_token = Some(nt.to_string());
+    }
+    save_runner_config(&path, &cfg)?;
+    println!("Enrolled runner `{}` with per-runner wake signing key.", cfg.runner_id);
+    println!("  Key file : {}", key_path.display());
+    Ok(())
+}
+
+/// Strictly authenticates an incoming serialized wake payload (NATS or HTTP).
+/// Refuses unsigned, malformed, wrong-key, wrong-runner, or >60s old frames.
+pub fn verify_incoming_wake_bytes(
+    cfg: &RunnerConfig,
+    wake_key: Option<&str>,
+    raw: &[u8],
+    now_epoch: i64,
+) -> std::result::Result<SignedWakeFrame, String> {
+    let key = wake_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "runner has no enrolled wake key; refusing all wake frames".to_string())?;
+    let frame: SignedWakeFrame = serde_json::from_slice(raw)
+        .map_err(|e| format!("unsigned or malformed wake frame (expected SignedWakeFrame): {e}"))?;
+    verify_wake_frame(key, &cfg.runner_id, &frame, now_epoch, WAKE_MAX_AGE_SECS)
+        .map_err(|e| e.to_string())?;
+    Ok(frame)
 }
 
 pub fn load_runner_config(path: &Path) -> Result<RunnerConfig> {
@@ -374,6 +488,25 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let mut client = SkeinClient::load();
     client.cfg.hub_url = cfg.hub_url.clone();
     client.cfg.nats_url = cfg.nats_url.clone();
+    if cfg.nats_token.is_some() {
+        client.cfg.nats_token = cfg.nats_token.clone();
+    }
+    let wake_key = Arc::new(load_runner_key(&cfg));
+    if wake_key.is_none() {
+        eprintln!(
+            "[runner] WARNING: no enrolled wake signing key found for `{}` — \
+             all incoming wake frames will be refused until you run `skein runner enroll`.",
+            cfg.runner_id
+        );
+    }
+    let nats_token = cfg
+        .nats_token
+        .clone()
+        .or_else(|| client.cfg.nats_token.clone())
+        .or_else(|| std::env::var("SKEIN_NATS_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
 
@@ -386,12 +519,19 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
     let all_agents: Vec<String> = all_agents_set.into_iter().collect();
 
-    // Try outbound NATS subscription first; gracefully continue in HTTP heartbeat mode if NATS 4222 is unreachable
-    let nats_sub = match async_nats::connect(&cfg.nats_url).await {
+    // Try outbound authenticated NATS subscription first; gracefully continue in HTTP heartbeat mode if NATS is unreachable
+    let nats_conn = if let Some(tok) = nats_token {
+        async_nats::ConnectOptions::with_token(tok)
+            .connect(&cfg.nats_url)
+            .await
+    } else {
+        async_nats::connect(&cfg.nats_url).await
+    };
+    let nats_sub = match nats_conn {
         Ok(nc) => match nc.subscribe("skein.*.wake.*").await {
             Ok(sub) => {
                 println!(
-                    "Skein Runner `{}` connected outbound via NATS ({}) — listening for allowlisted wakes (0 inbound ports!)",
+                    "Skein Runner `{}` connected outbound via NATS ({}) — listening for signed allowlisted wakes (0 inbound ports!)",
                     cfg.name, cfg.nats_url
                 );
                 Some((nc, sub))
@@ -409,22 +549,39 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
 
     let transport = if nats_sub.is_some() { "nats" } else { "http" }.to_string();
     let seen_wakes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let wake_sem = Arc::new(Semaphore::new(cfg.max_concurrent_wakes.max(1)));
 
-    // Spawn NATS wake listener if connected
+    // Spawn NATS wake listener if connected (verifies signature on every frame!)
     if let Some((_nc, mut sub)) = nats_sub {
         let cfg_c = cfg.clone();
         let cli_c = client.clone();
         let seen_c = seen_wakes.clone();
+        let key_c = wake_key.clone();
+        let sem_c = wake_sem.clone();
         tokio::spawn(async move {
             while let Some(msg) = sub.next().await {
-                if let Ok(wake) = serde_json::from_slice::<WakeRequest>(&msg.payload) {
-                    handle_wake_once(cfg_c.clone(), cli_c.clone(), seen_c.clone(), wake).await;
+                match verify_incoming_wake_bytes(&cfg_c, key_c.as_deref(), &msg.payload, Utc::now().timestamp()) {
+                    Ok(frame) => {
+                        let cfg_t = cfg_c.clone();
+                        let cli_t = cli_c.clone();
+                        let seen_t = seen_c.clone();
+                        let sem_t = sem_c.clone();
+                        tokio::spawn(async move {
+                            let Ok(_permit) = sem_t.acquire_owned().await else {
+                                return;
+                            };
+                            handle_wake_once(cfg_t, cli_t, seen_t, frame).await;
+                        });
+                    }
+                    Err(reason) => {
+                        eprintln!("[runner] REJECTED NATS wake frame: {reason}");
+                    }
                 }
             }
         });
     }
 
-    // Outbound heartbeat loop (registers runner & drains queued wakes in HTTP fallback mode)
+    // Outbound heartbeat loop (registers runner & drains queued signed wakes in HTTP fallback mode)
     let fp = compute_device_fingerprint();
     loop {
         let hb = RunnerHeartbeatRequest {
@@ -437,20 +594,42 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
             transport: transport.clone(),
             status: "online".to_string(),
         };
+        let mut once_handles = Vec::new();
         if let Ok(resp) = client
             .post_json("/api/v1/runners/heartbeat", &serde_json::to_value(&hb)?)
             .await
         {
-            if let Ok(pending) =
-                serde_json::from_value::<Vec<WakeRequest>>(resp["pending_wakes"].clone())
-            {
-                for wake in pending {
-                    handle_wake_once(cfg.clone(), client.clone(), seen_wakes.clone(), wake).await;
+            if let Some(arr) = resp["pending_wakes"].as_array() {
+                for raw_item in arr {
+                    let bytes = serde_json::to_vec(raw_item).unwrap_or_default();
+                    match verify_incoming_wake_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
+                        Ok(frame) => {
+                            let cfg_t = cfg.clone();
+                            let cli_t = client.clone();
+                            let seen_t = seen_wakes.clone();
+                            let sem_t = wake_sem.clone();
+                            let h = tokio::spawn(async move {
+                                let Ok(_permit) = sem_t.acquire_owned().await else {
+                                    return;
+                                };
+                                handle_wake_once(cfg_t, cli_t, seen_t, frame).await;
+                            });
+                            if once {
+                                once_handles.push(h);
+                            }
+                        }
+                        Err(reason) => {
+                            eprintln!("[runner] REJECTED HTTP wake frame: {reason}");
+                        }
+                    }
                 }
             }
         }
 
         if once {
+            for h in once_handles {
+                let _ = h.await;
+            }
             break;
         }
         tokio::time::sleep(Duration::from_secs(12)).await;
@@ -463,11 +642,12 @@ async fn handle_wake_once(
     cfg: Arc<RunnerConfig>,
     client: Arc<SkeinClient>,
     seen: Arc<Mutex<HashSet<String>>>,
-    wake: WakeRequest,
+    frame: SignedWakeFrame,
 ) {
+    let wake = frame.wake;
     {
         let mut guard = seen.lock().await;
-        if !guard.insert(wake.id.clone()) {
+        if !guard.insert(wake.id.clone()) || !guard.insert(format!("nonce:{}", frame.nonce)) {
             return;
         }
     }
@@ -491,12 +671,12 @@ async fn handle_wake_once(
         }
         Ok((dir, agent_family)) => {
             println!(
-                "[runner] Executing allowlisted wake {} -> @{} in {}",
+                "[runner] Executing allowlisted signed wake {} -> @{} in {}",
                 wake.id,
                 agent_family,
                 dir.display()
             );
-            let _ = client
+            if let Err(err) = client
                 .post_json(
                     &status_path,
                     &serde_json::to_value(UpdateWakeStatusRequest {
@@ -506,7 +686,13 @@ async fn handle_wake_once(
                     })
                     .unwrap_or(json!({})),
                 )
-                .await;
+                .await
+            {
+                if err.to_string().contains("409") {
+                    eprintln!("[runner] Wake {} already claimed by another runner; skipping.", wake.id);
+                    return;
+                }
+            }
 
             match execute_allowlisted_wake(
                 &dir,
@@ -614,5 +800,54 @@ mod tests {
         assert!(validate_wake_against_allowlist(&cfg, &base_wake("safe-app", "codex")).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn incoming_wake_verifier_refuses_unsigned_forged_wrong_runner_and_stale_frames() {
+        use skein_core::security::{generate_wake_key, sign_wake_frame};
+
+        let cfg = RunnerConfig {
+            runner_id: "runner-test1234".into(),
+            ..Default::default()
+        };
+        let key = generate_wake_key();
+        let wrong_key = generate_wake_key();
+        let wake = WakeRequest {
+            id: "wk_sig1".into(),
+            project: "safe-app".into(),
+            sprint: "s1".into(),
+            target_agent: "claude".into(),
+            runner_id: "runner-test1234".into(),
+            requested_by: "Paul".into(),
+            prompt: "hi".into(),
+            resume_session_id: "".into(),
+            status: "dispatched".into(),
+            result_note: "".into(),
+            created_at: "".into(),
+            updated_at: "".into(),
+        };
+
+        // 1. Raw unsigned WakeRequest JSON (hand-made attack frame) is refused
+        let raw_unsigned = serde_json::to_vec(&wake).unwrap();
+        assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &raw_unsigned, 1_700_000_010).is_err());
+
+        // 2. Signed frame with valid key & fresh timestamp succeeds
+        let good = sign_wake_frame(&key, &wake, "runner-test1234", 1_700_000_000).unwrap();
+        let good_bytes = serde_json::to_vec(&good).unwrap();
+        assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &good_bytes, 1_700_000_045).is_ok());
+
+        // 3. Stale (>60s) refused
+        assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &good_bytes, 1_700_000_061).is_err());
+
+        // 4. Wrong key refused
+        assert!(verify_incoming_wake_bytes(&cfg, Some(&wrong_key), &good_bytes, 1_700_000_010).is_err());
+
+        // 5. Missing local key refused
+        assert!(verify_incoming_wake_bytes(&cfg, None, &good_bytes, 1_700_000_010).is_err());
+
+        // 6. Signed for a different runner_id refused
+        let other = sign_wake_frame(&key, &wake, "runner-other", 1_700_000_000).unwrap();
+        let other_bytes = serde_json::to_vec(&other).unwrap();
+        assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &other_bytes, 1_700_000_010).is_err());
     }
 }

@@ -127,6 +127,7 @@ impl SkeinDb {
                 agents_json      TEXT NOT NULL DEFAULT '[]',
                 transport        TEXT NOT NULL DEFAULT 'nats',
                 status           TEXT NOT NULL DEFAULT 'online',
+                wake_key_enc     TEXT NOT NULL DEFAULT '',
                 last_heartbeat   TEXT NOT NULL,
                 created_at       TEXT NOT NULL
             );
@@ -175,6 +176,12 @@ impl SkeinDb {
             );
             "#,
         )?;
+        // Additive column migrations for existing v2.0/v2.1 databases (idempotent).
+        let _ = conn.execute(
+            "ALTER TABLE wake_runners ADD COLUMN wake_key_enc TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
         Ok(())
     }
 
@@ -1111,11 +1118,95 @@ impl SkeinDb {
 
     // ---------- Outbound `skein runner` & Wake Requests ----------
 
+    /// Seals and persists a per-runner wake signing key (`skn_wk_...`) under the Hub master key.
+    pub fn set_runner_wake_key(
+        &self,
+        runner_id: &str,
+        master_key: &[u8; 32],
+        wake_key: &str,
+        name_hint: Option<&str>,
+        device_fp_hint: Option<&str>,
+    ) -> Result<()> {
+        let sealed = crate::crypto::seal_text(master_key, wake_key.trim())?;
+        let now = Utc::now().to_rfc3339();
+        let name = name_hint.filter(|s| !s.trim().is_empty()).unwrap_or(runner_id);
+        let fp = device_fp_hint.unwrap_or("");
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO wake_runners
+             (runner_id, name, os, device_fp, projects_json, agents_json, transport, status, wake_key_enc, last_heartbeat, created_at)
+             VALUES (?1, ?2, '', ?3, '[]', '[]', 'http', 'offline', ?4, '', ?5)
+             ON CONFLICT(runner_id) DO UPDATE SET
+               wake_key_enc = excluded.wake_key_enc,
+               device_fp = CASE WHEN excluded.device_fp != '' THEN excluded.device_fp ELSE wake_runners.device_fp END",
+            params![runner_id, name, fp, sealed, now],
+        )?;
+        Ok(())
+    }
+
+    /// Loads and unseals a runner's enrolled wake signing key (`None` if not yet enrolled).
+    pub fn get_runner_wake_key(
+        &self,
+        runner_id: &str,
+        master_key: &[u8; 32],
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let enc: Option<String> = conn
+            .query_row(
+                "SELECT wake_key_enc FROM wake_runners WHERE runner_id = ?1",
+                params![runner_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(sealed) = enc.filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let plain = crate::crypto::open_text(master_key, &sealed)?;
+        if plain.trim().is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(plain))
+        }
+    }
+
+    /// Clears wake signing keys for any runner associated with a revoked device fingerprint.
+    pub fn clear_runner_wake_keys_for_device(&self, device_fp: &str) -> Result<usize> {
+        if device_fp.trim().is_empty() {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE wake_runners SET wake_key_enc = '' WHERE device_fp = ?1",
+            params![device_fp],
+        )?;
+        Ok(n)
+    }
+
+    /// Atomically claims a wake (`queued`/`dispatched` -> `running`) so two runners cannot double-execute it.
+    pub fn claim_wake_request(
+        &self,
+        project: &str,
+        wake_id: &str,
+        runner_id: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE wake_requests
+             SET status = 'running', runner_id = ?1, updated_at = ?2
+             WHERE id = ?3 AND project = ?4
+               AND status IN ('queued', 'dispatched')
+               AND (runner_id = '' OR runner_id = ?1)",
+            params![runner_id, now, wake_id, project],
+        )?;
+        Ok(n > 0)
+    }
+
     pub fn upsert_wake_runner(&self, req: &RunnerHeartbeatRequest) -> Result<WakeRunner> {
         let now = Utc::now().to_rfc3339();
         let projects_json = serde_json::to_string(&req.projects)?;
         let agents_json = serde_json::to_string(&req.agents)?;
-        {
+        let wake_key_enrolled = {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "INSERT INTO wake_runners
@@ -1142,7 +1233,15 @@ impl SkeinDb {
                     now
                 ],
             )?;
-        }
+            let enc: String = conn
+                .query_row(
+                    "SELECT wake_key_enc FROM wake_runners WHERE runner_id = ?1",
+                    params![req.runner_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_default();
+            !enc.trim().is_empty()
+        };
         Ok(WakeRunner {
             runner_id: req.runner_id.clone(),
             name: req.name.clone(),
@@ -1153,6 +1252,7 @@ impl SkeinDb {
             transport: req.transport.clone(),
             status: req.status.clone(),
             is_online: true,
+            wake_key_enrolled,
             last_heartbeat: now.clone(),
             created_at: now,
         })
@@ -1162,7 +1262,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT runner_id, name, os, device_fp, projects_json, agents_json,
-                    transport, status, last_heartbeat, created_at
+                    transport, status, last_heartbeat, created_at, wake_key_enc
              FROM wake_runners ORDER BY last_heartbeat DESC",
         )?;
         let cutoff = Utc::now() - Duration::seconds(75);
@@ -1170,6 +1270,7 @@ impl SkeinDb {
             let p_s: String = r.get(4)?;
             let a_s: String = r.get(5)?;
             let hb: String = r.get(8)?;
+            let wake_key_enc: String = r.get(10)?;
             let online = DateTime::parse_from_rfc3339(&hb)
                 .map(|dt| dt.with_timezone(&Utc) >= cutoff)
                 .unwrap_or(false);
@@ -1183,6 +1284,7 @@ impl SkeinDb {
                 transport: r.get(6)?,
                 status: if online { r.get(7)? } else { "offline".to_string() },
                 is_online: online,
+                wake_key_enrolled: !wake_key_enc.trim().is_empty(),
                 last_heartbeat: hb,
                 created_at: r.get(9)?,
             })

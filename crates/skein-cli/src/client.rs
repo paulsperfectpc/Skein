@@ -251,7 +251,23 @@ impl SkeinClient {
         // Guests have no NATS access; the configured address would be their own local server.
         let nats = match self.invite() {
             Some(_) => None,
-            None => async_nats::connect(&self.cfg.nats_url).await.ok(),
+            None => {
+                let tok = self
+                    .cfg
+                    .nats_token
+                    .clone()
+                    .or_else(|| std::env::var("SKEIN_NATS_TOKEN").ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                if let Some(t) = tok {
+                    async_nats::ConnectOptions::with_token(t)
+                        .connect(&self.cfg.nats_url)
+                        .await
+                        .ok()
+                } else {
+                    async_nats::connect(&self.cfg.nats_url).await.ok()
+                }
+            }
         };
         if let Some(client) = nats {
             let p = skein_hub::nats_bus::sanitize_subject_token(project);

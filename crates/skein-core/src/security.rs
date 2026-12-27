@@ -5,6 +5,134 @@ use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
+pub const WAKE_SIG_VERSION: u8 = 1;
+pub const WAKE_MAX_AGE_SECS: u64 = 60;
+
+/// Generates a random 256-bit per-runner wake signing key (`skn_wk_<64hex>`).
+pub fn generate_wake_key() -> String {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    format!("skn_wk_{}", hex::encode(raw))
+}
+
+/// Generates a random 256-bit NATS authentication token (`skn_nats_<64hex>`).
+pub fn generate_nats_token() -> String {
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    format!("skn_nats_{}", hex::encode(raw))
+}
+
+/// Generates a random 128-bit hex nonce for signed wake envelopes.
+pub fn generate_nonce() -> String {
+    let mut raw = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
+fn wake_canonical_bytes(
+    v: u8,
+    runner_id: &str,
+    issued_at: i64,
+    nonce: &str,
+    wake: &crate::types::WakeRequest,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        v,
+        runner_id,
+        issued_at,
+        nonce,
+        &wake.id,
+        &wake.project,
+        &wake.sprint,
+        &wake.target_agent,
+        &wake.requested_by,
+        &wake.prompt,
+        &wake.resume_session_id,
+    ))?)
+}
+
+/// Signs a wake request for one specific enrolled runner using its per-runner `wake_key`.
+pub fn sign_wake_frame(
+    wake_key: &str,
+    wake: &crate::types::WakeRequest,
+    runner_id: &str,
+    issued_at: i64,
+) -> Result<crate::types::SignedWakeFrame> {
+    if wake_key.trim().is_empty() {
+        bail!("wake_key must not be empty");
+    }
+    if runner_id.trim().is_empty() {
+        bail!("runner_id must not be empty when signing a wake frame");
+    }
+    let nonce = generate_nonce();
+    let payload = wake_canonical_bytes(WAKE_SIG_VERSION, runner_id, issued_at, &nonce, wake)?;
+    let mut mac = HmacSha256::new_from_slice(wake_key.trim().as_bytes())?;
+    mac.update(&payload);
+    let sig = hex::encode(mac.finalize().into_bytes());
+    Ok(crate::types::SignedWakeFrame {
+        v: WAKE_SIG_VERSION,
+        wake: wake.clone(),
+        runner_id: runner_id.to_string(),
+        issued_at,
+        nonce,
+        sig,
+    })
+}
+
+/// Verifies a signed wake frame against this runner's enrolled `wake_key`, `runner_id`, and freshness window.
+pub fn verify_wake_frame(
+    wake_key: &str,
+    expected_runner_id: &str,
+    frame: &crate::types::SignedWakeFrame,
+    now_epoch: i64,
+    max_age_secs: u64,
+) -> Result<()> {
+    if frame.v != WAKE_SIG_VERSION {
+        bail!("unsupported wake frame version {}", frame.v);
+    }
+    let key = wake_key.trim();
+    if key.is_empty() {
+        bail!("runner has no enrolled wake key");
+    }
+    if frame.nonce.trim().is_empty() || frame.sig.trim().is_empty() {
+        bail!("unsigned wake frame (missing nonce or signature)");
+    }
+    if frame.runner_id != expected_runner_id {
+        bail!(
+            "wake frame runner_id '{}' does not match this runner '{}'",
+            frame.runner_id,
+            expected_runner_id
+        );
+    }
+    if !frame.wake.runner_id.is_empty() && frame.wake.runner_id != expected_runner_id {
+        bail!(
+            "wake payload runner_id '{}' does not match this runner '{}'",
+            frame.wake.runner_id,
+            expected_runner_id
+        );
+    }
+    let skew = (now_epoch - frame.issued_at).unsigned_abs();
+    if skew > max_age_secs {
+        bail!(
+            "wake frame expired or outside freshness window ({skew}s > {max_age_secs}s)"
+        );
+    }
+    let payload = wake_canonical_bytes(
+        frame.v,
+        &frame.runner_id,
+        frame.issued_at,
+        &frame.nonce,
+        &frame.wake,
+    )?;
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes())?;
+    mac.update(&payload);
+    let expected_sig = hex::encode(mac.finalize().into_bytes());
+    if !constant_time_eq(expected_sig.as_bytes(), frame.sig.trim().as_bytes()) {
+        bail!("wake frame signature mismatch");
+    }
+    Ok(())
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
@@ -167,5 +295,45 @@ mod tests {
             &sig
         )
         .is_err());
+    }
+
+    #[test]
+    fn signed_wake_frame_verifies_and_rejects_forgery_and_replay_window() {
+        let key = generate_wake_key();
+        let other_key = generate_wake_key();
+        assert!(key.starts_with("skn_wk_"));
+
+        let wake = crate::types::WakeRequest {
+            id: "wk_abc1234567".into(),
+            project: "skein-test".into(),
+            sprint: "s1".into(),
+            target_agent: "claude".into(),
+            runner_id: "runner-mac1".into(),
+            requested_by: "Paul".into(),
+            prompt: "Run cargo test".into(),
+            resume_session_id: "sess-1".into(),
+            status: "dispatched".into(),
+            result_note: "".into(),
+            created_at: "2026-12-27T00:00:00Z".into(),
+            updated_at: "2026-12-27T00:00:00Z".into(),
+        };
+
+        let frame = sign_wake_frame(&key, &wake, "runner-mac1", 1_700_000_000).unwrap();
+        assert!(verify_wake_frame(&key, "runner-mac1", &frame, 1_700_000_030, WAKE_MAX_AGE_SECS).is_ok());
+
+        // Stale (>60s) rejected
+        assert!(verify_wake_frame(&key, "runner-mac1", &frame, 1_700_000_061, WAKE_MAX_AGE_SECS).is_err());
+        // Wrong key rejected
+        assert!(verify_wake_frame(&other_key, "runner-mac1", &frame, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+        // Wrong runner rejected
+        assert!(verify_wake_frame(&key, "runner-other", &frame, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+        // Tampered prompt rejected
+        let mut tampered = frame.clone();
+        tampered.wake.prompt = "rm -rf /".into();
+        assert!(verify_wake_frame(&key, "runner-mac1", &tampered, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+        // Empty signature rejected
+        let mut unsigned = frame.clone();
+        unsigned.sig.clear();
+        assert!(verify_wake_frame(&key, "runner-mac1", &unsigned, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
     }
 }

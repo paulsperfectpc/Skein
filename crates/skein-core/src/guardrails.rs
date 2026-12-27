@@ -40,6 +40,10 @@ pub fn redact_sensitive(input: &str) -> String {
                 "[REDACTED:API_KEY]",
             ),
             (
+                Regex::new(r"\bskn_(?:wk|nats|inv)_[A-Za-z0-9]{16,}\b").unwrap(),
+                "[REDACTED:SKEIN_KEY]",
+            ),
+            (
                 Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b").unwrap(),
                 "[REDACTED:GH_TOKEN]",
             ),

@@ -37,7 +37,9 @@ use skein_core::{
         build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, CircuitBreaker,
         GuardrailOutcome,
     },
-    security::{build_nats_acl_json, generate_api_key, sha256_hex, verify_hmac_request},
+    security::{
+        build_nats_acl_json, generate_api_key, generate_wake_key, sha256_hex, verify_hmac_request,
+    },
     types::*,
     APP_NAME, MIN_SCRATCH_MAX_BYTES, TAGLINE,
 };
@@ -617,12 +619,21 @@ async fn get_info(State(state): State<Arc<HubState>>) -> Json<HubInfo> {
     let cfg = state.config.read().unwrap().clone();
     let (used_bytes, _) = state.db.scratch_usage().unwrap_or((0, 0));
     let max_bytes = *state.scratch_max_bytes.read().unwrap();
+    let security_warning = if cfg.security.mode == SecurityMode::Open {
+        Some(
+            "Hub is running in open mode without authentication. Switch to strict mode before exposing on a shared network."
+                .to_string(),
+        )
+    } else {
+        None
+    };
     Json(HubInfo {
         app: APP_NAME.to_string(),
         tagline: TAGLINE.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         nats_url: cfg.hub.nats_url,
         security_mode: cfg.security.mode,
+        security_warning,
         wire_tier: cfg.wire.default_tier,
         auto_spill: cfg.wire.auto_spill,
         scratch_max_bytes: max_bytes,
@@ -2285,6 +2296,21 @@ async fn approve_device(
     };
     let nats_acl = build_nats_acl_json(&device.public_nkey, &device.projects);
     let nats_jwt = serde_json::to_string(&nats_acl).unwrap_or_default();
+    let runner_id = format!(
+        "runner-{}",
+        &device.device_fp[..device.device_fp.len().min(10)]
+    );
+    let wake_key = generate_wake_key();
+    state
+        .db
+        .set_runner_wake_key(
+            &runner_id,
+            &state.master_key,
+            &wake_key,
+            Some(&device.device_name),
+            Some(&device.device_fp),
+        )
+        .map_err(err_500)?;
     state.emit_event("device", "global", serde_json::to_value(&device).unwrap_or(json!({})));
     state
         .audit(&ctx, &device.device_name, "http", "https", "device.approve", "global", &raw, 0)
@@ -2292,7 +2318,9 @@ async fn approve_device(
     Ok(Json(json!({
         "device": device,
         "api_key": api_key,
-        "nats_jwt": nats_jwt
+        "nats_jwt": nats_jwt,
+        "runner_id": runner_id,
+        "wake_key": wake_key
     })))
 }
 
@@ -2309,6 +2337,7 @@ async fn revoke_device(
             Json(json!({"error": "device not found", "code": "ERR:NOT_FOUND"})),
         ));
     };
+    let _ = state.db.clear_runner_wake_keys_for_device(&device.device_fp);
     state.emit_event("device", "global", serde_json::to_value(&device).unwrap_or(json!({})));
     state
         .audit(&ctx, &device.device_name, "http", "https", "device.revoke", "global", b"", 0)

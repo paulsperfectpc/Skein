@@ -56,8 +56,8 @@ impl WireTier {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SecurityMode {
-    #[default]
     Open,
+    #[default]
     Strict,
 }
 
@@ -85,6 +85,10 @@ pub struct SkeinConfig {
 pub struct HubConfig {
     pub http_addr: String,
     pub nats_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_token_file: Option<String>,
     pub manage_local_nats: bool,
     pub data_dir: String,
     pub web_dir: Option<String>,
@@ -95,10 +99,43 @@ impl Default for HubConfig {
         Self {
             http_addr: "0.0.0.0:8787".to_string(),
             nats_url: "nats://127.0.0.1:4222".to_string(),
+            nats_token: None,
+            nats_token_file: None,
             manage_local_nats: true,
             data_dir: "~/.skein/hub".to_string(),
             web_dir: None,
         }
+    }
+}
+
+impl HubConfig {
+    /// Resolves the configured NATS authentication token from env, config, or token file.
+    pub fn resolve_nats_token(&self) -> Option<String> {
+        if let Ok(v) = std::env::var("SKEIN_NATS_TOKEN") {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        if let Some(v) = &self.nats_token {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+        let file = std::env::var("SKEIN_NATS_TOKEN_FILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.nats_token_file.clone());
+        if let Some(path) = file {
+            if let Ok(raw) = std::fs::read_to_string(expand_tilde(&path)) {
+                let t = raw.trim();
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
     }
 }
 
@@ -223,7 +260,7 @@ pub struct SecurityConfig {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
-            mode: SecurityMode::Open,
+            mode: SecurityMode::Strict,
             api_key_header: "X-Skein-Key".to_string(),
             device_fp_header: "X-Device-FP".to_string(),
             require_hmac: false,
@@ -238,8 +275,14 @@ impl Default for SecurityConfig {
 pub struct ClientConfig {
     pub hub_url: String,
     pub nats_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nats_token: Option<String>,
     pub agent_name: String,
     pub agent_runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub agent_display_names: std::collections::BTreeMap<String, String>,
     pub default_project: Option<String>,
     pub default_sprint: String,
     pub api_key: Option<String>,
@@ -254,8 +297,11 @@ impl Default for ClientConfig {
         Self {
             hub_url: "http://127.0.0.1:8787".to_string(),
             nats_url: "nats://127.0.0.1:4222".to_string(),
+            nats_token: None,
             agent_name: "agent".to_string(),
             agent_runtime: "cli".to_string(),
+            computer_name: None,
+            agent_display_names: std::collections::BTreeMap::new(),
             default_project: None,
             default_sprint: "s1".to_string(),
             api_key: None,
@@ -296,6 +342,16 @@ impl SkeinConfig {
         }
         if let Ok(v) = std::env::var("SKEIN_NATS_URL") {
             self.hub.nats_url = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_NATS_TOKEN") {
+            if !v.trim().is_empty() {
+                self.hub.nats_token = Some(v.trim().to_string());
+            }
+        }
+        if let Ok(v) = std::env::var("SKEIN_NATS_TOKEN_FILE") {
+            if !v.trim().is_empty() {
+                self.hub.nats_token_file = Some(v.trim().to_string());
+            }
         }
         if let Ok(v) = std::env::var("SKEIN_DATA_DIR") {
             self.hub.data_dir = v;

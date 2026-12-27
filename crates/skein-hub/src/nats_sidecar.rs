@@ -13,18 +13,22 @@ pub struct NatsSidecar {
 }
 
 impl NatsSidecar {
-    /// Spawns a local `nats-server` with JetStream enabled (dedicated to streams & KV; scratch uses its own filesystem pool).
-    pub async fn start(data_dir: &Path, nats_url: &str) -> Result<Self> {
+    /// Spawns a local `nats-server` with JetStream and mandatory token auth enabled.
+    pub async fn start(data_dir: &Path, nats_url: &str, nats_token: &str) -> Result<Self> {
         let port = parse_port_from_url(nats_url).unwrap_or(4222);
         let store_dir = data_dir.join("nats-jetstream");
         std::fs::create_dir_all(&store_dir)?;
 
         let max_file_store = jetstream_file_store_bytes();
         let config_path = data_dir.join("nats-server.conf");
+        let escaped_tok = nats_token.replace('\\', "\\\\").replace('"', "\\\"");
         let conf = format!(
             "# Managed by Skein Hub — auto-generated\n\
              listen: 127.0.0.1:{port}\n\
              max_payload: 4MB\n\
+             authorization {{\n\
+               token: \"{escaped_tok}\"\n\
+             }}\n\
              jetstream {{\n\
                store_dir: \"{}\"\n\
                max_memory_store: 256MB\n\
@@ -33,6 +37,11 @@ impl NatsSidecar {
             store_dir.display().to_string().replace('\\', "/")
         );
         std::fs::write(&config_path, conf)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
+        }
 
         let bin = find_nats_server_bin()?;
         info!("starting managed nats-server ({}) on 127.0.0.1:{port}", bin.display());

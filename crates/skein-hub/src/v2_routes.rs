@@ -23,6 +23,7 @@ use skein_core::{
     config::SecurityMode,
     db::DbError,
     guardrails::{count_tokens, redact_sensitive},
+    security::{generate_wake_key, sign_wake_frame},
     skills::{
         build_gui_app_mcp_prompt, build_universal_connect_prompt, canonical_runtime,
         compile_skill_bundle, evaluate_handshake, git_overview_to_summary, parse_github_owner_repo,
@@ -96,6 +97,7 @@ pub fn v2_router() -> Router<Arc<HubState>> {
         )
         // Outbound `skein runner` & Workspace @Mention Remote Wake
         .route("/api/v1/runners/heartbeat", post(post_runner_heartbeat))
+        .route("/api/v1/admin/runners/{runner_id}/key", post(provision_runner_wake_key))
         .route("/api/v1/projects/{project}/runners", get(list_project_runners))
         .route("/api/v1/projects/{project}/wake", post(create_wake))
         .route("/api/v1/projects/{project}/wakes", get(list_wakes))
@@ -908,13 +910,73 @@ async fn refresh_git_prs(
 
 // ---------- Outbound `skein runner` & Workspace @Mention Remote Wake ----------
 
+#[derive(Deserialize, Default)]
+struct ProvisionRunnerKeyRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    device_fp: Option<String>,
+}
+
+async fn provision_runner_wake_key(
+    State(state): State<Arc<HubState>>,
+    Path(runner_id): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/admin/runners/{runner_id}/key");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, None, true)?;
+    let req: ProvisionRunnerKeyRequest = if body.is_empty() {
+        ProvisionRunnerKeyRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": e.to_string(), "code": "ERR:BAD_REQUEST"})),
+            )
+        })?
+    };
+    let wake_key = generate_wake_key();
+    state
+        .db
+        .set_runner_wake_key(
+            &runner_id,
+            &state.master_key,
+            &wake_key,
+            req.name.as_deref(),
+            req.device_fp.as_deref(),
+        )
+        .map_err(err_500)?;
+    let nats_token = state.config.read().unwrap().hub.nats_token.clone();
+    state
+        .audit(
+            &ctx,
+            &runner_id,
+            "http",
+            "https",
+            "runner.key_provision",
+            "global",
+            runner_id.as_bytes(),
+            0,
+        )
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "runner_id": runner_id,
+            "wake_key": wake_key,
+            "nats_token": nats_token
+        })),
+    ))
+}
+
 async fn post_runner_heartbeat(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     Json(req): Json<RunnerHeartbeatRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let _ctx = authorize(
+    let ctx = authorize(
         &state,
         &headers,
         &Method::POST,
@@ -923,12 +985,44 @@ async fn post_runner_heartbeat(
         None,
         false,
     )?;
+    if !ctx.is_admin
+        && !ctx.device_fp.is_empty()
+        && !req.device_fp.is_empty()
+        && ctx.device_fp != req.device_fp
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "device fingerprint does not match runner heartbeat",
+                "code": "ERR:FORBIDDEN"
+            })),
+        ));
+    }
     let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
-    let pending = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
+    let wake_key = state
+        .db
+        .get_runner_wake_key(&runner.runner_id, &state.master_key)
+        .map_err(err_500)?;
+    let pending_signed: Vec<SignedWakeFrame> = if let Some(ref key) = wake_key {
+        let now = chrono::Utc::now().timestamp();
+        state
+            .db
+            .pending_wakes_for_runner(&runner)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|w| sign_wake_frame(key, &w, &runner.runner_id, now).ok())
+            .collect()
+    } else {
+        Vec::new()
+    };
     for p in &runner.projects {
         state.emit_event("runner_updated", p, serde_json::to_value(&runner).unwrap_or(json!({})));
     }
-    Ok(Json(json!({ "runner": runner, "pending_wakes": pending })))
+    Ok(Json(json!({
+        "runner": runner,
+        "wake_key_enrolled": wake_key.is_some(),
+        "pending_wakes": pending_signed
+    })))
 }
 
 async fn list_project_runners(
@@ -1017,8 +1111,28 @@ async fn create_wake(
         }
     }
 
-    if let Some(nats) = &state.nats {
-        let _ = nats.publish_wake_request(&wake).await;
+    if let (Some(nats), Some(runner)) = (&state.nats, matched_runner) {
+        match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
+            Ok(Some(wake_key)) => {
+                let now = chrono::Utc::now().timestamp();
+                if let Ok(frame) = sign_wake_frame(&wake_key, &wake, &runner.runner_id, now) {
+                    let _ = nats.publish_wake_request(&frame).await;
+                }
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    "skipping NATS wake publish for {}: runner '{}' has no enrolled wake key",
+                    wake.id,
+                    runner.runner_id
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "failed loading wake key for runner '{}': {e:#}",
+                    runner.runner_id
+                );
+            }
+        }
     }
     state.emit_event("wake_updated", &project, serde_json::to_value(&wake).unwrap_or(json!({})));
     state
@@ -1064,6 +1178,21 @@ async fn update_wake_status(
     let path = format!("/api/v1/projects/{project}/wakes/{id}/status");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    if req.status.eq_ignore_ascii_case("running") {
+        let claimed = state
+            .db
+            .claim_wake_request(&project, &id, &req.runner_id)
+            .map_err(err_500)?;
+        if !claimed {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": format!("wake '{id}' is already claimed or finished"),
+                    "code": "ERR:WAKE_ALREADY_CLAIMED"
+                })),
+            ));
+        }
+    }
     let wake = state
         .db
         .update_wake_status(&project, &id, &req)

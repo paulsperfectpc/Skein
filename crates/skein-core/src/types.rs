@@ -10,6 +10,8 @@ pub struct HubInfo {
     pub version: String,
     pub nats_url: String,
     pub security_mode: SecurityMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_warning: Option<String>,
     pub wire_tier: WireTier,
     pub auto_spill: bool,
     pub scratch_max_bytes: u64,
@@ -560,6 +562,8 @@ pub struct EnrollRequest {
     pub device_fp: String,
     #[serde(default)]
     pub public_nkey: String,
+    #[serde(default)]
+    pub runner_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1217,8 +1221,21 @@ pub struct WakeRunner {
     pub transport: String,
     pub status: String,
     pub is_online: bool,
+    #[serde(default)]
+    pub wake_key_enrolled: bool,
     pub last_heartbeat: String,
     pub created_at: String,
+}
+
+/// Cryptographically authenticated wake delivery envelope sent over NATS and HTTP pickup alike.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedWakeFrame {
+    pub v: u8,
+    pub wake: WakeRequest,
+    pub runner_id: String,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub sig: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,7 +4,9 @@ use async_nats::HeaderMap;
 use std::time::Duration;
 use tracing::info;
 
-use skein_core::types::{AuditEvent, Message, PresenceEntry, SavingsMetrics, Task, WakeRequest};
+use skein_core::types::{
+    AuditEvent, Message, PresenceEntry, SavingsMetrics, SignedWakeFrame, Task,
+};
 
 pub struct NatsBus {
     pub client: async_nats::Client,
@@ -15,13 +17,20 @@ pub struct NatsBus {
 }
 
 impl NatsBus {
-    /// Connects to NATS and provisions Skein's JetStream streams and KV buckets.
+    /// Connects to NATS (using token auth when provided) and provisions Skein's JetStream streams and KV buckets.
     /// (Scratch workspace blobs live in their own dedicated filesystem/Docker volume,
     /// keeping JetStream lean and independent of user scratch quotas.)
-    pub async fn connect_and_provision(nats_url: &str) -> Result<Self> {
-        let client = async_nats::connect(nats_url)
-            .await
-            .with_context(|| format!("connecting to NATS at {nats_url}"))?;
+    pub async fn connect_and_provision(nats_url: &str, nats_token: Option<&str>) -> Result<Self> {
+        let client = if let Some(tok) = nats_token.map(str::trim).filter(|s| !s.is_empty()) {
+            async_nats::ConnectOptions::with_token(tok.to_string())
+                .connect(nats_url)
+                .await
+                .with_context(|| format!("connecting to authenticated NATS at {nats_url}"))?
+        } else {
+            async_nats::connect(nats_url)
+                .await
+                .with_context(|| format!("connecting to NATS at {nats_url}"))?
+        };
         let js = jetstream::new(client.clone());
 
         // 1. Durable Board Events + Outbound Wake Stream
@@ -248,13 +257,13 @@ impl NatsBus {
         Ok(())
     }
 
-    pub async fn publish_wake_request(&self, wake: &WakeRequest) -> Result<()> {
+    pub async fn publish_wake_request(&self, frame: &SignedWakeFrame) -> Result<()> {
         let subject = format!(
             "skein.{}.wake.{}",
-            sanitize_subject_token(&wake.project),
-            sanitize_subject_token(&wake.target_agent)
+            sanitize_subject_token(&frame.wake.project),
+            sanitize_subject_token(&frame.wake.target_agent)
         );
-        let payload = serde_json::to_vec(wake)?;
+        let payload = serde_json::to_vec(frame)?;
         if self.js.publish(subject.clone(), payload.clone().into()).await.is_err() {
             // Core NATS publish fallback if JetStream stream wasn't migrated yet
             let _ = self.client.publish(subject, payload.into()).await;

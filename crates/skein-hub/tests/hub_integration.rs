@@ -15,6 +15,7 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
     let tmp = std::env::temp_dir().join(format!("skein_hub_test_{}", uuid::Uuid::new_v4()));
     let nats_port = free_port();
     let mut cfg = SkeinConfig::default();
+    cfg.security.mode = SecurityMode::Open; // exercises open -> strict transition below
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.nats_url = format!("nats://127.0.0.1:{nats_port}");
     cfg.hub.manage_local_nats = true;
@@ -395,6 +396,7 @@ fn claude_mem_sqlite_import_migrates_all_four_tables() {
 async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
     let tmp = std::env::temp_dir().join(format!("skein_bench_{}", uuid::Uuid::new_v4()));
     let mut cfg = SkeinConfig::default();
+    cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false; // fast HTTP/SQLite benchmark
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -455,6 +457,7 @@ async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
 async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
     let tmp = std::env::temp_dir().join(format!("skein_v2_it_{}", uuid::Uuid::new_v4()));
     let mut cfg = SkeinConfig::default();
+    cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -760,5 +763,173 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
     assert!(!overview["recent_skill_updates"].as_array().unwrap().is_empty());
 
     hub.server_task.abort();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
+    use skein_core::security::{sign_wake_frame, verify_wake_frame, WAKE_MAX_AGE_SECS};
+    use skein_core::types::SignedWakeFrame;
+
+    let tmp = std::env::temp_dir().join(format!("skein_phase0_{}", uuid::Uuid::new_v4()));
+    let nats_port = free_port();
+    let mut cfg = SkeinConfig::default();
+    // Do NOT override cfg.security.mode: new installs MUST default to strict!
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.nats_url = format!("nats://127.0.0.1:{nats_port}");
+    cfg.hub.manage_local_nats = true;
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.memory.provider = "deterministic".to_string();
+
+    let hub = start_hub(cfg).await.expect("start default strict hub");
+    let base = format!("http://{}", hub.addr);
+    let admin_key = hub.state.admin_key.clone();
+    let http = reqwest::Client::new();
+
+    // 1. Default mode is strict with no open-mode warning
+    let info: Value = http.get(format!("{base}/api/v1/info")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(info["security_mode"], "strict");
+    assert!(info.get("security_warning").is_none() || info["security_warning"].is_null());
+
+    // 2. Keyless POST /wake is refused (401)
+    let keyless_wake = http
+        .post(format!("{base}/api/v1/projects/p0/wake"))
+        .json(&json!({"target_agent": "claude", "prompt": "whoami"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keyless_wake.status(), 401);
+
+    // 3. Managed NATS requires token auth (unauthenticated connect must fail!)
+    let nats_token = hub.state.config.read().unwrap().hub.nats_token.clone();
+    if hub.state.nats.is_some() {
+        let tok = nats_token.as_deref().expect("sidecar nats_token should exist");
+        assert!(
+            async_nats::connect(format!("nats://127.0.0.1:{nats_port}")).await.is_err(),
+            "unauthenticated NATS connection must be refused"
+        );
+        assert!(
+            async_nats::ConnectOptions::with_token(tok.to_string())
+                .connect(format!("nats://127.0.0.1:{nats_port}"))
+                .await
+                .is_ok(),
+            "authenticated NATS connection should succeed"
+        );
+    }
+
+    // 4. Unenrolled runner receives NO unsigned pending wakes over HTTP
+    let hb_unenrolled: Value = http
+        .post(format!("{base}/api/v1/runners/heartbeat"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "runner_id": "runner-p0",
+            "name": "P0-Mac",
+            "os": "macos",
+            "device_fp": "fp-p0",
+            "projects": ["p0"],
+            "agents": ["claude"],
+            "transport": "http",
+            "status": "online"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb_unenrolled["wake_key_enrolled"], false);
+
+    let wake_res: Value = http
+        .post(format!("{base}/api/v1/projects/p0/wake"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"target_agent": "claude", "prompt": "check status"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wake_id = wake_res["wake"]["id"].as_str().unwrap().to_string();
+
+    let hb_still_unenrolled: Value = http
+        .post(format!("{base}/api/v1/runners/heartbeat"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "runner_id": "runner-p0",
+            "name": "P0-Mac",
+            "os": "macos",
+            "device_fp": "fp-p0",
+            "projects": ["p0"],
+            "agents": ["claude"],
+            "transport": "http",
+            "status": "online"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(hb_still_unenrolled["pending_wakes"].as_array().unwrap().is_empty());
+
+    // 5. Provision per-runner wake key -> HTTP pickup returns valid SignedWakeFrame
+    let key_resp: Value = http
+        .post(format!("{base}/api/v1/admin/runners/runner-p0/key"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"name": "P0-Mac", "device_fp": "fp-p0"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wake_key = key_resp["wake_key"].as_str().unwrap().to_string();
+    assert!(wake_key.starts_with("skn_wk_"));
+
+    let hb_enrolled: Value = http
+        .post(format!("{base}/api/v1/runners/heartbeat"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({
+            "runner_id": "runner-p0",
+            "name": "P0-Mac",
+            "os": "macos",
+            "device_fp": "fp-p0",
+            "projects": ["p0"],
+            "agents": ["claude"],
+            "transport": "http",
+            "status": "online"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hb_enrolled["wake_key_enrolled"], true);
+    let pending = hb_enrolled["pending_wakes"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    let frame: SignedWakeFrame = serde_json::from_value(pending[0].clone()).unwrap();
+    assert_eq!(frame.wake.id, wake_id);
+    let now = chrono::Utc::now().timestamp();
+    assert!(verify_wake_frame(&wake_key, "runner-p0", &frame, now, WAKE_MAX_AGE_SECS).is_ok());
+
+    // Hand-made stale or forged frame is refused
+    let stale = sign_wake_frame(&wake_key, &frame.wake, "runner-p0", now - 120).unwrap();
+    assert!(verify_wake_frame(&wake_key, "runner-p0", &stale, now, WAKE_MAX_AGE_SECS).is_err());
+
+    // 6. Open-mode Hub emits explicit security_warning in /api/v1/info
+    let _ = http
+        .patch(format!("{base}/api/v1/security/mode"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"mode": SecurityMode::Open}))
+        .send()
+        .await
+        .unwrap();
+    let open_info: Value = http.get(format!("{base}/api/v1/info")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(open_info["security_mode"], "open");
+    assert!(open_info["security_warning"].as_str().unwrap_or("").contains("open mode"));
+
+    hub.server_task.abort();
+    drop(hub.sidecar);
     let _ = std::fs::remove_dir_all(&tmp);
 }

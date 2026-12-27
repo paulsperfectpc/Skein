@@ -15,21 +15,28 @@ services:
     image: nats:2-alpine
     container_name: skein-nats
     restart: unless-stopped
+    # Internal to the Docker network only (ports 4222/8222 are NOT published on the host).
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - "--server_name"
-      - "skein-nats"
-      - "--port"
-      - "4222"
-      - "--http_port"
-      - "8222"
-      - "--jetstream"
-      - "--store_dir"
-      - "/data/jetstream"
-    ports:
-      - "${SKEIN_NATS_PORT:-4222}:4222"
-      - "${SKEIN_NATS_MONITOR_PORT:-8222}:8222"
+      - |
+        if [ -n "$$SKEIN_NATS_TOKEN" ]; then
+          printf '%s' "$$SKEIN_NATS_TOKEN" > /run/skein-nats/token
+        elif [ ! -s /run/skein-nats/token ]; then
+          od -An -tx1 -N32 /dev/urandom | tr -d ' \n' > /run/skein-nats/token
+        fi
+        chmod 644 /run/skein-nats/token
+        exec nats-server \
+          --server_name skein-nats \
+          --port 4222 \
+          --http_port 8222 \
+          --auth "$$(cat /run/skein-nats/token)" \
+          --jetstream \
+          --store_dir /data/jetstream
+    environment:
+      SKEIN_NATS_TOKEN: "${SKEIN_NATS_TOKEN:-}"
     volumes:
       - nats_data:/data/jetstream
+      - nats_auth:/run/skein-nats
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8222/healthz"]
       interval: 10s
@@ -51,6 +58,8 @@ services:
     environment:
       SKEIN_HTTP_ADDR: "0.0.0.0:8787"
       SKEIN_NATS_URL: "nats://nats:4222"
+      SKEIN_NATS_TOKEN: "${SKEIN_NATS_TOKEN:-}"
+      SKEIN_NATS_TOKEN_FILE: "/run/skein-nats/token"
       SKEIN_DATA_DIR: "/var/lib/skein"
       # Dedicated Scratch Workspace (independent of NATS JetStream file store)
       SKEIN_SCRATCH_DIR: "/var/lib/skein/scratch"
@@ -59,8 +68,8 @@ services:
       # Hard-coded Wire Guardrails
       SKEIN_WIRE_TIER: "${SKEIN_WIRE_TIER:-T1}"
       SKEIN_AUTO_SPILL: "${SKEIN_AUTO_SPILL:-true}"
-      # Security posture: "open" (local/LAN) or "strict" (Phase-5 allowlist + NKeys)
-      SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-open}"
+      # Security posture: "strict" (default for new installs) or "open" (deprecated local-only mode)
+      SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-strict}"
       # Address used in guest links, e.g. https://skein.example.com (see docs/FRIEND_SHARING_PROXY.md)
       SKEIN_PUBLIC_URL: "${SKEIN_PUBLIC_URL:-}"
       # BYOM Memory Worker (0 primary coding-agent quota burn)
@@ -75,6 +84,7 @@ services:
     volumes:
       - skein_data:/var/lib/skein
       - skein_scratch:/var/lib/skein/scratch
+      - nats_auth:/run/skein-nats:ro
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/healthz"]
       interval: 15s
@@ -111,6 +121,7 @@ services:
 
 volumes:
   nats_data:
+  nats_auth:
   skein_data:
   skein_scratch:
   ollama_data:

@@ -56,6 +56,9 @@ enum Commands {
         config: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
+        /// Opt into deprecated unauthenticated open mode (for local dev only)
+        #[arg(long)]
+        open: bool,
     },
     /// Interactive BYOM summarizer & flexible scratch pool setup wizard
     Init {
@@ -587,6 +590,11 @@ enum RunnerCmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Fetch a per-runner wake signing key from the Hub (requires admin key)
+    Enroll {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     Start {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -640,6 +648,7 @@ async fn main() -> Result<()> {
             web_dir,
             config,
             strict,
+            open,
         } => {
             tracing_subscriber::fmt()
                 .with_env_filter(
@@ -666,6 +675,9 @@ async fn main() -> Result<()> {
             if let Some(w) = web_dir {
                 cfg.hub.web_dir = Some(w);
             }
+            if open {
+                cfg.security.mode = SecurityMode::Open;
+            }
             if strict {
                 cfg.security.mode = SecurityMode::Strict;
             }
@@ -681,6 +693,12 @@ async fn main() -> Result<()> {
                 skein_core::config::format_bytes_human(*hub.state.scratch_max_bytes.read().unwrap()),
                 hub.state.config.read().unwrap().security.mode.as_str()
             );
+            if hub.state.config.read().unwrap().security.mode == SecurityMode::Open {
+                println!(
+                    "  WARNING: running in open mode without authentication. \
+                     Use strict mode before exposing on a shared network."
+                );
+            }
             println!("  Admin key file: {}/admin.key", hub.state.data_dir.display());
             tokio::signal::ctrl_c().await?;
             hub.server_task.abort();
@@ -982,6 +1000,9 @@ async fn main() -> Result<()> {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());
                 runner::run_runner_init(config, proj, path, agents, name)?;
+            }
+            RunnerCmd::Enroll { config } => {
+                runner::run_runner_enroll(config).await?;
             }
             RunnerCmd::Start { config, once } => {
                 runner::run_runner_daemon(config, once).await?;

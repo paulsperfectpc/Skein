@@ -1,5 +1,5 @@
 use serde_json::Value;
-use skein_core::config::SkeinConfig;
+use skein_core::config::{SecurityMode, SkeinConfig};
 use skein_hub::start_hub;
 use std::path::Path;
 use std::process::Stdio;
@@ -22,6 +22,7 @@ async fn skein(home: &Path, args: &[&str]) -> (bool, String) {
 async fn invite_create_join_list_and_revoke() {
     let dir = std::env::temp_dir().join(format!("skein_cli_{}", uuid::Uuid::new_v4()));
     let mut cfg = SkeinConfig::default();
+    cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".into();
     cfg.hub.nats_url = "nats://127.0.0.1:1".into();
     cfg.hub.manage_local_nats = false;
