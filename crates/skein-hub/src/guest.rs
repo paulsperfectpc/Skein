@@ -73,8 +73,9 @@ fn rule(method: &Method, route: &str) -> Rule {
         return HostOnly;
     };
     match (method.as_str(), tail) {
-        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents") => Scope(|s| s.can_read_board),
-        ("POST", "messages") => Scope(|s| s.can_post_board),
+        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents" | "inbox") => Scope(|s| s.can_read_board),
+        ("POST", "deliveries/{id}/ack") => Scope(|s| s.can_read_board),
+        ("POST", "messages" | "send") => Scope(|s| s.can_post_board),
         ("GET", "events") | ("POST", "presence/heartbeat") => AnyGuest,
         ("GET", "tasks") => Scope(|s| s.can_read_board || s.can_claim_tasks),
         ("POST", "tasks") | ("PATCH" | "POST", "tasks/{task_id}") => Scope(|s| s.can_claim_tasks),
@@ -286,7 +287,7 @@ pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) 
     };
     let s = &inv.scopes;
     let allowed = match ev.event_type.as_str() {
-        "message" | "presence" | "agents_updated" => s.can_read_board,
+        "message" | "presence" | "agents_updated" | "delivery_updated" => s.can_read_board,
         "task" => s.can_read_board || s.can_claim_tasks,
         "scratch" => s.can_use_scratch,
         "memory" => s.can_read_memory,

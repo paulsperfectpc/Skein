@@ -68,11 +68,104 @@ pub fn banner() -> String {
     format!("{} — {}", skein_core::APP_NAME, skein_core::TAGLINE)
 }
 
+pub struct BackgroundGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for BackgroundGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub struct RunningHub {
     pub addr: SocketAddr,
     pub state: Arc<HubState>,
     pub sidecar: Option<NatsSidecar>,
     pub server_task: tokio::task::JoinHandle<Result<()>>,
+    pub background_task: BackgroundGuard,
+}
+
+/// Spawns the Hub's lightweight 5-second maintenance loop:
+/// 1. Expires stale agent presence entries (>45s since last heartbeat) and emits `agents_updated`.
+/// 2. Falls back to waking any awake agent that failed to pick up a chat delivery within 20s.
+fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tick.tick().await;
+            let now = chrono::Utc::now().timestamp();
+
+            // 1. Presence expiry sweep (45s TTL)
+            let expired_projects: Vec<(String, String)> = {
+                let mut map = state.presence.write().unwrap();
+                let stale: Vec<(String, String)> = map
+                    .iter()
+                    .filter(|(_, e)| now - e.last_seen_epoch > 45)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for k in &stale {
+                    map.remove(k);
+                }
+                stale
+            };
+            for (proj, aid) in expired_projects {
+                state.emit_event(
+                    "agents_updated",
+                    &proj,
+                    serde_json::json!({"agent_id": aid, "state": "offline"}),
+                );
+            }
+
+            // 2. 20-second unacked delivery -> automatic wake fallback
+            let due = state.db.due_fallback_deliveries(now).unwrap_or_default();
+            for mut dlv in due {
+                state.open(&dlv.project, [&mut dlv.text]);
+                let (rt, comp) = skein_core::skills::parse_agent_id(&dlv.agent_id)
+                    .unwrap_or_else(|| (skein_core::skills::canonical_runtime(&dlv.agent_id), String::new()));
+                let runners = state
+                    .db
+                    .list_wake_runners(Some(&dlv.project))
+                    .unwrap_or_default();
+                let matched = runners.iter().find(|r| {
+                    r.is_online
+                        && (comp.is_empty() || skein_core::skills::slugify(r.name.trim().strip_suffix("-Runner").unwrap_or(r.name.trim())) == comp)
+                        && r.agents
+                            .iter()
+                            .any(|a| a == "*" || skein_core::skills::canonical_runtime(a) == rt)
+                });
+                if let Ok(wake) = crate::v2_routes::dispatch_signed_wake_for_agent(
+                    &state,
+                    &dlv.project,
+                    &dlv.sprint,
+                    &dlv.agent_id,
+                    &rt,
+                    &dlv.sender,
+                    &dlv.text,
+                    "",
+                    matched,
+                )
+                .await
+                {
+                    let new_st = if matched.is_some() { "waking" } else { "queued" };
+                    if state
+                        .db
+                        .mark_delivery_waking(&dlv.id, &wake.id, new_st)
+                        .unwrap_or(false)
+                    {
+                        state.emit_event(
+                            "delivery_updated",
+                            &dlv.project,
+                            serde_json::json!({
+                                "id": dlv.id,
+                                "agent_id": dlv.agent_id,
+                                "status": new_st,
+                                "wake_id": wake.id
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    })
 }
 
 /// Starts Skein Hub (optionally spawning a managed local `nats-server` sidecar).
@@ -148,11 +241,13 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     let db = SkeinDb::open(&data_dir.join("skein.sqlite3"))?;
     let state = HubState::new(cfg.clone(), db, nats)?;
     let (addr, server_task) = spawn_http_server(state.clone(), &cfg.hub.http_addr).await?;
+    let background_task = BackgroundGuard(spawn_hub_background_loop(state.clone()));
 
     Ok(RunningHub {
         addr,
         state,
         sidecar,
         server_task,
+        background_task,
     })
 }

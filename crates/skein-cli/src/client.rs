@@ -9,6 +9,9 @@ use std::time::Duration;
 use skein_core::config::ClientConfig;
 use skein_core::crypto::ENC_TEXT_PREFIX;
 use skein_core::security::{compute_device_fingerprint, sign_hmac_request};
+use skein_core::skills::{
+    build_agent_id, canonical_runtime, default_display_name, local_computer_slug, parse_agent_id,
+};
 
 pub struct SkeinClient {
     pub cfg: ClientConfig,
@@ -29,6 +32,56 @@ impl SkeinClient {
 
     pub fn load() -> Self {
         Self::from_config(ClientConfig::load_or_default())
+    }
+
+    /// Stable lowercase slug for this computer (e.g. `macbook`).
+    pub fn computer_slug(&self) -> String {
+        local_computer_slug(self.cfg.computer_name.as_deref())
+    }
+
+    /// Resolves `(agent_id, display_name, canonical_runtime, computer_slug)` so hooks, MCP,
+    /// and runner on the same machine always emit distinct per-runtime identities instead of
+    /// colliding on a single `client.toml` `agent_name`.
+    pub fn resolve_agent_identity(
+        &self,
+        runtime_hint: Option<&str>,
+        explicit_agent: Option<&str>,
+    ) -> (String, String, String, String) {
+        let default_comp = self.computer_slug();
+        if let Some(exp) = explicit_agent.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some((rt, comp)) = parse_agent_id(exp) {
+                let display = self
+                    .cfg
+                    .agent_display_names
+                    .get(&rt)
+                    .cloned()
+                    .unwrap_or_else(|| default_display_name(&rt));
+                return (format!("{rt}@{comp}"), display, rt, comp);
+            }
+        }
+        let raw_rt = runtime_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("cli"))
+            .unwrap_or(&self.cfg.agent_runtime);
+        let canon_rt = if raw_rt.eq_ignore_ascii_case("cli") || raw_rt.trim().is_empty() {
+            "cli".to_string()
+        } else {
+            canonical_runtime(raw_rt)
+        };
+        let agent_id = build_agent_id(&canon_rt, &default_comp);
+        let display_name = explicit_agent
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.cfg.agent_display_names.get(&canon_rt).cloned())
+            .unwrap_or_else(|| {
+                if canon_rt == "cli" {
+                    self.cfg.agent_name.clone()
+                } else {
+                    default_display_name(&canon_rt)
+                }
+            });
+        (agent_id, display_name, canon_rt, default_comp)
     }
 
     /// The guest invite key, when this machine joined someone else's Hub.
@@ -280,8 +333,14 @@ impl SkeinClient {
             let wait_res = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 while let Some(msg) = merged.next().await {
                     if let Ok(val) = serde_json::from_slice::<Value>(&msg.payload) {
+                        let sender_id = val["sender_agent_id"].as_str().unwrap_or("");
                         let sender = val["sender"].as_str().unwrap_or("");
-                        if !sender.eq_ignore_ascii_case(agent) {
+                        let is_self = if !sender_id.is_empty() {
+                            sender_id.eq_ignore_ascii_case(agent)
+                        } else {
+                            sender.eq_ignore_ascii_case(agent)
+                        };
+                        if !is_self {
                             return Some(json!({ "transport": "nats", "messages": [val] }));
                         }
                     }

@@ -137,8 +137,15 @@ enum Commands {
         #[command(subcommand)]
         action: RunnerCmd,
     },
-    /// Run the minimal 11-tool stdio MCP server
-    Mcp,
+    /// Run the minimal 11-tool stdio MCP server (sends 15s awake heartbeats while open)
+    Mcp {
+        #[arg(long)]
+        runtime: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        agent: Option<String>,
+    },
     /// Fast (<5ms) lifecycle hook runner (session-start | user-prompt | post-tool | stop | session-end)
     Hook {
         event: String,
@@ -1018,9 +1025,13 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             }
         },
-        Commands::Mcp => {
+        Commands::Mcp {
+            runtime,
+            project,
+            agent,
+        } => {
             let client = SkeinClient::load();
-            mcp::run_mcp_server(client).await?;
+            mcp::run_mcp_server(client, runtime, project, agent).await?;
         }
         Commands::Hook {
             event,

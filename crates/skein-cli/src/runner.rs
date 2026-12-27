@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, Semaphore};
 
 use skein_core::config::{expand_tilde, skein_home_dir};
 use skein_core::security::{compute_device_fingerprint, verify_wake_frame, WAKE_MAX_AGE_SECS};
-use skein_core::skills::canonical_runtime;
+use skein_core::skills::{build_agent_id, canonical_runtime, local_computer_slug};
 use skein_core::types::{
     RunnerHeartbeatRequest, SignedWakeFrame, UpdateWakeStatusRequest, WakeRequest,
 };
@@ -340,7 +340,12 @@ fn candidate_binaries(agent_family: &str, wake: &WakeRequest, prompt_arg: &str) 
             }
         }
         "codex" => {
-            let args = vec!["exec".to_string(), prompt_arg.to_string()];
+            let mut args = vec!["exec".to_string()];
+            if !wake.resume_session_id.trim().is_empty() {
+                args.push("resume".to_string());
+                args.push(wake.resume_session_id.trim().to_string());
+            }
+            args.push(prompt_arg.to_string());
             #[cfg(target_os = "windows")]
             {
                 vec![
@@ -378,6 +383,7 @@ fn candidate_binaries(agent_family: &str, wake: &WakeRequest, prompt_arg: &str) 
 async fn execute_allowlisted_wake(
     dir: &Path,
     agent_family: &str,
+    agent_id: &str,
     wake: &WakeRequest,
     timeout_secs: u64,
     allow_gui_notify: bool,
@@ -392,7 +398,10 @@ async fn execute_allowlisted_wake(
 
     for (bin, args) in candidates {
         let mut cmd = tokio::process::Command::new(bin);
-        cmd.current_dir(dir).args(&args);
+        cmd.current_dir(dir)
+            .env("SKEIN_WAKE_ID", &wake.id)
+            .env("SKEIN_AGENT_ID", agent_id)
+            .args(&args);
         match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
             Ok(Ok(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -664,16 +673,24 @@ async fn handle_wake_once(
                         runner_id: cfg.runner_id.clone(),
                         status: "rejected".to_string(),
                         result_note: reason,
+                        stdout_reply: None,
                     })
                     .unwrap_or(json!({})),
                 )
                 .await;
         }
         Ok((dir, agent_family)) => {
+            let computer = local_computer_slug(Some(&cfg.name));
+            let agent_id = if !wake.target_agent_id.trim().is_empty() {
+                wake.target_agent_id.clone()
+            } else {
+                build_agent_id(&agent_family, &computer)
+            };
             println!(
-                "[runner] Executing allowlisted signed wake {} -> @{} in {}",
+                "[runner] Executing allowlisted signed wake {} -> @{} ({}) in {}",
                 wake.id,
                 agent_family,
+                agent_id,
                 dir.display()
             );
             if let Err(err) = client
@@ -683,6 +700,7 @@ async fn handle_wake_once(
                         runner_id: cfg.runner_id.clone(),
                         status: "running".to_string(),
                         result_note: format!("Spawning {agent_family} in {}", dir.display()),
+                        stdout_reply: None,
                     })
                     .unwrap_or(json!({})),
                 )
@@ -697,6 +715,7 @@ async fn handle_wake_once(
             match execute_allowlisted_wake(
                 &dir,
                 &agent_family,
+                &agent_id,
                 &wake,
                 cfg.wake_timeout_secs,
                 cfg.allow_gui_notify,
@@ -704,29 +723,8 @@ async fn handle_wake_once(
             .await
             {
                 Ok((note, board_reply)) => {
-                    // Auto-post the woken agent's stdout reply back to Workspace Comms (Hub guardrails auto-spill if verbose!)
-                    if let Some(reply_txt) = board_reply {
-                        let sender_name = if wake.target_agent.eq_ignore_ascii_case("all") {
-                            format!("{}-runner", agent_family)
-                        } else {
-                            wake.target_agent.clone()
-                        };
-                        let _ = client
-                            .post_json(
-                                &format!("/api/v1/projects/{}/messages", wake.project),
-                                &json!({
-                                    "sprint": wake.sprint,
-                                    "sender": sender_name,
-                                    "sender_type": "agent",
-                                    "recipient": wake.requested_by,
-                                    "kind": "reply",
-                                    "tag": "WAKE-REPLY",
-                                    "text": format!("[WAKE-REPLY] {}", reply_txt),
-                                    "request_id": format!("wake-reply-{}", wake.id)
-                                }),
-                            )
-                            .await;
-                    }
+                    // Hand stdout_reply to the Hub on completion: Hub atomically drops it if the
+                    // agent already called `board_post` during the wake (zero duplicate replies!).
                     let _ = client
                         .post_json(
                             &status_path,
@@ -734,6 +732,7 @@ async fn handle_wake_once(
                                 runner_id: cfg.runner_id.clone(),
                                 status: "completed".to_string(),
                                 result_note: note,
+                                stdout_reply: board_reply,
                             })
                             .unwrap_or(json!({})),
                         )
@@ -747,6 +746,7 @@ async fn handle_wake_once(
                                 runner_id: cfg.runner_id.clone(),
                                 status: "failed".to_string(),
                                 result_note: err_note,
+                                stdout_reply: None,
                             })
                             .unwrap_or(json!({})),
                         )
@@ -780,6 +780,7 @@ mod tests {
             project: project.into(),
             sprint: "s1".into(),
             target_agent: target.into(),
+            target_agent_id: "".into(),
             runner_id: "".into(),
             requested_by: "Paul".into(),
             prompt: "hi".into(),
@@ -817,6 +818,7 @@ mod tests {
             project: "safe-app".into(),
             sprint: "s1".into(),
             target_agent: "claude".into(),
+            target_agent_id: "claude@mac".into(),
             runner_id: "runner-test1234".into(),
             requested_by: "Paul".into(),
             prompt: "hi".into(),

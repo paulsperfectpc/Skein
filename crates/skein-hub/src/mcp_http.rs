@@ -16,12 +16,12 @@ use std::time::Duration;
 
 use skein_core::{
     guardrails::{build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, GuardrailOutcome},
-    skills::compile_skill_bundle,
+    skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info},
     types::*,
 };
 
 use crate::guest::{self, cap_tier, guest_name, is_guest, Guest};
-use crate::server::{authorize, guest_scratch_room, HubState};
+use crate::server::{authorize, classify_audience, guest_scratch_room, HubState, MAX_CHAT_CHARS};
 
 #[derive(Deserialize)]
 pub struct McpQuery {
@@ -94,6 +94,22 @@ pub(crate) async fn post_mcp(
     };
 
     let default_agent = guest_name(&ctx, &default_agent);
+    let client_info_rt = req
+        .get("params")
+        .and_then(|p| p.get("clientInfo"))
+        .and_then(|ci| ci.get("name"))
+        .and_then(|v| v.as_str())
+        .and_then(detect_runtime_from_client_info);
+    let mcp_rt = client_info_rt.unwrap_or_else(|| canonical_runtime(&default_agent));
+    let mcp_agent_id = build_agent_id(&mcp_rt, "http-mcp");
+    let _ = state.db.touch_agent_last_seen(
+        &default_project,
+        &mcp_agent_id,
+        &default_agent,
+        &mcp_rt,
+        "http-mcp",
+        Some(&session_id),
+    );
 
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -434,6 +450,7 @@ async fn dispatch_hub_tool(
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
+            let _ = state.db.drain_agent_inbox(&project, agent, true);
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
                 .message_index(&project, Some(&sprint), after, Some(agent), 50)?;
@@ -494,54 +511,68 @@ async fn dispatch_hub_tool(
             }
             let wire_cfg = state.config.read().unwrap().wire.clone();
             let tier = cap_tier(ctx, wire_cfg.default_tier);
-            let allow_spill = wire_cfg.auto_spill
-                && guest.is_none_or(|g| g.scopes.can_use_scratch);
-            let (final_text, spilled_handle) = match evaluate_wire_guardrail(
-                &clean,
-                tier,
-                "agent",
-                ctx.allow_t3,
-                allow_spill,
-                tag,
-                task_id,
-            ) {
-                GuardrailOutcome::Allow { text, .. } => (text, None),
-                GuardrailOutcome::SpillToScratch {
-                    stub_prefix,
-                    full_body,
-                    ..
-                } => {
-                    if is_guest(ctx) {
-                        guest_scratch_room(state, full_body.len())
-                            .map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
-                    }
-                    let obj = state
-                        .store_scratch_blob(
-                            &project,
-                            &format!("spill-{sender}.txt"),
-                            full_body.as_bytes(),
-                            task_id.map(str::to_string),
-                            sender,
-                            None,
-                            false,
-                        )
-                        .await?;
-                    let stub = build_spill_stub(&stub_prefix, &obj.handle, full_body.len(), tier);
-                    (stub, Some(obj.handle))
+            let audience = classify_audience(state, &project, sender_type, recipient, None, None, tag);
+            let (final_text, spilled_handle) = if audience == "chat" {
+                if clean.chars().count() > MAX_CHAT_CHARS {
+                    anyhow::bail!("ERR:MAX_CHARS: chat message exceeds {MAX_CHAT_CHARS} chars");
                 }
-                GuardrailOutcome::Reject { code, message, .. } => {
-                    anyhow::bail!("{code}: {message}");
+                (clean.clone(), None)
+            } else {
+                let allow_spill = wire_cfg.auto_spill
+                    && guest.is_none_or(|g| g.scopes.can_use_scratch);
+                match evaluate_wire_guardrail(
+                    &clean,
+                    tier,
+                    "agent",
+                    ctx.allow_t3,
+                    allow_spill,
+                    tag,
+                    task_id,
+                ) {
+                    GuardrailOutcome::Allow { text, .. } => (text, None),
+                    GuardrailOutcome::SpillToScratch {
+                        stub_prefix,
+                        full_body,
+                        ..
+                    } => {
+                        if is_guest(ctx) {
+                            guest_scratch_room(state, full_body.len())
+                                .map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
+                        }
+                        let obj = state
+                            .store_scratch_blob_with_kind(
+                                &project,
+                                &format!("spill-{sender}.txt"),
+                                full_body.as_bytes(),
+                                task_id.map(str::to_string),
+                                sender,
+                                "overflow",
+                                None,
+                                false,
+                            )
+                            .await?;
+                        let stub = build_spill_stub(&stub_prefix, &obj.handle, full_body.len(), tier);
+                        (stub, Some(obj.handle))
+                    }
+                    GuardrailOutcome::Reject { code, message, .. } => {
+                        anyhow::bail!("{code}: {message}");
+                    }
                 }
             };
             let actual_tok = count_tokens(&final_text);
             let baseline = raw_tok.max(200);
-            let saved_tok = baseline.saturating_sub(actual_tok);
+            let saved_tok = if audience == "chat" {
+                0
+            } else {
+                baseline.saturating_sub(actual_tok)
+            };
             let (_is_new, msg) = state
                 .store_message(&project, &final_text, |text| {
-                    state.db.insert_message(
+                    state.db.insert_message_v3(
                         &project,
                         &sprint,
                         sender,
+                        None,
                         sender_type,
                         recipient,
                         kind,
@@ -549,6 +580,9 @@ async fn dispatch_hub_tool(
                         task_id,
                         tier,
                         text,
+                        audience,
+                        &[],
+                        None,
                         spilled_handle.as_deref(),
                         actual_tok,
                         saved_tok,

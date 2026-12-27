@@ -35,13 +35,99 @@ pub fn canonical_runtime(raw: &str) -> String {
 
 pub fn default_display_name(runtime: &str) -> String {
     match canonical_runtime(runtime).as_str() {
-        "claude" => "Claude Code / Desktop".to_string(),
-        "gemini" => "Gemini / Antigravity".to_string(),
-        "codex" => "Codex CLI / App".to_string(),
+        "claude" => "Claude".to_string(),
+        "gemini" => "Gemini".to_string(),
+        "codex" => "Codex".to_string(),
         "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
         "windsurf" => "Windsurf".to_string(),
         other => other.to_string(),
+    }
+}
+
+/// Returns a stable lowercase computer slug (`macbook`, `win-desktop`, etc.),
+/// stripping `.local` suffixes from macOS hostnames.
+pub fn local_computer_slug(configured: Option<&str>) -> String {
+    let raw = configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("SKEIN_COMPUTER_NAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .arg("-s")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "workstation".to_string());
+    let base = raw
+        .trim()
+        .strip_suffix(".local")
+        .or_else(|| raw.trim().strip_suffix(".LOCAL"))
+        .unwrap_or(raw.trim());
+    let s = slugify(base);
+    if s.is_empty() || s == "skill" {
+        "workstation".to_string()
+    } else {
+        s
+    }
+}
+
+/// Canonical per-agent identity: `<runtime>@<computer>`, e.g. `claude@macbook`.
+pub fn build_agent_id(runtime: &str, computer: &str) -> String {
+    if let Some((rt, comp)) = parse_agent_id(runtime) {
+        return format!("{rt}@{comp}");
+    }
+    let rt = canonical_runtime(runtime);
+    let comp_clean = slugify(computer.trim().strip_suffix(".local").unwrap_or(computer.trim()));
+    let comp = if comp_clean.is_empty() || comp_clean == "skill" {
+        "workstation".to_string()
+    } else {
+        comp_clean
+    };
+    format!("{rt}@{comp}")
+}
+
+/// Parses `<runtime>@<computer>` into `(canonical_runtime, computer_slug)`.
+pub fn parse_agent_id(raw: &str) -> Option<(String, String)> {
+    let (left, right) = raw.trim().split_once('@')?;
+    if left.trim().is_empty() || right.trim().is_empty() {
+        return None;
+    }
+    let rt = canonical_runtime(left);
+    let comp = slugify(right.trim().strip_suffix(".local").unwrap_or(right.trim()));
+    if comp.is_empty() {
+        return None;
+    }
+    Some((rt, comp))
+}
+
+/// Infers canonical runtime family from an MCP `initialize.params.clientInfo.name`.
+pub fn detect_runtime_from_client_info(client_name: &str) -> Option<String> {
+    let s = client_name.trim().to_ascii_lowercase();
+    if s.is_empty() {
+        return None;
+    }
+    if s.contains("claude") || s.contains("anthropic") {
+        Some("claude".to_string())
+    } else if s.contains("gemini") || s.contains("antigravity") || s.contains("agy") || s.contains("neon") {
+        Some("gemini".to_string())
+    } else if s.contains("codex") || s.contains("openai") || s.contains("chatgpt") {
+        Some("codex".to_string())
+    } else if s.contains("opencode") {
+        Some("opencode".to_string())
+    } else if s.contains("cursor") {
+        Some("cursor".to_string())
+    } else if s.contains("windsurf") || s.contains("codeium") {
+        Some("windsurf".to_string())
+    } else {
+        None
     }
 }
 

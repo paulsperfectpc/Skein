@@ -62,6 +62,7 @@ impl SkeinDb {
                 project TEXT NOT NULL,
                 sprint TEXT NOT NULL DEFAULT 's1',
                 sender TEXT NOT NULL,
+                sender_agent_id TEXT NOT NULL DEFAULT '',
                 sender_type TEXT NOT NULL DEFAULT 'agent',
                 recipient TEXT NOT NULL,
                 kind TEXT NOT NULL DEFAULT 'handoff',
@@ -69,6 +70,9 @@ impl SkeinDb {
                 task_id TEXT,
                 tier TEXT NOT NULL DEFAULT 'T1',
                 text TEXT NOT NULL,
+                audience TEXT NOT NULL DEFAULT 'chat',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                wake_id TEXT,
                 spilled_handle TEXT,
                 tokens_actual INTEGER NOT NULL DEFAULT 0,
                 tokens_saved INTEGER NOT NULL DEFAULT 0,
@@ -105,6 +109,7 @@ impl SkeinDb {
                 stored_bytes INTEGER NOT NULL,
                 task_id TEXT,
                 uploader TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'file',
                 pinned INTEGER NOT NULL DEFAULT 0,
                 ttl_secs INTEGER NOT NULL,
                 expires_at_epoch INTEGER NOT NULL,
@@ -145,6 +150,8 @@ impl SkeinDb {
                 project TEXT NOT NULL,
                 agent_runtime TEXT NOT NULL,
                 agent_name TEXT NOT NULL,
+                agent_id TEXT NOT NULL DEFAULT '',
+                computer TEXT NOT NULL DEFAULT '',
                 device_fp TEXT NOT NULL DEFAULT '',
                 initial_prompt TEXT,
                 started_at_epoch INTEGER NOT NULL,
@@ -306,6 +313,52 @@ impl SkeinDb {
             "#,
         )?;
 
+        // Idempotent v3 Phase 1b column migrations for existing databases.
+        let added_msg_audience = conn
+            .execute("ALTER TABLE messages ADD COLUMN audience TEXT NOT NULL DEFAULT 'chat'", [])
+            .is_ok();
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN sender_agent_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE messages ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN wake_id TEXT", []);
+        if added_msg_audience {
+            let _ = conn.execute(
+                "UPDATE messages SET audience = 'internal'
+                 WHERE sender_type = 'agent'
+                   AND LOWER(recipient) NOT IN ('user', 'paul', 'human', 'everyone', '*')
+                   AND tag NOT IN ('WAKE', 'WAKE-REPLY', 'QUESTION')",
+                [],
+            );
+        }
+
+        let added_scratch_kind = conn
+            .execute(
+                "ALTER TABLE scratch_objects ADD COLUMN kind TEXT NOT NULL DEFAULT 'file'",
+                [],
+            )
+            .is_ok();
+        if added_scratch_kind {
+            let _ = conn.execute(
+                "UPDATE scratch_objects SET kind = 'overflow'
+                 WHERE filename LIKE 'spill_%' OR filename LIKE 'spill-%'",
+                [],
+            );
+        }
+
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN agent_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE sessions ADD COLUMN computer TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
         let db = Self {
             conn: Mutex::new(conn),
         };
@@ -389,11 +442,69 @@ impl SkeinDb {
         reply_to: Option<i64>,
         request_id: Option<&str>,
     ) -> Result<(bool, Message)> {
+        let audience = if sender_type == "human"
+            || sender_type == "guest"
+            || matches!(
+                recipient.trim().to_ascii_lowercase().as_str(),
+                "user" | "paul" | "human" | "everyone" | "*"
+            )
+            || matches!(tag, "WAKE" | "WAKE-REPLY" | "QUESTION")
+        {
+            "chat"
+        } else {
+            "internal"
+        };
+        self.insert_message_v3(
+            project,
+            sprint,
+            sender,
+            None,
+            sender_type,
+            recipient,
+            kind,
+            tag,
+            task_id,
+            tier,
+            text,
+            audience,
+            &[],
+            None,
+            spilled_handle,
+            tokens_actual,
+            tokens_saved,
+            reply_to,
+            request_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_message_v3(
+        &self,
+        project: &str,
+        sprint: &str,
+        sender: &str,
+        sender_agent_id: Option<&str>,
+        sender_type: &str,
+        recipient: &str,
+        kind: &str,
+        tag: &str,
+        task_id: Option<&str>,
+        tier: WireTier,
+        text: &str,
+        audience: &str,
+        attachments: &[String],
+        wake_id: Option<&str>,
+        spilled_handle: Option<&str>,
+        tokens_actual: u64,
+        tokens_saved: u64,
+        reply_to: Option<i64>,
+        request_id: Option<&str>,
+    ) -> Result<(bool, Message)> {
         let conn = self.conn.lock().unwrap();
         if let Some(req_id) = request_id {
             if let Some(existing) = conn
                 .query_row(
-                    "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+                    "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
                      FROM messages WHERE request_id = ?1",
                     params![req_id],
                     Self::row_to_message,
@@ -404,13 +515,17 @@ impl SkeinDb {
             }
         }
         let now = Utc::now().to_rfc3339();
+        let att_json = serde_json::to_string(attachments)?;
+        let said = sender_agent_id.unwrap_or("");
+        let aud = if audience == "internal" { "internal" } else { "chat" };
         conn.execute(
-            "INSERT INTO messages (project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO messages (project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 project,
                 sprint,
                 sender,
+                said,
                 sender_type,
                 recipient,
                 kind,
@@ -418,6 +533,9 @@ impl SkeinDb {
                 task_id,
                 tier.as_str(),
                 text,
+                aud,
+                att_json,
+                wake_id,
                 spilled_handle,
                 tokens_actual as i64,
                 tokens_saved as i64,
@@ -428,7 +546,7 @@ impl SkeinDb {
         )?;
         let id = conn.last_insert_rowid();
         let msg = conn.query_row(
-            "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
              FROM messages WHERE id = ?1",
             params![id],
             Self::row_to_message,
@@ -436,26 +554,43 @@ impl SkeinDb {
         Ok((true, msg))
     }
 
+    pub fn get_message_audience(&self, project: &str, message_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT audience FROM messages WHERE project = ?1 AND id = ?2",
+            params![project, message_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
-        let tier_s: String = r.get(9)?;
+        let said: String = r.get(4)?;
+        let tier_s: String = r.get(10)?;
+        let att_s: String = r.get(13)?;
         Ok(Message {
             id: r.get(0)?,
             project: r.get(1)?,
             sprint: r.get(2)?,
             sender: r.get(3)?,
-            sender_type: r.get(4)?,
-            recipient: r.get(5)?,
-            kind: r.get(6)?,
-            tag: r.get(7)?,
-            task_id: r.get(8)?,
+            sender_agent_id: if said.is_empty() { None } else { Some(said) },
+            sender_type: r.get(5)?,
+            recipient: r.get(6)?,
+            kind: r.get(7)?,
+            tag: r.get(8)?,
+            task_id: r.get(9)?,
             tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
-            text: r.get(10)?,
-            spilled_handle: r.get(11)?,
-            tokens_actual: r.get::<_, i64>(12)? as u64,
-            tokens_saved: r.get::<_, i64>(13)? as u64,
-            reply_to: r.get(14)?,
-            request_id: r.get(15)?,
-            created_at: r.get(16)?,
+            text: r.get(11)?,
+            audience: r.get(12)?,
+            attachments: serde_json::from_str(&att_s).unwrap_or_default(),
+            wake_id: r.get(14)?,
+            spilled_handle: r.get(15)?,
+            tokens_actual: r.get::<_, i64>(16)? as u64,
+            tokens_saved: r.get::<_, i64>(17)? as u64,
+            reply_to: r.get(18)?,
+            request_id: r.get(19)?,
+            created_at: r.get(20)?,
         })
     }
 
@@ -467,9 +602,21 @@ impl SkeinDb {
         recipient: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Message>> {
+        self.list_messages_filtered(project, sprint, after, recipient, None, limit)
+    }
+
+    pub fn list_messages_filtered(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        after: i64,
+        recipient: Option<&str>,
+        audience: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, project, sprint, sender, sender_type, recipient, kind, tag, task_id, tier, text, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
              FROM messages WHERE project = ?1 AND id > ?2",
         );
         let mut values: Vec<rusqlite::types::Value> = vec![
@@ -481,8 +628,12 @@ impl SkeinDb {
             values.push(sp.to_string().into());
         }
         if let Some(to) = recipient.filter(|s| !s.is_empty()) {
-            sql.push_str(" AND (LOWER(recipient) = LOWER(?) OR LOWER(recipient) = 'all')");
+            sql.push_str(" AND (LOWER(recipient) = LOWER(?) OR LOWER(recipient) IN ('all', '*', 'everyone'))");
             values.push(to.to_string().into());
+        }
+        if let Some(aud) = audience.filter(|s| matches!(*s, "chat" | "internal")) {
+            sql.push_str(" AND audience = ?");
+            values.push(aud.to_string().into());
         }
         sql.push_str(" ORDER BY id ASC LIMIT ?");
         values.push((limit.clamp(1, 500) as i64).into());
@@ -747,9 +898,10 @@ impl SkeinDb {
 
     pub fn upsert_scratch_meta(&self, obj: &ScratchObject) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        let kind = if obj.kind == "overflow" { "overflow" } else { "file" };
         conn.execute(
-            "INSERT OR REPLACE INTO scratch_objects (handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT OR REPLACE INTO scratch_objects (handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 obj.handle,
                 obj.project,
@@ -759,6 +911,7 @@ impl SkeinDb {
                 obj.stored_bytes as i64,
                 obj.task_id,
                 obj.uploader,
+                kind,
                 if obj.pinned { 1 } else { 0 },
                 obj.ttl_secs as i64,
                 obj.expires_at_epoch,
@@ -772,7 +925,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let norm = normalize_handle(handle);
         conn.query_row(
-            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
              FROM scratch_objects WHERE handle = ?1",
             params![norm],
             Self::row_to_scratch,
@@ -782,22 +935,32 @@ impl SkeinDb {
     }
 
     pub fn list_scratch(&self, project: Option<&str>) -> Result<Vec<ScratchObject>> {
+        self.list_scratch_filtered(project, None)
+    }
+
+    pub fn list_scratch_filtered(
+        &self,
+        project: Option<&str>,
+        kind: Option<&str>,
+    ) -> Result<Vec<ScratchObject>> {
         let conn = self.conn.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
+             FROM scratch_objects WHERE 1=1",
+        );
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(p) = project {
-            let mut stmt = conn.prepare(
-                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
-                 FROM scratch_objects WHERE project = ?1 ORDER BY created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![p], Self::row_to_scratch)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
-                 FROM scratch_objects ORDER BY created_at DESC",
-            )?;
-            let rows = stmt.query_map([], Self::row_to_scratch)?;
-            Ok(rows.filter_map(|r| r.ok()).collect())
+            sql.push_str(" AND project = ?");
+            vals.push(p.to_string().into());
         }
+        if let Some(k) = kind.filter(|s| matches!(*s, "file" | "overflow")) {
+            sql.push_str(" AND kind = ?");
+            vals.push(k.to_string().into());
+        }
+        sql.push_str(" ORDER BY created_at DESC");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals), Self::row_to_scratch)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
     pub(crate) fn row_to_scratch(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScratchObject> {
@@ -810,10 +973,11 @@ impl SkeinDb {
             stored_bytes: r.get::<_, i64>(5)? as u64,
             task_id: r.get(6)?,
             uploader: r.get(7)?,
-            pinned: r.get::<_, i64>(8)? != 0,
-            ttl_secs: r.get::<_, i64>(9)? as u64,
-            expires_at_epoch: r.get(10)?,
-            created_at: r.get(11)?,
+            kind: r.get(8)?,
+            pinned: r.get::<_, i64>(9)? != 0,
+            ttl_secs: r.get::<_, i64>(10)? as u64,
+            expires_at_epoch: r.get(11)?,
+            created_at: r.get(12)?,
         })
     }
 
@@ -825,7 +989,7 @@ impl SkeinDb {
             params![if pinned { 1 } else { 0 }, norm],
         )?;
         conn.query_row(
-            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
              FROM scratch_objects WHERE handle = ?1",
             params![norm],
             Self::row_to_scratch,
@@ -851,17 +1015,19 @@ impl SkeinDb {
         Ok((bytes.max(0) as u64, cnt.max(0) as usize))
     }
 
-    /// Evicts expired unpinned blobs, then oldest unpinned blobs until `used <= max_bytes`.
+    /// Evicts ONLY expired or oldest unpinned `kind = 'overflow'` blobs until `used <= max_bytes`.
+    /// Working files (`kind = 'file'`) NEVER expire and are NEVER evicted!
     pub fn evict_scratch_to_fit(&self, max_bytes: u64) -> Result<Vec<ScratchObject>> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().unwrap();
         let mut evicted = Vec::new();
 
-        // 1. Expired unpinned
+        // 1. Expired unpinned overflow blobs only (never kind='file')
         {
             let mut stmt = conn.prepare(
-                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
-                 FROM scratch_objects WHERE pinned = 0 AND expires_at_epoch <= ?1",
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects
+                 WHERE kind = 'overflow' AND pinned = 0 AND expires_at_epoch > 0 AND expires_at_epoch <= ?1",
             )?;
             let expired: Vec<ScratchObject> = stmt
                 .query_map(params![now], Self::row_to_scratch)?
@@ -873,7 +1039,7 @@ impl SkeinDb {
             }
         }
 
-        // 2. Oldest unpinned while over quota
+        // 2. Oldest unpinned overflow blobs while over quota (never evicts working files!)
         let mut used: i64 = conn.query_row(
             "SELECT COALESCE(SUM(stored_bytes), 0) FROM scratch_objects",
             [],
@@ -881,8 +1047,10 @@ impl SkeinDb {
         )?;
         if (used as u64) > max_bytes {
             let mut stmt = conn.prepare(
-                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
-                 FROM scratch_objects WHERE pinned = 0 ORDER BY created_at ASC",
+                "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
+                 FROM scratch_objects
+                 WHERE kind = 'overflow' AND pinned = 0
+                 ORDER BY created_at ASC",
             )?;
             let candidates: Vec<ScratchObject> = stmt
                 .query_map([], Self::row_to_scratch)?
@@ -1086,13 +1254,46 @@ impl SkeinDb {
         device_fp: &str,
         initial_prompt: Option<&str>,
     ) -> Result<MemorySession> {
+        self.upsert_session_with_identity(
+            session_id,
+            project,
+            agent_runtime,
+            agent_name,
+            "",
+            "",
+            device_fp,
+            initial_prompt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_session_with_identity(
+        &self,
+        session_id: &str,
+        project: &str,
+        agent_runtime: &str,
+        agent_name: &str,
+        agent_id: &str,
+        computer: &str,
+        device_fp: &str,
+        initial_prompt: Option<&str>,
+    ) -> Result<MemorySession> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', 0)",
-            params![session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, now],
+            "INSERT OR IGNORE INTO sessions (content_session_id, memory_session_id, project, agent_runtime, agent_name, agent_id, computer, device_fp, initial_prompt, started_at_epoch, status, prompt_counter)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'active', 0)",
+            params![session_id, project, agent_runtime, agent_name, agent_id, computer, device_fp, initial_prompt, now],
         )?;
+        if !agent_id.is_empty() || !computer.is_empty() {
+            let _ = conn.execute(
+                "UPDATE sessions
+                 SET agent_id = CASE WHEN agent_id = '' THEN ?1 ELSE agent_id END,
+                     computer = CASE WHEN computer = '' THEN ?2 ELSE computer END
+                 WHERE content_session_id = ?3",
+                params![agent_id, computer, session_id],
+            );
+        }
         if let Some(p) = initial_prompt {
             conn.execute(
                 "UPDATE sessions SET initial_prompt = COALESCE(initial_prompt, ?1) WHERE content_session_id = ?2",
@@ -1100,7 +1301,7 @@ impl SkeinDb {
             )?;
         }
         conn.query_row(
-            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
+            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, agent_id, computer, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
              FROM sessions WHERE content_session_id = ?1",
             params![session_id],
             Self::row_to_session,
@@ -1286,7 +1487,7 @@ impl SkeinDb {
     pub fn list_sessions(&self, project: &str, limit: usize) -> Result<Vec<MemorySession>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
+            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, agent_id, computer, device_fp, initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter
              FROM sessions WHERE project = ?1 ORDER BY started_at_epoch DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project, limit.clamp(1, 200) as i64], Self::row_to_session)?;
@@ -1851,12 +2052,14 @@ impl SkeinDb {
             project: r.get(3)?,
             agent_runtime: r.get(4)?,
             agent_name: r.get(5)?,
-            device_fp: r.get(6)?,
-            initial_prompt: r.get(7)?,
-            started_at_epoch: r.get(8)?,
-            ended_at_epoch: r.get(9)?,
-            status: r.get(10)?,
-            prompt_counter: r.get(11)?,
+            agent_id: r.get(6)?,
+            computer: r.get(7)?,
+            device_fp: r.get(8)?,
+            initial_prompt: r.get(9)?,
+            started_at_epoch: r.get(10)?,
+            ended_at_epoch: r.get(11)?,
+            status: r.get(12)?,
+            prompt_counter: r.get(13)?,
         })
     }
 
@@ -2482,6 +2685,23 @@ mod tests {
     fn scratch_eviction_respects_pinned_objects() {
         let db = SkeinDb::open_in_memory().unwrap();
         let future = Utc::now().timestamp() + 3600;
+        // Working files (kind="file") are NEVER evicted even if unpinned or past timestamp!
+        db.upsert_scratch_meta(&ScratchObject {
+            handle: "#o000000".into(),
+            project: "demo".into(),
+            filename: "design.pdf".into(),
+            sha256: "0".repeat(64),
+            raw_bytes: 1000,
+            stored_bytes: 400,
+            task_id: None,
+            uploader: "Paul".into(),
+            kind: "file".into(),
+            pinned: false,
+            ttl_secs: 0,
+            expires_at_epoch: 0,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
         db.upsert_scratch_meta(&ScratchObject {
             handle: "#o111111".into(),
             project: "demo".into(),
@@ -2491,6 +2711,7 @@ mod tests {
             stored_bytes: 500,
             task_id: None,
             uploader: "Neon-Core".into(),
+            kind: "overflow".into(),
             pinned: true,
             ttl_secs: 3600,
             expires_at_epoch: future,
@@ -2500,12 +2721,13 @@ mod tests {
         db.upsert_scratch_meta(&ScratchObject {
             handle: "#o222222".into(),
             project: "demo".into(),
-            filename: "unpinned.bin".into(),
+            filename: "spill_123.txt".into(),
             sha256: "b".repeat(64),
             raw_bytes: 1000,
             stored_bytes: 600,
             task_id: None,
             uploader: "Neon-Core".into(),
+            kind: "overflow".into(),
             pinned: false,
             ttl_secs: 3600,
             expires_at_epoch: future,
@@ -2513,9 +2735,10 @@ mod tests {
         })
         .unwrap();
 
-        let evicted = db.evict_scratch_to_fit(700).unwrap();
+        let evicted = db.evict_scratch_to_fit(1000).unwrap();
         assert_eq!(evicted.len(), 1);
         assert_eq!(evicted[0].handle, "#o222222");
+        assert!(db.get_scratch_meta("#o000000").unwrap().is_some(), "working file must never be evicted");
         assert!(db.get_scratch_meta("#o111111").unwrap().is_some());
     }
 }

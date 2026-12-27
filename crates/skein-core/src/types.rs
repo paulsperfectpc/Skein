@@ -61,19 +61,35 @@ pub struct Message {
     pub project: String,
     pub sprint: String,
     pub sender: String,
-    pub sender_type: String, // agent | human | system
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_agent_id: Option<String>,
+    pub sender_type: String, // agent | human | guest | system
     pub recipient: String,
     pub kind: String,        // question | reply | handoff | system
     pub tag: String,
     pub task_id: Option<String>,
     pub tier: WireTier,
     pub text: String,
+    #[serde(default = "default_chat_audience")]
+    pub audience: String, // chat | internal
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_id: Option<String>,
     pub spilled_handle: Option<String>,
     pub tokens_actual: u64,
     pub tokens_saved: u64,
     pub reply_to: Option<i64>,
     pub request_id: Option<String>,
     pub created_at: String,
+}
+
+fn default_chat_audience() -> String {
+    "chat".to_string()
+}
+
+fn default_file_kind() -> String {
+    "file".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +109,8 @@ pub struct PostMessageRequest {
     #[serde(default = "default_sprint")]
     pub sprint: String,
     pub sender: String,
+    #[serde(default)]
+    pub sender_agent_id: Option<String>,
     #[serde(default = "default_sender_type")]
     pub sender_type: String,
     #[serde(default = "default_recipient")]
@@ -106,6 +124,10 @@ pub struct PostMessageRequest {
     #[serde(default)]
     pub tier: Option<WireTier>,
     pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub wake_id: Option<String>,
     #[serde(default)]
     pub reply_to: Option<i64>,
     #[serde(default)]
@@ -234,10 +256,16 @@ pub struct UpdateTaskRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PresenceEntry {
     pub agent_id: String,
+    #[serde(default)]
+    pub display_name: String,
     pub project: String,
-    pub status: String, // active | idle | paused_quota
+    pub status: String, // awake | active | busy | idle | paused_quota | offline
     pub model: String,
     pub runtime: String,
+    #[serde(default)]
+    pub computer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub current_task: Option<String>,
     pub wire_tier: WireTier,
     pub device_fp: String,
@@ -247,12 +275,18 @@ pub struct PresenceEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeartbeatRequest {
     pub agent_id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default = "default_active_status")]
     pub status: String,
     #[serde(default)]
     pub model: String,
     #[serde(default)]
     pub runtime: String,
+    #[serde(default)]
+    pub computer: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub current_task: Option<String>,
     #[serde(default)]
@@ -331,6 +365,8 @@ pub struct ScratchObject {
     pub stored_bytes: u64,
     pub task_id: Option<String>,
     pub uploader: String,
+    #[serde(default = "default_file_kind")]
+    pub kind: String, // file | overflow
     pub pinned: bool,
     pub ttl_secs: u64,
     pub expires_at_epoch: i64,
@@ -403,6 +439,10 @@ pub struct MemorySession {
     pub project: String,
     pub agent_runtime: String,
     pub agent_name: String,
+    #[serde(default)]
+    pub agent_id: String,
+    #[serde(default)]
+    pub computer: String,
     pub device_fp: String,
     pub initial_prompt: Option<String>,
     pub started_at_epoch: i64,
@@ -457,10 +497,14 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookEventPayload {
     pub session_id: String,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default = "default_agent")]
     pub agent_name: String,
     #[serde(default = "default_runtime")]
     pub agent_runtime: String,
+    #[serde(default)]
+    pub computer: Option<String>,
     #[serde(default)]
     pub device_fp: String,
     #[serde(default)]
@@ -650,8 +694,22 @@ pub struct WsEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectAgent {
     pub project: String,
+    #[serde(default)]
+    pub agent_id: String,
     pub runtime: String, // claude | gemini | codex | opencode | cursor | windsurf
     pub display_name: String,
+    #[serde(default)]
+    pub computer: String,
+    #[serde(default = "default_true_v2")]
+    pub configured: bool,
+    #[serde(default = "default_offline_status")]
+    pub state: String, // awake | wakeable | offline
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runner_id: Option<String>,
     pub role_hint: String,
     pub enabled: bool,
     pub preferred_tier: WireTier,
@@ -1262,6 +1320,8 @@ pub struct WakeRequest {
     pub project: String,
     pub sprint: String,
     pub target_agent: String,
+    #[serde(default)]
+    pub target_agent_id: String,
     pub runner_id: String,
     pub requested_by: String,
     pub prompt: String,
@@ -1278,6 +1338,75 @@ pub struct UpdateWakeStatusRequest {
     pub status: String, // running | completed | failed | rejected
     #[serde(default)]
     pub result_note: String,
+    #[serde(default)]
+    pub stdout_reply: Option<String>,
+}
+
+// --- v3 Phase 1b: Unified Send, Deliveries & Persistent Last-Seen ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendMessageRequest {
+    #[serde(default = "default_sprint")]
+    pub sprint: String,
+    #[serde(default)]
+    pub targets: Vec<String>, // ["*"] for Everyone or explicit [agent_id, ...]
+    #[serde(default)]
+    pub sender: Option<String>,
+    #[serde(default)]
+    pub sender_type: Option<String>, // human | guest | agent
+    pub text: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub reply_to: Option<i64>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendDeliveryResult {
+    pub id: String,
+    pub agent_id: String,
+    pub status: String, // delivered | waking | queued
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_wake_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendMessageResponse {
+    pub message: Message,
+    pub deliveries: Vec<SendDeliveryResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeliveryRecord {
+    pub id: String,
+    pub message_id: i64,
+    pub project: String,
+    pub sprint: String,
+    pub agent_id: String,
+    pub sender: String,
+    pub text: String,
+    pub files: Vec<String>,
+    pub status: String, // delivered | acked | waking | queued
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_after_epoch: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentLastSeenRecord {
+    pub project: String,
+    pub agent_id: String,
+    pub display_name: String,
+    pub runtime: String,
+    pub computer: String,
+    pub last_session_id: String,
+    pub last_seen_epoch: i64,
 }
 
 // --- Quirky Cross-Project Overview ---

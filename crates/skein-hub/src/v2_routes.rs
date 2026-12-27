@@ -25,16 +25,17 @@ use skein_core::{
     guardrails::{count_tokens, redact_sensitive},
     security::{generate_wake_key, sign_wake_frame},
     skills::{
-        build_gui_app_mcp_prompt, build_universal_connect_prompt, canonical_runtime,
-        compile_skill_bundle, evaluate_handshake, git_overview_to_summary, parse_github_owner_repo,
-        render_connect_instructions, scrub_git_url, skill_matches_runtime,
+        build_agent_id, build_gui_app_mcp_prompt, build_universal_connect_prompt,
+        canonical_runtime, compile_skill_bundle, default_display_name, evaluate_handshake,
+        git_overview_to_summary, parse_agent_id, parse_github_owner_repo,
+        render_connect_instructions, scrub_git_url, skill_matches_runtime, slugify,
     },
     types::*,
 };
 
 use crate::guest::{self, api_err, guest_name, is_guest, Guest};
 use crate::mcp_http::{get_mcp_info, post_mcp};
-use crate::server::{authorize, err_500, HubState};
+use crate::server::{authorize, err_500, HubState, MAX_CHAT_CHARS};
 
 pub fn v2_router() -> Router<Arc<HubState>> {
     Router::new()
@@ -104,6 +105,13 @@ pub fn v2_router() -> Router<Arc<HubState>> {
         .route(
             "/api/v1/projects/{project}/wakes/{id}/status",
             post(update_wake_status),
+        )
+        // v3 Phase 1b: Unified Send, Agent Inbox & Delivery Acks
+        .route("/api/v1/projects/{project}/send", post(post_send))
+        .route("/api/v1/projects/{project}/inbox", get(get_agent_inbox))
+        .route(
+            "/api/v1/projects/{project}/deliveries/{id}/ack",
+            post(ack_delivery),
         )
         // Dedicated Settings, Wire Config & BYOM Live Test Connection
         .route(
@@ -373,26 +381,270 @@ async fn get_overview(
 
 // ---------- Project Agents Roster ----------
 
-fn enrich_agents_live(state: &HubState, project: &str, mut agents: Vec<ProjectAgent>) -> Vec<ProjectAgent> {
-    let pres = state.presence.read().unwrap();
-    let runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
-    for a in &mut agents {
-        let canon = canonical_runtime(&a.runtime);
-        if let Some(p) = pres.values().find(|p| {
-            p.project == project
-                && (canonical_runtime(&p.runtime) == canon
-                    || canonical_runtime(&p.agent_id) == canon)
-        }) {
-            a.presence_status = p.status.clone();
-        }
-        a.runner_online = runners.iter().any(|r| {
-            r.is_online
-                && r.agents
-                    .iter()
-                    .any(|ra| ra == "*" || canonical_runtime(ra) == canon)
-        });
+fn epoch_to_rfc3339(epoch: i64) -> Option<String> {
+    if epoch <= 0 {
+        return None;
     }
-    agents
+    chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0).map(|dt| dt.to_rfc3339())
+}
+
+fn runner_computer_slug(runner: &WakeRunner) -> String {
+    let base = runner.name.trim().strip_suffix("-Runner").unwrap_or(runner.name.trim());
+    let s = slugify(base);
+    if s.is_empty() || s == "skill" {
+        slugify(&runner.runner_id)
+    } else {
+        s
+    }
+}
+
+/// Builds the full v3 Phase 1b project roster merging:
+/// 1. Explicitly configured `project_agents` (`configured: true`)
+/// 2. Live heartbeats (`state: "awake"`, within 45s TTL)
+/// 3. Online `wake_runners` allowlisting `(project, runtime)` (`state: "wakeable"`)
+/// 4. Historical `sessions` and `agent_last_seen` rows (`configured: false` if never explicitly added)
+pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<ProjectAgent> {
+    let now = chrono::Utc::now().timestamp();
+    let configured_rows = state.db.list_project_agents(project).unwrap_or_default();
+    let configured_by_rt: std::collections::HashMap<String, ProjectAgent> = configured_rows
+        .iter()
+        .map(|a| (canonical_runtime(&a.runtime), a.clone()))
+        .collect();
+
+    let runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
+    let last_seen_rows = state.db.list_agent_last_seen(project).unwrap_or_default();
+    let session_rows = state.db.list_sessions(project, 200).unwrap_or_default();
+    let live_presence: Vec<PresenceEntry> = {
+        let pres = state.presence.read().unwrap();
+        pres.values()
+            .filter(|p| p.project == project && now - p.last_seen_epoch <= 45)
+            .cloned()
+            .collect()
+    };
+
+    let mut roster: std::collections::BTreeMap<String, ProjectAgent> = std::collections::BTreeMap::new();
+
+    let mut upsert_entry = |agent_id: String,
+                            runtime: String,
+                            computer: String,
+                            display_hint: Option<String>,
+                            seen_epoch: Option<i64>,
+                            session_id: Option<String>,
+                            is_awake: bool,
+                            runner_opt: Option<&WakeRunner>| {
+        let canon = canonical_runtime(&runtime);
+        let cfg = configured_by_rt.get(&canon);
+        let entry = roster.entry(agent_id.clone()).or_insert_with(|| ProjectAgent {
+            project: project.to_string(),
+            agent_id: agent_id.clone(),
+            runtime: canon.clone(),
+            display_name: cfg
+                .map(|c| c.display_name.clone())
+                .or_else(|| display_hint.clone().filter(|s| !s.trim().is_empty()))
+                .unwrap_or_else(|| default_display_name(&canon)),
+            computer: computer.clone(),
+            configured: cfg.is_some(),
+            state: "offline".to_string(),
+            last_seen_at: None,
+            last_session_id: None,
+            runner_id: None,
+            role_hint: cfg.map(|c| c.role_hint.clone()).unwrap_or_default(),
+            enabled: cfg.map(|c| c.enabled).unwrap_or(true),
+            preferred_tier: cfg
+                .map(|c| c.preferred_tier)
+                .unwrap_or(skein_core::config::WireTier::T1),
+            presence_status: "offline".to_string(),
+            runner_online: false,
+            added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
+        });
+
+        if entry.computer.is_empty() && !computer.is_empty() {
+            entry.computer = computer;
+        }
+        if let Some(d) = display_hint.filter(|s| !s.trim().is_empty()) {
+            if !entry.configured || entry.display_name.is_empty() {
+                entry.display_name = d;
+            }
+        }
+        if let Some(ep) = seen_epoch.filter(|&e| e > 0) {
+            let new_ts = epoch_to_rfc3339(ep);
+            if entry.last_seen_at.as_deref().unwrap_or("") < new_ts.as_deref().unwrap_or("") {
+                entry.last_seen_at = new_ts;
+            }
+        }
+        if let Some(sid) = session_id.filter(|s| !s.trim().is_empty()) {
+            if entry.last_session_id.is_none() {
+                entry.last_session_id = Some(sid);
+            }
+        }
+        if let Some(r) = runner_opt.filter(|r| r.is_online) {
+            entry.runner_online = true;
+            entry.runner_id = Some(r.runner_id.clone());
+            if entry.state != "awake" {
+                entry.state = "wakeable".to_string();
+            }
+        }
+        if is_awake {
+            entry.state = "awake".to_string();
+            entry.presence_status = "active".to_string();
+        }
+    };
+
+    // 1. Live heartbeats -> state = "awake"
+    for p in &live_presence {
+        let parsed = parse_agent_id(&p.agent_id);
+        let rt = if !p.runtime.trim().is_empty() {
+            canonical_runtime(&p.runtime)
+        } else if let Some((r, _)) = &parsed {
+            r.clone()
+        } else {
+            canonical_runtime(&p.agent_id)
+        };
+        let comp = if !p.computer.trim().is_empty() {
+            slugify(&p.computer)
+        } else if let Some((_, c)) = &parsed {
+            c.clone()
+        } else {
+            String::new()
+        };
+        let aid = if parsed.is_some() {
+            p.agent_id.clone()
+        } else if !comp.is_empty() {
+            build_agent_id(&rt, &comp)
+        } else {
+            p.agent_id.clone()
+        };
+        let matched_runner = runners.iter().find(|r| {
+            r.is_online
+                && (comp.is_empty() || runner_computer_slug(r) == comp || (!p.device_fp.is_empty() && r.device_fp == p.device_fp))
+                && r.agents.iter().any(|ra| ra == "*" || canonical_runtime(ra) == rt)
+        });
+        upsert_entry(
+            aid,
+            rt,
+            comp,
+            Some(p.display_name.clone()),
+            Some(p.last_seen_epoch),
+            p.session_id.clone(),
+            true,
+            matched_runner,
+        );
+    }
+
+    // 2. Online runners -> state = "wakeable" (if not already awake)
+    for r in runners.iter().filter(|r| r.is_online) {
+        let comp = runner_computer_slug(r);
+        let r_agents: Vec<String> = if r.agents.iter().any(|a| a == "*") {
+            vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
+        } else {
+            r.agents.iter().map(|a| canonical_runtime(a)).collect()
+        };
+        for rt in r_agents {
+            let aid = build_agent_id(&rt, &comp);
+            upsert_entry(aid, rt, comp.clone(), None, None, None, false, Some(r));
+        }
+    }
+
+    // 3. Persisted agent_last_seen records
+    for ls in &last_seen_rows {
+        let rt = canonical_runtime(&ls.runtime);
+        let comp = if !ls.computer.is_empty() {
+            slugify(&ls.computer)
+        } else {
+            parse_agent_id(&ls.agent_id).map(|(_, c)| c).unwrap_or_default()
+        };
+        let matched_runner = runners.iter().find(|r| {
+            r.is_online
+                && (comp.is_empty() || runner_computer_slug(r) == comp)
+                && r.agents.iter().any(|ra| ra == "*" || canonical_runtime(ra) == rt)
+        });
+        upsert_entry(
+            ls.agent_id.clone(),
+            rt,
+            comp,
+            Some(ls.display_name.clone()),
+            Some(ls.last_seen_epoch),
+            if ls.last_session_id.is_empty() {
+                None
+            } else {
+                Some(ls.last_session_id.clone())
+            },
+            false,
+            matched_runner,
+        );
+    }
+
+    // 4. Historical sessions (everyone who ever worked in this project!)
+    for s in &session_rows {
+        let rt = canonical_runtime(&s.agent_runtime);
+        let comp = if !s.computer.trim().is_empty() {
+            slugify(&s.computer)
+        } else if let Some((_, c)) = parse_agent_id(&s.agent_id) {
+            c
+        } else {
+            // Try correlating device_fp to a known runner's computer slug
+            runners
+                .iter()
+                .find(|r| !s.device_fp.is_empty() && r.device_fp == s.device_fp)
+                .map(runner_computer_slug)
+                .unwrap_or_else(|| "workstation".to_string())
+        };
+        let aid = if !s.agent_id.trim().is_empty() {
+            s.agent_id.clone()
+        } else {
+            build_agent_id(&rt, &comp)
+        };
+        let matched_runner = runners.iter().find(|r| {
+            r.is_online
+                && (runner_computer_slug(r) == comp || (!s.device_fp.is_empty() && r.device_fp == s.device_fp))
+                && r.agents.iter().any(|ra| ra == "*" || canonical_runtime(ra) == rt)
+        });
+        let seen_ep = s.ended_at_epoch.unwrap_or(s.started_at_epoch);
+        upsert_entry(
+            aid,
+            rt,
+            comp,
+            if s.agent_name.trim().is_empty() {
+                None
+            } else {
+                Some(s.agent_name.clone())
+            },
+            Some(seen_ep),
+            Some(s.content_session_id.clone()),
+            false,
+            matched_runner,
+        );
+    }
+
+    // 5. Any configured runtime not yet represented by a concrete machine instance
+    for cfg in configured_rows {
+        let canon = canonical_runtime(&cfg.runtime);
+        let already = roster.values().any(|a| canonical_runtime(&a.runtime) == canon);
+        if !already {
+            let mut row = cfg;
+            row.agent_id = canon;
+            row.configured = true;
+            row.state = "offline".to_string();
+            roster.insert(row.agent_id.clone(), row);
+        }
+    }
+
+    let mut out: Vec<ProjectAgent> = roster.into_values().collect();
+    out.sort_by(|a, b| {
+        let rank = |st: &str| match st {
+            "awake" => 0,
+            "wakeable" => 1,
+            _ => 2,
+        };
+        rank(&a.state)
+            .cmp(&rank(&b.state))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+    });
+    out
+}
+
+fn enrich_agents_live(state: &HubState, project: &str, _agents: Vec<ProjectAgent>) -> Vec<ProjectAgent> {
+    build_project_roster(state, project)
 }
 
 async fn list_project_agents(
@@ -402,8 +654,7 @@ async fn list_project_agents(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/agents");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let agents = state.db.list_project_agents(&project).map_err(err_500)?;
-    let enriched = enrich_agents_live(&state, &project, agents);
+    let enriched = build_project_roster(&state, &project);
     Ok(Json(json!({ "agents": enriched })))
 }
 
@@ -1036,82 +1287,44 @@ async fn list_project_runners(
     Ok(Json(json!({ "runners": runners })))
 }
 
-async fn create_wake(
-    State(state): State<Arc<HubState>>,
-    Path(project): Path<String>,
-    headers: HeaderMap,
-    guest: Option<Extension<Guest>>,
-    Json(mut req): Json<CreateWakeRequest>,
-) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let path = format!("/api/v1/projects/{project}/wake");
-    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
-    if req.prompt.trim().is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "wake prompt cannot be empty", "code": "ERR:BAD_WAKE"})),
-        ));
-    }
-    req.requested_by = guest_name(&ctx, &req.requested_by);
-    if let Some(Extension(Guest(inv))) = &guest {
-        req.post_to_board &= inv.scopes.can_post_board;
-    }
-
-    let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
-    let target_canon = canonical_runtime(&req.target_agent);
-    let matched_runner = runners.iter().find(|r| {
-        r.is_online
-            && (req.target_agent.eq_ignore_ascii_case("all")
-                || r.agents.iter().any(|a| {
-                    a == "*"
-                        || a.eq_ignore_ascii_case(&req.target_agent)
-                        || canonical_runtime(a) == target_canon
-                }))
-    });
-    let matched_id = matched_runner
-        .map(|r| r.runner_id.as_str())
-        .unwrap_or("");
-
+/// Creates, signs, and dispatches a wake for one concrete target agent (auto-filling `resume_session_id`
+/// from the latest session when empty). Used by `POST /send`, `POST /wake`, and the 20s fallback loop.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_signed_wake_for_agent(
+    state: &HubState,
+    project: &str,
+    sprint: &str,
+    target_agent_id: &str,
+    target_runtime: &str,
+    requested_by: &str,
+    prompt: &str,
+    explicit_resume: &str,
+    runner_opt: Option<&WakeRunner>,
+) -> anyhow::Result<WakeRequest> {
+    let resume_session_id = if !explicit_resume.trim().is_empty() {
+        explicit_resume.trim().to_string()
+    } else {
+        state
+            .db
+            .latest_session_id_for_agent(project, target_agent_id, target_runtime)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    };
+    let req = CreateWakeRequest {
+        sprint: sprint.to_string(),
+        target_agent: target_runtime.to_string(),
+        requested_by: requested_by.to_string(),
+        prompt: prompt.to_string(),
+        resume_session_id,
+        post_to_board: false,
+    };
+    let matched_id = runner_opt.map(|r| r.runner_id.as_str()).unwrap_or("");
     let wake = state
         .db
-        .create_wake_request(&project, &req, matched_id)
-        .map_err(err_500)?;
+        .create_wake_request_for_agent(project, &req, target_agent_id, matched_id)?;
 
-    // Optionally post human callout right into the NATS board feed too!
-    let mut posted_msg: Option<Message> = None;
-    if req.post_to_board {
-        let clean = redact_sensitive(&req.prompt);
-        let tok = count_tokens(&clean);
-        let wire_tier = state.config.read().unwrap().wire.default_tier;
-        let sender_type = if is_guest(&ctx) { "guest" } else { "human" };
-        let stored = state
-            .store_message(&project, &clean, |text| {
-                state.db.insert_message(
-                    &project,
-                    &req.sprint,
-                    &req.requested_by,
-                    sender_type,
-                    &req.target_agent,
-                    "question",
-                    "WAKE",
-                    None,
-                    wire_tier,
-                    text,
-                    None,
-                    tok,
-                    0,
-                    None,
-                    None,
-                )
-            })
-            .await;
-        if let Ok((_is_new, msg)) = stored {
-            state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
-            posted_msg = Some(msg);
-        }
-    }
-
-    if let (Some(nats), Some(runner)) = (&state.nats, matched_runner) {
+    if let (Some(nats), Some(runner)) = (&state.nats, runner_opt) {
         match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
             Ok(Some(wake_key)) => {
                 let now = chrono::Utc::now().timestamp();
@@ -1134,7 +1347,487 @@ async fn create_wake(
             }
         }
     }
-    state.emit_event("wake_updated", &project, serde_json::to_value(&wake).unwrap_or(json!({})));
+    state.emit_event("wake_updated", project, serde_json::to_value(&wake).unwrap_or(json!({})));
+    Ok(wake)
+}
+
+async fn post_send(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+    Json(req): Json<SendMessageRequest>,
+) -> std::result::Result<(StatusCode, Json<SendMessageResponse>), (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/send");
+    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    let cleaned = redact_sensitive(&req.text).trim().to_string();
+    if cleaned.is_empty() && req.files.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "message text or files required", "code": "ERR:BAD_REQUEST"})),
+        ));
+    }
+    if cleaned.chars().count() > MAX_CHAT_CHARS {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({
+                "error": format!("chat message exceeds safety limit of {MAX_CHAT_CHARS} chars"),
+                "code": "ERR:MAX_CHARS",
+                "limit": MAX_CHAT_CHARS
+            })),
+        ));
+    }
+
+    let can_wake = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_wake_runners);
+    let raw_sender = req
+        .sender
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("User");
+    let sender = guest_name(&ctx, raw_sender);
+    let sender_type = if is_guest(&ctx) {
+        "guest".to_string()
+    } else {
+        req.sender_type
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "human".to_string())
+    };
+
+    let roster = build_project_roster(&state, &project);
+    let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
+    let wants_everyone = req.targets.is_empty()
+        || req
+            .targets
+            .iter()
+            .any(|t| matches!(t.trim().to_ascii_lowercase().as_str(), "*" | "all" | "everyone"));
+
+    let resolved_targets: Vec<ProjectAgent> = if wants_everyone {
+        let active: Vec<ProjectAgent> = roster
+            .iter()
+            .filter(|a| a.state == "awake" || a.state == "wakeable")
+            .cloned()
+            .collect();
+        if !active.is_empty() {
+            active
+        } else {
+            roster.iter().filter(|a| a.configured).cloned().collect()
+        }
+    } else {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_t in &req.targets {
+            let t = raw_t.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let matched: Vec<ProjectAgent> = roster
+                .iter()
+                .filter(|a| {
+                    a.agent_id.eq_ignore_ascii_case(t)
+                        || a.display_name.eq_ignore_ascii_case(t)
+                        || canonical_runtime(&a.runtime) == canonical_runtime(t)
+                })
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                let (rt, comp) = parse_agent_id(t)
+                    .unwrap_or_else(|| (canonical_runtime(t), String::new()));
+                let aid = if comp.is_empty() { t.to_string() } else { format!("{rt}@{comp}") };
+                if seen.insert(aid.clone()) {
+                    out.push(ProjectAgent {
+                        project: project.clone(),
+                        agent_id: aid,
+                        runtime: rt.clone(),
+                        display_name: default_display_name(&rt),
+                        computer: comp,
+                        configured: false,
+                        state: "offline".to_string(),
+                        last_seen_at: None,
+                        last_session_id: None,
+                        runner_id: None,
+                        role_hint: String::new(),
+                        enabled: true,
+                        preferred_tier: skein_core::config::WireTier::T1,
+                        presence_status: "offline".to_string(),
+                        runner_online: false,
+                        added_at: String::new(),
+                    });
+                }
+            } else {
+                for a in matched {
+                    if seen.insert(a.agent_id.clone()) {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+        out
+    };
+
+    let recipient_label = if wants_everyone {
+        "Everyone".to_string()
+    } else if resolved_targets.len() == 1 {
+        resolved_targets[0].agent_id.clone()
+    } else {
+        resolved_targets
+            .iter()
+            .map(|a| a.agent_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let wire_cfg = state.config.read().unwrap().wire.clone();
+    let _ = state.db.ensure_project(&project, None, wire_cfg.default_tier, "");
+    state.scaffold_project_dir(&project);
+    let tok = count_tokens(&cleaned);
+
+    let (_created, msg) = state
+        .store_message(&project, &cleaned, |text| {
+            state.db.insert_message_v3(
+                &project,
+                &req.sprint,
+                &sender,
+                None,
+                &sender_type,
+                &recipient_label,
+                "question",
+                "CHAT",
+                None,
+                wire_cfg.default_tier,
+                text,
+                "chat",
+                &req.files,
+                None,
+                None,
+                tok,
+                0,
+                req.reply_to,
+                req.request_id.as_deref(),
+            )
+        })
+        .await
+        .map_err(err_500)?;
+    state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
+
+    let now = chrono::Utc::now().timestamp();
+    let mut deliveries = Vec::new();
+    for target in &resolved_targets {
+        let matched_runner = target
+            .runner_id
+            .as_deref()
+            .and_then(|rid| runners.iter().find(|r| r.is_online && r.runner_id == rid))
+            .or_else(|| {
+                let rt = canonical_runtime(&target.runtime);
+                runners.iter().find(|r| {
+                    r.is_online
+                        && (target.computer.is_empty() || runner_computer_slug(r) == target.computer)
+                        && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == rt)
+                })
+            });
+
+        if target.state == "awake" {
+            // Deliver to live session; if unacked within 20s and wakeable, background task falls back to wake.
+            let fallback_epoch = if can_wake && matched_runner.is_some() {
+                Some(now + 20)
+            } else {
+                None
+            };
+            let dlv = state
+                .db
+                .create_delivery(
+                    msg.id,
+                    &project,
+                    &req.sprint,
+                    &target.agent_id,
+                    "delivered",
+                    None,
+                    fallback_epoch,
+                )
+                .map_err(err_500)?;
+            // Publish directly to this agent's NATS subject too so `board_wait` wakes immediately.
+            if let Some(nats) = &state.nats {
+                let mut direct = msg.clone();
+                direct.recipient = target.agent_id.clone();
+                direct.request_id = Some(format!("dlv-{}", dlv.id));
+                let _ = nats.publish_board_msg(&direct).await;
+            }
+            state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
+            deliveries.push(dlv);
+        } else if target.state == "wakeable" && can_wake && matched_runner.is_some() {
+            let wake = dispatch_signed_wake_for_agent(
+                &state,
+                &project,
+                &req.sprint,
+                &target.agent_id,
+                &target.runtime,
+                &sender,
+                &cleaned,
+                "",
+                matched_runner,
+            )
+            .await
+            .map_err(err_500)?;
+            let dlv = state
+                .db
+                .create_delivery(
+                    msg.id,
+                    &project,
+                    &req.sprint,
+                    &target.agent_id,
+                    "waking",
+                    Some(&wake.id),
+                    None,
+                )
+                .map_err(err_500)?;
+            state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
+            deliveries.push(dlv);
+        } else {
+            let wake_id = if can_wake {
+                let wake = dispatch_signed_wake_for_agent(
+                    &state,
+                    &project,
+                    &req.sprint,
+                    &target.agent_id,
+                    &target.runtime,
+                    &sender,
+                    &cleaned,
+                    "",
+                    None,
+                )
+                .await
+                .map_err(err_500)?;
+                Some(wake.id)
+            } else {
+                None
+            };
+            let dlv = state
+                .db
+                .create_delivery(
+                    msg.id,
+                    &project,
+                    &req.sprint,
+                    &target.agent_id,
+                    "queued",
+                    wake_id.as_deref(),
+                    None,
+                )
+                .map_err(err_500)?;
+            state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
+            deliveries.push(dlv);
+        }
+    }
+
+    state
+        .audit(&ctx, &sender, "http", "https", "chat.send", &project, &body_bytes, tok)
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SendMessageResponse {
+            message: msg,
+            deliveries,
+        }),
+    ))
+}
+
+#[derive(Deserialize)]
+struct InboxQuery {
+    agent_id: String,
+    #[serde(default = "default_true_inbox")]
+    ack: bool,
+}
+fn default_true_inbox() -> bool {
+    true
+}
+
+async fn get_agent_inbox(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<InboxQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/inbox");
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let aid = guest_name(&ctx, &q.agent_id);
+    let mut items = state
+        .db
+        .drain_agent_inbox(&project, &aid, q.ack)
+        .map_err(err_500)?;
+    state.open(&project, items.iter_mut().map(|d| &mut d.text));
+    Ok(Json(json!({ "deliveries": items })))
+}
+
+async fn ack_delivery(
+    State(state): State<Arc<HubState>>,
+    Path((project, id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/deliveries/{id}/ack");
+    let _ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
+    let acked = state.db.ack_delivery(&project, &id).map_err(err_500)?;
+    if acked {
+        state.emit_event("delivery_updated", &project, json!({"id": id, "status": "acked"}));
+    }
+    Ok(Json(json!({ "id": id, "acked": acked })))
+}
+
+async fn create_wake(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+    Json(mut req): Json<CreateWakeRequest>,
+) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/wake");
+    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    if req.prompt.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "wake prompt cannot be empty", "code": "ERR:BAD_WAKE"})),
+        ));
+    }
+    req.requested_by = guest_name(&ctx, &req.requested_by);
+    if let Some(Extension(Guest(inv))) = &guest {
+        req.post_to_board &= inv.scopes.can_post_board;
+    }
+
+    let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
+    let is_all = req.target_agent.eq_ignore_ascii_case("all")
+        || req.target_agent.eq_ignore_ascii_case("everyone")
+        || req.target_agent.trim() == "*";
+
+    // Optionally post human callout right into the NATS board feed too (never cut at 280 chars!).
+    let mut posted_msg: Option<Message> = None;
+    if req.post_to_board {
+        let clean = redact_sensitive(&req.prompt);
+        let tok = count_tokens(&clean);
+        let wire_tier = state.config.read().unwrap().wire.default_tier;
+        let sender_type = if is_guest(&ctx) { "guest" } else { "human" };
+        let stored = state
+            .store_message(&project, &clean, |text| {
+                state.db.insert_message_v3(
+                    &project,
+                    &req.sprint,
+                    &req.requested_by,
+                    None,
+                    sender_type,
+                    &req.target_agent,
+                    "question",
+                    "WAKE",
+                    None,
+                    wire_tier,
+                    text,
+                    "chat",
+                    &[],
+                    None,
+                    None,
+                    tok,
+                    0,
+                    None,
+                    None,
+                )
+            })
+            .await;
+        if let Ok((_is_new, msg)) = stored {
+            state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
+            posted_msg = Some(msg);
+        }
+    }
+
+    // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
+    let mut wakes: Vec<WakeRequest> = Vec::new();
+    let mut any_matched = false;
+    if is_all {
+        let mut dispatched_ids = std::collections::HashSet::new();
+        for runner in runners.iter().filter(|r| r.is_online) {
+            let comp = runner_computer_slug(runner);
+            let agents: Vec<String> = if runner.agents.iter().any(|a| a == "*") {
+                vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
+            } else {
+                runner.agents.iter().map(|a| canonical_runtime(a)).collect()
+            };
+            for rt in agents {
+                let aid = build_agent_id(&rt, &comp);
+                if dispatched_ids.insert(aid.clone()) {
+                    any_matched = true;
+                    let w = dispatch_signed_wake_for_agent(
+                        &state,
+                        &project,
+                        &req.sprint,
+                        &aid,
+                        &rt,
+                        &req.requested_by,
+                        &req.prompt,
+                        &req.resume_session_id,
+                        Some(runner),
+                    )
+                    .await
+                    .map_err(err_500)?;
+                    wakes.push(w);
+                }
+            }
+        }
+        if wakes.is_empty() {
+            let w = dispatch_signed_wake_for_agent(
+                &state,
+                &project,
+                &req.sprint,
+                "",
+                &req.target_agent,
+                &req.requested_by,
+                &req.prompt,
+                &req.resume_session_id,
+                None,
+            )
+            .await
+            .map_err(err_500)?;
+            wakes.push(w);
+        }
+    } else {
+        let parsed = parse_agent_id(&req.target_agent);
+        let (target_rt, target_comp) = match &parsed {
+            Some((rt, comp)) => (rt.clone(), Some(comp.clone())),
+            None => (canonical_runtime(&req.target_agent), None),
+        };
+        let matched_runner = runners.iter().find(|r| {
+            r.is_online
+                && target_comp
+                    .as_deref()
+                    .is_none_or(|c| runner_computer_slug(r) == c)
+                && r.agents.iter().any(|a| {
+                    a == "*"
+                        || a.eq_ignore_ascii_case(&req.target_agent)
+                        || canonical_runtime(a) == target_rt
+                })
+        });
+        any_matched = matched_runner.is_some();
+        let target_aid = if parsed.is_some() {
+            req.target_agent.clone()
+        } else if let Some(r) = matched_runner {
+            build_agent_id(&target_rt, &runner_computer_slug(r))
+        } else {
+            String::new()
+        };
+        let w = dispatch_signed_wake_for_agent(
+            &state,
+            &project,
+            &req.sprint,
+            &target_aid,
+            &req.target_agent,
+            &req.requested_by,
+            &req.prompt,
+            &req.resume_session_id,
+            matched_runner,
+        )
+        .await
+        .map_err(err_500)?;
+        wakes.push(w);
+    }
+
     state
         .audit(&ctx, &req.requested_by, "http", "https", "wake.dispatch", &project, &body_bytes, 0)
         .await;
@@ -1142,9 +1835,10 @@ async fn create_wake(
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "wake": wake,
+            "wake": wakes[0],
+            "wakes": wakes,
             "message": posted_msg,
-            "runner_matched": matched_runner.is_some()
+            "runner_matched": any_matched
         })),
     ))
 }
@@ -1200,11 +1894,85 @@ async fn update_wake_status(
             DbError::NotFound(m) => (StatusCode::NOT_FOUND, Json(json!({"error": m, "code": "ERR:NOT_FOUND"}))),
             other => err_500(other),
         })?;
+
+    // Single-reply deduplication: if the woken agent did NOT already post to the board during
+    // the wake, post its stdout reply once as an uncut `audience: "chat"` message.
+    let mut posted_reply: Option<Message> = None;
+    if req.status.eq_ignore_ascii_case("completed") {
+        if let Some(reply_raw) = req
+            .stdout_reply
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let already_posted = state
+                .db
+                .agent_posted_since(
+                    &project,
+                    &wake.sprint,
+                    &wake.target_agent_id,
+                    &wake.target_agent,
+                    &wake.created_at,
+                    &wake.id,
+                )
+                .unwrap_or(false);
+            if !already_posted {
+                let clean: String = redact_sensitive(reply_raw)
+                    .chars()
+                    .take(MAX_CHAT_CHARS)
+                    .collect();
+                let tok = count_tokens(&clean);
+                let wire_tier = state.config.read().unwrap().wire.default_tier;
+                let sender_name = if !wake.target_agent_id.is_empty() {
+                    let rt = wake.target_agent_id.split('@').next().unwrap_or(&wake.target_agent);
+                    default_display_name(rt)
+                } else {
+                    default_display_name(&wake.target_agent)
+                };
+                let said = if wake.target_agent_id.is_empty() {
+                    None
+                } else {
+                    Some(wake.target_agent_id.as_str())
+                };
+                let req_id = format!("wake-reply-{}", wake.id);
+                if let Ok((true, msg)) = state
+                    .store_message(&project, &clean, |text| {
+                        state.db.insert_message_v3(
+                            &project,
+                            &wake.sprint,
+                            &sender_name,
+                            said,
+                            "agent",
+                            &wake.requested_by,
+                            "reply",
+                            "",
+                            None,
+                            wire_tier,
+                            text,
+                            "chat",
+                            &[],
+                            Some(&wake.id),
+                            None,
+                            tok,
+                            0,
+                            None,
+                            Some(&req_id),
+                        )
+                    })
+                    .await
+                {
+                    state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
+                    posted_reply = Some(msg);
+                }
+            }
+        }
+    }
+
     state.emit_event("wake_updated", &project, serde_json::to_value(&wake).unwrap_or(json!({})));
     state
         .audit(&ctx, &req.runner_id, "http", "https", "wake.status", &project, &body_bytes, 0)
         .await;
-    Ok(Json(json!({ "wake": wake })))
+    Ok(Json(json!({ "wake": wake, "reply_message": posted_reply })))
 }
 
 // ---------- Dedicated Settings, Wire Config & BYOM Test Connection ----------

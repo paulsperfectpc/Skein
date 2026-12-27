@@ -109,10 +109,15 @@ pub async fn run_hook(
         }
     }
 
+    let (agent_id, display_name, canon_runtime, computer) =
+        client.resolve_agent_identity(runtime_override, None);
+
     let payload = json!({
         "session_id": session_id,
-        "agent_name": client.cfg.agent_name,
-        "agent_runtime": runtime_override.unwrap_or(&client.cfg.agent_runtime),
+        "agent_id": agent_id,
+        "agent_name": display_name,
+        "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
+        "computer": computer,
         "device_fp": compute_device_fingerprint(),
         "prompt_text": prompt_text,
         "tool_name": tool_name,
@@ -138,32 +143,69 @@ pub async fn run_hook(
 
     match fast_client.post_json(&path, &payload).await {
         Ok(resp) => {
+            let pending_chat: Vec<String> = resp
+                .get("pending_messages")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| {
+                            let sender = m["sender"].as_str().unwrap_or("User");
+                            let text = m["text"].as_str()?;
+                            Some(format!("[Skein chat from {sender}] {text}"))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             if is_antigravity {
-                if event.contains("start") {
-                    if let Some(ctx) = resp
-                        .get("context")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        println!(
-                            "{}",
-                            json!({
-                                "injectSteps": [{
-                                    "systemMessage": { "systemMessage": ctx }
-                                }]
-                            })
-                        );
-                    } else {
-                        println!("{{}}");
+                let mut combined = resp
+                    .get("context")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("")
+                    .to_string();
+                if !pending_chat.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push_str("\n\n");
                     }
+                    combined.push_str(&pending_chat.join("\n"));
+                }
+                if !combined.is_empty() && (event.contains("start") || !pending_chat.is_empty()) {
+                    println!(
+                        "{}",
+                        json!({
+                            "injectSteps": [{
+                                "systemMessage": { "systemMessage": combined }
+                            }]
+                        })
+                    );
                 } else {
                     println!("{{}}");
                 }
+            } else if event.eq_ignore_ascii_case("stop") && !pending_chat.is_empty() {
+                // Claude Code Stop hook: surface unread chat message immediately when a turn finishes.
+                println!(
+                    "{}",
+                    json!({
+                        "decision": "block",
+                        "reason": format!(
+                            "New Skein chat message arrived while you were working:\n{}\nReply via `board_post`.",
+                            pending_chat.join("\n")
+                        )
+                    })
+                );
             } else if event.contains("start") {
                 if let Some(ctx) = resp.get("context").and_then(|v| v.as_str()) {
                     if !ctx.trim().is_empty() {
                         println!("{ctx}");
                     }
+                }
+                for msg in &pending_chat {
+                    println!("{msg}");
+                }
+            } else if !pending_chat.is_empty() {
+                for msg in &pending_chat {
+                    println!("{msg}");
                 }
             }
         }

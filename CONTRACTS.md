@@ -531,6 +531,40 @@ CREATE TABLE IF NOT EXISTS project_keys (
 | `skein skills list\|sync\|bootstrap\|evolve\|revert ...` | Manage canonical skills & compile `AGENTS.md` (managed fence) + `.agents/` + `.claude/` + `.gemini/` |
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
-| `skein mcp` | Run 11-tool stdio MCP server (identical schema to Hub `POST /mcp`) |
+| `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 11-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
+| `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer |
+
+---
+
+## 9. v3.0 Phase 0 & Phase 1b Extensions (Additive — 100% Backward-Compatible)
+
+### 9.1 Phase 0: Signed Wake Frames, Authenticated NATS & `strict` Default
+- **Default Security Mode:** New installs default to **`strict`** (`SecurityMode::Strict`, `SKEIN_SECURITY_MODE=strict`). Existing `open` installs emit a startup warning and return `security_warning: String` in `GET /api/v1/info`.
+- **Authenticated Internal NATS:** Default `docker-compose.yml` and `deploy/docker-compose.yml` no longer publish host ports `4222` or `8222`, and always run NATS with token authentication (`SKEIN_NATS_TOKEN` or auto-generated token in shared volume `nats_auth:/run/skein-nats/token`). Local managed `nats-server` sidecars generate and enforce `<data_dir>/nats.token` (`0600`).
+- **Per-Runner Wake Signing Key (`skn_wk_<64hex>`):**
+  - Provisioned on device approval (`POST /api/v1/admin/devices/{id}/approve` returns `runner_id` + `wake_key`) or directly via `POST /api/v1/admin/runners/{runner_id}/key` (admin-only, returns `{runner_id, wake_key, nats_token}`). Stored sealed under `master_key` in `wake_runners.wake_key_enc`; cleared on device revocation.
+  - Every wake delivered over NATS (`skein.<project>.wake.<target>`) AND HTTP pickup (`POST /api/v1/runners/heartbeat` -> `pending_wakes`) is wrapped in **`SignedWakeFrame`**:
+    `{v: 1, wake: WakeRequest, runner_id, issued_at, nonce, sig}` where `sig = HMAC-SHA256(wake_key, canonical_json(v, runner_id, issued_at, nonce, wake.*))`.
+  - Runners strictly refuse unsigned, malformed, wrong-key, wrong-runner, or `>60s` old frames over NATS and HTTP alike. `POST /api/v1/projects/:p/wakes/:id/status` with `status: "running"` performs atomic wake-claim CAS (`409 ERR:WAKE_ALREADY_CLAIMED` on duplicate claim).
+
+### 9.2 Phase 1b: Agent Identity, Awake Heartbeats, Unified Roster, Send, Replies & Durable Files
+- **Canonical Identity (`agent_id`):** `<runtime>@<computer_slug>` (e.g. `claude@macbook`, `gemini@macbook`) with a separate `display_name`. Hooks (`skein hook`), MCP (`skein mcp`), and runner (`skein runner`) all emit the same `agent_id`.
+- **Awake Heartbeats:** `skein mcp` sends `POST /api/v1/projects/:p/presence/heartbeat` every **15s** while open (`status: "awake"`) and `status: "offline"` on clean EOF. Hooks and Hub `POST /mcp` calls passively update `agent_last_seen` (`last_seen_at`, `last_session_id`). Hub expires stale presence after **45s** and emits `agents_updated`.
+- **Unified Roster (`GET /api/v1/projects/:p/agents`):** Merges configured `project_agents`, live heartbeats, online runners, `agent_last_seen`, and historical `sessions` rows into:
+  `{agent_id, display_name, runtime, computer, configured: bool, state: "awake"|"wakeable"|"offline", last_seen_at?, last_session_id?, runner_id?, ...legacy v2.1 fields}`.
+- **Unified Send (`POST /api/v1/projects/:p/send`):**
+  - Body: `{sprint?: "s1", targets: ["*"] | [agent_id], sender?, sender_type?, text, files?: ["#o..."], reply_to?, request_id?}`.
+  - Response (`201`): `{message: Message (audience="chat"), deliveries: [{id, agent_id, status: "delivered"|"waking"|"queued", wake_id?, fallback_wake_at?}]}`.
+  - `targets: ["*"]` expands to every distinct awake/wakeable agent on the roster (or all configured agents if none online).
+  - Awake agents get `delivered` + a **20s fallback wake timer** (cancelled automatically when acked via hook pickup, `board_sync`, `GET /api/v1/projects/:p/inbox?agent_id=...`, or `POST /api/v1/projects/:p/deliveries/:id/ack`).
+  - Wakeable agents get an immediate signed wake with `resume_session_id` auto-filled from `sessions`. Guests lacking `can_wake_runners` can still post chat (`can_post_board`) without waking host runners.
+- **Single-Reply Dedupe & Message Audience:**
+  - `Message.audience: "chat" | "internal"` (assigned authoritatively by Hub; filterable via `GET /api/v1/projects/:p/messages?audience=chat|internal|all`).
+  - `audience == "chat"` messages (to/from people) are **never cut or spilled at 280 chars** (safety cap `65536` chars). Wire Tiers `T0`–`T3` remain enforced on `audience == "internal"` agent chatter.
+  - Runners send optional `stdout_reply` in `POST /api/v1/projects/:p/wakes/:id/status` (`status: "completed"`). The Hub atomically drops `stdout_reply` if the agent already posted during the wake; otherwise posts it once as an uncut `audience: "chat"` reply.
+- **Durable Working Files (`ScratchObject.kind: "file" | "overflow"`):**
+  - `kind: "file"` (uploaded files): `ttl_secs = 0`, `expires_at_epoch = 0`, **never expires and never evicted**. If quota is full (after reclaiming any `overflow`), upload is refused with **`507 ERR:STORAGE_FULL`**.
+  - `kind: "overflow"` (internal agent auto-spill stubs): retains 72h TTL and LRU eviction strictly among `overflow` rows. Filter via `GET /api/v1/projects/:p/scratch?kind=file|overflow|all`.
+- **New WS / SSE Event:** `delivery_updated` (relayed to guests with `can_read_board`).
 | `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
 | `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |

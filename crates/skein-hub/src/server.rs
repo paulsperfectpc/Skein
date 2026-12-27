@@ -227,15 +227,42 @@ impl HubState {
         ttl_secs: Option<u64>,
         pinned: bool,
     ) -> Result<ScratchObject> {
+        self.store_scratch_blob_with_kind(
+            project, filename, raw, task_id, uploader, "file", ttl_secs, pinned,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_scratch_blob_with_kind(
+        &self,
+        project: &str,
+        filename: &str,
+        raw: &[u8],
+        task_id: Option<String>,
+        uploader: &str,
+        kind: &str,
+        ttl_secs: Option<u64>,
+        pinned: bool,
+    ) -> Result<ScratchObject> {
         let sha = sha256_hex(raw);
         let handle = format!("#o{}", &sha[..8]);
         let compressed = zstd::encode_all(raw, 3)?;
-        let ttl = ttl_secs.unwrap_or_else(|| *self.scratch_ttl_secs.read().unwrap());
+        let kind_norm = if kind == "overflow" { "overflow" } else { "file" };
         let now = Utc::now();
+        // Working files (kind="file") NEVER expire and are NEVER evicted.
+        let (ttl, expires_at_epoch) = if kind_norm == "file" {
+            (0u64, 0i64)
+        } else {
+            let t = ttl_secs.unwrap_or_else(|| *self.scratch_ttl_secs.read().unwrap());
+            (t, now.timestamp() + t as i64)
+        };
         // Handles are only 32 bits of the hash, so different content can be made to collide.
-        if self.db.get_scratch_meta(&handle)?.is_some_and(|prev| prev.sha256 != sha) {
+        let prev_existing = self.db.get_scratch_meta(&handle)?;
+        if prev_existing.as_ref().is_some_and(|prev| prev.sha256 != sha) {
             anyhow::bail!("ERR:SCRATCH_COLLISION: another file already uses handle {handle}");
         }
+        let prev_stored = prev_existing.map(|p| p.stored_bytes).unwrap_or(0);
         let mut obj = ScratchObject {
             handle: handle.clone(),
             project: project.to_string(),
@@ -245,24 +272,47 @@ impl HubState {
             stored_bytes: 0,
             task_id,
             uploader: uploader.to_string(),
+            kind: kind_norm.to_string(),
             pinned,
             ttl_secs: ttl,
-            expires_at_epoch: now.timestamp() + ttl as i64,
+            expires_at_epoch,
             created_at: now.to_rfc3339(),
         };
 
+        let max_bytes = *self.scratch_max_bytes.read().unwrap();
         // Write compressed blob strictly to dedicated Scratch Workspace volume/directory
         // (zero double-storage in JetStream; NATS broadcasts instant handle notifications!)
         {
             let _no_rotation = self.dek_lock.read().unwrap();
             let stored = self.seal_blob(project, compressed)?;
             obj.stored_bytes = stored.len() as u64;
+            if kind_norm == "file" {
+                let (used_now, _) = self.db.scratch_usage()?;
+                let projected = used_now.saturating_sub(prev_stored).saturating_add(obj.stored_bytes);
+                if projected > max_bytes {
+                    // Try reclaiming overflow space first (never evicting working files!).
+                    let overflow_budget = max_bytes.saturating_sub(obj.stored_bytes);
+                    let evicted = self.db.evict_scratch_to_fit(overflow_budget)?;
+                    for ev in evicted {
+                        let _ = std::fs::remove_file(self.blob_path(&ev.handle));
+                    }
+                    let (used_after, _) = self.db.scratch_usage()?;
+                    let projected_after = used_after
+                        .saturating_sub(prev_stored)
+                        .saturating_add(obj.stored_bytes);
+                    if projected_after > max_bytes {
+                        anyhow::bail!(
+                            "ERR:STORAGE_FULL: storage limit ({}) reached; delete old files or raise the storage limit in Settings",
+                            format_bytes_human(max_bytes)
+                        );
+                    }
+                }
+            }
             std::fs::write(self.blob_path(&obj.handle), stored)?;
             self.db.upsert_scratch_meta(&obj)?;
         }
 
-        // Enforce flexible quota cap via LRU eviction of oldest unpinned blobs
-        let max_bytes = *self.scratch_max_bytes.read().unwrap();
+        // Enforce quota cap via LRU eviction strictly on `kind = 'overflow'` blobs (never working files!).
         let evicted = self.db.evict_scratch_to_fit(max_bytes)?;
         for ev in evicted {
             self.remove_scratch_storage(&ev).await;
@@ -277,6 +327,7 @@ impl HubState {
                     &json!({
                         "handle": obj.handle,
                         "filename": obj.filename,
+                        "kind": obj.kind,
                         "raw_bytes": obj.raw_bytes,
                         "uploader": obj.uploader,
                         "task_id": obj.task_id
@@ -805,11 +856,53 @@ async fn get_kickoff(
     ))
 }
 
+pub(crate) const MAX_CHAT_CHARS: usize = 65_536;
+
+/// Authoritatively classifies every message into `chat` (people & agents talking to people)
+/// vs `internal` (agent-to-agent wire traffic).
+pub(crate) fn classify_audience(
+    state: &HubState,
+    project: &str,
+    sender_type: &str,
+    recipient: &str,
+    reply_to: Option<i64>,
+    wake_id: Option<&str>,
+    tag: &str,
+) -> &'static str {
+    if sender_type == "human" || sender_type == "guest" {
+        return "chat";
+    }
+    if wake_id.is_some_and(|w| !w.trim().is_empty()) {
+        return "chat";
+    }
+    if matches!(tag, "WAKE" | "WAKE-REPLY" | "QUESTION") {
+        return "chat";
+    }
+    let rec_low = recipient.trim().to_ascii_lowercase();
+    if matches!(rec_low.as_str(), "user" | "paul" | "human" | "everyone" | "*") {
+        return "chat";
+    }
+    if let Some(parent_id) = reply_to {
+        if state
+            .db
+            .get_message_audience(project, parent_id)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("chat")
+        {
+            return "chat";
+        }
+    }
+    "internal"
+}
+
 #[derive(Deserialize)]
 struct MessagesQuery {
     sprint: Option<String>,
     after: Option<i64>,
     to: Option<String>,
+    audience: Option<String>,
     limit: Option<usize>,
     mode: Option<String>,
 }
@@ -833,7 +926,14 @@ async fn list_messages(
         return Ok(Json(json!({ "messages": items, "cursor": cursor, "mode": "index" })));
     }
     let msgs = state
-        .messages(&project, q.sprint.as_deref(), after, to.as_deref(), limit)
+        .messages_filtered(
+            &project,
+            q.sprint.as_deref(),
+            after,
+            to.as_deref(),
+            q.audience.as_deref(),
+            limit,
+        )
         .map_err(err_500)?;
     Ok(Json(json!({ "messages": msgs, "cursor": cursor, "mode": "full" })))
 }
@@ -890,84 +990,113 @@ async fn post_message(
         }
     }
 
-    let allow_t3 = ctx.allow_t3 || req.sender_type == "human";
-    let allow_spill = wire_cfg.auto_spill
-        && guest
-            .as_ref()
-            .is_none_or(|g| g.0 .0.scopes.can_use_scratch);
-    let decision = evaluate_wire_guardrail(
-        &req.text,
-        effective_tier,
+    let audience = classify_audience(
+        &state,
+        &project,
         &req.sender_type,
-        allow_t3,
-        allow_spill,
+        &req.recipient,
+        req.reply_to,
+        req.wake_id.as_deref(),
         &req.tag,
-        req.task_id.as_deref(),
     );
 
-    let (final_text, spilled_handle, tokens_actual, wire_saved, scratch_saved) = match decision {
-        GuardrailOutcome::Allow {
-            text,
-            tokens_actual,
-            baseline_tokens,
-        } => (
-            text,
-            None,
-            tokens_actual,
-            baseline_tokens.saturating_sub(tokens_actual),
-            0,
-        ),
-        GuardrailOutcome::SpillToScratch {
-            stub_prefix,
-            full_body,
-            raw_tokens,
-        } => {
-            if is_guest(&ctx) {
-                guest_scratch_room(&state, full_body.len()).map_err(|m| {
-                    api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
-                })?;
-            }
-            let fname = format!("spill_{}.txt", Utc::now().timestamp_millis());
-            let obj = state
-                .store_scratch_blob(
-                    &project,
-                    &fname,
-                    full_body.as_bytes(),
-                    req.task_id.clone(),
-                    &req.sender,
-                    None,
-                    false,
-                )
-                .await
-                .map_err(err_500)?;
-            let stub = build_spill_stub(&stub_prefix, &obj.handle, full_body.len(), effective_tier);
-            let stub_tokens = count_tokens(&stub);
-            let saved = raw_tokens.saturating_sub(stub_tokens);
-            (stub, Some(obj.handle), stub_tokens, saved, 0)
-        }
-        GuardrailOutcome::Reject {
-            code,
-            message,
-            limit,
-        } => {
-            let status = if code == "ERR:TIER_FORBIDDEN" {
-                StatusCode::FORBIDDEN
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            };
+    let (final_text, spilled_handle, tokens_actual, wire_saved, scratch_saved) = if audience == "chat" {
+        // Messages to or from a person are NEVER cut or spilled at 280 chars.
+        let cleaned = redact_sensitive(&req.text).trim().to_string();
+        if cleaned.chars().count() > MAX_CHAT_CHARS {
             return Err((
-                status,
-                Json(json!({"error": message, "code": code, "limit": limit, "hint": "USE_SCRATCH"})),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": format!("chat message exceeds safety limit of {MAX_CHAT_CHARS} chars"),
+                    "code": "ERR:MAX_CHARS",
+                    "limit": MAX_CHAT_CHARS
+                })),
             ));
+        }
+        let tok = count_tokens(&cleaned);
+        (cleaned, None, tok, 0, 0)
+    } else {
+        let allow_t3 = ctx.allow_t3 || req.sender_type == "human";
+        let allow_spill = wire_cfg.auto_spill
+            && guest
+                .as_ref()
+                .is_none_or(|g| g.0 .0.scopes.can_use_scratch);
+        let decision = evaluate_wire_guardrail(
+            &req.text,
+            effective_tier,
+            &req.sender_type,
+            allow_t3,
+            allow_spill,
+            &req.tag,
+            req.task_id.as_deref(),
+        );
+
+        match decision {
+            GuardrailOutcome::Allow {
+                text,
+                tokens_actual,
+                baseline_tokens,
+            } => (
+                text,
+                None,
+                tokens_actual,
+                baseline_tokens.saturating_sub(tokens_actual),
+                0,
+            ),
+            GuardrailOutcome::SpillToScratch {
+                stub_prefix,
+                full_body,
+                raw_tokens,
+            } => {
+                if is_guest(&ctx) {
+                    guest_scratch_room(&state, full_body.len()).map_err(|m| {
+                        api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
+                    })?;
+                }
+                let fname = format!("spill_{}.txt", Utc::now().timestamp_millis());
+                let obj = state
+                    .store_scratch_blob_with_kind(
+                        &project,
+                        &fname,
+                        full_body.as_bytes(),
+                        req.task_id.clone(),
+                        &req.sender,
+                        "overflow",
+                        None,
+                        false,
+                    )
+                    .await
+                    .map_err(err_500)?;
+                let stub = build_spill_stub(&stub_prefix, &obj.handle, full_body.len(), effective_tier);
+                let stub_tokens = count_tokens(&stub);
+                let saved = raw_tokens.saturating_sub(stub_tokens);
+                (stub, Some(obj.handle), stub_tokens, saved, 0)
+            }
+            GuardrailOutcome::Reject {
+                code,
+                message,
+                limit,
+            } => {
+                let status = if code == "ERR:TIER_FORBIDDEN" {
+                    StatusCode::FORBIDDEN
+                } else {
+                    StatusCode::UNPROCESSABLE_ENTITY
+                };
+                return Err((
+                    status,
+                    Json(json!({"error": message, "code": code, "limit": limit, "hint": "USE_SCRATCH"})),
+                ));
+            }
         }
     };
 
     let (created, msg) = state
         .store_message(&project, &final_text, |text| {
-            state.db.insert_message(
+            state.db.insert_message_v3(
                 &project,
                 &req.sprint,
                 &req.sender,
+                req.sender_agent_id.as_deref(),
                 &req.sender_type,
                 &req.recipient,
                 &req.kind,
@@ -975,6 +1104,9 @@ async fn post_message(
                 req.task_id.as_deref(),
                 effective_tier,
                 text,
+                audience,
+                &req.attachments,
+                req.wake_id.as_deref(),
                 spilled_handle.as_deref(),
                 tokens_actual,
                 wire_saved + scratch_saved,
@@ -1051,6 +1183,9 @@ async fn sync_snapshot(
     let agent = q.agent.as_deref().map(|a| guest_name(&ctx, a));
     let sprint = q.sprint.unwrap_or_else(|| "s1".to_string());
     let after = q.after.unwrap_or(0);
+    if let Some(ref ag) = agent {
+        let _ = state.db.drain_agent_inbox(&project, ag, true);
+    }
     let tasks = state
         .db
         .list_tasks(&project, Some(&sprint), None, None)
@@ -1254,12 +1389,58 @@ async fn post_heartbeat(
     let path = format!("/api/v1/projects/{project}/presence/heartbeat");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    let agent_id = guest_name(&ctx, &req.agent_id);
+    let parsed_id = skein_core::skills::parse_agent_id(&agent_id);
+    let runtime = if !req.runtime.trim().is_empty() {
+        skein_core::skills::canonical_runtime(&req.runtime)
+    } else if let Some((rt, _)) = &parsed_id {
+        rt.clone()
+    } else {
+        skein_core::skills::canonical_runtime(&agent_id)
+    };
+    let computer = req
+        .computer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(skein_core::skills::slugify)
+        .or_else(|| parsed_id.as_ref().map(|(_, c)| c.clone()))
+        .unwrap_or_default();
+    let display_name = req
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| skein_core::skills::default_display_name(&runtime));
+
+    if req.status.eq_ignore_ascii_case("offline") {
+        state
+            .presence
+            .write()
+            .unwrap()
+            .remove(&(project.clone(), agent_id.clone()));
+        let _ = state.db.touch_agent_last_seen(
+            &project,
+            &agent_id,
+            &display_name,
+            &runtime,
+            &computer,
+            req.session_id.as_deref(),
+        );
+        state.emit_event("agents_updated", &project, json!({"agent_id": agent_id, "state": "offline"}));
+        return Ok(Json(json!({ "agent_id": agent_id, "status": "offline" })));
+    }
+
     let entry = PresenceEntry {
-        agent_id: guest_name(&ctx, &req.agent_id),
+        agent_id: agent_id.clone(),
+        display_name: display_name.clone(),
         project: project.clone(),
         status: req.status,
         model: req.model,
-        runtime: req.runtime,
+        runtime: runtime.clone(),
+        computer: computer.clone(),
+        session_id: req.session_id.clone(),
         current_task: req.current_task,
         wire_tier: req.wire_tier,
         device_fp: ctx.device_fp,
@@ -1270,10 +1451,19 @@ async fn post_heartbeat(
         .write()
         .unwrap()
         .insert((project.clone(), entry.agent_id.clone()), entry.clone());
+    let _ = state.db.touch_agent_last_seen(
+        &project,
+        &entry.agent_id,
+        &display_name,
+        &runtime,
+        &computer,
+        entry.session_id.as_deref(),
+    );
     if let Some(nats) = &state.nats {
         let _ = nats.put_presence_kv(&entry).await;
     }
     state.emit_event("presence", &project, serde_json::to_value(&entry).unwrap_or(json!({})));
+    state.emit_event("agents_updated", &project, json!({"agent_id": entry.agent_id, "state": "awake"}));
     Ok(Json(json!({ "agent": entry })))
 }
 
@@ -1418,14 +1608,23 @@ async fn resize_scratch_config(
     scratch_config(&state)
 }
 
+#[derive(Deserialize)]
+struct ListScratchQuery {
+    kind: Option<String>,
+}
+
 async fn list_scratch(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    Query(q): Query<ListScratchQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/scratch");
     let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let objects = state.db.list_scratch(Some(&project)).map_err(err_500)?;
+    let objects = state
+        .db
+        .list_scratch_filtered(Some(&project), q.kind.as_deref())
+        .map_err(err_500)?;
     let used_bytes = if is_guest(&ctx) {
         objects.iter().map(|o| o.stored_bytes).sum()
     } else {
@@ -1476,7 +1675,14 @@ async fn upload_scratch(
     let obj = state
         .store_scratch_blob(&project, &filename, &body, q.task_id, &uploader, ttl_secs, pin)
         .await
-        .map_err(err_500)?;
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("ERR:STORAGE_FULL") {
+                api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:STORAGE_FULL", msg)
+            } else {
+                err_500(e)
+            }
+        })?;
     state
         .audit(&ctx, &uploader, "http", "nats", "scratch.put", &project, &body, 0)
         .await;
@@ -1718,6 +1924,42 @@ async fn handle_memory_hook(
         payload.device_fp.clone()
     };
 
+    let hook_computer = payload
+        .computer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(skein_core::skills::slugify)
+        .or_else(|| {
+            payload
+                .agent_id
+                .as_deref()
+                .and_then(skein_core::skills::parse_agent_id)
+                .map(|(_, c)| c)
+        })
+        .unwrap_or_else(|| "workstation".to_string());
+    let hook_runtime = skein_core::skills::canonical_runtime(&payload.agent_runtime);
+    let hook_agent_id = payload
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| skein_core::skills::build_agent_id(&hook_runtime, &hook_computer));
+    let _ = state.db.touch_agent_last_seen(
+        &project,
+        &hook_agent_id,
+        &payload.agent_name,
+        &hook_runtime,
+        &hook_computer,
+        Some(&payload.session_id),
+    );
+    let drain_pending = |st: &HubState, proj: &str, aid: &str| -> Vec<DeliveryRecord> {
+        let mut items = st.db.drain_agent_inbox(proj, aid, true).unwrap_or_default();
+        st.open(proj, items.iter_mut().map(|d| &mut d.text));
+        items
+    };
+
     match event.to_ascii_lowercase().as_str() {
         "session_start" | "session-start" => {
             let clean_init = payload.prompt_text.as_deref().map(redact_sensitive);
@@ -1727,11 +1969,13 @@ async fn handle_memory_hook(
                     .map(|t| state.seal(&project, &t))
                     .transpose()
                     .map_err(err_500)?;
-                state.db.upsert_session(
+                state.db.upsert_session_with_identity(
                     &payload.session_id,
                     &project,
                     &payload.agent_runtime,
                     &payload.agent_name,
+                    &hook_agent_id,
+                    &hook_computer,
                     &fp,
                     sealed.as_deref(),
                 )
@@ -1744,19 +1988,23 @@ async fn handle_memory_hook(
                 .search_memory_index(&project, None, None, 12)
                 .unwrap_or_default();
             let context = format_session_start_context(&project, &summaries, &recent_obs);
+            let pending = drain_pending(&state, &project, &hook_agent_id);
             Ok(Json(json!({
                 "session": sess,
                 "context": context,
                 "recent_observations": recent_obs,
-                "latest_summaries": summaries
+                "latest_summaries": summaries,
+                "pending_messages": pending
             })))
         }
         "user_prompt_submit" | "user-prompt" | "user-prompt-submit" => {
-            let _ = state.db.upsert_session(
+            let _ = state.db.upsert_session_with_identity(
                 &payload.session_id,
                 &project,
                 &payload.agent_runtime,
                 &payload.agent_name,
+                &hook_agent_id,
+                &hook_computer,
                 &fp,
                 None,
             );
@@ -1780,17 +2028,25 @@ async fn handle_memory_hook(
             }
             state.open(&project, [&mut saved.prompt_text]);
             state.emit_event("memory", &project, json!({"kind": "prompt", "record": saved}));
-            Ok(Json(json!({ "prompt": saved })))
+            let pending = drain_pending(&state, &project, &hook_agent_id);
+            Ok(Json(json!({ "prompt": saved, "pending_messages": pending })))
         }
         "post_tool_use" | "post-tool" | "post_tool_use_failure" | "post-tool-failure" => {
             if ByomWorker::should_ignore_tool(&mem_cfg, &payload) {
-                return Ok(Json(json!({ "skipped": true, "reason": "filtered_low_signal_or_ignored_glob" })));
+                let pending = drain_pending(&state, &project, &hook_agent_id);
+                return Ok(Json(json!({
+                    "skipped": true,
+                    "reason": "filtered_low_signal_or_ignored_glob",
+                    "pending_messages": pending
+                })));
             }
-            let _ = state.db.upsert_session(
+            let _ = state.db.upsert_session_with_identity(
                 &payload.session_id,
                 &project,
                 &payload.agent_runtime,
                 &payload.agent_name,
+                &hook_agent_id,
+                &hook_computer,
                 &fp,
                 None,
             );
@@ -1861,11 +2117,13 @@ async fn handle_memory_hook(
         }
         "stop" | "session_end" | "session-end" => {
             let is_end = event.contains("end");
-            let _ = state.db.upsert_session(
+            let _ = state.db.upsert_session_with_identity(
                 &payload.session_id,
                 &project,
                 &payload.agent_runtime,
                 &payload.agent_name,
+                &hook_agent_id,
+                &hook_computer,
                 &fp,
                 None,
             );
@@ -1931,12 +2189,18 @@ async fn handle_memory_hook(
             )
             .await;
 
+            let pending = if is_end {
+                Vec::new()
+            } else {
+                drain_pending(&state, &project, &hook_agent_id)
+            };
             Ok(Json(json!({
                 "summary": summary,
                 "completed": is_end,
                 "byom_tokens": byom_tokens,
                 "primary_quota_tokens": primary_tokens,
-                "skills_evolved": evolved_skills.len()
+                "skills_evolved": evolved_skills.len(),
+                "pending_messages": pending
             })))
         }
         other => Err((

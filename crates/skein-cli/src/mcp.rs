@@ -1,21 +1,104 @@
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+use skein_core::skills::detect_runtime_from_client_info;
 
 use crate::client::{require_str, SkeinClient};
 
-/// Runs the minimal 7-tool stdio JSON-RPC 2.0 MCP server (`skein mcp`) for
+#[derive(Clone)]
+struct McpIdentity {
+    agent_id: String,
+    display_name: String,
+    runtime: String,
+    computer: String,
+    explicit_runtime: bool,
+    project: String,
+}
+
+/// Runs the minimal 11-tool stdio JSON-RPC 2.0 MCP server (`skein mcp`) for
 /// Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, and Windsurf.
-pub async fn run_mcp_server(client: SkeinClient) -> Result<()> {
-    let stdin = io::stdin();
+/// Lives for the duration of the agent session and sends a 15-second awake heartbeat to the Hub.
+pub async fn run_mcp_server(
+    client: SkeinClient,
+    runtime_override: Option<String>,
+    project_override: Option<String>,
+    agent_override: Option<String>,
+) -> Result<()> {
+    let explicit_runtime = runtime_override
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let (agent_id, display_name, runtime, computer) = client.resolve_agent_identity(
+        runtime_override.as_deref(),
+        agent_override.as_deref(),
+    );
+    let project = client.resolve_project(project_override.as_deref());
+    let identity = Arc::new(RwLock::new(McpIdentity {
+        agent_id,
+        display_name,
+        runtime,
+        computer,
+        explicit_runtime,
+        project,
+    }));
+
+    // Background 15-second awake heartbeat task (runs for the exact lifetime of `skein mcp`).
+    let hb_stop = Arc::new(tokio::sync::Notify::new());
+    let sent_awake = Arc::new(AtomicBool::new(false));
+    let hb_client = SkeinClient {
+        cfg: client.cfg.clone(),
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_millis(1200))
+            .build()
+            .unwrap_or_default(),
+    };
+    let hb_task = {
+        let id_c = identity.clone();
+        let stop_c = hb_stop.clone();
+        let sent_c = sent_awake.clone();
+        tokio::spawn(async move {
+            // Brief initial yield so `initialize` (which carries clientInfo.name) can refine runtime first.
+            tokio::select! {
+                _ = stop_c.notified() => return,
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+            loop {
+                let snap = id_c.read().unwrap().clone();
+                let res = hb_client
+                    .post_json(
+                        &format!("/api/v1/projects/{}/presence/heartbeat", snap.project),
+                        &json!({
+                            "agent_id": snap.agent_id,
+                            "display_name": snap.display_name,
+                            "runtime": snap.runtime,
+                            "computer": snap.computer,
+                            "status": "awake",
+                            "wire_tier": "T1"
+                        }),
+                    )
+                    .await;
+                if res.is_ok() {
+                    sent_c.store(true, Ordering::Relaxed);
+                }
+                tokio::select! {
+                    _ = stop_c.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => {}
+                }
+            }
+        })
+    };
+
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = io::stdout();
 
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l) => l,
-            Err(_) => break,
-        };
+    while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -43,18 +126,42 @@ pub async fn run_mcp_server(client: SkeinClient) -> Result<()> {
         }
 
         let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
-                    "serverInfo": {
-                        "name": "skein",
-                        "version": env!("CARGO_PKG_VERSION")
+            "initialize" => {
+                // Auto-detect runtime from MCP clientInfo.name when `--runtime` was not supplied!
+                if let Some(cname) = req
+                    .get("params")
+                    .and_then(|p| p.get("clientInfo"))
+                    .and_then(|ci| ci.get("name"))
+                    .and_then(|v| v.as_str())
+                {
+                    let should_update = !identity.read().unwrap().explicit_runtime;
+                    if should_update {
+                        if let Some(detected_rt) = detect_runtime_from_client_info(cname) {
+                            let (aid, disp, rt, comp) = client.resolve_agent_identity(
+                                Some(&detected_rt),
+                                agent_override.as_deref(),
+                            );
+                            let mut guard = identity.write().unwrap();
+                            guard.agent_id = aid;
+                            guard.display_name = disp;
+                            guard.runtime = rt;
+                            guard.computer = comp;
+                        }
                     }
                 }
-            }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": {
+                            "name": "skein",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                })
+            }
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -64,7 +171,12 @@ pub async fn run_mcp_server(client: SkeinClient) -> Result<()> {
                 let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                 let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
                 let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                match dispatch_tool(&client, name, &args).await {
+                // Keep heartbeat project aligned if the agent works in an explicit project argument.
+                if let Some(p) = args.get("project").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
+                    identity.write().unwrap().project = client.resolve_project(Some(p));
+                }
+                let snap = identity.read().unwrap().clone();
+                match dispatch_tool(&client, &snap, name, &args).await {
                     Ok(mut text) => {
                         if client.cfg.mcp_stats_footer {
                             if let Ok(m) = client.get_json("/api/v1/metrics").await {
@@ -105,6 +217,33 @@ pub async fn run_mcp_server(client: SkeinClient) -> Result<()> {
 
         writeln!(stdout, "{response}")?;
         stdout.flush()?;
+    }
+
+    // Session closed: stop heartbeat task and mark offline immediately if we were awake on the Hub.
+    hb_stop.notify_waiters();
+    let _ = hb_task.await;
+    if sent_awake.load(Ordering::Relaxed) {
+        let snap = identity.read().unwrap().clone();
+        let off_client = SkeinClient {
+            cfg: client.cfg.clone(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_millis(500))
+                .build()
+                .unwrap_or_default(),
+        };
+        let _ = off_client
+            .post_json(
+                &format!("/api/v1/projects/{}/presence/heartbeat", snap.project),
+                &json!({
+                    "agent_id": snap.agent_id,
+                    "display_name": snap.display_name,
+                    "runtime": snap.runtime,
+                    "computer": snap.computer,
+                    "status": "offline",
+                    "wire_tier": "T1"
+                }),
+            )
+            .await;
     }
 
     Ok(())
@@ -281,7 +420,12 @@ fn tool_definitions() -> Value {
     ])
 }
 
-async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result<String> {
+async fn dispatch_tool(
+    client: &SkeinClient,
+    identity: &McpIdentity,
+    name: &str,
+    args: &Value,
+) -> Result<String> {
     let project = client.resolve_project(args.get("project").and_then(|v| v.as_str()));
     let sprint = args
         .get("sprint")
@@ -294,7 +438,7 @@ async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result
             let agent = args
                 .get("agent")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&client.cfg.agent_name);
+                .unwrap_or(&identity.agent_id);
             client
                 .get_json(&format!(
                     "/api/v1/projects/{project}/sync?sprint={sprint}&after={after}&agent={agent}"
@@ -303,15 +447,20 @@ async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result
         }
         "board_post" => {
             let text = require_str(args, "text")?;
+            let wake_id = std::env::var("SKEIN_WAKE_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
             let payload = json!({
                 "sprint": sprint,
-                "sender": args.get("sender").and_then(|v| v.as_str()).unwrap_or(&client.cfg.agent_name),
+                "sender": args.get("sender").and_then(|v| v.as_str()).unwrap_or(&identity.display_name),
+                "sender_agent_id": identity.agent_id,
                 "sender_type": "agent",
                 "recipient": args.get("recipient").and_then(|v| v.as_str()).unwrap_or("All"),
                 "kind": args.get("kind").and_then(|v| v.as_str()).unwrap_or("handoff"),
                 "tag": args.get("tag").and_then(|v| v.as_str()).unwrap_or(""),
                 "task_id": args.get("task_id").and_then(|v| v.as_str()),
                 "text": text,
+                "wake_id": wake_id,
                 "request_id": args.get("request_id").and_then(|v| v.as_str())
             });
             client
@@ -323,7 +472,7 @@ async fn dispatch_tool(client: &SkeinClient, name: &str, args: &Value) -> Result
             let agent = args
                 .get("agent")
                 .and_then(|v| v.as_str())
-                .unwrap_or(&client.cfg.agent_name);
+                .unwrap_or(&identity.agent_id);
             let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(30);
             match client
                 .wait_for_message(&project, sprint, agent, after, timeout)

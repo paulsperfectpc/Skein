@@ -137,6 +137,7 @@ impl SkeinDb {
                 project           TEXT NOT NULL,
                 sprint            TEXT NOT NULL DEFAULT 's1',
                 target_agent      TEXT NOT NULL,
+                target_agent_id   TEXT NOT NULL DEFAULT '',
                 runner_id         TEXT NOT NULL DEFAULT '',
                 requested_by      TEXT NOT NULL DEFAULT 'User',
                 prompt            TEXT NOT NULL,
@@ -147,6 +148,32 @@ impl SkeinDb {
                 updated_at        TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_wakes_proj ON wake_requests(project, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_last_seen (
+                project          TEXT NOT NULL,
+                agent_id         TEXT NOT NULL,
+                display_name     TEXT NOT NULL DEFAULT '',
+                runtime          TEXT NOT NULL DEFAULT '',
+                computer         TEXT NOT NULL DEFAULT '',
+                last_session_id  TEXT NOT NULL DEFAULT '',
+                last_seen_epoch  INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (project, agent_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS message_deliveries (
+                id                   TEXT PRIMARY KEY,
+                message_id           INTEGER NOT NULL,
+                project              TEXT NOT NULL,
+                sprint               TEXT NOT NULL DEFAULT 's1',
+                agent_id             TEXT NOT NULL,
+                status               TEXT NOT NULL DEFAULT 'delivered',
+                wake_id              TEXT,
+                fallback_after_epoch INTEGER,
+                created_at           TEXT NOT NULL,
+                updated_at           TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_deliveries_agent ON message_deliveries(project, agent_id, status);
+            CREATE INDEX IF NOT EXISTS idx_deliveries_fallback ON message_deliveries(status, fallback_after_epoch);
 
             CREATE TABLE IF NOT EXISTS project_invites (
                 id                TEXT PRIMARY KEY,
@@ -179,6 +206,10 @@ impl SkeinDb {
         // Additive column migrations for existing v2.0/v2.1 databases (idempotent).
         let _ = conn.execute(
             "ALTER TABLE wake_runners ADD COLUMN wake_key_enc TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wake_requests ADD COLUMN target_agent_id TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -360,8 +391,15 @@ impl SkeinDb {
             let tier_s: String = r.get(5)?;
             Ok(ProjectAgent {
                 project: r.get(0)?,
+                agent_id: String::new(),
                 runtime: r.get(1)?,
                 display_name: r.get(2)?,
+                computer: String::new(),
+                configured: true,
+                state: "offline".to_string(),
+                last_seen_at: None,
+                last_session_id: None,
+                runner_id: None,
                 role_hint: r.get(3)?,
                 enabled: r.get::<_, i64>(4)? != 0,
                 preferred_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
@@ -435,8 +473,15 @@ impl SkeinDb {
             .find(|a| a.runtime == canon)
             .unwrap_or(ProjectAgent {
                 project: project.to_string(),
+                agent_id: String::new(),
                 runtime: canon,
                 display_name: display,
+                computer: String::new(),
+                configured: true,
+                state: "offline".to_string(),
+                last_seen_at: None,
+                last_session_id: None,
+                runner_id: None,
                 role_hint,
                 enabled: input.enabled,
                 preferred_tier: tier,
@@ -1312,6 +1357,16 @@ impl SkeinDb {
         req: &CreateWakeRequest,
         matched_runner_id: &str,
     ) -> Result<WakeRequest> {
+        self.create_wake_request_for_agent(project, req, "", matched_runner_id)
+    }
+
+    pub fn create_wake_request_for_agent(
+        &self,
+        project: &str,
+        req: &CreateWakeRequest,
+        target_agent_id: &str,
+        matched_runner_id: &str,
+    ) -> Result<WakeRequest> {
         let _ = self.ensure_project(project, None, WireTier::T1, "")?;
         let now = Utc::now().to_rfc3339();
         let id = format!("wk_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -1324,14 +1379,15 @@ impl SkeinDb {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "INSERT INTO wake_requests
-                 (id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                 (id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
                   resume_session_id, status, result_note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?10)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '', ?11, ?11)",
                 params![
                     id,
                     project,
                     req.sprint,
                     req.target_agent,
+                    target_agent_id,
                     matched_runner_id,
                     req.requested_by,
                     req.prompt,
@@ -1346,6 +1402,7 @@ impl SkeinDb {
             project: project.to_string(),
             sprint: req.sprint.clone(),
             target_agent: req.target_agent.clone(),
+            target_agent_id: target_agent_id.to_string(),
             runner_id: matched_runner_id.to_string(),
             requested_by: req.requested_by.clone(),
             prompt: req.prompt.clone(),
@@ -1360,7 +1417,7 @@ impl SkeinDb {
     pub fn list_wake_requests(&self, project: &str, limit: usize) -> Result<Vec<WakeRequest>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+            "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
                     resume_session_id, status, result_note, created_at, updated_at
              FROM wake_requests WHERE project = ?1 ORDER BY created_at DESC LIMIT ?2",
         )?;
@@ -1371,7 +1428,7 @@ impl SkeinDb {
     pub fn pending_wakes_for_runner(&self, runner: &WakeRunner) -> Result<Vec<WakeRequest>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+            "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
                     resume_session_id, status, result_note, created_at, updated_at
              FROM wake_requests
              WHERE status IN ('queued', 'dispatched')
@@ -1412,7 +1469,7 @@ impl SkeinDb {
         }
         let row = conn
             .query_row(
-                "SELECT id, project, sprint, target_agent, runner_id, requested_by, prompt,
+                "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
                         resume_session_id, status, result_note, created_at, updated_at
                  FROM wake_requests WHERE id = ?1",
                 params![wake_id],
@@ -1420,6 +1477,289 @@ impl SkeinDb {
             )
             .map_err(anyhow::Error::from)?;
         Ok(row)
+    }
+
+    // ---------- v3 Phase 1b: Agent Last-Seen, Session Resume & Message Deliveries ----------
+
+    pub fn touch_agent_last_seen(
+        &self,
+        project: &str,
+        agent_id: &str,
+        display_name: &str,
+        runtime: &str,
+        computer: &str,
+        session_id: Option<&str>,
+    ) -> Result<()> {
+        if agent_id.trim().is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().timestamp();
+        let sid = session_id.unwrap_or("");
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_last_seen
+             (project, agent_id, display_name, runtime, computer, last_session_id, last_seen_epoch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project, agent_id) DO UPDATE SET
+               display_name = CASE WHEN excluded.display_name != '' THEN excluded.display_name ELSE agent_last_seen.display_name END,
+               runtime = CASE WHEN excluded.runtime != '' THEN excluded.runtime ELSE agent_last_seen.runtime END,
+               computer = CASE WHEN excluded.computer != '' THEN excluded.computer ELSE agent_last_seen.computer END,
+               last_session_id = CASE WHEN excluded.last_session_id != '' THEN excluded.last_session_id ELSE agent_last_seen.last_session_id END,
+               last_seen_epoch = MAX(agent_last_seen.last_seen_epoch, excluded.last_seen_epoch)",
+            params![project, agent_id, display_name, runtime, computer, sid, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_agent_last_seen(&self, project: &str) -> Result<Vec<AgentLastSeenRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project, agent_id, display_name, runtime, computer, last_session_id, last_seen_epoch
+             FROM agent_last_seen WHERE project = ?1 ORDER BY last_seen_epoch DESC",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            Ok(AgentLastSeenRecord {
+                project: r.get(0)?,
+                agent_id: r.get(1)?,
+                display_name: r.get(2)?,
+                runtime: r.get(3)?,
+                computer: r.get(4)?,
+                last_session_id: r.get(5)?,
+                last_seen_epoch: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Finds the most recent session ID for `(project, agent_id)` (falling back to runtime if legacy sessions lack `agent_id`).
+    pub fn latest_session_id_for_agent(
+        &self,
+        project: &str,
+        agent_id: &str,
+        runtime: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        if !agent_id.trim().is_empty() {
+            if let Some(sid) = conn
+                .query_row(
+                    "SELECT last_session_id FROM agent_last_seen
+                     WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND last_session_id != ''
+                     ORDER BY last_seen_epoch DESC LIMIT 1",
+                    params![project, agent_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(sid));
+            }
+            if let Some(sid) = conn
+                .query_row(
+                    "SELECT content_session_id FROM sessions
+                     WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2)
+                     ORDER BY started_at_epoch DESC LIMIT 1",
+                    params![project, agent_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                return Ok(Some(sid));
+            }
+        }
+        let canon = canonical_runtime(runtime);
+        let mut stmt = conn.prepare(
+            "SELECT content_session_id, agent_runtime FROM sessions
+             WHERE project = ?1 ORDER BY started_at_epoch DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![project], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for (sid, rt) in rows.flatten() {
+            if canonical_runtime(&rt) == canon {
+                return Ok(Some(sid));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Checks whether an agent already posted a message during a wake (prevents duplicate wake replies).
+    pub fn agent_posted_since(
+        &self,
+        project: &str,
+        sprint: &str,
+        agent_id: &str,
+        target_agent: &str,
+        since_rfc3339: &str,
+        wake_id: &str,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let by_wake: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages
+             WHERE project = ?1 AND wake_id = ?2 AND sender_type = 'agent'",
+            params![project, wake_id],
+            |r| r.get(0),
+        )?;
+        if by_wake > 0 {
+            return Ok(true);
+        }
+        let target_canon = canonical_runtime(if !agent_id.is_empty() {
+            agent_id.split('@').next().unwrap_or(target_agent)
+        } else {
+            target_agent
+        });
+        let mut stmt = conn.prepare(
+            "SELECT sender, sender_agent_id FROM messages
+             WHERE project = ?1 AND sprint = ?2 AND sender_type = 'agent' AND created_at >= ?3",
+        )?;
+        let rows = stmt.query_map(params![project, sprint, since_rfc3339], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for (sender, said) in rows.flatten() {
+            if !agent_id.is_empty() && !said.is_empty() && said.eq_ignore_ascii_case(agent_id) {
+                return Ok(true);
+            }
+            if canonical_runtime(&sender) == target_canon {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_delivery(
+        &self,
+        message_id: i64,
+        project: &str,
+        sprint: &str,
+        agent_id: &str,
+        status: &str,
+        wake_id: Option<&str>,
+        fallback_after_epoch: Option<i64>,
+    ) -> Result<SendDeliveryResult> {
+        let id = format!("dlv_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO message_deliveries
+             (id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            params![id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, now],
+        )?;
+        let fallback_wake_at = fallback_after_epoch.and_then(|e| {
+            DateTime::<Utc>::from_timestamp(e, 0).map(|dt| dt.to_rfc3339())
+        });
+        Ok(SendDeliveryResult {
+            id,
+            agent_id: agent_id.to_string(),
+            status: status.to_string(),
+            wake_id: wake_id.map(str::to_string),
+            fallback_wake_at,
+        })
+    }
+
+    pub fn ack_delivery(&self, project: &str, delivery_id: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE message_deliveries SET status = 'acked', fallback_after_epoch = NULL, updated_at = ?1
+             WHERE project = ?2 AND id = ?3 AND status = 'delivered'",
+            params![now, project, delivery_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Returns undelivered (`status='delivered'`) inbox items for `(project, agent_id)` and marks them `acked` if requested.
+    pub fn drain_agent_inbox(
+        &self,
+        project: &str,
+        agent_id: &str,
+        mark_acked: bool,
+    ) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
+                    m.sender, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+             FROM message_deliveries d
+             JOIN messages m ON m.id = d.message_id
+             WHERE d.project = ?1 AND LOWER(d.agent_id) = LOWER(?2) AND d.status = 'delivered'
+             ORDER BY d.message_id ASC LIMIT 20",
+        )?;
+        let items: Vec<DeliveryRecord> = stmt
+            .query_map(params![project, agent_id], |r| {
+                let att_s: String = r.get(7)?;
+                Ok(DeliveryRecord {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    project: r.get(2)?,
+                    sprint: r.get(3)?,
+                    agent_id: r.get(4)?,
+                    sender: r.get(5)?,
+                    text: r.get(6)?,
+                    files: serde_json::from_str(&att_s).unwrap_or_default(),
+                    status: r.get(8)?,
+                    wake_id: r.get(9)?,
+                    fallback_after_epoch: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        if mark_acked && !items.is_empty() {
+            let now = Utc::now().to_rfc3339();
+            for it in &items {
+                let _ = conn.execute(
+                    "UPDATE message_deliveries SET status = 'acked', fallback_after_epoch = NULL, updated_at = ?1 WHERE id = ?2",
+                    params![now, it.id],
+                );
+            }
+        }
+        Ok(items)
+    }
+
+    /// Returns deliveries whose 20s awake pickup window has elapsed without ack.
+    pub fn due_fallback_deliveries(&self, now_epoch: i64) -> Result<Vec<DeliveryRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
+                    m.sender, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+             FROM message_deliveries d
+             JOIN messages m ON m.id = d.message_id
+             WHERE d.status = 'delivered'
+               AND d.fallback_after_epoch IS NOT NULL
+               AND d.fallback_after_epoch <= ?1
+             ORDER BY d.fallback_after_epoch ASC LIMIT 25",
+        )?;
+        let items = stmt
+            .query_map(params![now_epoch], |r| {
+                let att_s: String = r.get(7)?;
+                Ok(DeliveryRecord {
+                    id: r.get(0)?,
+                    message_id: r.get(1)?,
+                    project: r.get(2)?,
+                    sprint: r.get(3)?,
+                    agent_id: r.get(4)?,
+                    sender: r.get(5)?,
+                    text: r.get(6)?,
+                    files: serde_json::from_str(&att_s).unwrap_or_default(),
+                    status: r.get(8)?,
+                    wake_id: r.get(9)?,
+                    fallback_after_epoch: r.get(10)?,
+                    created_at: r.get(11)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(items)
+    }
+
+    pub fn mark_delivery_waking(&self, delivery_id: &str, wake_id: &str, status: &str) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute(
+            "UPDATE message_deliveries SET status = ?1, wake_id = ?2, fallback_after_epoch = NULL, updated_at = ?3
+             WHERE id = ?4 AND status = 'delivered'",
+            params![status, wake_id, now, delivery_id],
+        )?;
+        Ok(n > 0)
     }
 
     // ---------- Quirky Cross-Project Overview Aggregator ----------
@@ -2027,7 +2367,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let norm = normalize_handle(handle);
         conn.query_row(
-            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
              FROM scratch_objects WHERE project = ?1 AND handle = ?2",
             params![project, norm],
             Self::row_to_scratch,
@@ -2052,7 +2392,7 @@ impl SkeinDb {
             return Ok(None);
         }
         conn.query_row(
-            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, pinned, ttl_secs, expires_at_epoch, created_at
+            "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes, task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
              FROM scratch_objects WHERE project = ?1 AND handle = ?2",
             params![project, norm],
             Self::row_to_scratch,
@@ -2390,14 +2730,15 @@ fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {
         project: r.get(1)?,
         sprint: r.get(2)?,
         target_agent: r.get(3)?,
-        runner_id: r.get(4)?,
-        requested_by: r.get(5)?,
-        prompt: r.get(6)?,
-        resume_session_id: r.get(7)?,
-        status: r.get(8)?,
-        result_note: r.get(9)?,
-        created_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        target_agent_id: r.get(4)?,
+        runner_id: r.get(5)?,
+        requested_by: r.get(6)?,
+        prompt: r.get(7)?,
+        resume_session_id: r.get(8)?,
+        status: r.get(9)?,
+        result_note: r.get(10)?,
+        created_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -2597,6 +2938,7 @@ mod tests {
                     runner_id: runner.runner_id.clone(),
                     status: "completed".into(),
                     result_note: "Fixed unit test".into(),
+                    stdout_reply: None,
                 },
             )
             .unwrap();
@@ -2835,6 +3177,7 @@ mod tests {
             stored_bytes: 10,
             task_id: None,
             uploader: "Host".into(),
+            kind: "file".into(),
             pinned: false,
             ttl_secs: 3600,
             expires_at_epoch: 9_999_999_999,

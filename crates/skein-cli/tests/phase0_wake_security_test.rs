@@ -172,6 +172,7 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
             project: "p0-e2e".into(),
             sprint: "s1".into(),
             target_agent: "claude".into(),
+            target_agent_id: "claude@e2e-mac".into(),
             runner_id: runner_id.into(),
             requested_by: "Attacker".into(),
             prompt: "SHOULD_NEVER_RUN_UNSIGNED".into(),

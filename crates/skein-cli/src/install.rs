@@ -141,7 +141,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         }
         mcp_doc["mcpServers"]["skein"] = json!({
             "command": bin_path,
-            "args": ["mcp"]
+            "args": ["mcp", "--runtime", "claude-code"]
         });
         write_json(&mcp_path, &mcp_doc)?;
         println!(
@@ -158,7 +158,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
                 "mcpServers": {
                     "skein": {
                         "command": bin_path,
-                        "args": ["mcp"]
+                        "args": ["mcp", "--runtime", "codex"]
                     }
                 }
             }),
@@ -177,7 +177,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         }
         doc["mcpServers"]["skein"] = json!({
             "command": bin_path,
-            "args": ["mcp"]
+            "args": ["mcp", "--runtime", "gemini"]
         });
         write_json(&gem_path, &doc)?;
         println!("Installed Gemini CLI MCP server in {}", gem_path.display());
@@ -192,7 +192,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         }
         doc["mcpServers"]["skein"] = json!({
             "command": bin_path,
-            "args": ["mcp"]
+            "args": ["mcp", "--runtime", "antigravity"]
         });
         write_json(&agy_mcp, &doc)?;
 

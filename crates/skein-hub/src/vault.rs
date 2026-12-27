@@ -78,7 +78,21 @@ impl HubState {
         to: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Message>> {
-        let mut msgs = self.db.list_messages(project, sprint, after, to, limit)?;
+        self.messages_filtered(project, sprint, after, to, None, limit)
+    }
+
+    pub(crate) fn messages_filtered(
+        &self,
+        project: &str,
+        sprint: Option<&str>,
+        after: i64,
+        to: Option<&str>,
+        audience: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>> {
+        let mut msgs = self
+            .db
+            .list_messages_filtered(project, sprint, after, to, audience, limit)?;
         self.open(project, msgs.iter_mut().map(|m| &mut m.text));
         Ok(msgs)
     }
