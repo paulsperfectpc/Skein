@@ -116,7 +116,7 @@ async fn guests_reach_only_their_project_in_open_mode() {
             continue;
         }
         let fill = |p: &str| {
-            ["{task_id}", "{handle}", "{id}", "{slug}", "{event}", "{runtime}"]
+            ["{task_id}", "{handle}", "{id}", "{slug}", "{event}", "{runtime}", "{agent_id}", "{runner_id}"]
                 .iter()
                 .fold(route.replace("{project}", p), |acc, k| acc.replace(k, "x"))
         };

@@ -42,7 +42,7 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
     std::fs::write(
         &fake_claude,
         format!(
-            "#!/bin/sh\necho \"$*\" >> \"{}\"\necho \"stub-claude-ok\"\n",
+            "#!/bin/sh\nread -r stdin_line || true\necho \"$* $stdin_line\" >> \"{}\"\necho \"stub-claude-ok\"\n",
             marker_file.display()
         ),
     )
@@ -178,6 +178,9 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
             prompt: "SHOULD_NEVER_RUN_UNSIGNED".into(),
             resume_session_id: "".into(),
             fork_session: false,
+            conversation_id: "".into(),
+            owner_key: "host".into(),
+            handoff_context: "".into(),
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "".into(),

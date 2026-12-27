@@ -42,7 +42,7 @@ def generate_verbose_corpus(count: int = 111) -> List[Dict[str, str]]:
     for i in range(1, count + 1):
         tag = tags[i % len(tags)]
         sender = senders[i % len(senders)]
-        recipient = senders[(i + 1) % len(senders)] if i % 3 != 0 else "All"
+        recipient = senders[(i + 1) % len(senders)]
         mod = modules[i % len(modules)]
         task_id = f"T{(i % 24) + 1:02d}"
         sha = f"{(0xA100000 + i * 7919) & 0xFFFFFFF:07x}"

@@ -84,6 +84,13 @@ impl HubState {
         if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
             cfg.memory = saved;
         }
+        if let Some(idle_h) = skein_core::config::load_persisted_conversation_idle_hours(&data_dir) {
+            cfg.hub.conversation_idle_hours = idle_h;
+        } else if let Ok(env_h) = std::env::var("SKEIN_CONVERSATION_IDLE_HOURS") {
+            if let Ok(parsed) = env_h.trim().parse::<u32>() {
+                cfg.hub.conversation_idle_hours = parsed;
+            }
+        }
         let scratch_max_bytes = cfg.scratch.max_bytes_clamped();
         let scratch_ttl_secs = cfg.scratch.default_ttl_secs;
         let breaker = CircuitBreaker::from_config(&cfg.wire);
@@ -691,6 +698,7 @@ async fn get_info(State(state): State<Arc<HubState>>) -> Json<HubInfo> {
         scratch_used_bytes: used_bytes,
         byom_provider: cfg.memory.provider,
         byom_model: cfg.memory.model,
+        conversation_idle_hours: cfg.hub.conversation_idle_hours,
     })
 }
 
@@ -860,39 +868,35 @@ pub(crate) const MAX_CHAT_CHARS: usize = 65_536;
 
 /// Authoritatively classifies every message into `chat` (people & agents talking to people)
 /// vs `internal` (agent-to-agent wire traffic).
+/// Rule (Bug D): `chat` when sender is human/guest/system, OR when an agent addresses
+/// `user`, `human`, `all`, `everyone`, `*`, empty recipient, or any person/guest who wrote
+/// in this project (or holds an invite label). A message to another agent stays `internal`,
+/// even with a `wake_id` or `tag == "QUESTION"`.
 pub(crate) fn classify_audience(
     state: &HubState,
     project: &str,
     sender_type: &str,
     recipient: &str,
-    reply_to: Option<i64>,
-    wake_id: Option<&str>,
-    tag: &str,
+    _reply_to: Option<i64>,
+    _wake_id: Option<&str>,
+    _tag: &str,
 ) -> &'static str {
-    if sender_type == "human" || sender_type == "guest" {
-        return "chat";
-    }
-    if wake_id.is_some_and(|w| !w.trim().is_empty()) {
-        return "chat";
-    }
-    if matches!(tag, "WAKE" | "WAKE-REPLY" | "QUESTION") {
+    if matches!(sender_type, "human" | "guest" | "system") {
         return "chat";
     }
     let rec_low = recipient.trim().to_ascii_lowercase();
-    if matches!(rec_low.as_str(), "user" | "paul" | "human" | "everyone" | "*") {
+    if matches!(
+        rec_low.as_str(),
+        "" | "user" | "human" | "all" | "everyone" | "*"
+    ) {
         return "chat";
     }
-    if let Some(parent_id) = reply_to {
-        if state
-            .db
-            .get_message_audience(project, parent_id)
-            .ok()
-            .flatten()
-            .as_deref()
-            == Some("chat")
-        {
-            return "chat";
-        }
+    if state
+        .db
+        .is_human_or_guest_recipient(project, recipient)
+        .unwrap_or(false)
+    {
+        return "chat";
     }
     "internal"
 }
@@ -1455,6 +1459,7 @@ async fn post_heartbeat(
         return Ok(Json(json!({ "agent_id": agent_id, "status": "offline" })));
     }
 
+    let now_ep = Utc::now().timestamp();
     let entry = PresenceEntry {
         agent_id: agent_id.clone(),
         display_name: display_name.clone(),
@@ -1467,13 +1472,20 @@ async fn post_heartbeat(
         current_task: req.current_task,
         wire_tier: req.wire_tier,
         device_fp: ctx.device_fp,
-        last_seen_epoch: Utc::now().timestamp(),
+        last_seen_epoch: now_ep,
     };
-    state
-        .presence
-        .write()
-        .unwrap()
-        .insert((project.clone(), entry.agent_id.clone()), entry.clone());
+    let changed = {
+        let mut pres = state.presence.write().unwrap();
+        let prev = pres.insert((project.clone(), entry.agent_id.clone()), entry.clone());
+        match prev {
+            None => true,
+            Some(old) => {
+                now_ep - old.last_seen_epoch > 45
+                    || old.status != entry.status
+                    || old.current_task != entry.current_task
+            }
+        }
+    };
     let _ = state.db.touch_agent_last_seen(
         &project,
         &entry.agent_id,
@@ -1486,7 +1498,10 @@ async fn post_heartbeat(
         let _ = nats.put_presence_kv(&entry).await;
     }
     state.emit_event("presence", &project, serde_json::to_value(&entry).unwrap_or(json!({})));
-    state.emit_event("agents_updated", &project, json!({"agent_id": entry.agent_id, "state": "awake"}));
+    // Bug E: only emit `agents_updated` when this agent's state actually changed (not on every 15s keepalive).
+    if changed {
+        state.emit_event("agents_updated", &project, json!({"agent_id": entry.agent_id, "state": "awake"}));
+    }
     Ok(Json(json!({ "agent": entry })))
 }
 

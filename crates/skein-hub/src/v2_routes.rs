@@ -23,7 +23,7 @@ use skein_core::{
     config::SecurityMode,
     db::DbError,
     guardrails::{count_tokens, redact_sensitive},
-    security::{generate_wake_key, sign_wake_frame},
+    security::{generate_wake_key, sign_runner_command, sign_wake_frame},
     skills::{
         build_agent_id, build_gui_app_mcp_prompt, build_universal_connect_prompt,
         canonical_runtime, compile_skill_bundle, default_display_name, evaluate_handshake,
@@ -56,6 +56,23 @@ pub fn v2_router() -> Router<Arc<HubState>> {
         .route(
             "/api/v1/projects/{project}/agents/{runtime}",
             delete(remove_project_agent),
+        )
+        // v3 Phase 1b (Draft 5): Persistent Conversations That Stay Open
+        .route(
+            "/api/v1/projects/{project}/agents/{agent_id}/conversation/end",
+            post(end_agent_conversation),
+        )
+        .route(
+            "/api/v1/projects/{project}/agents/{agent_id}/stop",
+            post(stop_agent_conversation_route),
+        )
+        .route(
+            "/api/v1/runners/conversations/status",
+            post(post_runner_conversation_status),
+        )
+        .route(
+            "/api/v1/conversations/config",
+            get(get_conversation_config).patch(update_conversation_config),
         )
         // Canonical Skills IR, Revisions, Revert, Bootstrap, Evolve & Bundle
         .route(
@@ -403,7 +420,23 @@ fn runner_computer_slug(runner: &WakeRunner) -> String {
 /// 2. Live heartbeats (`state: "awake"`, within 45s TTL)
 /// 3. Online `wake_runners` allowlisting `(project, runtime)` (`state: "wakeable"`)
 /// 4. Historical `sessions` and `agent_last_seen` rows (`configured: false` if never explicitly added)
+/// 5. Open persistent conversations scoped to `owner_key` (`"host"` or `"guest:<invite_id>"`)
 pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<ProjectAgent> {
+    build_project_roster_for_owner(state, project, "host")
+}
+
+pub(crate) fn owner_key_from_guest(guest: Option<&Extension<Guest>>) -> String {
+    match guest {
+        Some(Extension(Guest(inv))) => format!("guest:{}", inv.id),
+        None => "host".to_string(),
+    }
+}
+
+pub(crate) fn build_project_roster_for_owner(
+    state: &HubState,
+    project: &str,
+    owner_key: &str,
+) -> Vec<ProjectAgent> {
     let now = chrono::Utc::now().timestamp();
     let configured_rows = state.db.list_project_agents(project).unwrap_or_default();
     let configured_by_rt: std::collections::HashMap<String, ProjectAgent> = configured_rows
@@ -414,6 +447,13 @@ pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<Proje
     let runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
     let last_seen_rows = state.db.list_agent_last_seen(project).unwrap_or_default();
     let session_rows = state.db.list_sessions(project, 200).unwrap_or_default();
+    let active_convs: std::collections::HashMap<String, AgentConversationRecord> = state
+        .db
+        .list_active_conversations(project, owner_key)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.agent_id.to_ascii_lowercase(), c))
+        .collect();
     let live_presence: Vec<PresenceEntry> = {
         let pres = state.presence.read().unwrap();
         pres.values()
@@ -448,6 +488,7 @@ pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<Proje
             last_seen_at: None,
             last_session_id: None,
             runner_id: None,
+            conversation: None,
             role_hint: cfg.map(|c| c.role_hint.clone()).unwrap_or_default(),
             enabled: cfg.map(|c| c.enabled).unwrap_or(true),
             preferred_tier: cfg
@@ -629,7 +670,15 @@ pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<Proje
         }
     }
 
-    let mut out: Vec<ProjectAgent> = roster.into_values().collect();
+    let mut out: Vec<ProjectAgent> = roster
+        .into_values()
+        .map(|mut a| {
+            if let Some(conv) = active_convs.get(&a.agent_id.to_ascii_lowercase()) {
+                a.conversation = Some(conv.to_summary());
+            }
+            a
+        })
+        .collect();
     out.sort_by(|a, b| {
         let rank = |st: &str| match st {
             "awake" => 0,
@@ -651,10 +700,12 @@ async fn list_project_agents(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/agents");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let enriched = build_project_roster(&state, &project);
+    let owner_key = owner_key_from_guest(guest.as_ref());
+    let enriched = build_project_roster_for_owner(&state, &project, &owner_key);
     Ok(Json(json!({ "agents": enriched })))
 }
 
@@ -1254,26 +1305,371 @@ async fn post_runner_heartbeat(
         .db
         .get_runner_wake_key(&runner.runner_id, &state.master_key)
         .map_err(err_500)?;
-    let pending_signed: Vec<SignedWakeFrame> = if let Some(ref key) = wake_key {
-        let now = chrono::Utc::now().timestamp();
-        state
-            .db
-            .pending_wakes_for_runner(&runner)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|w| sign_wake_frame(key, &w, &runner.runner_id, now).ok())
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let (pending_signed, pending_cmds): (Vec<SignedWakeFrame>, Vec<SignedRunnerCommand>) =
+        if let Some(ref key) = wake_key {
+            let now = chrono::Utc::now().timestamp();
+            let wakes = state
+                .db
+                .pending_wakes_for_runner(&runner)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|w| sign_wake_frame(key, &w, &runner.runner_id, now).ok())
+                .collect();
+            let cmds = state
+                .db
+                .drain_runner_commands(&runner.runner_id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| sign_runner_command(key, &c, &runner.runner_id, now).ok())
+                .collect();
+            (wakes, cmds)
+        } else {
+            (Vec::new(), Vec::new())
+        };
     for p in &runner.projects {
         state.emit_event("runner_updated", p, serde_json::to_value(&runner).unwrap_or(json!({})));
     }
     Ok(Json(json!({
         "runner": runner,
         "wake_key_enrolled": wake_key.is_some(),
-        "pending_wakes": pending_signed
+        "pending_wakes": pending_signed,
+        "pending_commands": pending_cmds
     })))
+}
+
+/// Enqueues a signed control command (`stop` / `close_warm`) for a runner and publishes it over NATS if connected.
+pub(crate) async fn dispatch_runner_command(
+    state: &HubState,
+    project: &str,
+    agent_id: &str,
+    owner_key: &str,
+    runner_id: &str,
+    action: &str,
+    conversation_id: &str,
+) -> bool {
+    if runner_id.trim().is_empty() {
+        return false;
+    }
+    let Ok(cmd) = state
+        .db
+        .enqueue_runner_command(project, agent_id, owner_key, runner_id, action, conversation_id)
+    else {
+        return false;
+    };
+    if let (Some(nats), Ok(Some(wake_key))) = (
+        &state.nats,
+        state.db.get_runner_wake_key(runner_id, &state.master_key),
+    ) {
+        let now = chrono::Utc::now().timestamp();
+        if let Ok(frame) = sign_runner_command(&wake_key, &cmd, runner_id, now) {
+            let _ = nats.publish_runner_command(&frame).await;
+        }
+    }
+    true
+}
+
+/// Builds a concise decrypted handoff block (latest session summary if allowed + last 20 chat messages)
+/// for new conversations starting after 8h expiry, "Start fresh", open-terminal fallback, or missing session.
+pub(crate) fn build_conversation_handoff(
+    state: &HubState,
+    project: &str,
+    allow_memory_summary: bool,
+) -> String {
+    let mut parts = Vec::new();
+    if allow_memory_summary {
+        if let Ok(sums) = state.summaries(project, 1) {
+            if let Some(s) = sums.first() {
+                let mut lines = Vec::new();
+                if !s.request.trim().is_empty() {
+                    lines.push(format!("Request: {}", s.request.trim()));
+                }
+                if !s.completed.trim().is_empty() {
+                    lines.push(format!("Completed: {}", s.completed.trim()));
+                }
+                if !s.learned.trim().is_empty() {
+                    lines.push(format!("Learned: {}", s.learned.trim()));
+                }
+                if !s.next_steps.trim().is_empty() {
+                    lines.push(format!("Next: {}", s.next_steps.trim()));
+                }
+                if !lines.is_empty() {
+                    parts.push(format!("Latest summary:\n{}", lines.join("\n")));
+                }
+            }
+        }
+    }
+    if let Ok(mut msgs) = state.db.recent_chat_messages_for_handoff(project, 20) {
+        state.open(project, msgs.iter_mut().map(|(_, t)| t));
+        if !msgs.is_empty() {
+            let formatted: Vec<String> = msgs
+                .into_iter()
+                .map(|(sender, text)| {
+                    let clip: String = text.trim().chars().take(360).collect();
+                    format!("- {sender}: {clip}")
+                })
+                .collect();
+            parts.push(format!("Recent chat messages:\n{}", formatted.join("\n")));
+        }
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "[Skein Conversation Handoff — new conversation started with recent context]\n{}",
+            parts.join("\n\n")
+        )
+    }
+}
+
+async fn post_conversation_system_notice(
+    state: &HubState,
+    project: &str,
+    sprint: &str,
+    agent_id: &str,
+    conversation_id: &str,
+    text: &str,
+) {
+    let wire_tier = state.config.read().unwrap().wire.default_tier;
+    let tok = count_tokens(text);
+    // Draft 5 API detail: `sender` is `agent_id`, `sender_type: "system"`, `tag: "CONVERSATION"`, `audience: "chat"`.
+    let sender_str = if agent_id.trim().is_empty() {
+        "Skein"
+    } else {
+        agent_id.trim()
+    };
+    if let Ok((true, mut msg)) = state
+        .store_message(project, text, |sealed| {
+            state.db.insert_message_v3(
+                project,
+                sprint,
+                sender_str,
+                if agent_id.is_empty() { None } else { Some(agent_id) },
+                "system",
+                "Everyone",
+                "system",
+                "CONVERSATION",
+                None,
+                wire_tier,
+                sealed,
+                "chat",
+                &[],
+                None,
+                None,
+                tok,
+                0,
+                None,
+                None,
+            )
+        })
+        .await
+    {
+        let _ = state.db.set_message_conversation_id(msg.id, conversation_id);
+        msg.conversation_id = Some(conversation_id.to_string());
+        state.emit_event("message", project, serde_json::to_value(&msg).unwrap_or(json!({})));
+    }
+}
+
+/// `POST /api/v1/projects/:p/agents/:agent_id/conversation/end` ("Start fresh")
+async fn end_agent_conversation(
+    State(state): State<Arc<HubState>>,
+    Path((project, agent_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/agents/{agent_id}/conversation/end");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
+    let owner_key = owner_key_from_guest(guest.as_ref());
+    let ended = state
+        .db
+        .end_conversation(&project, &agent_id, &owner_key, "user_ended")
+        .map_err(err_500)?;
+    let mut runner_notified = false;
+    let conv_id = if let Some(ref c) = ended {
+        if !c.runner_id.is_empty() {
+            runner_notified = dispatch_runner_command(
+                &state,
+                &project,
+                &agent_id,
+                &owner_key,
+                &c.runner_id,
+                "stop",
+                &c.id,
+            )
+            .await;
+        }
+        Some(c.id.clone())
+    } else {
+        None
+    };
+    state.emit_event(
+        "agents_updated",
+        &project,
+        json!({"agent_id": agent_id, "conversation_ended": conv_id}),
+    );
+    state
+        .audit(&ctx, &owner_key, "http", "https", "conversation.end", &project, agent_id.as_bytes(), 0)
+        .await;
+    Ok(Json(json!({
+        "ended": ended.is_some(),
+        "agent_id": agent_id,
+        "conversation_id": conv_id,
+        "runner_notified": runner_notified
+    })))
+}
+
+/// `POST /api/v1/projects/:p/agents/:agent_id/stop` (stops running work & dev servers; keeps saved conversation)
+async fn stop_agent_conversation_route(
+    State(state): State<Arc<HubState>>,
+    Path((project, agent_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/agents/{agent_id}/stop");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
+    let owner_key = owner_key_from_guest(guest.as_ref());
+    let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    let (conv, cancelled_wakes) = state
+        .db
+        .stop_agent_conversation(&project, &agent_id, &owner_key, idle_hours)
+        .map_err(err_500)?;
+
+    // Notify either the conversation's runner or any matching online runner for this agent.
+    let runner_id = conv
+        .as_ref()
+        .map(|c| c.runner_id.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let (rt, comp) = parse_agent_id(&agent_id)
+                .unwrap_or_else(|| (canonical_runtime(&agent_id), String::new()));
+            state
+                .db
+                .list_wake_runners(Some(&project))
+                .unwrap_or_default()
+                .into_iter()
+                .find(|r| {
+                    r.is_online
+                        && (comp.is_empty() || runner_computer_slug(r) == comp)
+                        && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == rt)
+                })
+                .map(|r| r.runner_id)
+        })
+        .unwrap_or_default();
+    let conv_id = conv.as_ref().map(|c| c.id.clone());
+    let runner_notified = dispatch_runner_command(
+        &state,
+        &project,
+        &agent_id,
+        &owner_key,
+        &runner_id,
+        "stop",
+        conv_id.as_deref().unwrap_or(""),
+    )
+    .await;
+
+    state.emit_event(
+        "agents_updated",
+        &project,
+        json!({"agent_id": agent_id, "stopped": true, "conversation_id": conv_id}),
+    );
+    state
+        .audit(&ctx, &owner_key, "http", "https", "agent.stop", &project, agent_id.as_bytes(), 0)
+        .await;
+    Ok(Json(json!({
+        "stopped": conv.is_some() || cancelled_wakes > 0 || runner_notified,
+        "agent_id": agent_id,
+        "conversation_id": conv_id,
+        "cancelled_wakes": cancelled_wakes,
+        "runner_notified": runner_notified
+    })))
+}
+
+/// `POST /api/v1/runners/conversations/status` (runner live push of ready/saved/working & running background tasks)
+async fn post_runner_conversation_status(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<RunnerConversationStatusRequest>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let _ctx = authorize(
+        &state,
+        &headers,
+        &Method::POST,
+        "/api/v1/runners/conversations/status",
+        &body_bytes,
+        None,
+        false,
+    )?;
+    let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    let updated = state
+        .db
+        .update_conversation_state(
+            &req.project,
+            &req.agent_id,
+            &req.owner_key,
+            req.conversation_id.as_deref(),
+            Some(&req.runner_id),
+            req.tool_session_id.as_deref(),
+            &req.state,
+            Some(&req.running),
+            idle_hours,
+        )
+        .map_err(err_500)?;
+    state.emit_event(
+        "agents_updated",
+        &req.project,
+        json!({
+            "agent_id": req.agent_id,
+            "conversation": updated.as_ref().map(|c| c.to_summary())
+        }),
+    );
+    Ok(Json(json!({
+        "conversation": updated.as_ref().map(|c| c.to_summary())
+    })))
+}
+
+async fn get_conversation_config(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<ConversationConfigResponse>, (StatusCode, Json<Value>)> {
+    let _ctx = authorize(&state, &headers, &Method::GET, "/api/v1/conversations/config", b"", None, false)?;
+    let hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    Ok(Json(ConversationConfigResponse {
+        idle_hours: hours,
+        conversation_idle_hours: hours,
+    }))
+}
+
+async fn update_conversation_config(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateConversationConfigRequest>,
+) -> std::result::Result<Json<ConversationConfigResponse>, (StatusCode, Json<Value>)> {
+    let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
+    let ctx = authorize(
+        &state,
+        &headers,
+        &Method::PATCH,
+        "/api/v1/conversations/config",
+        &body_bytes,
+        None,
+        true,
+    )?;
+    let clamped = req.idle_hours.min(720);
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.hub.conversation_idle_hours = clamped;
+    }
+    let _ = skein_core::config::save_persisted_conversation_idle_hours(&state.data_dir, clamped);
+    let _ = state.db.recalculate_conversation_deadlines(clamped);
+    let resp = ConversationConfigResponse {
+        idle_hours: clamped,
+        conversation_idle_hours: clamped,
+    };
+    state.emit_event("settings_updated", "global", serde_json::to_value(&resp).unwrap_or(json!({})));
+    state
+        .audit(&ctx, "hub", "http", "https", "conversations.config", "global", &body_bytes, 0)
+        .await;
+    Ok(Json(resp))
 }
 
 async fn list_project_runners(
@@ -1313,8 +1709,8 @@ fn is_agent_awake_now(state: &HubState, project: &str, agent_id: &str) -> bool {
     })
 }
 
-/// Creates, signs, and dispatches a wake for one concrete target agent (auto-filling `resume_session_id`
-/// according to `resume_mode`). Used by `POST /send`, `POST /wake`, and the 20s fallback loop.
+/// Creates, signs, and dispatches a wake for one concrete target agent (integrating persistent
+/// conversations: Rules 1, 3, 4, 6, and 7). Used by `POST /send`, `POST /wake`, and the 20s fallback loop.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_signed_wake_for_agent(
     state: &HubState,
@@ -1326,36 +1722,107 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     prompt: &str,
     explicit_resume: &str,
     resume_mode: WakeResumeMode,
+    owner_key: &str,
+    allow_memory_summary: bool,
     runner_opt: Option<&WakeRunner>,
 ) -> anyhow::Result<WakeRequest> {
     let canon_rt = canonical_runtime(target_runtime);
+    let owner = if owner_key.trim().is_empty() {
+        "host"
+    } else {
+        owner_key.trim()
+    };
+    let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    let matched_id = runner_opt.map(|r| r.runner_id.as_str()).unwrap_or("");
+    let conv_agent_id = if !target_agent_id.trim().is_empty() {
+        target_agent_id.trim().to_string()
+    } else {
+        canon_rt.clone()
+    };
+
+    // Rule 1 / 3 / 6 / 7: maintain one open conversation per (project, agent_id, owner_key).
+    // Guests get their own isolated conversation (`owner_key = "guest:<invite_id>"`).
+    let (conv, is_new_conv, prev_end_reason) = state.db.get_or_create_conversation(
+        project,
+        &conv_agent_id,
+        owner,
+        &canon_rt,
+        matched_id,
+        idle_hours,
+        false,
+    )?;
+
+    if is_new_conv {
+        if let Some(reason) = prev_end_reason.as_deref() {
+            let notice = match reason {
+                "other_computer" => "Started a new conversation with recent context because the previous one was on another computer.",
+                "idle_timeout" => "Started a new conversation with recent context after the previous one expired.",
+                "user_ended" => "Started a new conversation with recent context.",
+                _ => "Started a new conversation with recent context.",
+            };
+            post_conversation_system_notice(state, project, sprint, &conv_agent_id, &conv.id, notice).await;
+        }
+    }
+
     let lookup_resume = || {
         if !explicit_resume.trim().is_empty() {
-            explicit_resume.trim().to_string()
-        } else {
+            return explicit_resume.trim().to_string();
+        }
+        if !conv.tool_session_id.trim().is_empty() {
+            return conv.tool_session_id.trim().to_string();
+        }
+        // Only fall back to legacy `agent_last_seen` / `sessions` for host when no prior
+        // Skein conversation was ended (prevents resurrecting a session after 8h timeout or "Start fresh"!).
+        if owner == "host" && prev_end_reason.is_none() {
             state
                 .db
                 .latest_session_id_for_agent(project, target_agent_id, target_runtime)
                 .ok()
                 .flatten()
                 .unwrap_or_default()
+        } else {
+            String::new()
         }
     };
-    let (resume_session_id, fork_session) = match resume_mode {
-        WakeResumeMode::Fresh => (String::new(), false),
-        WakeResumeMode::AutoResume => (lookup_resume(), false),
+
+    let (resume_session_id, fork_session, needs_handoff) = match resume_mode {
+        WakeResumeMode::Fresh => {
+            // Guest or explicit fresh conversation: for guests, continue THIS guest's own
+            // saved conversation if one already exists, NEVER the host's!
+            if owner != "host" && !conv.tool_session_id.trim().is_empty() {
+                (conv.tool_session_id.trim().to_string(), false, false)
+            } else {
+                let handoff = is_new_conv && prev_end_reason.is_some();
+                (String::new(), false, handoff)
+            }
+        }
+        WakeResumeMode::AutoResume => {
+            let sid = lookup_resume();
+            let handoff = sid.is_empty() && is_new_conv && prev_end_reason.is_some();
+            (sid, false, handoff)
+        }
         WakeResumeMode::FallbackFromOpenTerminal => {
             if canon_rt == "claude" {
                 let sid = lookup_resume();
                 let should_fork = !sid.is_empty();
-                (sid, should_fork)
+                (sid, should_fork, false)
             } else {
-                // Non-Claude runtimes lack `--fork-session`: start a fresh conversation rather than
-                // writing into a transcript that is still open in a terminal.
-                (String::new(), false)
+                // Non-Claude runtimes lack `--fork-session`: start a fresh conversation with handoff
+                // rather than writing into a transcript that is still open in a terminal.
+                (String::new(), false, true)
             }
         }
     };
+
+    // Always pre-build handoff when starting fresh after expiry/end OR when resuming (so if the
+    // runner discovers the saved session was deleted on disk per Rule 6, it can retry immediately
+    // with the handoff without another round-trip!).
+    let handoff_context = if needs_handoff || !resume_session_id.is_empty() {
+        build_conversation_handoff(state, project, allow_memory_summary)
+    } else {
+        String::new()
+    };
+
     let req = CreateWakeRequest {
         sprint: sprint.to_string(),
         target_agent: target_runtime.to_string(),
@@ -1365,10 +1832,15 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         fork_session,
         post_to_board: false,
     };
-    let matched_id = runner_opt.map(|r| r.runner_id.as_str()).unwrap_or("");
-    let wake = state
-        .db
-        .create_wake_request_for_agent(project, &req, target_agent_id, matched_id)?;
+    let wake = state.db.create_wake_request_v3(
+        project,
+        &req,
+        target_agent_id,
+        matched_id,
+        &conv.id,
+        owner,
+        &handoff_context,
+    )?;
 
     if let (Some(nats), Some(runner)) = (&state.nats, runner_opt) {
         match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
@@ -1395,6 +1867,46 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     }
     state.emit_event("wake_updated", project, serde_json::to_value(&wake).unwrap_or(json!({})));
     Ok(wake)
+}
+
+/// Formats a wake prompt so attached file handles (and filenames when known) are always
+/// visible to woken agents (Bug C).
+pub(crate) fn format_wake_prompt_with_files(
+    state: &HubState,
+    project: &str,
+    cleaned_text: &str,
+    files: &[String],
+) -> String {
+    if files.is_empty() {
+        return cleaned_text.to_string();
+    }
+    let refs: Vec<String> = files
+        .iter()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| {
+            state
+                .db
+                .get_scratch_meta_for_project(project, h)
+                .ok()
+                .flatten()
+                .map(|m| format!("{} ({})", m.handle, m.filename))
+                .unwrap_or_else(|| h.trim().to_string())
+        })
+        .collect();
+    if refs.is_empty() {
+        return cleaned_text.to_string();
+    }
+    if cleaned_text.is_empty() {
+        format!(
+            "Attached files: {} (fetch via scratch_put_get action=get).",
+            refs.join(", ")
+        )
+    } else {
+        format!(
+            "{cleaned_text}\n\nAttached files: {} (fetch via scratch_put_get action=get).",
+            refs.join(", ")
+        )
+    }
 }
 
 async fn post_send(
@@ -1426,6 +1938,8 @@ async fn post_send(
     }
 
     let can_wake = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_wake_runners);
+    let allow_memory = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_read_memory);
+    let owner_key = owner_key_from_guest(guest.as_ref());
     // For guests, the Hub authoritatively sets sender to the invite's label (guests cannot spoof or choose sender).
     let sender = if let Some(Extension(Guest(inv))) = &guest {
         inv.label.clone()
@@ -1447,7 +1961,7 @@ async fn post_send(
             .unwrap_or_else(|| "human".to_string())
     };
 
-    let roster = build_project_roster(&state, &project);
+    let roster = build_project_roster_for_owner(&state, &project, &owner_key);
     let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
     let wants_everyone = req.targets.is_empty()
         || req
@@ -1474,12 +1988,19 @@ async fn post_send(
             if t.is_empty() {
                 continue;
             }
+            // Bug A: when target includes `@` (e.g. `claude@studio-mac`), match ONLY that exact agent_id!
+            // Match by canonical runtime only when target has no `@` (e.g. `claude`).
+            let has_machine = t.contains('@');
             let matched: Vec<ProjectAgent> = roster
                 .iter()
                 .filter(|a| {
-                    a.agent_id.eq_ignore_ascii_case(t)
-                        || a.display_name.eq_ignore_ascii_case(t)
-                        || canonical_runtime(&a.runtime) == canonical_runtime(t)
+                    if has_machine {
+                        a.agent_id.eq_ignore_ascii_case(t)
+                    } else {
+                        a.agent_id.eq_ignore_ascii_case(t)
+                            || a.display_name.eq_ignore_ascii_case(t)
+                            || canonical_runtime(&a.runtime) == canonical_runtime(t)
+                    }
                 })
                 .cloned()
                 .collect();
@@ -1499,6 +2020,7 @@ async fn post_send(
                         last_seen_at: None,
                         last_session_id: None,
                         runner_id: None,
+                        conversation: None,
                         role_hint: String::new(),
                         enabled: true,
                         preferred_tier: skein_core::config::WireTier::T1,
@@ -1535,7 +2057,7 @@ async fn post_send(
     state.scaffold_project_dir(&project);
     let tok = count_tokens(&cleaned);
 
-    let (_created, msg) = state
+    let (created, mut msg) = state
         .store_message(&project, &cleaned, |text| {
             state.db.insert_message_v3(
                 &project,
@@ -1561,10 +2083,29 @@ async fn post_send(
         })
         .await
         .map_err(err_500)?;
-    state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
+
+    // Bug B: idempotent retry with the same `request_id` returns the original message and deliveries
+    // without dispatching duplicate wakes or re-emitting events.
+    if !created {
+        let existing_deliveries = state
+            .db
+            .list_deliveries_for_message(&project, msg.id)
+            .map_err(err_500)?;
+        return Ok((
+            StatusCode::OK,
+            Json(SendMessageResponse {
+                message: msg,
+                deliveries: existing_deliveries,
+            }),
+        ));
+    }
+
+    // Bug C: include attached file handles (with filenames) in the wake prompt so woken agents see them!
+    let wake_prompt = format_wake_prompt_with_files(&state, &project, &cleaned, &req.files);
 
     let now = chrono::Utc::now().timestamp();
     let mut deliveries = Vec::new();
+    let mut first_conv_id: Option<String> = None;
     for target in &resolved_targets {
         let matched_runner = target
             .runner_id
@@ -1620,13 +2161,18 @@ async fn post_send(
                 &target.agent_id,
                 &target.runtime,
                 &sender,
-                &cleaned,
+                &wake_prompt,
                 "",
                 resume_mode,
+                &owner_key,
+                allow_memory,
                 matched_runner,
             )
             .await
             .map_err(err_500)?;
+            if first_conv_id.is_none() && !wake.conversation_id.is_empty() {
+                first_conv_id = Some(wake.conversation_id.clone());
+            }
             let dlv = state
                 .db
                 .create_delivery(
@@ -1655,13 +2201,18 @@ async fn post_send(
                     &target.agent_id,
                     &target.runtime,
                     &sender,
-                    &cleaned,
+                    &wake_prompt,
                     "",
                     resume_mode,
+                    &owner_key,
+                    allow_memory,
                     None,
                 )
                 .await
                 .map_err(err_500)?;
+                if first_conv_id.is_none() && !wake.conversation_id.is_empty() {
+                    first_conv_id = Some(wake.conversation_id.clone());
+                }
                 Some(wake.id)
             } else {
                 None
@@ -1682,6 +2233,12 @@ async fn post_send(
             deliveries.push(dlv);
         }
     }
+
+    if let Some(cid) = first_conv_id {
+        let _ = state.db.set_message_conversation_id(msg.id, &cid);
+        msg.conversation_id = Some(cid);
+    }
+    state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
 
     state
         .audit(&ctx, &sender, "http", "https", "chat.send", &project, &body_bytes, tok)
@@ -1803,6 +2360,8 @@ async fn create_wake(
 
     // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
     let caller_is_guest = is_guest(&ctx);
+    let owner_key = owner_key_from_guest(guest.as_ref());
+    let allow_memory = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_read_memory);
     let mut wakes: Vec<WakeRequest> = Vec::new();
     let mut any_matched = false;
     if is_all {
@@ -1835,6 +2394,8 @@ async fn create_wake(
                         &req.prompt,
                         if caller_is_guest { "" } else { &req.resume_session_id },
                         mode,
+                        &owner_key,
+                        allow_memory,
                         Some(runner),
                     )
                     .await
@@ -1861,6 +2422,8 @@ async fn create_wake(
                 &req.prompt,
                 if caller_is_guest { "" } else { &req.resume_session_id },
                 mode,
+                &owner_key,
+                allow_memory,
                 None,
             )
             .await
@@ -1909,6 +2472,8 @@ async fn create_wake(
             &req.prompt,
             if caller_is_guest { "" } else { &req.resume_session_id },
             mode,
+            &owner_key,
+            allow_memory,
             matched_runner,
         )
         .await
@@ -1983,6 +2548,69 @@ async fn update_wake_status(
             other => err_500(other),
         })?;
 
+    // Update persistent conversation state (`working` / `ready` / `saved`, `tool_session_id`, `running`)
+    let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    let conv_agent_id = if !wake.target_agent_id.is_empty() {
+        wake.target_agent_id.clone()
+    } else {
+        canonical_runtime(&wake.target_agent)
+    };
+    let next_conv_state = if req.status.eq_ignore_ascii_case("running") {
+        "working"
+    } else if req.status.eq_ignore_ascii_case("completed") {
+        req.conversation_state.as_deref().unwrap_or("saved")
+    } else {
+        "saved"
+    };
+    let updated_conv = state
+        .db
+        .update_conversation_state(
+            &project,
+            &conv_agent_id,
+            &wake.owner_key,
+            if wake.conversation_id.is_empty() {
+                None
+            } else {
+                Some(wake.conversation_id.as_str())
+            },
+            Some(&req.runner_id),
+            req.tool_session_id.as_deref(),
+            next_conv_state,
+            req.running.as_deref(),
+            idle_hours,
+        )
+        .ok()
+        .flatten();
+    if updated_conv.is_some() {
+        state.emit_event(
+            "agents_updated",
+            &project,
+            json!({
+                "agent_id": conv_agent_id,
+                "conversation": updated_conv.as_ref().map(|c| c.to_summary())
+            }),
+        );
+    }
+
+    // Rule 6: if runner had to fall back to a fresh conversation because the old one was deleted on disk,
+    // post a short chat notice so the user knows why context was reconstructed from handoff.
+    if req.status.eq_ignore_ascii_case("completed") && req.resume_fallback_used {
+        let display = default_display_name(
+            conv_agent_id.split('@').next().unwrap_or(&wake.target_agent),
+        );
+        post_conversation_system_notice(
+            &state,
+            &project,
+            &wake.sprint,
+            &conv_agent_id,
+            &wake.conversation_id,
+            &format!(
+                "{display}'s previous saved conversation could not be continued, so a new conversation started with recent context."
+            ),
+        )
+        .await;
+    }
+
     // Single-reply deduplication: if the woken agent did NOT already post to the board during
     // the wake, post its stdout reply once as an uncut `audience: "chat"` message.
     let mut posted_reply: Option<Message> = None;
@@ -2023,7 +2651,7 @@ async fn update_wake_status(
                     Some(wake.target_agent_id.as_str())
                 };
                 let req_id = format!("wake-reply-{}", wake.id);
-                if let Ok((true, msg)) = state
+                if let Ok((true, mut msg)) = state
                     .store_message(&project, &clean, |text| {
                         state.db.insert_message_v3(
                             &project,
@@ -2049,6 +2677,10 @@ async fn update_wake_status(
                     })
                     .await
                 {
+                    if !wake.conversation_id.is_empty() {
+                        let _ = state.db.set_message_conversation_id(msg.id, &wake.conversation_id);
+                        msg.conversation_id = Some(wake.conversation_id.clone());
+                    }
                     state.emit_event("message", &project, serde_json::to_value(&msg).unwrap_or(json!({})));
                     posted_reply = Some(msg);
                 }
@@ -2060,7 +2692,11 @@ async fn update_wake_status(
     state
         .audit(&ctx, &req.runner_id, "http", "https", "wake.status", &project, &body_bytes, 0)
         .await;
-    Ok(Json(json!({ "wake": wake, "reply_message": posted_reply })))
+    Ok(Json(json!({
+        "wake": wake,
+        "reply_message": posted_reply,
+        "conversation": updated_conv.as_ref().map(|c| c.to_summary())
+    })))
 }
 
 // ---------- Dedicated Settings, Wire Config & BYOM Test Connection ----------
@@ -2150,13 +2786,15 @@ async fn get_wire_config(
     headers: HeaderMap,
 ) -> std::result::Result<Json<WireConfigResponse>, (StatusCode, Json<Value>)> {
     let _ctx = authorize(&state, &headers, &Method::GET, "/api/v1/wire/config", b"", None, false)?;
-    let w = state.config.read().unwrap().wire.clone();
+    let cfg = state.config.read().unwrap();
+    let w = &cfg.wire;
     Ok(Json(WireConfigResponse {
         default_tier: w.default_tier,
         auto_spill: w.auto_spill,
         max_msgs_per_5min: w.max_msgs_per_5min,
         max_tokens_per_hour: w.max_tokens_per_hour,
         cooldown_secs: w.cooldown_secs,
+        conversation_idle_hours: cfg.hub.conversation_idle_hours,
     }))
 }
 
@@ -2167,6 +2805,7 @@ async fn update_wire_config(
 ) -> std::result::Result<Json<WireConfigResponse>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::PATCH, "/api/v1/wire/config", &body_bytes, None, true)?;
+    let mut updated_idle_hours: Option<u32> = None;
     let resp = {
         let mut cfg = state.config.write().unwrap();
         if let Some(t) = req.default_tier {
@@ -2184,14 +2823,24 @@ async fn update_wire_config(
         if let Some(cd) = req.cooldown_secs {
             cfg.wire.cooldown_secs = cd.max(5);
         }
+        if let Some(h) = req.conversation_idle_hours {
+            let clamped = h.min(720);
+            cfg.hub.conversation_idle_hours = clamped;
+            updated_idle_hours = Some(clamped);
+        }
         WireConfigResponse {
             default_tier: cfg.wire.default_tier,
             auto_spill: cfg.wire.auto_spill,
             max_msgs_per_5min: cfg.wire.max_msgs_per_5min,
             max_tokens_per_hour: cfg.wire.max_tokens_per_hour,
             cooldown_secs: cfg.wire.cooldown_secs,
+            conversation_idle_hours: cfg.hub.conversation_idle_hours,
         }
     };
+    if let Some(h) = updated_idle_hours {
+        let _ = skein_core::config::save_persisted_conversation_idle_hours(&state.data_dir, h);
+        let _ = state.db.recalculate_conversation_deadlines(h);
+    }
     state.emit_event("settings_updated", "global", serde_json::to_value(&resp).unwrap_or(json!({})));
     state
         .audit(&ctx, "hub", "http", "https", "wire.config", "global", &body_bytes, 0)

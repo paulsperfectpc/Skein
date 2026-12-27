@@ -50,7 +50,101 @@ fn wake_canonical_bytes(
         &wake.prompt,
         &wake.resume_session_id,
         wake.fork_session,
+        &wake.conversation_id,
+        &wake.owner_key,
+        &wake.handoff_context,
     ))?)
+}
+
+fn runner_command_canonical_bytes(
+    v: u8,
+    runner_id: &str,
+    issued_at: i64,
+    nonce: &str,
+    cmd: &crate::types::RunnerCommand,
+) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(
+        "cmd",
+        v,
+        runner_id,
+        issued_at,
+        nonce,
+        &cmd.id,
+        &cmd.project,
+        &cmd.agent_id,
+        &cmd.owner_key,
+        &cmd.action,
+        &cmd.conversation_id,
+    ))?)
+}
+
+/// Signs a Hub -> Runner control command (`stop` / `close_warm`) with the runner's `wake_key`.
+pub fn sign_runner_command(
+    wake_key: &str,
+    command: &crate::types::RunnerCommand,
+    runner_id: &str,
+    issued_at: i64,
+) -> Result<crate::types::SignedRunnerCommand> {
+    if wake_key.trim().is_empty() {
+        bail!("wake_key must not be empty");
+    }
+    if runner_id.trim().is_empty() {
+        bail!("runner_id must not be empty when signing a runner command");
+    }
+    let nonce = generate_nonce();
+    let payload = runner_command_canonical_bytes(WAKE_SIG_VERSION, runner_id, issued_at, &nonce, command)?;
+    let mut mac = HmacSha256::new_from_slice(wake_key.trim().as_bytes())?;
+    mac.update(&payload);
+    let sig = hex::encode(mac.finalize().into_bytes());
+    Ok(crate::types::SignedRunnerCommand {
+        v: WAKE_SIG_VERSION,
+        command: command.clone(),
+        runner_id: runner_id.to_string(),
+        issued_at,
+        nonce,
+        sig,
+    })
+}
+
+/// Verifies a signed Hub -> Runner control command against this runner's `wake_key` & freshness window.
+pub fn verify_runner_command(
+    wake_key: &str,
+    expected_runner_id: &str,
+    frame: &crate::types::SignedRunnerCommand,
+    now_epoch: i64,
+    max_age_secs: u64,
+) -> Result<()> {
+    if frame.v != WAKE_SIG_VERSION {
+        bail!("unsupported runner command version {}", frame.v);
+    }
+    let key = wake_key.trim();
+    if key.is_empty() {
+        bail!("runner has no enrolled wake key");
+    }
+    if frame.nonce.trim().is_empty() || frame.sig.trim().is_empty() {
+        bail!("unsigned runner command");
+    }
+    if frame.runner_id != expected_runner_id || frame.command.runner_id != expected_runner_id {
+        bail!("runner command runner_id mismatch");
+    }
+    let skew = (now_epoch - frame.issued_at).unsigned_abs();
+    if skew > max_age_secs {
+        bail!("runner command expired ({skew}s > {max_age_secs}s)");
+    }
+    let payload = runner_command_canonical_bytes(
+        frame.v,
+        &frame.runner_id,
+        frame.issued_at,
+        &frame.nonce,
+        &frame.command,
+    )?;
+    let mut mac = HmacSha256::new_from_slice(key.as_bytes())?;
+    mac.update(&payload);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    if !constant_time_eq(expected.as_bytes(), frame.sig.trim().as_bytes()) {
+        bail!("runner command signature mismatch");
+    }
+    Ok(())
 }
 
 /// Signs a wake request for one specific enrolled runner using its per-runner `wake_key`.
@@ -316,6 +410,9 @@ mod tests {
             prompt: "Run cargo test".into(),
             resume_session_id: "sess-1".into(),
             fork_session: false,
+            conversation_id: "conv_1".into(),
+            owner_key: "host".into(),
+            handoff_context: "".into(),
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "2026-12-27T00:00:00Z".into(),

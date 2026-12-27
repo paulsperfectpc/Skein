@@ -92,6 +92,13 @@ pub struct HubConfig {
     pub manage_local_nats: bool,
     pub data_dir: String,
     pub web_dir: Option<String>,
+    /// Default idle lifetime (hours) for an open agent conversation before it ends (0 = never).
+    #[serde(default = "default_conversation_idle_hours")]
+    pub conversation_idle_hours: u32,
+}
+
+fn default_conversation_idle_hours() -> u32 {
+    8
 }
 
 impl Default for HubConfig {
@@ -104,6 +111,7 @@ impl Default for HubConfig {
             manage_local_nats: true,
             data_dir: "~/.skein/hub".to_string(),
             web_dir: None,
+            conversation_idle_hours: 8,
         }
     }
 }
@@ -580,6 +588,32 @@ pub fn byom_provider_presets() -> serde_json::Value {
 /// Default JetStream `max_file_store` ceiling (dedicated strictly to streams & KV; decoupled from Scratch Pool).
 pub fn jetstream_file_store_bytes() -> u64 {
     6 * 1024 * 1024 * 1024 // 6 GiB
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedHubSettings {
+    #[serde(default)]
+    conversation_idle_hours: Option<u32>,
+}
+
+/// Loads persisted `conversation_idle_hours` from `<data_dir>/hub_settings.json` (if present).
+pub fn load_persisted_conversation_idle_hours(data_dir: &Path) -> Option<u32> {
+    let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).ok()?;
+    let parsed: PersistedHubSettings = serde_json::from_str(&raw).ok()?;
+    parsed.conversation_idle_hours
+}
+
+/// Persists `conversation_idle_hours` to `<data_dir>/hub_settings.json` so restarts preserve it.
+pub fn save_persisted_conversation_idle_hours(data_dir: &Path, hours: u32) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("hub_settings.json");
+    let mut cur: PersistedHubSettings = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    cur.conversation_idle_hours = Some(hours);
+    std::fs::write(&path, serde_json::to_string_pretty(&cur)?)?;
+    Ok(())
 }
 
 #[cfg(test)]

@@ -18,6 +18,12 @@ pub struct HubInfo {
     pub scratch_used_bytes: u64,
     pub byom_provider: String,
     pub byom_model: String,
+    #[serde(default = "default_conv_idle_hours_type")]
+    pub conversation_idle_hours: u32,
+}
+
+fn default_conv_idle_hours_type() -> u32 {
+    8
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +82,8 @@ pub struct Message {
     pub attachments: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
     pub spilled_handle: Option<String>,
     pub tokens_actual: u64,
     pub tokens_saved: u64,
@@ -692,6 +700,48 @@ pub struct WsEvent {
 // =========================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConversationSummary {
+    pub id: String,
+    pub state: String, // working | ready | saved
+    pub last_activity_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<String>,
+    #[serde(default)]
+    pub running: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentConversationRecord {
+    pub id: String,
+    pub project: String,
+    pub agent_id: String,
+    pub owner_key: String, // "host" | "guest:<invite_id>"
+    pub runtime: String,
+    pub runner_id: String,
+    pub tool_session_id: String,
+    pub state: String, // working | ready | saved | ended
+    pub running: Vec<String>,
+    pub started_at: String,
+    pub last_activity_at: String,
+    pub last_activity_epoch: i64,
+    pub ends_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub end_reason: String,
+}
+
+impl AgentConversationRecord {
+    pub fn to_summary(&self) -> AgentConversationSummary {
+        AgentConversationSummary {
+            id: self.id.clone(),
+            state: self.state.clone(),
+            last_activity_at: self.last_activity_at.clone(),
+            ends_at: self.ends_at.clone(),
+            running: self.running.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectAgent {
     pub project: String,
     #[serde(default)]
@@ -710,6 +760,8 @@ pub struct ProjectAgent {
     pub last_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation: Option<AgentConversationSummary>,
     pub role_hint: String,
     pub enabled: bool,
     pub preferred_tier: WireTier,
@@ -927,6 +979,8 @@ pub struct WireConfigResponse {
     pub max_msgs_per_5min: u32,
     pub max_tokens_per_hour: u64,
     pub cooldown_secs: u64,
+    #[serde(default = "default_conv_idle_hours_type")]
+    pub conversation_idle_hours: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -941,6 +995,20 @@ pub struct UpdateWireConfigRequest {
     pub max_tokens_per_hour: Option<u64>,
     #[serde(default)]
     pub cooldown_secs: Option<u64>,
+    #[serde(default)]
+    pub conversation_idle_hours: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConversationConfigResponse {
+    pub idle_hours: u32,
+    pub conversation_idle_hours: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateConversationConfigRequest {
+    #[serde(alias = "conversation_idle_hours")]
+    pub idle_hours: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1330,10 +1398,20 @@ pub struct WakeRequest {
     pub resume_session_id: String,
     #[serde(default)]
     pub fork_session: bool,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default = "default_owner_host")]
+    pub owner_key: String,
+    #[serde(default)]
+    pub handoff_context: String,
     pub status: String, // queued | dispatched | running | completed | failed | rejected
     pub result_note: String,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_owner_host() -> String {
+    "host".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1344,6 +1422,55 @@ pub struct UpdateWakeStatusRequest {
     pub result_note: String,
     #[serde(default)]
     pub stdout_reply: Option<String>,
+    #[serde(default)]
+    pub tool_session_id: Option<String>,
+    #[serde(default)]
+    pub conversation_state: Option<String>, // working | ready | saved
+    #[serde(default)]
+    pub running: Option<Vec<String>>,
+    #[serde(default)]
+    pub resume_fallback_used: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerConversationStatusRequest {
+    pub runner_id: String,
+    pub project: String,
+    pub agent_id: String,
+    #[serde(default = "default_owner_host")]
+    pub owner_key: String,
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    #[serde(default)]
+    pub tool_session_id: Option<String>,
+    pub state: String, // working | ready | saved
+    #[serde(default)]
+    pub running: Vec<String>,
+}
+
+/// Signed Hub -> Runner control command (e.g. `stop` active job/dev server or `close_warm`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunnerCommand {
+    pub id: String,
+    pub project: String,
+    pub agent_id: String,
+    #[serde(default = "default_owner_host")]
+    pub owner_key: String,
+    pub runner_id: String,
+    pub action: String, // stop | close_warm
+    #[serde(default)]
+    pub conversation_id: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedRunnerCommand {
+    pub v: u8,
+    pub command: RunnerCommand,
+    pub runner_id: String,
+    pub issued_at: i64,
+    pub nonce: String,
+    pub sig: String,
 }
 
 // --- v3 Phase 1b: Unified Send, Deliveries & Persistent Last-Seen ---

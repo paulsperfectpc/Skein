@@ -569,3 +569,32 @@ CREATE TABLE IF NOT EXISTS project_keys (
   - `kind: "file"` (uploaded files): `ttl_secs = 0`, `expires_at_epoch = 0`, **never expires and never evicted**. If quota is full (after reclaiming any `overflow`), upload is refused with **`507 ERR:STORAGE_FULL`**.
   - `kind: "overflow"` (internal agent auto-spill stubs): retains 72h TTL and LRU eviction strictly among `overflow` rows. Filter via `GET /api/v1/projects/:p/scratch?kind=file|overflow|all`.
 - **New WS / SSE Event:** `delivery_updated` (relayed to guests with `can_read_board`).
+
+### 9.3 Phase 1b (Draft 5): Conversations That Stay Open (Rules 1–7)
+- **One Open Conversation per `(project, agent_id, owner_key)`:**
+  - Every chat message to an agent continues its single open conversation (`owner_key = "host"` for host, `"guest:<invite_id>"` for guests — guests NEVER see, continue, or stop the host's conversation).
+  - `Message.conversation_id: Option<String>` marks which conversation a chat message belongs to (allowing the UI to render a thin divider line where a new conversation starts).
+- **Roster Extension (`GET /api/v1/projects/:p/agents`):**
+  - Each `ProjectAgent` entry includes optional `conversation` scoped to the caller (`owner_key`):
+    ```json
+    "conversation": {
+      "id": "conv_a1b2c3d4e5",
+      "state": "working" | "ready" | "saved",
+      "last_activity_at": "2026-12-27T23:30:00Z",
+      "ends_at": "2026-12-28T07:30:00Z",
+      "running": ["npm run dev"]
+    }
+    ```
+    `ready` means the agent process is still warm in memory (`stream-json`); `ends_at` is `null` while `working` or when `conversation_idle_hours == 0`.
+- **Conversation Lifecycle & Control Endpoints:**
+  - `POST /api/v1/projects/:p/agents/:agent_id/conversation/end` ("Start fresh") → `200 {"ended": bool, "agent_id": "...", "conversation_id": Option<String>, "runner_notified": bool}`. Requires wake permission (`can_wake_runners` for guests; guests can only end their own conversation).
+  - `POST /api/v1/projects/:p/agents/:agent_id/stop` → Stops active turns and kills the entire OS process group (including background dev servers) via a signed `RunnerCommand` over NATS (`skein.runner.<id>.cmd`) + HTTP pickup, keeping the saved conversation resumable (`state = "saved"`, `running = []`). Returns `200 {"stopped": bool, "agent_id": "...", "conversation_id": Option<String>, "cancelled_wakes": N, "runner_notified": bool}`. Requires wake permission (`can_wake_runners` for guests; guests can only stop their own conversation).
+  - `GET /api/v1/conversations/config` & `PATCH /api/v1/conversations/config` *(Host only)* → `{"idle_hours": u32, "conversation_idle_hours": u32}` (accepts `idle_hours` or `conversation_idle_hours`; default `8`, `0` = never expire automatically; persisted to `<data_dir>/hub_settings.json` and also surfaced in `GET /api/v1/info` and `GET`/`PATCH /api/v1/wire/config`).
+  - When a new conversation starts after expiry, "Start fresh", or unresumable session (Rules 3 & 6), the Hub posts one divider chat message: `sender` = `agent_id`, `sender_type: "system"`, `tag: "CONVERSATION"`, `audience: "chat"`, one plain sentence.
+  - `POST /api/v1/runners/conversations/status` *(Host/Runner only)* → Runner pushes live `working | ready | saved`, `tool_session_id`, and `running: [...]` updates (e.g., from Claude `system/background_tasks_changed`).
+- **Runner Execution Semantics (Rules 1–6):**
+  - **Warm `stream-json` pool (Rule 2):** `claude` (`-p --verbose --input-format stream-json --output-format stream-json`) and Antigravity `agy` (`--input-format stream-json --output-format stream-json`) stay warm for `warm_idle_secs` (default `600` = 10 min) after emitting a `result`, and stay open indefinitely while `running` background tasks are active. Follow-ups stream directly over stdin.
+  - **Idle expiry + handoff (Rule 3):** After `conversation_idle_hours` without a message (never while `working`), the Hub ends the conversation and stops any warm/background process. The next message starts a new conversation with a handoff (latest summary + last 20 chat messages; guest handoffs omit private memory summaries unless `can_read_memory`).
+  - **Serialization & open-terminal safety (Rule 4):** Per-conversation FIFO locks on Hub & runner guarantee one writer at a time; waking an open terminal session uses `--resume <id> --fork-session` for Claude and fresh + handoff for other tools.
+  - **Activity watchdog & process groups (Rule 5):** Answers count immediately on the tool's `result` event; the runner uses a 15-minute silence/inactivity timeout (`inactivity_timeout_secs = 900`, resetting on every stdout/stderr line) instead of a fixed 10-minute wall-clock cap. Every agent runs in its own OS process group terminated cleanly on Stop, timeout, or runner exit.
+  - **Unresumable fallback (Rule 6):** If a saved session moved to another computer or was deleted on disk, the runner automatically starts a fresh conversation with the handoff and Hub posts a clear notice in chat.

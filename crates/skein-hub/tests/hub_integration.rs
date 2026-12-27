@@ -101,7 +101,7 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
     let msg2: Value = http
         .post(format!("{base}/api/v1/projects/demo/messages"))
         .json(&json!({
-            "sender": "Neon-Core", "recipient": "All", "tag": "HANDOFF",
+            "sender": "Neon-Core", "recipient": "Claude-Web", "tag": "HANDOFF",
             "task_id": "S02", "text": huge_text
         }))
         .send()
@@ -417,7 +417,7 @@ async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
             .post(format!("{base}/api/v1/projects/bench/messages"))
             .json(&json!({
                 "sender": format!("Agent-{}", i % 4),
-                "recipient": "All",
+                "recipient": format!("Agent-{}", (i + 1) % 4),
                 "tag": "DONE",
                 "task_id": format!("T{:02}", i % 31),
                 "text": format!("[DONE] T{:02} sha=a9c31f0 | {verbose_body}", i % 31)

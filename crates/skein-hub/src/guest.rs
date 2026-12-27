@@ -85,7 +85,10 @@ fn rule(method: &Method, route: &str) -> Rule {
         }
         ("GET", "skills" | "skills/bundle" | "skills/{id}/revisions") => Scope(|s| s.can_view_skills),
         ("GET", "git") => Scope(|s| s.can_view_git),
-        ("GET", "runners" | "wakes") | ("POST", "wake") => Scope(|s| s.can_wake_runners),
+        ("GET", "runners" | "wakes")
+        | ("POST", "wake" | "agents/{agent_id}/conversation/end" | "agents/{agent_id}/stop") => {
+            Scope(|s| s.can_wake_runners)
+        }
         (
             "GET",
             "memory/sessions" | "memory/prompts" | "memory/search" | "memory/timeline" | "memory/summaries",

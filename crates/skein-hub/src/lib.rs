@@ -90,6 +90,8 @@ pub struct RunningHub {
 fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut prev_online_runners: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         loop {
             tick.tick().await;
             let now = chrono::Utc::now().timestamp();
@@ -115,10 +117,38 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 );
             }
 
+            // 1b. Bug E: emit `agents_updated` when a previously online runner goes offline
+            let all_runners = state.db.list_wake_runners(None).unwrap_or_default();
+            let mut cur_online: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for r in &all_runners {
+                if r.is_online {
+                    cur_online.insert(r.runner_id.clone(), r.projects.clone());
+                }
+            }
+            for (rid, projects) in &prev_online_runners {
+                if !cur_online.contains_key(rid) {
+                    for proj in projects {
+                        state.emit_event(
+                            "agents_updated",
+                            proj,
+                            serde_json::json!({"runner_id": rid, "state": "offline"}),
+                        );
+                    }
+                }
+            }
+            prev_online_runners = cur_online;
+
             // 2. 20-second unacked delivery -> automatic wake fallback
             let due = state.db.due_fallback_deliveries(now).unwrap_or_default();
             for mut dlv in due {
                 state.open(&dlv.project, [&mut dlv.text]);
+                let wake_prompt = crate::v2_routes::format_wake_prompt_with_files(
+                    &state,
+                    &dlv.project,
+                    &dlv.text,
+                    &dlv.files,
+                );
                 let (rt, comp) = skein_core::skills::parse_agent_id(&dlv.agent_id)
                     .unwrap_or_else(|| (skein_core::skills::canonical_runtime(&dlv.agent_id), String::new()));
                 let runners = state
@@ -135,10 +165,18 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 // Rule 4 (Draft 5): 20s fallback targets an agent that may still be open in a terminal.
                 // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
                 // non-Claude tools start fresh, and guest messages always start fresh.
-                let resume_mode = if dlv.sender_type.eq_ignore_ascii_case("guest") {
-                    crate::v2_routes::WakeResumeMode::Fresh
+                let (resume_mode, owner_key, allow_mem) = if dlv.sender_type.eq_ignore_ascii_case("guest") {
+                    (
+                        crate::v2_routes::WakeResumeMode::Fresh,
+                        format!("guest:{}", dlv.sender),
+                        false,
+                    )
                 } else {
-                    crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal
+                    (
+                        crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal,
+                        "host".to_string(),
+                        true,
+                    )
                 };
                 if let Ok(wake) = crate::v2_routes::dispatch_signed_wake_for_agent(
                     &state,
@@ -147,9 +185,11 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     &dlv.agent_id,
                     &rt,
                     &dlv.sender,
-                    &dlv.text,
+                    &wake_prompt,
                     "",
                     resume_mode,
+                    &owner_key,
+                    allow_mem,
                     matched,
                 )
                 .await
@@ -172,6 +212,36 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                         );
                     }
                 }
+            }
+
+            // 3. Rule 3 (Draft 5): Expire idle non-working conversations whose `ends_at <= now`
+            //    and instruct their runner to terminate any warm process or background dev server.
+            let expired_convs = state
+                .db
+                .expire_idle_conversations(chrono::Utc::now())
+                .unwrap_or_default();
+            for conv in expired_convs {
+                if !conv.runner_id.is_empty() && (conv.state == "ready" || !conv.running.is_empty()) {
+                    let _ = crate::v2_routes::dispatch_runner_command(
+                        &state,
+                        &conv.project,
+                        &conv.agent_id,
+                        &conv.owner_key,
+                        &conv.runner_id,
+                        "stop",
+                        &conv.id,
+                    )
+                    .await;
+                }
+                state.emit_event(
+                    "agents_updated",
+                    &conv.project,
+                    serde_json::json!({
+                        "agent_id": conv.agent_id,
+                        "conversation_ended": conv.id,
+                        "reason": "idle_timeout"
+                    }),
+                );
             }
         }
     })

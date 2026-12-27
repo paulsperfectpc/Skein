@@ -143,12 +143,48 @@ impl SkeinDb {
                 prompt            TEXT NOT NULL,
                 resume_session_id TEXT NOT NULL DEFAULT '',
                 fork_session      INTEGER NOT NULL DEFAULT 0,
+                conversation_id   TEXT NOT NULL DEFAULT '',
+                owner_key         TEXT NOT NULL DEFAULT 'host',
+                handoff_context   TEXT NOT NULL DEFAULT '',
                 status            TEXT NOT NULL DEFAULT 'queued',
                 result_note       TEXT NOT NULL DEFAULT '',
                 created_at        TEXT NOT NULL,
                 updated_at        TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_wakes_proj ON wake_requests(project, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_conversations (
+                id                  TEXT PRIMARY KEY,
+                project             TEXT NOT NULL,
+                agent_id            TEXT NOT NULL,
+                owner_key           TEXT NOT NULL DEFAULT 'host',
+                runtime             TEXT NOT NULL DEFAULT '',
+                runner_id           TEXT NOT NULL DEFAULT '',
+                tool_session_id     TEXT NOT NULL DEFAULT '',
+                state               TEXT NOT NULL DEFAULT 'saved',
+                running_json        TEXT NOT NULL DEFAULT '[]',
+                started_at          TEXT NOT NULL,
+                last_activity_at    TEXT NOT NULL,
+                last_activity_epoch INTEGER NOT NULL DEFAULT 0,
+                ends_at             TEXT,
+                ended_at            TEXT,
+                end_reason          TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_conv_active ON agent_conversations(project, agent_id, owner_key, state);
+            CREATE INDEX IF NOT EXISTS idx_conv_ends ON agent_conversations(state, ends_at);
+
+            CREATE TABLE IF NOT EXISTS runner_commands (
+                id              TEXT PRIMARY KEY,
+                project         TEXT NOT NULL,
+                agent_id        TEXT NOT NULL,
+                owner_key       TEXT NOT NULL DEFAULT 'host',
+                runner_id       TEXT NOT NULL,
+                action          TEXT NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                status          TEXT NOT NULL DEFAULT 'pending',
+                created_at      TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_rcmd_runner ON runner_commands(runner_id, status, created_at);
 
             CREATE TABLE IF NOT EXISTS agent_last_seen (
                 project          TEXT NOT NULL,
@@ -215,6 +251,18 @@ impl SkeinDb {
         );
         let _ = conn.execute(
             "ALTER TABLE wake_requests ADD COLUMN fork_session INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wake_requests ADD COLUMN conversation_id TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wake_requests ADD COLUMN owner_key TEXT NOT NULL DEFAULT 'host'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE wake_requests ADD COLUMN handoff_context TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -405,6 +453,7 @@ impl SkeinDb {
                 last_seen_at: None,
                 last_session_id: None,
                 runner_id: None,
+                conversation: None,
                 role_hint: r.get(3)?,
                 enabled: r.get::<_, i64>(4)? != 0,
                 preferred_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
@@ -487,6 +536,7 @@ impl SkeinDb {
                 last_seen_at: None,
                 last_session_id: None,
                 runner_id: None,
+                conversation: None,
                 role_hint,
                 enabled: input.enabled,
                 preferred_tier: tier,
@@ -1362,7 +1412,7 @@ impl SkeinDb {
         req: &CreateWakeRequest,
         matched_runner_id: &str,
     ) -> Result<WakeRequest> {
-        self.create_wake_request_for_agent(project, req, "", matched_runner_id)
+        self.create_wake_request_v3(project, req, "", matched_runner_id, "", "host", "")
     }
 
     pub fn create_wake_request_for_agent(
@@ -1372,6 +1422,28 @@ impl SkeinDb {
         target_agent_id: &str,
         matched_runner_id: &str,
     ) -> Result<WakeRequest> {
+        self.create_wake_request_v3(
+            project,
+            req,
+            target_agent_id,
+            matched_runner_id,
+            "",
+            "host",
+            "",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_wake_request_v3(
+        &self,
+        project: &str,
+        req: &CreateWakeRequest,
+        target_agent_id: &str,
+        matched_runner_id: &str,
+        conversation_id: &str,
+        owner_key: &str,
+        handoff_context: &str,
+    ) -> Result<WakeRequest> {
         let _ = self.ensure_project(project, None, WireTier::T1, "")?;
         let now = Utc::now().to_rfc3339();
         let id = format!("wk_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -1380,13 +1452,19 @@ impl SkeinDb {
         } else {
             "dispatched"
         };
+        let owner = if owner_key.trim().is_empty() {
+            "host"
+        } else {
+            owner_key.trim()
+        };
         {
             let conn = self.conn.lock().unwrap();
             conn.execute(
                 "INSERT INTO wake_requests
                  (id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                  resume_session_id, fork_session, status, result_note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?12)",
+                  resume_session_id, fork_session, conversation_id, owner_key, handoff_context,
+                  status, result_note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '', ?15, ?15)",
                 params![
                     id,
                     project,
@@ -1398,6 +1476,9 @@ impl SkeinDb {
                     req.prompt,
                     req.resume_session_id,
                     if req.fork_session { 1 } else { 0 },
+                    conversation_id,
+                    owner,
+                    handoff_context,
                     status,
                     now
                 ],
@@ -1414,6 +1495,9 @@ impl SkeinDb {
             prompt: req.prompt.clone(),
             resume_session_id: req.resume_session_id.clone(),
             fork_session: req.fork_session,
+            conversation_id: conversation_id.to_string(),
+            owner_key: owner.to_string(),
+            handoff_context: handoff_context.to_string(),
             status: status.to_string(),
             result_note: String::new(),
             created_at: now.clone(),
@@ -1425,7 +1509,8 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                    resume_session_id, fork_session, status, result_note, created_at, updated_at
+                    resume_session_id, fork_session, conversation_id, owner_key, handoff_context,
+                    status, result_note, created_at, updated_at
              FROM wake_requests WHERE project = ?1 ORDER BY created_at DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![project, limit as i64], row_to_wake)?;
@@ -1436,22 +1521,49 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                    resume_session_id, fork_session, status, result_note, created_at, updated_at
+                    resume_session_id, fork_session, conversation_id, owner_key, handoff_context,
+                    status, result_note, created_at, updated_at
              FROM wake_requests
              WHERE status IN ('queued', 'dispatched')
                AND (runner_id = '' OR runner_id = ?1)
-             ORDER BY created_at ASC LIMIT 10",
+             ORDER BY created_at ASC LIMIT 20",
         )?;
         let rows = stmt.query_map(params![runner.runner_id], row_to_wake)?;
         let mut matched = Vec::new();
+        let mut seen_conv_keys: HashSet<(String, String, String)> = HashSet::new();
         for w in rows.flatten() {
             let proj_ok = runner
                 .projects
                 .iter()
                 .any(|p| p == "*" || p.eq_ignore_ascii_case(&w.project));
-            if proj_ok {
-                matched.push(w);
+            if !proj_ok {
+                continue;
             }
+            // Rule 4: One writer at a time per (project, agent, owner). If this conversation
+            // already has a running wake, keep subsequent wakes queued in FIFO order until it finishes.
+            let conv_agent = if !w.target_agent_id.is_empty() {
+                w.target_agent_id.to_ascii_lowercase()
+            } else {
+                canonical_runtime(&w.target_agent)
+            };
+            let key = (w.project.clone(), conv_agent.clone(), w.owner_key.clone());
+            if seen_conv_keys.contains(&key) {
+                continue;
+            }
+            let busy: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM wake_requests
+                     WHERE project = ?1 AND owner_key = ?2 AND status = 'running'
+                       AND (LOWER(target_agent_id) = ?3 OR (target_agent_id = '' AND LOWER(target_agent) = ?3))",
+                    params![w.project, w.owner_key, conv_agent],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if busy > 0 {
+                continue;
+            }
+            seen_conv_keys.insert(key);
+            matched.push(w);
         }
         Ok(matched)
     }
@@ -1477,7 +1589,8 @@ impl SkeinDb {
         let row = conn
             .query_row(
                 "SELECT id, project, sprint, target_agent, target_agent_id, runner_id, requested_by, prompt,
-                        resume_session_id, fork_session, status, result_note, created_at, updated_at
+                        resume_session_id, fork_session, conversation_id, owner_key, handoff_context,
+                        status, result_note, created_at, updated_at
                  FROM wake_requests WHERE id = ?1",
                 params![wake_id],
                 row_to_wake,
@@ -1663,18 +1776,66 @@ impl SkeinDb {
         })
     }
 
+    pub fn list_deliveries_for_message(
+        &self,
+        project: &str,
+        message_id: i64,
+    ) -> Result<Vec<SendDeliveryResult>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, agent_id, status, wake_id, fallback_after_epoch
+             FROM message_deliveries
+             WHERE project = ?1 AND message_id = ?2
+             ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![project, message_id], |r| {
+            let fb_ep: Option<i64> = r.get(4)?;
+            let fallback_wake_at = fb_ep.and_then(|e| {
+                DateTime::<Utc>::from_timestamp(e, 0).map(|dt| dt.to_rfc3339())
+            });
+            Ok(SendDeliveryResult {
+                id: r.get(0)?,
+                agent_id: r.get(1)?,
+                status: r.get(2)?,
+                wake_id: r.get(3)?,
+                fallback_wake_at,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn ack_delivery(&self, project: &str, delivery_id: &str) -> Result<bool> {
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        let wake_id: Option<String> = conn
+            .query_row(
+                "SELECT wake_id FROM message_deliveries WHERE project = ?1 AND id = ?2",
+                params![project, delivery_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
         let n = conn.execute(
             "UPDATE message_deliveries SET status = 'acked', fallback_after_epoch = NULL, updated_at = ?1
-             WHERE project = ?2 AND id = ?3 AND status = 'delivered'",
+             WHERE project = ?2 AND id = ?3 AND status IN ('delivered', 'queued')",
             params![now, project, delivery_id],
         )?;
+        if n > 0 {
+            if let Some(wid) = wake_id.filter(|s| !s.trim().is_empty()) {
+                let _ = conn.execute(
+                    "UPDATE wake_requests SET status = 'completed', result_note = 'Picked up directly by live session', updated_at = ?1
+                     WHERE id = ?2 AND status IN ('queued', 'dispatched')",
+                    params![now, wid],
+                );
+            }
+        }
         Ok(n > 0)
     }
 
-    /// Returns undelivered (`status='delivered'`) inbox items for `(project, agent_id)` and marks them `acked` if requested.
+    /// Returns undelivered (`delivered` OR `queued`) inbox items for `(project, agent_id)` —
+    /// including unqualified runtime deliveries like `codex` when `codex@studio-mac` connects (Bug F).
+    /// When `mark_acked = true`, marks them `acked`, binds unqualified deliveries to `agent_id`,
+    /// and cancels any waiting queued/dispatched wake so it won't fire redundantly later.
     pub fn drain_agent_inbox(
         &self,
         project: &str,
@@ -1682,16 +1843,20 @@ impl SkeinDb {
         mark_acked: bool,
     ) -> Result<Vec<DeliveryRecord>> {
         let conn = self.conn.lock().unwrap();
+        let rt = canonical_runtime(agent_id);
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
                     m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
-             WHERE d.project = ?1 AND LOWER(d.agent_id) = LOWER(?2) AND d.status = 'delivered'
+             WHERE d.project = ?1
+               AND d.status IN ('delivered', 'queued')
+               AND (LOWER(d.agent_id) = LOWER(?2)
+                    OR (INSTR(d.agent_id, '@') = 0 AND LOWER(d.agent_id) = LOWER(?3)))
              ORDER BY d.message_id ASC LIMIT 20",
         )?;
         let items: Vec<DeliveryRecord> = stmt
-            .query_map(params![project, agent_id], |r| {
+            .query_map(params![project, agent_id, rt], |r| {
                 let att_s: String = r.get(8)?;
                 Ok(DeliveryRecord {
                     id: r.get(0)?,
@@ -1714,10 +1879,25 @@ impl SkeinDb {
         if mark_acked && !items.is_empty() {
             let now = Utc::now().to_rfc3339();
             for it in &items {
+                let claimed_aid = if !it.agent_id.contains('@') && agent_id.contains('@') {
+                    agent_id
+                } else {
+                    it.agent_id.as_str()
+                };
                 let _ = conn.execute(
-                    "UPDATE message_deliveries SET status = 'acked', fallback_after_epoch = NULL, updated_at = ?1 WHERE id = ?2",
-                    params![now, it.id],
+                    "UPDATE message_deliveries
+                     SET status = 'acked', agent_id = ?1, fallback_after_epoch = NULL, updated_at = ?2
+                     WHERE id = ?3",
+                    params![claimed_aid, now, it.id],
                 );
+                if let Some(wid) = it.wake_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    let _ = conn.execute(
+                        "UPDATE wake_requests
+                         SET status = 'completed', result_note = 'Picked up directly by live session', updated_at = ?1
+                         WHERE id = ?2 AND status IN ('queued', 'dispatched')",
+                        params![now, wid],
+                    );
+                }
             }
         }
         Ok(items)
@@ -1769,6 +1949,534 @@ impl SkeinDb {
             params![status, wake_id, now, delivery_id],
         )?;
         Ok(n > 0)
+    }
+
+    // ---------- v3 Phase 1b (Draft 5): Persistent Conversations That Stay Open ----------
+
+    fn compute_conv_ends_at(now: DateTime<Utc>, state: &str, idle_hours: u32) -> Option<String> {
+        if idle_hours == 0 || state == "working" || state == "ended" {
+            None
+        } else {
+            Some((now + Duration::hours(idle_hours as i64)).to_rfc3339())
+        }
+    }
+
+    pub fn get_active_conversation(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+    ) -> Result<Option<AgentConversationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        conn.query_row(
+            "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                    state, running_json, started_at, last_activity_at, last_activity_epoch,
+                    ends_at, ended_at, end_reason
+             FROM agent_conversations
+             WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'
+             ORDER BY last_activity_epoch DESC LIMIT 1",
+            params![project, agent_id, owner],
+            row_to_conversation,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn list_active_conversations(
+        &self,
+        project: &str,
+        owner_key: &str,
+    ) -> Result<Vec<AgentConversationRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let mut stmt = conn.prepare(
+            "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                    state, running_json, started_at, last_activity_at, last_activity_epoch,
+                    ends_at, ended_at, end_reason
+             FROM agent_conversations
+             WHERE project = ?1 AND owner_key = ?2 AND state != 'ended'
+             ORDER BY last_activity_epoch DESC",
+        )?;
+        let rows = stmt.query_map(params![project, owner], row_to_conversation)?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Returns `(conversation, is_new, previous_end_reason)` for `(project, agent_id, owner_key)`.
+    /// Automatically rolls over to a new conversation if the existing one passed its `ends_at`
+    /// deadline while not working (Rule 3) or moved to another computer/runner (Rule 6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_or_create_conversation(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+        runtime: &str,
+        runner_id: &str,
+        idle_hours: u32,
+        force_new: bool,
+    ) -> Result<(AgentConversationRecord, bool, Option<String>)> {
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let now_ep = now.timestamp();
+        let conn = self.conn.lock().unwrap();
+
+        let existing: Option<AgentConversationRecord> = conn
+            .query_row(
+                "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                        state, running_json, started_at, last_activity_at, last_activity_epoch,
+                        ends_at, ended_at, end_reason
+                 FROM agent_conversations
+                 WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'
+                 ORDER BY last_activity_epoch DESC LIMIT 1",
+                params![project, agent_id, owner],
+                row_to_conversation,
+            )
+            .optional()?;
+
+        let prev_end_reason: Option<String>;
+
+        if let Some(mut cur) = existing {
+            let expired = cur.state != "working"
+                && cur
+                    .ends_at
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) <= now);
+            let moved_computer = !cur.runner_id.is_empty()
+                && !runner_id.is_empty()
+                && cur.runner_id != runner_id;
+
+            if !force_new && !expired && !moved_computer {
+                let new_runner = if !runner_id.is_empty() {
+                    runner_id
+                } else {
+                    cur.runner_id.as_str()
+                };
+                conn.execute(
+                    "UPDATE agent_conversations
+                     SET runner_id = ?1, last_activity_at = ?2, last_activity_epoch = ?3
+                     WHERE id = ?4",
+                    params![new_runner, now_s, now_ep, cur.id],
+                )?;
+                cur.runner_id = new_runner.to_string();
+                cur.last_activity_at = now_s;
+                cur.last_activity_epoch = now_ep;
+                return Ok((cur, false, None));
+            }
+
+            let reason = if force_new {
+                "user_ended"
+            } else if expired {
+                "idle_timeout"
+            } else {
+                "other_computer"
+            };
+            conn.execute(
+                "UPDATE agent_conversations
+                 SET state = 'ended', ended_at = ?1, ends_at = NULL, running_json = '[]', end_reason = ?2
+                 WHERE id = ?3",
+                params![now_s, reason, cur.id],
+            )?;
+            prev_end_reason = Some(reason.to_string());
+        } else {
+            // Check if there was a recently ended conversation for this (project, agent, owner)
+            // so we know not to resurrect its old session_id from legacy `sessions`!
+            let last_ended: Option<String> = conn
+                .query_row(
+                    "SELECT end_reason FROM agent_conversations
+                     WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state = 'ended'
+                     ORDER BY last_activity_epoch DESC LIMIT 1",
+                    params![project, agent_id, owner],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            prev_end_reason = last_ended;
+        }
+
+        let id = format!("conv_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let ends_at = Self::compute_conv_ends_at(now, "saved", idle_hours);
+        let rt = canonical_runtime(runtime);
+        conn.execute(
+            "INSERT INTO agent_conversations
+             (id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+              state, running_json, started_at, last_activity_at, last_activity_epoch,
+              ends_at, ended_at, end_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', 'saved', '[]', ?7, ?7, ?8, ?9, NULL, '')",
+            params![id, project, agent_id, owner, rt, runner_id, now_s, now_ep, ends_at],
+        )?;
+        let created = AgentConversationRecord {
+            id,
+            project: project.to_string(),
+            agent_id: agent_id.to_string(),
+            owner_key: owner.to_string(),
+            runtime: rt,
+            runner_id: runner_id.to_string(),
+            tool_session_id: String::new(),
+            state: "saved".to_string(),
+            running: vec![],
+            started_at: now_s.clone(),
+            last_activity_at: now_s,
+            last_activity_epoch: now_ep,
+            ends_at,
+            ended_at: None,
+            end_reason: String::new(),
+        };
+        Ok((created, true, prev_end_reason))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_conversation_state(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+        conversation_id: Option<&str>,
+        runner_id: Option<&str>,
+        tool_session_id: Option<&str>,
+        state: &str,
+        running: Option<&[String]>,
+        idle_hours: u32,
+    ) -> Result<Option<AgentConversationRecord>> {
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let norm_state = match state.trim().to_ascii_lowercase().as_str() {
+            "working" => "working",
+            "ready" => "ready",
+            "ended" => "ended",
+            _ => "saved",
+        };
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let now_ep = now.timestamp();
+        let ends_at = Self::compute_conv_ends_at(now, norm_state, idle_hours);
+
+        let conn = self.conn.lock().unwrap();
+        let target: Option<AgentConversationRecord> = if let Some(cid) = conversation_id.filter(|s| !s.trim().is_empty()) {
+            conn.query_row(
+                "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                        state, running_json, started_at, last_activity_at, last_activity_epoch,
+                        ends_at, ended_at, end_reason
+                 FROM agent_conversations WHERE id = ?1 AND project = ?2",
+                params![cid, project],
+                row_to_conversation,
+            )
+            .optional()?
+        } else {
+            conn.query_row(
+                "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                        state, running_json, started_at, last_activity_at, last_activity_epoch,
+                        ends_at, ended_at, end_reason
+                 FROM agent_conversations
+                 WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'
+                 ORDER BY last_activity_epoch DESC LIMIT 1",
+                params![project, agent_id, owner],
+                row_to_conversation,
+            )
+            .optional()?
+        };
+
+        let Some(mut conv) = target else {
+            return Ok(None);
+        };
+        if conv.state == "ended" && norm_state != "ended" {
+            // Do not resurrect an explicitly ended conversation on a late runner callback.
+            return Ok(Some(conv));
+        }
+
+        if let Some(r) = runner_id.filter(|s| !s.trim().is_empty()) {
+            conv.runner_id = r.to_string();
+        }
+        if let Some(sid) = tool_session_id.filter(|s| !s.trim().is_empty()) {
+            conv.tool_session_id = sid.to_string();
+        }
+        if let Some(run_list) = running {
+            conv.running = run_list.to_vec();
+        }
+        conv.state = norm_state.to_string();
+        conv.last_activity_at = now_s.clone();
+        conv.last_activity_epoch = now_ep;
+        conv.ends_at = ends_at.clone();
+        let running_json = serde_json::to_string(&conv.running)?;
+        conn.execute(
+            "UPDATE agent_conversations
+             SET runner_id = ?1, tool_session_id = ?2, state = ?3, running_json = ?4,
+                 last_activity_at = ?5, last_activity_epoch = ?6, ends_at = ?7
+             WHERE id = ?8",
+            params![
+                conv.runner_id,
+                conv.tool_session_id,
+                conv.state,
+                running_json,
+                now_s,
+                now_ep,
+                ends_at,
+                conv.id
+            ],
+        )?;
+
+        // Mirror host tool_session_id into agent_last_seen (NEVER mirror guest session IDs into host!).
+        if conv.owner_key == "host" && !conv.tool_session_id.is_empty() {
+            let (rt, comp) = crate::skills::parse_agent_id(&conv.agent_id)
+                .unwrap_or_else(|| (conv.runtime.clone(), String::new()));
+            let _ = conn.execute(
+                "INSERT INTO agent_last_seen
+                 (project, agent_id, display_name, runtime, computer, last_session_id, last_seen_epoch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(project, agent_id) DO UPDATE SET
+                   last_session_id = excluded.last_session_id,
+                   last_seen_epoch = MAX(agent_last_seen.last_seen_epoch, excluded.last_seen_epoch)",
+                params![
+                    conv.project,
+                    conv.agent_id,
+                    default_display_name(&rt),
+                    rt,
+                    comp,
+                    conv.tool_session_id,
+                    now_ep
+                ],
+            );
+        }
+
+        Ok(Some(conv))
+    }
+
+    pub fn end_conversation(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+        reason: &str,
+    ) -> Result<Option<AgentConversationRecord>> {
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let now_s = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let cur: Option<AgentConversationRecord> = conn
+            .query_row(
+                "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                        state, running_json, started_at, last_activity_at, last_activity_epoch,
+                        ends_at, ended_at, end_reason
+                 FROM agent_conversations
+                 WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'
+                 ORDER BY last_activity_epoch DESC LIMIT 1",
+                params![project, agent_id, owner],
+                row_to_conversation,
+            )
+            .optional()?;
+        let Some(mut conv) = cur else {
+            return Ok(None);
+        };
+        conn.execute(
+            "UPDATE agent_conversations
+             SET state = 'ended', ends_at = NULL, ended_at = ?1, running_json = '[]', end_reason = ?2
+             WHERE id = ?3",
+            params![now_s, reason, conv.id],
+        )?;
+        // Also cancel any queued/dispatched/running wakes for this conversation.
+        conn.execute(
+            "UPDATE wake_requests
+             SET status = 'failed', result_note = 'Conversation ended', updated_at = ?1
+             WHERE project = ?2 AND conversation_id = ?3 AND status IN ('queued', 'dispatched', 'running')",
+            params![now_s, project, conv.id],
+        )?;
+        conv.state = "ended".to_string();
+        conv.ends_at = None;
+        conv.ended_at = Some(now_s);
+        conv.running.clear();
+        conv.end_reason = reason.to_string();
+        Ok(Some(conv))
+    }
+
+    /// Stops any active wake/running background tasks for `(project, agent_id, owner_key)` while
+    /// keeping the saved conversation resumable (`state = 'saved'`, `running = []`).
+    pub fn stop_agent_conversation(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+        idle_hours: u32,
+    ) -> Result<(Option<AgentConversationRecord>, usize)> {
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let now = Utc::now();
+        let now_s = now.to_rfc3339();
+        let ends_at = Self::compute_conv_ends_at(now, "saved", idle_hours);
+        let conn = self.conn.lock().unwrap();
+        let cancelled = conn.execute(
+            "UPDATE wake_requests
+             SET status = 'failed', result_note = 'Stopped by user', updated_at = ?1
+             WHERE project = ?2 AND LOWER(target_agent_id) = LOWER(?3) AND owner_key = ?4
+               AND status IN ('queued', 'dispatched', 'running')",
+            params![now_s, project, agent_id, owner],
+        )?;
+        let cur: Option<AgentConversationRecord> = conn
+            .query_row(
+                "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                        state, running_json, started_at, last_activity_at, last_activity_epoch,
+                        ends_at, ended_at, end_reason
+                 FROM agent_conversations
+                 WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'
+                 ORDER BY last_activity_epoch DESC LIMIT 1",
+                params![project, agent_id, owner],
+                row_to_conversation,
+            )
+            .optional()?;
+        if let Some(mut conv) = cur {
+            conn.execute(
+                "UPDATE agent_conversations
+                 SET state = 'saved', running_json = '[]', ends_at = ?1, last_activity_at = ?2, last_activity_epoch = ?3
+                 WHERE id = ?4",
+                params![ends_at, now_s, now.timestamp(), conv.id],
+            )?;
+            conv.state = "saved".to_string();
+            conv.running.clear();
+            conv.ends_at = ends_at;
+            conv.last_activity_at = now_s;
+            conv.last_activity_epoch = now.timestamp();
+            Ok((Some(conv), cancelled))
+        } else {
+            Ok((None, cancelled))
+        }
+    }
+
+    /// Expires idle conversations whose `ends_at <= now` and `state != 'working'` (Rule 3).
+    pub fn expire_idle_conversations(&self, now: DateTime<Utc>) -> Result<Vec<AgentConversationRecord>> {
+        let now_s = now.to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, agent_id, owner_key, runtime, runner_id, tool_session_id,
+                    state, running_json, started_at, last_activity_at, last_activity_epoch,
+                    ends_at, ended_at, end_reason
+             FROM agent_conversations
+             WHERE state IN ('ready', 'saved') AND ends_at IS NOT NULL",
+        )?;
+        let candidates: Vec<AgentConversationRecord> = stmt
+            .query_map([], row_to_conversation)?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut expired = Vec::new();
+        for conv in candidates {
+            let is_due = conv
+                .ends_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt.with_timezone(&Utc) <= now);
+            if is_due {
+                conn.execute(
+                    "UPDATE agent_conversations
+                     SET state = 'ended', ends_at = NULL, ended_at = ?1, running_json = '[]', end_reason = 'idle_timeout'
+                     WHERE id = ?2 AND state IN ('ready', 'saved')",
+                    params![now_s, conv.id],
+                )?;
+                expired.push(conv);
+            }
+        }
+        Ok(expired)
+    }
+
+    /// Recomputes `ends_at` on all open non-working conversations after `conversation_idle_hours` changes.
+    pub fn recalculate_conversation_deadlines(&self, idle_hours: u32) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, last_activity_epoch FROM agent_conversations WHERE state IN ('ready', 'saved')",
+        )?;
+        let rows: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .filter_map(|r| r.ok())
+            .collect();
+        let mut count = 0usize;
+        for (id, ep) in rows {
+            let base = DateTime::<Utc>::from_timestamp(ep, 0).unwrap_or_else(Utc::now);
+            let new_ends = Self::compute_conv_ends_at(base, "saved", idle_hours);
+            conn.execute(
+                "UPDATE agent_conversations SET ends_at = ?1 WHERE id = ?2",
+                params![new_ends, id],
+            )?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Returns the last `limit` `audience='chat'` messages in chronological order (for handoff context).
+    pub fn recent_chat_messages_for_handoff(&self, project: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT sender, text FROM messages
+             WHERE project = ?1 AND audience = 'chat'
+             ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows: Vec<(String, String)> = stmt
+            .query_map(params![project, limit.clamp(1, 50) as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        rows.reverse();
+        Ok(rows)
+    }
+
+    // ---------- Signed Runner Control Commands (`stop`, `close_warm`) ----------
+
+    pub fn enqueue_runner_command(
+        &self,
+        project: &str,
+        agent_id: &str,
+        owner_key: &str,
+        runner_id: &str,
+        action: &str,
+        conversation_id: &str,
+    ) -> Result<RunnerCommand> {
+        let id = format!("rcmd_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        let now_s = Utc::now().to_rfc3339();
+        let owner = if owner_key.trim().is_empty() { "host" } else { owner_key.trim() };
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO runner_commands
+             (id, project, agent_id, owner_key, runner_id, action, conversation_id, status, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
+            params![id, project, agent_id, owner, runner_id, action, conversation_id, now_s],
+        )?;
+        Ok(RunnerCommand {
+            id,
+            project: project.to_string(),
+            agent_id: agent_id.to_string(),
+            owner_key: owner.to_string(),
+            runner_id: runner_id.to_string(),
+            action: action.to_string(),
+            conversation_id: conversation_id.to_string(),
+            created_at: now_s,
+        })
+    }
+
+    pub fn drain_runner_commands(&self, runner_id: &str) -> Result<Vec<RunnerCommand>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, agent_id, owner_key, runner_id, action, conversation_id, created_at
+             FROM runner_commands
+             WHERE runner_id = ?1 AND status = 'pending'
+             ORDER BY created_at ASC LIMIT 20",
+        )?;
+        let cmds: Vec<RunnerCommand> = stmt
+            .query_map(params![runner_id], |r| {
+                Ok(RunnerCommand {
+                    id: r.get(0)?,
+                    project: r.get(1)?,
+                    agent_id: r.get(2)?,
+                    owner_key: r.get(3)?,
+                    runner_id: r.get(4)?,
+                    action: r.get(5)?,
+                    conversation_id: r.get(6)?,
+                    created_at: r.get(7)?,
+                })
+            })?
+            .filter_map(|r| r.ok())
+            .collect();
+        for c in &cmds {
+            let _ = conn.execute(
+                "UPDATE runner_commands SET status = 'acked' WHERE id = ?1",
+                params![c.id],
+            );
+        }
+        Ok(cmds)
     }
 
     // ---------- Quirky Cross-Project Overview Aggregator ----------
@@ -2745,10 +3453,34 @@ fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {
         prompt: r.get(7)?,
         resume_session_id: r.get(8)?,
         fork_session: r.get::<_, i64>(9)? != 0,
-        status: r.get(10)?,
-        result_note: r.get(11)?,
-        created_at: r.get(12)?,
-        updated_at: r.get(13)?,
+        conversation_id: r.get(10)?,
+        owner_key: r.get(11)?,
+        handoff_context: r.get(12)?,
+        status: r.get(13)?,
+        result_note: r.get(14)?,
+        created_at: r.get(15)?,
+        updated_at: r.get(16)?,
+    })
+}
+
+fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConversationRecord> {
+    let run_s: String = r.get(8)?;
+    Ok(AgentConversationRecord {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        agent_id: r.get(2)?,
+        owner_key: r.get(3)?,
+        runtime: r.get(4)?,
+        runner_id: r.get(5)?,
+        tool_session_id: r.get(6)?,
+        state: r.get(7)?,
+        running: serde_json::from_str(&run_s).unwrap_or_default(),
+        started_at: r.get(9)?,
+        last_activity_at: r.get(10)?,
+        last_activity_epoch: r.get(11)?,
+        ends_at: r.get(12)?,
+        ended_at: r.get(13)?,
+        end_reason: r.get(14)?,
     })
 }
 
@@ -2950,6 +3682,10 @@ mod tests {
                     status: "completed".into(),
                     result_note: "Fixed unit test".into(),
                     stdout_reply: None,
+                    tool_session_id: None,
+                    conversation_state: None,
+                    running: None,
+                    resume_fallback_used: false,
                 },
             )
             .unwrap();

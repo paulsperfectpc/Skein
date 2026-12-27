@@ -73,6 +73,7 @@ impl SkeinDb {
                 audience TEXT NOT NULL DEFAULT 'chat',
                 attachments_json TEXT NOT NULL DEFAULT '[]',
                 wake_id TEXT,
+                conversation_id TEXT,
                 spilled_handle TEXT,
                 tokens_actual INTEGER NOT NULL DEFAULT 0,
                 tokens_saved INTEGER NOT NULL DEFAULT 0,
@@ -326,12 +327,13 @@ impl SkeinDb {
             [],
         );
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN wake_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT", []);
         if added_msg_audience {
             let _ = conn.execute(
                 "UPDATE messages SET audience = 'internal'
                  WHERE sender_type = 'agent'
-                   AND LOWER(recipient) NOT IN ('user', 'paul', 'human', 'everyone', '*')
-                   AND tag NOT IN ('WAKE', 'WAKE-REPLY', 'QUESTION')",
+                   AND LOWER(recipient) NOT IN ('', 'user', 'human', 'all', 'everyone', '*')
+                   AND tag NOT IN ('WAKE', 'WAKE-REPLY')",
                 [],
             );
         }
@@ -442,13 +444,12 @@ impl SkeinDb {
         reply_to: Option<i64>,
         request_id: Option<&str>,
     ) -> Result<(bool, Message)> {
-        let audience = if sender_type == "human"
-            || sender_type == "guest"
+        let audience = if matches!(sender_type, "human" | "guest" | "system")
             || matches!(
                 recipient.trim().to_ascii_lowercase().as_str(),
-                "user" | "paul" | "human" | "everyone" | "*"
+                "" | "user" | "human" | "all" | "everyone" | "*"
             )
-            || matches!(tag, "WAKE" | "WAKE-REPLY" | "QUESTION")
+            || matches!(tag, "WAKE" | "WAKE-REPLY")
         {
             "chat"
         } else {
@@ -504,7 +505,7 @@ impl SkeinDb {
         if let Some(req_id) = request_id {
             if let Some(existing) = conn
                 .query_row(
-                    "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+                    "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
                      FROM messages WHERE request_id = ?1",
                     params![req_id],
                     Self::row_to_message,
@@ -546,12 +547,24 @@ impl SkeinDb {
         )?;
         let id = conn.last_insert_rowid();
         let msg = conn.query_row(
-            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
              FROM messages WHERE id = ?1",
             params![id],
             Self::row_to_message,
         )?;
         Ok((true, msg))
+    }
+
+    pub fn set_message_conversation_id(&self, message_id: i64, conversation_id: &str) -> Result<()> {
+        if conversation_id.trim().is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE messages SET conversation_id = ?1 WHERE id = ?2",
+            params![conversation_id, message_id],
+        )?;
+        Ok(())
     }
 
     pub fn get_message_audience(&self, project: &str, message_id: i64) -> Result<Option<String>> {
@@ -563,6 +576,38 @@ impl SkeinDb {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// Returns true if `name` matches any human or guest who has written in `project`
+    /// or holds a project invite label (used by `classify_audience` — no hardcoded personal names).
+    pub fn is_human_or_guest_recipient(&self, project: &str, name: &str) -> Result<bool> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let conn = self.conn.lock().unwrap();
+        let in_msgs: i64 = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM messages
+                WHERE project = ?1 AND sender_type IN ('human', 'guest') AND LOWER(sender) = LOWER(?2)
+            )",
+            params![project, trimmed],
+            |r| r.get(0),
+        )?;
+        if in_msgs != 0 {
+            return Ok(true);
+        }
+        let in_invites: i64 = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM project_invites
+                    WHERE project = ?1 AND LOWER(label) = LOWER(?2)
+                )",
+                params![project, trimmed],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok(in_invites != 0)
     }
 
     fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
@@ -585,12 +630,13 @@ impl SkeinDb {
             audience: r.get(12)?,
             attachments: serde_json::from_str(&att_s).unwrap_or_default(),
             wake_id: r.get(14)?,
-            spilled_handle: r.get(15)?,
-            tokens_actual: r.get::<_, i64>(16)? as u64,
-            tokens_saved: r.get::<_, i64>(17)? as u64,
-            reply_to: r.get(18)?,
-            request_id: r.get(19)?,
-            created_at: r.get(20)?,
+            conversation_id: r.get(15)?,
+            spilled_handle: r.get(16)?,
+            tokens_actual: r.get::<_, i64>(17)? as u64,
+            tokens_saved: r.get::<_, i64>(18)? as u64,
+            reply_to: r.get(19)?,
+            request_id: r.get(20)?,
+            created_at: r.get(21)?,
         })
     }
 
@@ -616,7 +662,7 @@ impl SkeinDb {
     ) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
              FROM messages WHERE project = ?1 AND id > ?2",
         );
         let mut values: Vec<rusqlite::types::Value> = vec![
@@ -628,8 +674,18 @@ impl SkeinDb {
             values.push(sp.to_string().into());
         }
         if let Some(to) = recipient.filter(|s| !s.is_empty()) {
-            sql.push_str(" AND (LOWER(recipient) = LOWER(?) OR LOWER(recipient) IN ('all', '*', 'everyone'))");
+            let rt = crate::skills::canonical_runtime(to);
+            sql.push_str(
+                " AND (LOWER(recipient) = LOWER(?) \
+                 OR LOWER(recipient) IN ('all', '*', 'everyone') \
+                 OR EXISTS (SELECT 1 FROM message_deliveries d \
+                            WHERE d.message_id = messages.id \
+                              AND (LOWER(d.agent_id) = LOWER(?) \
+                                   OR (INSTR(d.agent_id, '@') = 0 AND LOWER(d.agent_id) = LOWER(?)))))",
+            );
             values.push(to.to_string().into());
+            values.push(to.to_string().into());
+            values.push(rt.into());
         }
         if let Some(aud) = audience.filter(|s| matches!(*s, "chat" | "internal")) {
             sql.push_str(" AND audience = ?");

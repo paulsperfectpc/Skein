@@ -5,7 +5,7 @@ use std::time::Duration;
 use tracing::info;
 
 use skein_core::types::{
-    AuditEvent, Message, PresenceEntry, SavingsMetrics, SignedWakeFrame, Task,
+    AuditEvent, Message, PresenceEntry, SavingsMetrics, SignedRunnerCommand, SignedWakeFrame, Task,
 };
 
 pub struct NatsBus {
@@ -268,6 +268,16 @@ impl NatsBus {
             // Core NATS publish fallback if JetStream stream wasn't migrated yet
             let _ = self.client.publish(subject, payload.into()).await;
         }
+        Ok(())
+    }
+
+    pub async fn publish_runner_command(&self, frame: &SignedRunnerCommand) -> Result<()> {
+        let subject = format!(
+            "skein.runner.{}.cmd",
+            sanitize_subject_token(&frame.runner_id)
+        );
+        let payload = serde_json::to_vec(frame)?;
+        self.client.publish(subject, payload.into()).await?;
         Ok(())
     }
 }
