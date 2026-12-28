@@ -36,7 +36,7 @@ BunkerWeb's defaults are made for websites. Five of them break a live app like S
 | Default | What happens in Skein |
 | :--- | :--- |
 | Only `GET`, `POST`, `HEAD` and `QUERY` | Nothing can be changed or deleted |
-| Two requests per second for each visitor | Pages stay half empty |
+| Two requests per second for each visitor | Pages stay half empty: opening one takes up to 25 at once |
 | Answers like 401 or 404 are replaced by a page of BunkerWeb | "Wrong password" becomes an error without an explanation |
 | Ten such answers in a minute ban a visitor **for a day** | One agent with an old key locks out your whole home |
 | ModSecurity searches messages for attacks | Messages with code or commands are refused |
@@ -61,7 +61,7 @@ services:
       skein.example.com_REVERSE_PROXY_INTERCEPT_ERRORS: "no"
       skein.example.com_ALLOWED_METHODS: "GET|POST|HEAD|PUT|PATCH|DELETE"
       skein.example.com_MAX_CLIENT_SIZE: "100m"
-      skein.example.com_LIMIT_REQ_RATE: "30r/s"
+      skein.example.com_LIMIT_REQ_RATE: "60r/s"
       skein.example.com_LIMIT_CONN_MAX_HTTP1: "50"
       skein.example.com_BAD_BEHAVIOR_STATUS_CODES: "405 444"
       skein.example.com_USE_MODSECURITY: "no"

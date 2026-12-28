@@ -1341,7 +1341,7 @@ async fn test_proxy_setup(
                     "REVERSE_PROXY_INTERCEPT_ERRORS": "no",
                     "ALLOWED_METHODS": "GET|POST|HEAD|PUT|PATCH|DELETE",
                     "MAX_CLIENT_SIZE": "100m",
-                    "LIMIT_REQ_RATE": "30r/s",
+                    "LIMIT_REQ_RATE": "60r/s",
                     "LIMIT_CONN_MAX_HTTP1": "50",
                     "BAD_BEHAVIOR_STATUS_CODES": "405 444",
                     "USE_MODSECURITY": "no"

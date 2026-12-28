@@ -1,0 +1,8 @@
+# Only sources go into the image. A node_modules from another system would break its build.
+.git
+target
+**/node_modules
+**/dist
+data
+.env
+.env.*
