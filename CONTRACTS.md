@@ -601,3 +601,185 @@ CREATE TABLE IF NOT EXISTS project_keys (
   - **Show work / live activity steps (Rule 8):**
     - Runner -> Hub (at most 1 req/s): `POST /api/v1/projects/:p/wakes/:id/activity` with `{"steps": [{"n": 1, "kind": "thinking"|"tool"|"text", "tool": "Read", "text": "zones.csv", "done": true, "at": "..."}]}`. Same `n` replaces the step. Tool `text` is a single line <=300 chars (relative path or command); **tool outputs / file contents are never sent**.
     - Hub redacts every step with `redact_sensitive`, seals step text at rest with the project DEK (including key rotation), deletes steps after 3 days, broadcasts WS/SSE event `agent_activity` with `{wake_id, agent_id, owner_key, steps}` (relayed to a guest ONLY when `owner_key == "guest:<invite_id>"`), and serves `GET /api/v1/projects/:p/wakes/:id/activity` → `{"steps": [...]}` (host, or guest ONLY for wakes that guest started).
+
+---
+
+## 10. v3.0 Phase 2 — Sign-In, Accounts, Computers & Always-On SQLCipher Encryption (LOCKED CONTRACT)
+
+All Phase 2 JSON and OAuth endpoints live under **`/api/v1/...`** so SPA client routes and reverse proxies never collide. All existing computer device keys (`X-Skein-Key` / `X-Skein-Device` / runner wake keys) and existing guest invite tokens (`X-Skein-Invite`) remain **100% backward-compatible**.
+
+### 10.1 Transport, Cookies, Origin Checks & Unauthenticated Surface (Zero Data Leak)
+- **Session cookies:**
+  - Over HTTPS (native TLS, trusted proxy `X-Forwarded-Proto: https`, or `SKEIN_PUBLIC_URL` starting with `https://`): **`__Host-skein_session`** (`Secure; HttpOnly; SameSite=Lax; Path=/`, **NO `Domain` attribute** -> strictly host-locked across sibling `*.skein.cloud` Hubs!).
+  - Over plain local HTTP (LAN / localhost): **`skein_session`** (`HttpOnly; SameSite=Lax; Path=/`).
+  - Temporary setup cookie (15-min TTL after `/api/v1/setup/claim`): `__Host-skein_setup` / `skein_setup` (`HttpOnly; SameSite=Lax; Path=/; Max-Age=900`).
+  - Temporary GitHub Device Flow binding cookie: `__Host-skein_gh_flow` / `skein_gh_flow` (`HttpOnly; SameSite=Lax; Path=/; Max-Age=900`).
+  - Session tokens are 32 random bytes stored ONLY as `SHA-256(token)` in `web_sessions` (30-day rolling expiry, 14-day idle timeout).
+- **Strict `Origin` check:** Every state-changing HTTP request (`POST`, `PUT`, `PATCH`, `DELETE`) and every WebSocket upgrade (`GET /ws`) authenticated by a cookie MUST verify that `Origin` (or `Referer` origin if `Origin` is omitted on same-origin navigation) matches the Hub's effective scheme+host (`403 ERR:ORIGIN_MISMATCH` on mismatch).
+- **Zero secrets in query strings for browsers:** Signed-in browser sessions (owners & invited members) authenticate `GET /ws` and `GET /api/v1/projects/:p/events` purely via session cookie. New invite links carry the token after `#` (`/join#<token>`) so proxies and server logs never see it.
+- **Unauthenticated `GET /api/v1/info` (Zero Leak Guarantee):**
+  - Open to everyone, **strictly minimal when unauthenticated** (`auth.state == "setup" | "signed_out"`):
+    ```json
+    {
+      "app": "Skein",
+      "tagline": "Interwoven agent context.",
+      "version": "3.0.0",
+      "auth": {
+        "state": "setup" | "signed_out" | "signed_in",
+        "password": true,
+        "public_hub": false,
+        "providers": [
+          {"id": "github", "name": "GitHub", "mode": "device" | "oauth"},
+          {"id": "google", "name": "Google", "mode": "oauth"},
+          {"id": "microsoft", "name": "Microsoft", "mode": "oauth"}
+        ]
+      }
+    }
+    ```
+    *No project names, agent names, user names, `nats_url`, `byom_model`, or storage metrics are returned while unauthenticated!* Once signed in (or with a valid device/admin key), `GET /api/v1/info` returns the full `HubInfo` plus `auth: {"state": "signed_in", ...}`.
+  - While `auth.state` is `"setup"` or `"signed_out"`, every other route returns **`401 ERR:AUTH_REQUIRED`** except valid existing computer/admin API keys and valid guest invite keys. An existing v2.1/v3-beta Hub upgrades cleanly into `auth.state == "setup"` while enrolled computers keep running uninterrupted.
+- **Rate limits & errors:** Standard error shape `{"code": "ERR:...", "error": "..."}`. Lockouts return **`429 {"code": "ERR:RATE_LIMITED", "error": "...", "retry_after": <seconds>}`** on `/setup/claim`, `/auth/password`, `/auth/backup`, `/invites/accept*`, and `/computers/connect`.
+
+### 10.2 Phase 2 SQLite Additive Schema
+```sql
+CREATE TABLE IF NOT EXISTS users (
+    id              TEXT PRIMARY KEY,          -- usr_<16hex>
+    name            TEXT NOT NULL,
+    role            TEXT NOT NULL,             -- owner | member | backup
+    password_hash   TEXT NOT NULL DEFAULT '',  -- Argon2id PHC string or empty
+    disabled_at     TEXT,
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS identities (
+    id              TEXT PRIMARY KEY,
+    user_id         TEXT NOT NULL,
+    provider        TEXT NOT NULL,             -- github | google | microsoft
+    subject         TEXT NOT NULL,             -- github: numeric id; google: sub; microsoft: "<tid>:<oid>" (NEVER email!)
+    display_label   TEXT NOT NULL DEFAULT '',  -- optional handle/email for UI display only
+    created_at      TEXT NOT NULL,
+    UNIQUE (provider, subject)
+);
+
+CREATE TABLE IF NOT EXISTS web_sessions (
+    id              TEXT PRIMARY KEY,          -- ses_<16hex>
+    user_id         TEXT NOT NULL,
+    token_hash      TEXT UNIQUE NOT NULL,      -- sha256(raw_cookie_token)
+    device          TEXT NOT NULL DEFAULT '',  -- parsed browser/OS label
+    address         TEXT NOT NULL DEFAULT '',  -- real caller IP
+    created_at      TEXT NOT NULL,
+    last_seen_at    TEXT NOT NULL,
+    expires_at      TEXT NOT NULL,
+    revoked_at      TEXT
+);
+
+CREATE TABLE IF NOT EXISTS project_members (
+    project         TEXT NOT NULL,
+    user_id         TEXT NOT NULL,
+    scopes_json     TEXT NOT NULL,             -- reuses InviteScopes JSON
+    added_by        TEXT NOT NULL DEFAULT '',
+    created_at      TEXT NOT NULL,
+    updated_at      TEXT NOT NULL,
+    PRIMARY KEY (project, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS auth_providers (
+    id              TEXT PRIMARY KEY,          -- github | google | microsoft
+    enabled         INTEGER NOT NULL DEFAULT 0,
+    client_id       TEXT NOT NULL DEFAULT '',
+    secret_enc      TEXT NOT NULL DEFAULT '',  -- sealed under master_key; NEVER returned raw
+    tenant          TEXT NOT NULL DEFAULT '',  -- Microsoft Entra tenant ("common" or GUID)
+    last_test_ok    INTEGER,
+    last_test_at    TEXT,
+    last_test_msg   TEXT NOT NULL DEFAULT '',
+    updated_at      TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS computer_codes (
+    id              TEXT PRIMARY KEY,
+    code_hash       TEXT UNIQUE NOT NULL,      -- sha256(normalized_code)
+    owner_user_id   TEXT NOT NULL,
+    expires_at      TEXT NOT NULL,
+    used_at         TEXT,
+    created_at      TEXT NOT NULL
+);
+```
+
+### 10.3 Setup Flow (Wave 1)
+On first boot with zero `owner` rows, the Hub prints a one-time setup code (e.g. `K7QP-2M9X-4R8N`) to stdout/log.
+- **`POST /api/v1/setup/claim`** — body `{code}` → `200 {"ok": true, "expires_in": 900}` + sets setup cookie. 5 wrong attempts triggers lockout (`429 ERR:RATE_LIMITED`). Returns `409 ERR:ALREADY_SET_UP` once an owner exists.
+- **`POST /api/v1/setup/secrets`** *(requires setup cookie)* → `200 {"backup_password": "...", "recovery_key": "SKN-RK-..."}`. Calling again before `/setup/finish` rotates and voids the prior unconsumed pair (handles page reloads).
+  - **Envelope Key Wrapping:** `recovery_key` **wraps** the Hub `master_key` (KEK -> DEK pattern) and is NEVER itself the database/file master key, allowing future recovery key rotation without re-encrypting the DB or files!
+- **`POST /api/v1/setup/finish`** *(requires setup cookie)* — body `{recovery_key_end, name, password}` → `200 {"user": UserSummary}` + sets session cookie + clears setup cookie.
+  - Validates `recovery_key_end` matches the last 6 non-hyphen characters (case-insensitive) of the active recovery key (`400 ERR:RECOVERY_KEY_MISMATCH` otherwise).
+  - `password` minimum 12 chars, hashed with Argon2id. Creates both the `owner` user and the `backup` admin user (with `backup_password` hashed via Argon2id). GitHub/Google/Microsoft can be added immediately afterward in Settings.
+
+### 10.4 Sign-In, OAuth & Local-Only GitHub Device Flow (Wave 1 + Wave 2)
+- **`UserSummary`:** `{id, name, role: "owner" | "member" | "backup", identities: [{provider, label}], has_password: bool}`.
+- **`POST /api/v1/auth/password`** — body `{name, password}` → `200 {"user": UserSummary}` + sets session cookie. Returns identical `401 ERR:INVALID_CREDENTIALS` (constant-time dummy Argon2id check) for unknown name OR wrong password.
+- **`POST /api/v1/auth/backup`** — body `{password}` → `200 {"user": UserSummary}` + sets session cookie. By default (`backup_local_only = true`), requests from non-local IPs (anything outside loopback, RFC1918 LAN, or Tailscale `100.64.0.0/10`) are refused with **`403 ERR:BACKUP_LOCAL_ONLY`**.
+- **`POST /api/v1/auth/sign-out`** → `204` + revokes current `web_sessions` row + clears session cookie.
+- **`GET /api/v1/auth/:provider/start?return_to=/path[&flow=<id>]`** (`provider`: `github | google | microsoft`) → `302` redirect to provider with CSRF `state` + PKCE `S256` (+ OIDC `nonce` for Google/Microsoft). `return_to` MUST be a single-leading-slash relative path on this Hub (rejects `//`, `\`, schemes).
+- **`GET /api/v1/auth/:provider/callback`** → Validates `state` & PKCE, exchanges code, verifies immutable subject (`github` numeric id, `google` `sub` with `email_verified=true`, `microsoft` `<tid>:<oid>` — **NEVER email**), and redirects to `return_to` on success or `/?sign_in_error=<CODE>` on failure.
+  - **No open signup:** A stranger signing in via OAuth without an existing linked identity or active invite flow is refused (`/?sign_in_error=ERR:NOT_INVITED`).
+- **`POST /api/v1/auth/github/device`** → `200 {"flow_id", "user_code", "verification_uri", "expires_in", "interval"}` + sets `skein_gh_flow` binding cookie.
+  - **Public-Hub Phishing Guard (LOCKED):** Allowed ONLY when the Hub is private/LAN/Tailscale (`public_hub == false` and local/Tailscale caller). On any public HTTPS Hub, returns **`403 ERR:DEVICE_FLOW_LOCAL_ONLY`**; public Hubs use standard OAuth Authorization Code + PKCE (`/api/v1/auth/github/start`).
+- **`POST /api/v1/auth/github/device/:flow_id`** *(must match `skein_gh_flow` cookie)* → `202 {"status": "pending", "interval": 5}` while waiting, then `200 {"user": UserSummary}` + sets session cookie once approved.
+
+### 10.5 My Account (`/api/v1/me`) (Wave 1 + Wave 2)
+- `GET /api/v1/me` → `200 {"user": UserSummary}`
+- `PATCH /api/v1/me` — body `{name}` → `200 {"user": UserSummary}`
+- `POST /api/v1/me/password` — body `{current?: string, new: string}` → `204` (`current` required if `has_password == true`; sets Argon2id hash and revokes other sessions optionally)
+- `DELETE /api/v1/me/identities/:provider` → `204` (refuses removing the sole remaining sign-in method with **`409 ERR:LAST_SIGN_IN`**)
+- `GET /api/v1/me/sessions` → `200 {"sessions": [{id, current: bool, device, address, created_at, last_seen_at}]}`
+- `DELETE /api/v1/me/sessions/:id` → `204`
+- `DELETE /api/v1/me/sessions` → `204` (revokes all sessions *except* current)
+
+### 10.6 Sign-In Providers Settings (Owner Only, Wave 2)
+- `GET /api/v1/settings/sign-in` →
+  `200 {"public_url": "...", "backup_local_only": true, "providers": [{id, name, enabled, mode: "oauth"|"device", client_id, tenant, secret_set: bool, return_url, needs_https: bool, last_test: {ok, at, message} | null}]}`
+- `PUT /api/v1/settings/sign-in/:id` — body `{enabled, client_id, secret?: string, tenant?: string}` → `200 {"provider": ...}` (omitting `secret` keeps existing sealed secret; `secret` is NEVER returned in responses).
+- `POST /api/v1/settings/sign-in/:id/test` → `200 {"url": "/api/v1/auth/:id/start?flow=..."}`. Completing the browser round-trip verifies provider credentials, updates `last_test`, signs **nobody** in, and redirects back to `/settings/sign-in?tested=:id`.
+
+### 10.7 People & Fragment-Based Invites (Owner Only + Invite Accept, Wave 2)
+- `GET /api/v1/people` → `200 {"people": [{id, name, role, projects: [{slug, scopes: InviteScopes}], last_seen_at}], "invites": [InviteRecord]}`
+- `PATCH /api/v1/people/:id` — body `{projects: [{slug, scopes: InviteScopes}]}` → `200 {"person": ...}` (emits `people_updated`)
+- `DELETE /api/v1/people/:id` → `204` (revokes all sessions + removes memberships; cannot delete self/owner; emits `people_updated`)
+- Existing `POST /api/v1/projects/:p/invites` updated so `join_url` puts the token after `#` (`https://<hub>/join#<token>`), preventing proxy/referrer leaks.
+- **`POST /api/v1/invites/accept`** — body `{token, name, password}` → `201 {"user": UserSummary, "project": "<slug>"}` + sets session cookie + grants `project_members` scopes from the invite.
+- **`POST /api/v1/invites/accept/oauth`** — body `{token, provider}` → `200 {"url": "/api/v1/auth/:provider/start?flow=<opaque_flow_id>"}` (keeps the raw invite token strictly in a `POST` body and NEVER in any query string or proxy log!).
+
+### 10.8 Connecting a Computer (`skein login <hub> <CODE>`, Wave 2)
+Replaces manual `enroll` + `devices approve` + key copy-paste.
+- **`POST /api/v1/computers/code`** *(signed in)* → `201 {"code": "K7QP-2M9X", "expires_in": 600, "command": "skein login <hub_url> K7QP-2M9X"}` (single-use, 10-min TTL, Crockford Base32).
+- **`POST /api/v1/computers/connect`** *(called by `skein login`, rate-limited)* — body `{code, name, os, public_nkey, device_fp?, agents?: string[], projects?: [{slug, can_edit: bool}]}` → `201 {"computer_id", "runner_id", "api_key", "wake_key", "nats_url?", "nats_token?", "hub_url", "owner_name"}`.
+  - `skein login` saves credentials directly into the OS keychain (`0600` fallback on headless Linux) and writes `client.toml` / `runner.toml` without printing secrets to stdout.
+  - Hub emits WS/SSE event **`computer_connected`** (`{computer_id, runner_id, name, os, owner}`) so the UI modal advances automatically.
+  - When the Hub refuses a runner (401/403), `skein runner` prints the exact reason and remediation command and NEVER prints `"connected"`.
+- **`GET /api/v1/computers`** → `200 {"computers": [{id, runner_id, name, os, owner, online: bool, last_seen_at, agents: string[], projects: [{slug, can_edit: bool}]}]}`.
+  - **`can_edit` authority:** Always owned locally on the computer in `runner.toml` (asked during `skein login` / `skein runner init`, never modifiable from the Hub); Hub only displays what the computer reported.
+- **`DELETE /api/v1/computers/:id`** → `204` (immediately revokes device `api_key` + `wake_key` + emits `computer_updated`).
+
+### 10.9 Always-On SQLCipher Encryption, Key Custody, File Permissions & Export (Wave 3)
+- **Full-DB Encryption (SQLCipher):** `rusqlite` built with `bundled-sqlcipher-vendored-openssl` (all 5 targets cross-compile verified; Windows links `-lbcrypt`; Docker build image includes `perl`). Encrypts every table, title, task, file name, and FTS5 index at rest while preserving full FTS5 search. Wrong key refuses to start.
+- **NATS Storage Encryption:** Managed and Compose `nats-server` enable built-in JetStream file-store encryption (`store_key` derived/loaded outside `<data_dir>`).
+- **Files Always Sealed:** Scratch & working files are always sealed with AES-256-GCM; the per-project on/off toggle is retired in favor of always-on encryption.
+- **Master Key Outside Data Dir & `0600` Permissions:**
+  - `master.key` lives outside `<data_dir>` (`SKEIN_KEY_DIR` or `<data_dir>/../keys/master.key`, mode `0600`).
+  - Hub enforces `0600` permissions on `master.key`, `admin.key`, `skein.sqlite3`, `skein.sqlite3-wal`, `skein.sqlite3-shm`, `nats.token`, and `byom_keys.json` on Unix.
+- **Safe Plaintext -> SQLCipher Migration:** Existing plaintext databases are copied, converted via `sqlcipher_export`, row-count verified across all tables, and atomically swapped. The readable backup (`skein.sqlite3.plaintext.bak`, mode `0600`) is kept until explicitly deleted by the owner.
+- **Endpoints:**
+  - `GET /api/v1/settings/encryption` *(owner only)* → `200 {"key_outside_data": bool, "sqlcipher_active": bool, "nats_encrypted": bool, "recovery_key_at": "...", "plaintext_backup_present": bool, "move": {"state": "idle"|"running"|"done"|"failed", "done": 0, "total": 0}}`
+  - `POST /api/v1/settings/encryption/recovery-key` *(owner only)* — body `{password}` → `200 {"recovery_key": "SKN-RK-..."}` (returned once; re-wraps `master_key` without re-encrypting DB/files!).
+  - `POST /api/v1/settings/encryption/remove-plaintext` *(owner only)* — body `{confirm: true}` → `204` (securely removes `skein.sqlite3.plaintext.bak`).
+  - `GET /api/v1/export` & `GET /api/v1/projects/:p/export` *(signed in)* → downloads a readable JSON/archive export strictly scoped to projects & scopes the caller may view.
+
+### 10.10 Phase 2 Build Order (For Parallel Frontend/Backend Work)
+1. **Wave 1:** `GET /api/v1/info` (minimal unauth + `auth`), `POST /api/v1/setup/{claim,secrets,finish}`, `POST /api/v1/auth/{password,backup,sign-out}`, `GET /api/v1/me`
+2. **Wave 2:** `/api/v1/me/*`, `/api/v1/settings/sign-in*` + OAuth `/api/v1/auth/:provider/{start,callback}` + local-only `/api/v1/auth/github/device*`, `/api/v1/people*` + `/api/v1/invites/accept*`, `/api/v1/computers/{code,connect}` + `skein login` + local `can_edit`
+3. **Wave 3:** SQLCipher full-DB encryption, NATS storage encryption, `master.key` outside data dir, `0600` perms, plaintext migration + `/api/v1/settings/encryption*`, `/api/v1/export`
+
+### 10.11 New WS / SSE Events & Error Codes (Phase 2)
+- **WS/SSE events:** `computer_connected` · `computer_updated` · `people_updated` · `encryption_updated`
+- **Error codes:** `ERR:AUTH_REQUIRED` (401) · `ERR:INVALID_CREDENTIALS` (401) · `ERR:SESSION_EXPIRED` (401) · `ERR:OWNER_REQUIRED` (403) · `ERR:ORIGIN_MISMATCH` (403) · `ERR:BACKUP_LOCAL_ONLY` (403) · `ERR:DEVICE_FLOW_LOCAL_ONLY` (403) · `ERR:NOT_INVITED` (403) · `ERR:ALREADY_SET_UP` (409) · `ERR:LAST_SIGN_IN` (409) · `ERR:RECOVERY_KEY_MISMATCH` (400) · `ERR:CODE_INVALID` (400) · `ERR:CODE_EXPIRED` (410) · `ERR:RATE_LIMITED` (429, includes `retry_after`)
