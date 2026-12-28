@@ -186,24 +186,32 @@ impl HubState {
     }
 
     pub(crate) fn seal_blob(&self, project: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
-        match self.db.get_project_dek_for_write(project, &self.master_key)? {
-            Some(dek) => seal_bytes(&dek, &raw),
-            None => Ok(raw),
-        }
+        // Always seal files on disk (Phase 2 Wave 3): use per-project DEK when configured,
+        // otherwise seal with the domain-separated Hub file key derived from `master_key`.
+        let key = match self.db.get_project_dek_for_write(project, &self.master_key)? {
+            Some(dek) => dek,
+            None => skein_core::crypto::derive_hub_file_key(&self.master_key),
+        };
+        seal_bytes(&key, &raw)
     }
 
     pub(crate) fn open_blob(&self, project: &str, data: Vec<u8>) -> Result<Vec<u8>> {
         if !data.starts_with(ENC_BLOB_MAGIC) {
             return Ok(data);
         }
-        let current = self
-            .db
-            .get_project_dek_for_read(project, &self.master_key)?
-            .with_context(|| format!("project {project} has no encryption key"))?;
-        open_bytes(&current, &data).or_else(|e| match self.previous_dek(project)? {
-            Some(old) => open_bytes(&old, &data),
-            None => Err(e),
-        })
+        let hub_key = skein_core::crypto::derive_hub_file_key(&self.master_key);
+        if let Some(current) = self.db.get_project_dek_for_read(project, &self.master_key)? {
+            if let Ok(pt) = open_bytes(&current, &data) {
+                return Ok(pt);
+            }
+            if let Some(old) = self.previous_dek(project)? {
+                if let Ok(pt) = open_bytes(&old, &data) {
+                    return Ok(pt);
+                }
+            }
+            return open_bytes(&hub_key, &data);
+        }
+        open_bytes(&hub_key, &data)
     }
 
     /// The key from before a rotation, still wrapped by the master key. It exists only until every

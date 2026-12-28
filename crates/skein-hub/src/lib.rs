@@ -266,6 +266,10 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
         );
     }
 
+    let (master_key, _key_dir, _key_outside) =
+        skein_core::crypto::load_or_create_master_key_with_location(&data_dir)?;
+    let js_enc_key = skein_core::crypto::derive_nats_js_key_hex(&master_key);
+
     let nats_token = resolve_hub_nats_token(&cfg, &data_dir).await;
     if cfg.hub.nats_token.is_none() {
         cfg.hub.nats_token = nats_token.clone();
@@ -273,6 +277,12 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
 
     let mut sidecar = None;
     let mut nats_url = cfg.hub.nats_url.clone();
+    let mut nats_encrypted = std::env::var("SKEIN_NATS_ENCRYPTED")
+        .ok()
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+        || std::env::var("SKEIN_NATS_JS_KEY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
 
     // Try connecting to configured NATS first; if unavailable and manage_local_nats=true, launch sidecar.
     let nats = match NatsBus::connect_and_provision(&nats_url, nats_token.as_deref()).await {
@@ -284,9 +294,10 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
                     None => load_or_create_sidecar_nats_token(&data_dir)?,
                 };
                 cfg.hub.nats_token = Some(sidecar_tok.clone());
-                info!("NATS not running at {nats_url} ({first_err}); spawning managed local authenticated nats-server");
-                match NatsSidecar::start(&data_dir, &nats_url, &sidecar_tok).await {
+                info!("NATS not running at {nats_url} ({first_err}); spawning managed local authenticated & encrypted nats-server");
+                match NatsSidecar::start(&data_dir, &nats_url, &sidecar_tok, Some(&js_enc_key)).await {
                     Ok(sc) => {
+                        nats_encrypted = true;
                         nats_url = sc.url.clone();
                         let mut bus = None;
                         let mut last_err = None;
@@ -322,8 +333,10 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
         }
     };
 
-    let db = SkeinDb::open(&data_dir.join("skein.sqlite3"))?;
+    let db = SkeinDb::open_encrypted(&data_dir.join("skein.sqlite3"), &master_key)?;
     let state = HubState::new(cfg.clone(), db, nats)?;
+    *state.auth.sqlcipher_active.write().unwrap() = true;
+    *state.auth.nats_encrypted.write().unwrap() = nats_encrypted;
     if !state.db.has_owner_user().unwrap_or(false) {
         info!(
             "INITIAL SETUP CODE: {} — open the Hub in your browser to claim and finish setup",

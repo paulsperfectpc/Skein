@@ -41,6 +41,52 @@ impl SkeinDb {
         Ok(db)
     }
 
+    /// Opens (or safely migrates from plaintext into) a full-database SQLCipher-encrypted SQLite file.
+    /// - Fresh file: creates SQLCipher AES-256-CBC + HMAC-SHA512 encrypted DB (`0600`).
+    /// - Existing plaintext SQLite file: copies & converts via `sqlcipher_export`, verifies row counts across
+    ///   all tables, atomically swaps into place, and preserves `<path>.plaintext.bak` (`0600`) until deleted.
+    /// - Existing encrypted file: refuses to start if `master_key` cannot decrypt it!
+    pub fn open_encrypted(path: &Path, master_key: &[u8; 32]) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let key_hex = crate::crypto::derive_sqlcipher_key_hex(master_key);
+        let pragma_key = format!("PRAGMA key = \"x'{key_hex}'\";");
+
+        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if file_len > 0 && is_plaintext_sqlite_file(path) {
+            migrate_plaintext_file_to_sqlcipher(path, &key_hex)?;
+        }
+
+        let conn = Connection::open(path)
+            .with_context(|| format!("opening encrypted sqlite db {}", path.display()))?;
+        conn.execute_batch(&pragma_key)
+            .context("applying SQLCipher key pragma")?;
+
+        // Verify SQLCipher compiled in and key unlocks the file (refuses wrong key immediately!)
+        let cipher_ver: String = conn
+            .query_row("PRAGMA cipher_version;", [], |r| r.get(0))
+            .context("SQLCipher cipher_version unavailable")?;
+        if cipher_ver.trim().is_empty() {
+            anyhow::bail!("SQLCipher is not active in this build");
+        }
+        let _: i64 = conn
+            .query_row("SELECT count(*) FROM sqlite_master;", [], |r| r.get(0))
+            .map_err(|e| {
+                anyhow!(
+                    "failed to unlock encrypted database {} (wrong master key or corrupted file): {e}",
+                    path.display()
+                )
+            })?;
+
+        let db = Self::init_conn(conn)?;
+        crate::auth::enforce_owner_only_perms(path);
+        let s = path.display().to_string();
+        crate::auth::enforce_owner_only_perms(Path::new(&format!("{s}-wal")));
+        crate::auth::enforce_owner_only_perms(Path::new(&format!("{s}-shm")));
+        Ok(db)
+    }
+
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         Self::init_conn(conn)
@@ -2659,6 +2705,102 @@ fn sanitize_fts_query(raw: &str) -> String {
         .join(" OR ")
 }
 
+const SQLITE_PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+pub fn is_plaintext_sqlite_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 16];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    &head == SQLITE_PLAIN_HEADER
+}
+
+/// Safely migrates an existing plaintext SQLite database to full SQLCipher encryption:
+/// 1. Checkpoints WAL cleanly
+/// 2. Counts rows in every non-internal table
+/// 3. Exports via `sqlcipher_export` to `<path>.enc.tmp`
+/// 4. Opens `<path>.enc.tmp` with the SQLCipher key and verifies 100% row-count parity
+/// 5. Moves original to `<path>.plaintext.bak` (`0600`) and atomically renames `<path>.enc.tmp` -> `<path>` (`0600`)
+fn migrate_plaintext_file_to_sqlcipher(path: &Path, key_hex: &str) -> Result<()> {
+    let tmp_enc = Path::new(&format!("{}.enc.tmp", path.display())).to_path_buf();
+    let bak_plain = Path::new(&format!("{}.plaintext.bak", path.display())).to_path_buf();
+    let _ = std::fs::remove_file(&tmp_enc);
+
+    let table_counts: Vec<(String, i64)>;
+    {
+        let src = Connection::open(path)
+            .with_context(|| format!("opening plaintext db {} for SQLCipher migration", path.display()))?;
+        let _ = src.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+
+        let mut stmt = src.prepare(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table'
+               AND name NOT LIKE 'sqlite_%'
+               AND name NOT LIKE '%_fts%'
+             ORDER BY name",
+        )?;
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut counts = Vec::with_capacity(tables.len());
+        for t in &tables {
+            let safe_t = t.replace('"', "\"\"");
+            let cnt: i64 = src.query_row(&format!("SELECT COUNT(*) FROM \"{safe_t}\""), [], |r| r.get(0))?;
+            counts.push((t.clone(), cnt));
+        }
+        table_counts = counts;
+
+        let escaped_tmp = tmp_enc.display().to_string().replace('\'', "''");
+        let attach_sql = format!(
+            "ATTACH DATABASE '{escaped_tmp}' AS encrypted KEY \"x'{key_hex}'\";
+             SELECT sqlcipher_export('encrypted');
+             DETACH DATABASE encrypted;"
+        );
+        src.execute_batch(&attach_sql)
+            .context("running sqlcipher_export during plaintext migration")?;
+    }
+
+    // Verify 100% row-count parity on the newly encrypted database BEFORE swapping!
+    {
+        let dst = Connection::open(&tmp_enc)
+            .with_context(|| format!("verifying migrated encrypted db {}", tmp_enc.display()))?;
+        dst.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
+        for (t, expected) in &table_counts {
+            let safe_t = t.replace('"', "\"\"");
+            let actual: i64 = dst
+                .query_row(&format!("SELECT COUNT(*) FROM \"{safe_t}\""), [], |r| r.get(0))
+                .with_context(|| format!("counting migrated rows in table {t}"))?;
+            if actual != *expected {
+                let _ = std::fs::remove_file(&tmp_enc);
+                anyhow::bail!(
+                    "SQLCipher migration row count mismatch on table '{t}': expected {expected}, got {actual}"
+                );
+            }
+        }
+    }
+
+    // Preserve readable original as `.plaintext.bak` (0600) until the owner confirms deletion
+    let _ = std::fs::remove_file(&bak_plain);
+    std::fs::rename(path, &bak_plain)
+        .with_context(|| format!("backing up plaintext db to {}", bak_plain.display()))?;
+    crate::auth::enforce_owner_only_perms(&bak_plain);
+
+    // Clear stale WAL/SHM sidecars from plaintext DB before atomic swap
+    let s = path.display().to_string();
+    let _ = std::fs::remove_file(format!("{s}-wal"));
+    let _ = std::fs::remove_file(format!("{s}-shm"));
+
+    std::fs::rename(&tmp_enc, path)
+        .with_context(|| format!("swapping encrypted db into {}", path.display()))?;
+    crate::auth::enforce_owner_only_perms(path);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2802,5 +2944,96 @@ mod tests {
         assert_eq!(evicted[0].handle, "#o222222");
         assert!(db.get_scratch_meta("#o000000").unwrap().is_some(), "working file must never be evicted");
         assert!(db.get_scratch_meta("#o111111").unwrap().is_some());
+    }
+
+    #[test]
+    fn sqlcipher_encrypts_full_db_preserves_fts5_migrates_plaintext_and_refuses_wrong_key() {
+        let tmp = std::env::temp_dir().join(format!("skein_sqlcipher_t_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("skein.sqlite3");
+        let canary = "ultra-secret-canary-phrase-99421";
+
+        // 1. Create a legacy plaintext DB with messages + searchable FTS5 observations
+        {
+            let plain = SkeinDb::open(&db_path).unwrap();
+            plain
+                .ensure_project("demo", Some("Demo"), WireTier::T1, "")
+                .unwrap();
+            plain
+                .insert_message(
+                    "demo",
+                    "s1",
+                    "Paul",
+                    "human",
+                    "All",
+                    "handoff",
+                    "",
+                    None,
+                    WireTier::T1,
+                    &format!("Remember {canary} for launch"),
+                    None,
+                    8,
+                    0,
+                    None,
+                    None,
+                )
+                .unwrap();
+            let sess = plain
+                .upsert_session("cs-1", "demo", "claude", "Claude", "", Some("init"))
+                .unwrap();
+            plain
+                .insert_observation(
+                    &sess.memory_session_id,
+                    "demo",
+                    "Claude",
+                    "discovery",
+                    &format!("Title about {canary}"),
+                    None,
+                    &[format!("Fact mentioning {canary}")],
+                    "Narrative body",
+                    &["security".into()],
+                    &[],
+                    &[],
+                    Some(1),
+                    42,
+                )
+                .unwrap();
+        }
+        assert!(is_plaintext_sqlite_file(&db_path));
+
+        // 2. Open with `open_encrypted` -> automatically migrates plaintext -> SQLCipher & keeps .plaintext.bak!
+        let master = crate::crypto::generate_dek();
+        let wrong_master = crate::crypto::generate_dek();
+        {
+            let enc = SkeinDb::open_encrypted(&db_path, &master).unwrap();
+            let msgs = enc.list_messages("demo", Some("s1"), 0, None, 20).unwrap();
+            assert_eq!(msgs.len(), 1);
+            assert!(msgs[0].text.contains(canary));
+
+            // FTS5 search still works natively inside SQLCipher!
+            let hits = enc.search_memory_index("demo", Some(canary), None, 10).unwrap();
+            assert!(!hits.is_empty(), "FTS5 search must work on SQLCipher DB");
+        }
+
+        // Plaintext backup kept until user confirms deletion; live DB has ZERO readable plaintext bytes!
+        assert!(tmp.join("skein.sqlite3.plaintext.bak").exists());
+        assert!(!is_plaintext_sqlite_file(&db_path));
+        let raw_bytes = std::fs::read(&db_path).unwrap();
+        assert!(
+            !raw_bytes.windows(canary.len()).any(|w| w == canary.as_bytes()),
+            "raw encrypted sqlite file must NEVER contain plaintext canary!"
+        );
+
+        // 3. Wrong key refuses to start immediately!
+        assert!(
+            SkeinDb::open_encrypted(&db_path, &wrong_master).is_err(),
+            "opening SQLCipher DB with wrong key must fail"
+        );
+
+        // 4. Correct key re-opens cleanly!
+        let reopened = SkeinDb::open_encrypted(&db_path, &master).unwrap();
+        assert_eq!(reopened.list_messages("demo", Some("s1"), 0, None, 20).unwrap().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

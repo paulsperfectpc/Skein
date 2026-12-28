@@ -1451,7 +1451,8 @@ async fn main() -> Result<()> {
             data_dir,
         } => {
             let dir = data_dir.unwrap_or_else(|| skein_home_dir().join("hub"));
-            let db = SkeinDb::open(&dir.join("skein.sqlite3"))?;
+            let master_key = skein_core::crypto::load_or_create_master_key(&dir)?;
+            let db = SkeinDb::open_encrypted(&dir.join("skein.sqlite3"), &master_key)?;
             let (s, p, o, sum) = db.import_from_claude_mem(&from_claude_mem)?;
             println!(
                 "Imported from {}: {} sessions, {} prompts, {} observations, {} summaries",

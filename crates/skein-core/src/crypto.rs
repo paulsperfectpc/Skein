@@ -87,6 +87,34 @@ pub fn generate_dek() -> [u8; 32] {
     key
 }
 
+/// Derives a domain-separated 32-byte subkey from the Hub `master_key`.
+pub fn derive_subkey(master: &[u8; 32], domain: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(domain.as_bytes());
+    h.update(b":");
+    h.update(master);
+    let digest = h.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+/// 64-char hex raw key for SQLCipher (`PRAGMA key = "x'<64hex>'"`).
+pub fn derive_sqlcipher_key_hex(master: &[u8; 32]) -> String {
+    hex::encode(derive_subkey(master, "skein-sqlcipher-v1"))
+}
+
+/// 64-char hex key for NATS JetStream ChaCha20 file-store encryption (`jetstream { cipher: chacha, key: "..." }`).
+pub fn derive_nats_js_key_hex(master: &[u8; 32]) -> String {
+    hex::encode(derive_subkey(master, "skein-nats-js-v1"))
+}
+
+/// Always-on default AES-256-GCM key for sealing scratch/working files when no per-project key override is active.
+pub fn derive_hub_file_key(master: &[u8; 32]) -> [u8; 32] {
+    derive_subkey(master, "skein-scratch-files-v1")
+}
+
 /// Short non-secret fingerprint for displaying key identity/rotation status in UI.
 pub fn key_fingerprint(key: &[u8; 32]) -> String {
     format!("dek_{}", &sha256_hex(key)[..12])

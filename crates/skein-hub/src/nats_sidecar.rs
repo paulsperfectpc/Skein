@@ -13,8 +13,13 @@ pub struct NatsSidecar {
 }
 
 impl NatsSidecar {
-    /// Spawns a local `nats-server` with JetStream and mandatory token auth enabled.
-    pub async fn start(data_dir: &Path, nats_url: &str, nats_token: &str) -> Result<Self> {
+    /// Spawns a local `nats-server` with JetStream, mandatory token auth, and optional ChaCha20 encryption at rest.
+    pub async fn start(
+        data_dir: &Path,
+        nats_url: &str,
+        nats_token: &str,
+        js_encryption_key: Option<&str>,
+    ) -> Result<Self> {
         let port = parse_port_from_url(nats_url).unwrap_or(4222);
         let store_dir = data_dir.join("nats-jetstream");
         std::fs::create_dir_all(&store_dir)?;
@@ -22,6 +27,13 @@ impl NatsSidecar {
         let max_file_store = jetstream_file_store_bytes();
         let config_path = data_dir.join("nats-server.conf");
         let escaped_tok = nats_token.replace('\\', "\\\\").replace('"', "\\\"");
+        let enc_block = match js_encryption_key.filter(|k| !k.trim().is_empty()) {
+            Some(k) => {
+                let esc = k.trim().replace('\\', "\\\\").replace('"', "\\\"");
+                format!("  cipher: chacha\n  key: \"{esc}\"\n")
+            }
+            None => String::new(),
+        };
         let conf = format!(
             "# Managed by Skein Hub — auto-generated\n\
              listen: 127.0.0.1:{port}\n\
@@ -31,6 +43,7 @@ impl NatsSidecar {
              }}\n\
              jetstream {{\n\
                store_dir: \"{}\"\n\
+               {enc_block}\
                max_memory_store: 256MB\n\
                max_file_store: {max_file_store}\n\
              }}\n",

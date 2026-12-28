@@ -21,10 +21,11 @@ RUN npm run build
 FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 
-# Build dependencies for bundled SQLite / zstd
+# Build dependencies for bundled SQLCipher (vendored OpenSSL needs perl) & zstd
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
+    perl \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
@@ -47,8 +48,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --home-dir /var/lib/skein skein \
-    && mkdir -p /var/lib/skein/scratch /etc/skein \
-    && chown -R skein:skein /var/lib/skein /etc/skein
+    && mkdir -p /var/lib/skein/scratch /var/lib/skein-keys /etc/skein \
+    && chmod 700 /var/lib/skein-keys \
+    && chown -R skein:skein /var/lib/skein /var/lib/skein-keys /etc/skein
 
 COPY --from=rust-builder /src/target/release/skein /usr/local/bin/skein
 COPY --from=rust-builder /src/config/skein.example.toml /etc/skein/skein.example.toml
@@ -59,6 +61,7 @@ WORKDIR /var/lib/skein
 ENV SKEIN_HTTP_ADDR=0.0.0.0:8787 \
     SKEIN_NATS_URL=nats://nats:4222 \
     SKEIN_DATA_DIR=/var/lib/skein \
+    SKEIN_KEY_DIR=/var/lib/skein-keys \
     SKEIN_SCRATCH_DIR=/var/lib/skein/scratch \
     SKEIN_SCRATCH_MAX_SIZE=2GiB \
     SKEIN_SCRATCH_TTL_SECS=259200 \
