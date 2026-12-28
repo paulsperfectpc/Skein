@@ -128,6 +128,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         doc["hooks"] = json!({
             "SessionStart": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook session-start --runtime claude-code")}]}],
             "UserPromptSubmit": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook user-prompt --runtime claude-code")}]}],
+            "PreToolUse": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook pre-tool --runtime claude-code")}]}],
             "PostToolUse": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook post-tool --runtime claude-code")}]}],
             "Stop": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook stop --runtime claude-code")}]}],
             "SessionEnd": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook session-end --runtime claude-code")}]}]
@@ -206,6 +207,14 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
                     "type": "command",
                     "command": format!("{bin_path} hook session-start --runtime antigravity --format antigravity"),
                     "timeout": 5
+                }],
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{
+                        "type": "command",
+                        "command": format!("{bin_path} hook pre-tool --runtime antigravity --format antigravity"),
+                        "timeout": 5
+                    }]
                 }],
                 "PostToolUse": [{
                     "matcher": "*",
