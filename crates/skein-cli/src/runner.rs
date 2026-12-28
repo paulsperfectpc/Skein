@@ -68,6 +68,9 @@ pub struct RunnerConfig {
 pub struct AllowedProjectConfig {
     pub path: String,
     pub allowed_agents: Vec<String>,
+    /// May agents woken from Skein change files here? Decided on this computer only, never by the Hub.
+    #[serde(default)]
+    pub can_edit: bool,
 }
 
 impl Default for RunnerConfig {
@@ -282,11 +285,14 @@ pub fn run_runner_init(
     } else {
         agents.iter().map(|a| canonical_runtime(a)).collect()
     };
+    let dir_s = dir.display().to_string();
+    let can_edit = cfg.projects.get(&project).is_some_and(|p| p.can_edit && p.path == dir_s);
     cfg.projects.insert(
         project.clone(),
         AllowedProjectConfig {
-            path: dir.display().to_string(),
+            path: dir_s,
             allowed_agents: clean_agents.clone(),
+            can_edit,
         },
     );
     save_runner_config(&path, &cfg)?;
@@ -299,7 +305,31 @@ pub fn run_runner_init(
         dir.display(),
         clean_agents.join(", ")
     );
+    if !can_edit {
+        println!("  Woken agents can read these files, not change them. To allow it: `skein runner allow-edits {project}`");
+    }
     println!("Start anytime with: `skein runner start` (outbound only — zero inbound SSH!)");
+    Ok(())
+}
+
+/// `skein runner allow-edits <project> [--off]`
+pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: bool) -> Result<()> {
+    if std::env::var_os("SKEIN_WAKE_ID").is_some() {
+        anyhow::bail!("a woken agent cannot change its own permissions");
+    }
+    let path = config_path.unwrap_or_else(default_runner_config_path);
+    let mut cfg = load_runner_config(&path)?;
+    let entry = cfg
+        .projects
+        .get_mut(project)
+        .with_context(|| format!("project '{project}' is not in {}", path.display()))?;
+    entry.can_edit = !off;
+    let dir = entry.path.clone();
+    save_runner_config(&path, &cfg)?;
+    println!(
+        "Agents you wake in `{project}` can {} files in {dir}. Counts from the next message.",
+        if off { "read, but not change," } else { "now change" }
+    );
     Ok(())
 }
 
@@ -695,6 +725,7 @@ struct WarmShared {
 
 struct WarmSession {
     bin_name: String,
+    can_edit: bool,
     protocol: StreamProtocol,
     conversation_id: String,
     pid: u32,
@@ -713,7 +744,10 @@ struct ActiveTurnHandle {
 
 struct RunnerRuntime {
     cfg: Arc<RunnerConfig>,
+    config_path: PathBuf,
     client: Arc<SkeinClient>,
+    /// How many agents may work at the same time (`max_concurrent_wakes`).
+    slots: Semaphore,
     seen_wakes: Mutex<HashSet<String>>,
     seen_cmds: Mutex<HashSet<String>>,
     /// Per-conversation FIFO serialization lock (Rule 4: one writer at a time per agent/project/owner).
@@ -727,9 +761,11 @@ struct RunnerRuntime {
 }
 
 impl RunnerRuntime {
-    fn new(cfg: Arc<RunnerConfig>, client: Arc<SkeinClient>) -> Arc<Self> {
+    fn new(cfg: Arc<RunnerConfig>, config_path: PathBuf, client: Arc<SkeinClient>) -> Arc<Self> {
         Arc::new(Self {
+            slots: Semaphore::new(cfg.max_concurrent_wakes.max(1)),
             cfg,
+            config_path,
             client,
             seen_wakes: Mutex::new(HashSet::new()),
             seen_cmds: Mutex::new(HashSet::new()),
@@ -738,6 +774,14 @@ impl RunnerRuntime {
             active_turns: Mutex::new(HashMap::new()),
             live_pgids: Mutex::new(HashSet::new()),
         })
+    }
+
+    /// Read from disk for every message, so `allow-edits --off` also counts for a program that is already open.
+    /// Guests can never make an agent change files on this computer.
+    fn can_edit(&self, key: &ConvKey) -> bool {
+        key.owner_key == "host"
+            && load_runner_config(&self.config_path)
+                .is_ok_and(|c| c.projects.get(&key.project).is_some_and(|p| p.can_edit))
     }
 
     async fn conv_lock(&self, key: &ConvKey) -> Arc<Mutex<()>> {
@@ -899,12 +943,25 @@ fn kill_process_group_sync(pid: u32) {
         .status();
 }
 
+/// Start options that hold an agent to reading, or let it change files (tested: Claude Code 2.1.358, agy 1.6.4).
+/// `agy --sandbox` does not stop file changes, and its own allow rules let `echo … > file` through, so commands are off too.
+fn edit_args(agent_family: &str, can_edit: bool) -> Vec<String> {
+    let args: &[&str] = match (agent_family, can_edit) {
+        ("claude", true) => &["--permission-mode", "acceptEdits"],
+        ("claude", false) => &["--permission-mode", "default", "--disallowedTools=Write,Edit,NotebookEdit"],
+        ("gemini", false) => &["--settings", r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#],
+        _ => &[],
+    };
+    args.iter().map(|a| a.to_string()).collect()
+}
+
 /// Builds persistent `stream-json` candidate binaries for runtimes that support warm multi-turn sessions
 /// (`claude` and Antigravity `agy`).
 fn stream_candidate_binaries(
     agent_family: &str,
     resume_session_id: &str,
     fork_session: bool,
+    can_edit: bool,
 ) -> Vec<(&'static str, StreamProtocol, Vec<String>)> {
     let sid = resume_session_id.trim();
     match agent_family {
@@ -919,6 +976,7 @@ fn stream_candidate_binaries(
                 "--settings".to_string(),
                 r#"{"showThinkingSummaries":true}"#.to_string(),
             ];
+            args.extend(edit_args(agent_family, can_edit));
             if !sid.is_empty() {
                 args.push("--resume".to_string());
                 args.push(sid.to_string());
@@ -949,6 +1007,7 @@ fn stream_candidate_binaries(
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
+            args.extend(edit_args(agent_family, can_edit));
             if !sid.is_empty() && !fork_session {
                 args.push("--conversation".to_string());
                 args.push(sid.to_string());
@@ -976,10 +1035,11 @@ fn candidate_binaries(
     agent_family: &str,
     wake: &WakeRequest,
     prompt_arg: &str,
+    can_edit: bool,
 ) -> Vec<(&'static str, Vec<String>)> {
     match agent_family {
         "claude" => {
-            let mut args = Vec::new();
+            let mut args = edit_args(agent_family, can_edit);
             if !wake.resume_session_id.trim().is_empty() {
                 args.push("--resume".to_string());
                 args.push(wake.resume_session_id.trim().to_string());
@@ -1003,7 +1063,7 @@ fn candidate_binaries(
             }
         }
         "gemini" => {
-            let mut agy_args = Vec::new();
+            let mut agy_args = edit_args(agent_family, can_edit);
             if !wake.resume_session_id.trim().is_empty() && !wake.fork_session {
                 agy_args.push("--conversation".to_string());
                 agy_args.push(wake.resume_session_id.trim().to_string());
@@ -1156,6 +1216,7 @@ fn parse_turn_result(protocol: StreamProtocol, v: &Value) -> Option<(String, Opt
             let err_msg = if is_err {
                 v.get("error")
                     .and_then(|s| s.as_str())
+                    .or_else(|| v.pointer("/errors/0").and_then(|s| s.as_str()))
                     .map(str::to_string)
                     .or_else(|| (!text.is_empty()).then_some(text.clone()))
             } else {
@@ -1204,14 +1265,23 @@ fn looks_like_resume_error(text: &str) -> bool {
     ]
     .iter()
     .any(|needle| lower.contains(needle))
+        // agy: conversation "<id>" not found
+        || (lower.contains("conversation \"") && lower.contains("\" not found"))
 }
 
-fn build_wake_prompt(wake: &WakeRequest, include_handoff: bool) -> String {
-    let core = format!(
+fn build_wake_prompt(wake: &WakeRequest, include_handoff: bool, can_edit: bool) -> String {
+    let mut core = format!(
         "[Skein Remote Wake from {} · project={} · sprint={}] {}\n\
          Skein shows your final message in the chat, so answer there and do not post the answer with `board_post`.",
         wake.requested_by, wake.project, wake.sprint, wake.prompt
     );
+    if !can_edit {
+        core.push_str(&format!(
+            "\nYou can read here, not change files or run commands that do. If the task needs that, say what you would change, \
+             and that the owner of this computer can allow it there with `skein runner allow-edits {}`.",
+            wake.project
+        ));
+    }
     if include_handoff && !wake.handoff_context.trim().is_empty() {
         format!("{}\n\n{core}", wake.handoff_context.trim())
     } else {
@@ -1239,7 +1309,8 @@ async fn spawn_warm_session(
     resume_sid: &str,
     fork_session: bool,
 ) -> std::result::Result<Option<WarmSession>, String> {
-    let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session);
+    let can_edit = rt.can_edit(&key);
+    let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit);
     for (bin, protocol, args) in candidates {
         let mut cmd = tokio::process::Command::new(bin);
         cmd.current_dir(dir)
@@ -1428,6 +1499,7 @@ async fn spawn_warm_session(
 
                 return Ok(Some(WarmSession {
                     bin_name: bin.to_string(),
+                    can_edit,
                     protocol,
                     conversation_id,
                     pid,
@@ -1458,6 +1530,7 @@ async fn run_stream_turn(
 ) -> std::result::Result<Option<WakeExecOutcome>, (String, bool /*is_resume_err*/)> {
     let inactivity = Duration::from_secs(rt.cfg.effective_inactivity_secs());
 
+    let can_edit = rt.can_edit(key);
     // Try reusing an existing warm session for this exact conversation (Rule 2!)
     let mut session = {
         let mut pool = rt.warm_pool.lock().await;
@@ -1465,7 +1538,7 @@ async fn run_stream_turn(
             let dead = existing.shared.lock().await.exited;
             let same_conv = !wake.conversation_id.is_empty()
                 && existing.conversation_id == wake.conversation_id;
-            if !dead && !fork_session && (same_conv || wake.conversation_id.is_empty()) {
+            if !dead && !fork_session && existing.can_edit == can_edit && (same_conv || wake.conversation_id.is_empty()) {
                 Some(existing)
             } else {
                 drop(existing.stdin);
@@ -1507,7 +1580,7 @@ async fn run_stream_turn(
             dir.to_path_buf(),
         ));
     }
-    let prompt_arg = build_wake_prompt(wake, include_handoff && !reused_warm);
+    let prompt_arg = build_wake_prompt(wake, include_handoff && !reused_warm, can_edit);
     let line = format!("{}\n", ws.protocol.encode_user_line(&prompt_arg));
 
     if let Err(e) = ws.stdin.write_all(line.as_bytes()).await {
@@ -1694,10 +1767,21 @@ async fn run_oneshot_turn(
     include_handoff: bool,
 ) -> std::result::Result<Option<WakeExecOutcome>, (String, bool)> {
     let inactivity = Duration::from_secs(rt.cfg.effective_inactivity_secs());
-    let prompt_arg = build_wake_prompt(wake, include_handoff);
-    let candidates = candidate_binaries(agent_family, wake, &prompt_arg);
+    let can_edit = rt.can_edit(key);
+    let prompt_arg = build_wake_prompt(wake, include_handoff, can_edit);
+    let candidates = candidate_binaries(agent_family, wake, &prompt_arg, can_edit);
 
     for (bin, args) in candidates {
+        // shortcut: only Claude and agy are tested to stay reading. Others wait until somebody tests their options.
+        if !can_edit && !bin.starts_with("claude") && !bin.starts_with("agy") {
+            return Err((
+                format!(
+                    "Skein cannot hold `{bin}` to reading. Allow changes on this computer with `skein runner allow-edits {}`",
+                    wake.project
+                ),
+                false,
+            ));
+        }
         let mut cmd = tokio::process::Command::new(bin);
         cmd.current_dir(dir)
             .env("SKEIN_WAKE_ID", &wake.id)
@@ -2014,7 +2098,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
 
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
-    let rt = RunnerRuntime::new(cfg.clone(), client.clone());
+    let rt = RunnerRuntime::new(cfg.clone(), path.clone(), client.clone());
 
     let all_projects: Vec<String> = cfg.projects.keys().cloned().collect();
     let mut all_agents_set = HashSet::new();
@@ -2060,7 +2144,6 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     };
 
     let transport = if nats_subs.is_some() { "nats" } else { "http" }.to_string();
-    let wake_sem = Arc::new(Semaphore::new(cfg.max_concurrent_wakes.max(1)));
 
     // Background Rule 2 warm-session idle reaper (closes warm processes after warm_idle_secs
     // ONLY when running_tasks is empty — stays alive while dev servers or background tasks run!).
@@ -2107,19 +2190,11 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     if let Some((_nc, mut wake_sub, mut cmd_sub)) = nats_subs {
         let rt_w = rt.clone();
         let key_w = wake_key.clone();
-        let sem_w = wake_sem.clone();
         tokio::spawn(async move {
             while let Some(msg) = wake_sub.next().await {
                 match verify_incoming_wake_bytes(&rt_w.cfg, key_w.as_deref(), &msg.payload, Utc::now().timestamp()) {
                     Ok(frame) => {
-                        let rt_t = rt_w.clone();
-                        let sem_t = sem_w.clone();
-                        tokio::spawn(async move {
-                            let Ok(_permit) = sem_t.acquire_owned().await else {
-                                return;
-                            };
-                            handle_wake_once(rt_t, frame).await;
-                        });
+                        tokio::spawn(handle_wake_once(rt_w.clone(), frame));
                     }
                     Err(reason) => {
                         eprintln!("[runner] REJECTED NATS wake frame: {reason}");
@@ -2184,14 +2259,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
                     let bytes = serde_json::to_vec(raw_item).unwrap_or_default();
                     match verify_incoming_wake_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
                         Ok(frame) => {
-                            let rt_t = rt.clone();
-                            let sem_t = wake_sem.clone();
-                            let h = tokio::spawn(async move {
-                                let Ok(_permit) = sem_t.acquire_owned().await else {
-                                    return;
-                                };
-                                handle_wake_once(rt_t, frame).await;
-                            });
+                            let h = tokio::spawn(handle_wake_once(rt.clone(), frame));
                             if once {
                                 once_handles.push(h);
                             }
@@ -2313,6 +2381,10 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
             // Rule 4: One writer at a time per (project, agent_id, owner_key) in FIFO order!
             let conv_mutex = rt.conv_lock(&conv_key).await;
             let _conv_guard = conv_mutex.lock().await;
+            // Only now, so that messages waiting for a busy agent do not keep other agents from starting.
+            let Ok(_slot) = rt.slots.acquire().await else {
+                return;
+            };
 
             println!(
                 "[runner] Executing allowlisted signed wake {} -> @{} ({}) in {}",
@@ -2429,6 +2501,7 @@ mod tests {
             AllowedProjectConfig {
                 path: tmp.display().to_string(),
                 allowed_agents: vec!["claude".to_string()],
+                can_edit: false,
             },
         );
 
@@ -2481,7 +2554,7 @@ mod tests {
     #[test]
     fn candidate_binaries_supports_agy_conversation_resume_and_claude_fork_session() {
         // Stream-json args for Claude & agy
-        let s_claude = stream_candidate_binaries("claude", "sess-1", false);
+        let s_claude = stream_candidate_binaries("claude", "sess-1", false, true);
         assert_eq!(
             s_claude[0].2,
             vec![
@@ -2493,14 +2566,16 @@ mod tests {
                 "stream-json",
                 "--settings",
                 r#"{"showThinkingSummaries":true}"#,
+                "--permission-mode",
+                "acceptEdits",
                 "--resume",
                 "sess-1"
             ]
         );
-        let s_claude_fork = stream_candidate_binaries("claude", "sess-1", true);
+        let s_claude_fork = stream_candidate_binaries("claude", "sess-1", true, true);
         assert!(s_claude_fork[0].2.contains(&"--fork-session".to_string()));
 
-        let s_agy = stream_candidate_binaries("gemini", "conv-99", false);
+        let s_agy = stream_candidate_binaries("gemini", "conv-99", false, true);
         assert_eq!(
             s_agy[0].2,
             vec![
@@ -2513,29 +2588,81 @@ mod tests {
             ]
         );
         // Non-Claude with fork_session=true omits --conversation (fresh conversation!)
-        let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true);
+        let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true, true);
         assert!(!s_agy_fork[0].2.contains(&"--conversation".to_string()));
 
         // One-shot fallback args for Claude, agy, gemini CLI, and codex
-        let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello");
-        assert_eq!(c_normal[0].1, vec!["--resume", "sess-1", "-p", "hello"]);
+        let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", true);
+        assert_eq!(c_normal[0].1, vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "-p", "hello"]);
 
-        let c_fork = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", true), "hello");
+        let c_fork = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", true), "hello", true);
         assert_eq!(
             c_fork[0].1,
-            vec!["--resume", "sess-1", "--fork-session", "-p", "hello"]
+            vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "--fork-session", "-p", "hello"]
         );
 
-        let g_normal = candidate_binaries("gemini", &mk_wake("safe-app", "gemini", "conv-99", false), "hello");
+        let g_normal = candidate_binaries("gemini", &mk_wake("safe-app", "gemini", "conv-99", false), "hello", true);
         let agy_entry = g_normal.iter().find(|(b, _)| b.starts_with("agy")).unwrap();
         let gem_entry = g_normal.iter().find(|(b, _)| b.starts_with("gemini")).unwrap();
         assert_eq!(agy_entry.1, vec!["--conversation", "conv-99", "-p", "hello"]);
         assert_eq!(gem_entry.1, vec!["-p", "hello"]);
 
-        let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello");
+        let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello", true);
         assert_eq!(x_normal[0].1, vec!["exec", "resume", "cx-7", "hello"]);
-        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello");
+        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello", true);
         assert_eq!(x_fork[0].1, vec!["exec", "hello"]);
+    }
+
+    #[test]
+    fn a_deleted_conversation_is_recognized_as_both_tools_report_it() {
+        let claude = json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "errors": ["No conversation found with session ID: 34a221d3"]});
+        let agy = json!({"event": "result", "result": {"status": "ERROR", "response": "",
+            "error": "conversation \"78d7b5aa\" not found"}});
+        for (protocol, line) in [(StreamProtocol::Claude, claude), (StreamProtocol::Agy, agy)] {
+            let (_, _, is_err, msg) = parse_turn_result(protocol, &line).unwrap();
+            assert!(is_err && looks_like_resume_error(&msg.unwrap()), "{line}");
+        }
+    }
+
+    #[test]
+    fn woken_agents_only_read_until_the_owner_of_the_computer_allows_more() {
+        let dir = std::env::temp_dir().join(format!("skein_edits_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("runner.toml");
+        run_runner_init(Some(file.clone()), "game".into(), Some(dir.clone()), vec!["claude".into()], None).unwrap();
+        // As written by older versions, without the new line.
+        let old = std::fs::read_to_string(&file).unwrap().replace("can_edit = false", "");
+        assert!(!old.contains("can_edit"));
+        std::fs::write(&file, old).unwrap();
+
+        let cfg = Arc::new(load_runner_config(&file).unwrap());
+        let rt = RunnerRuntime::new(cfg, file.clone(), Arc::new(SkeinClient::load()));
+        let key = |project: &str, owner: &str| ConvKey {
+            project: project.into(),
+            agent_id: "claude@mac".into(),
+            owner_key: owner.into(),
+        };
+        assert!(!rt.can_edit(&key("game", "host")));
+        run_runner_allow_edits(Some(file.clone()), "game", false).unwrap();
+        assert!(rt.can_edit(&key("game", "host")), "counts without a restart");
+        assert!(!rt.can_edit(&key("game", "guest:inv_alex")), "never for guests");
+        assert!(!rt.can_edit(&key("other", "host")));
+        run_runner_init(Some(file.clone()), "game".into(), Some(dir.clone()), vec![], None).unwrap();
+        assert!(rt.can_edit(&key("game", "host")), "setting up the same folder again keeps it");
+        run_runner_allow_edits(Some(file.clone()), "game", true).unwrap();
+        assert!(!rt.can_edit(&key("game", "host")));
+        assert!(run_runner_allow_edits(Some(file.clone()), "typo", false).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!rt.can_edit(&key("game", "host")), "no settings file, no changes");
+
+        let claude = &stream_candidate_binaries("claude", "", false, false)[0].2;
+        assert!(claude.contains(&"--disallowedTools=Write,Edit,NotebookEdit".to_string()));
+        let agy = &stream_candidate_binaries("gemini", "", false, false)[0].2;
+        assert!(agy.iter().any(|a| a.contains("write_file(*)") && a.contains("command(*)")));
+        let wake = mk_wake("game", "claude", "", false);
+        assert!(build_wake_prompt(&wake, false, false).contains("skein runner allow-edits game"));
+        assert!(!build_wake_prompt(&wake, false, true).contains("allow-edits"));
     }
 
     #[test]

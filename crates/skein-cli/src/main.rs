@@ -597,6 +597,14 @@ enum RunnerCmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Let agents woken from Skein change files in one project on this computer (--off: reading only)
+    AllowEdits {
+        project: String,
+        #[arg(long)]
+        off: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Fetch a per-runner wake signing key from the Hub (requires admin key)
     Enroll {
         #[arg(long)]
@@ -1007,6 +1015,9 @@ async fn main() -> Result<()> {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());
                 runner::run_runner_init(config, proj, path, agents, name)?;
+            }
+            RunnerCmd::AllowEdits { project, off, config } => {
+                runner::run_runner_allow_edits(config, &project, off)?;
             }
             RunnerCmd::Enroll { config } => {
                 runner::run_runner_enroll(config).await?;
