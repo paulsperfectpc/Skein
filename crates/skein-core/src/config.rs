@@ -446,6 +446,7 @@ impl ClientConfig {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&p, toml::to_string_pretty(self)?)?;
+        crate::auth::enforce_owner_only_perms(&p);
         Ok(p)
     }
 }

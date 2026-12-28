@@ -1,9 +1,11 @@
 //! `skein-core` — Shared domain models, wire guardrails, BPE token accounting,
 //! secret scrubbing, `claude-mem`-faithful SQLite memory store, and security primitives.
 
+pub mod auth;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod db_auth;
 pub mod db_v2;
 pub mod guardrails;
 pub mod security;

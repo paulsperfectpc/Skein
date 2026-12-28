@@ -65,7 +65,7 @@ enum Rule {
 fn rule(method: &Method, route: &str) -> Rule {
     use Rule::*;
     match route {
-        "/" | "/{*path}" | "/healthz" | "/join/{token}" => return Public,
+        "/" | "/{*path}" | "/healthz" | "/join" | "/join/{token}" => return Public,
         "/connect" | "/mcp" | "/ws" | "/api/v1/handshake" | "/api/v1/guest/session" => return AnyGuest,
         _ => {}
     }
@@ -215,7 +215,76 @@ pub(crate) async fn authorize_with_scope(
         Some(v) => v.to_str().unwrap_or("").to_string(),
         None => match query_invite(req.uri()) {
             Some(t) => t,
-            None => return next.run(req).await,
+            None => {
+                // Also enforce per-project `InviteScopes` for signed-in `member` browser sessions
+                // (never putting tokens in query strings!).
+                if let Ok(Some((user, _))) = crate::auth_routes::authenticate_session_cookie(
+                    &state,
+                    req.headers(),
+                    req.method(),
+                    route == "/ws",
+                ) {
+                    if user.role == "member" {
+                        let member_allowed_global = matches!(
+                            route.as_str(),
+                            "/api/v1/info"
+                                | "/api/v1/projects"
+                                | "/api/v1/auth/sign-out"
+                                | "/api/v1/export"
+                                | "/ws"
+                        ) || route.starts_with("/api/v1/me")
+                            || route.starts_with("/api/v1/auth/");
+                        if !member_allowed_global {
+                            let (mut parts, body) = req.into_parts();
+                            let path_project = RawPathParams::from_request_parts(&mut parts, &())
+                                .await
+                                .ok()
+                                .and_then(|p| {
+                                    p.iter()
+                                        .find(|(k, _)| *k == "project")
+                                        .map(|(_, v)| v.to_string())
+                                });
+                            if let Some(proj) = path_project {
+                                let scopes = state
+                                    .db
+                                    .get_project_member_scopes(&proj, &user.id)
+                                    .ok()
+                                    .flatten();
+                                let Some(scopes) = scopes else {
+                                    return project_forbidden().into_response();
+                                };
+                                let tail = route
+                                    .strip_prefix("/api/v1/projects/{project}/")
+                                    .unwrap_or("");
+                                if tail != "export" {
+                                    match rule {
+                                        Rule::HostOnly => {
+                                            return api_err(
+                                                StatusCode::FORBIDDEN,
+                                                "ERR:OWNER_REQUIRED",
+                                                "owner permission required",
+                                            )
+                                            .into_response();
+                                        }
+                                        Rule::Scope(allowed) if !allowed(&scopes) => {
+                                            return scope_denied("this action").into_response();
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                return next.run(Request::from_parts(parts, body)).await;
+                            }
+                            return api_err(
+                                StatusCode::FORBIDDEN,
+                                "ERR:OWNER_REQUIRED",
+                                "owner permission required",
+                            )
+                            .into_response();
+                        }
+                    }
+                }
+                return next.run(req).await;
+            }
         },
     };
 
@@ -341,7 +410,7 @@ fn guest_links(base: &str, project_name: &str, token: &str) -> Value {
     let connect = format!("{base}/connect?invite={token}");
     let mcp = format!("{base}/mcp?invite={token}");
     json!({
-        "join_url": format!("{base}/join/{token}"),
+        "join_url": format!("{base}/join#{token}"),
         "connect_url": connect,
         "mcp_http_url": mcp,
         "friend_prompt": format!(

@@ -73,6 +73,15 @@ enum Commands {
         #[arg(long)]
         non_interactive: bool,
     },
+    /// Connect this computer to a Skein Hub using a one-time code from Settings -> Computers
+    Login {
+        hub_url: String,
+        code: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        runner_config: Option<PathBuf>,
+    },
     /// Configure client connection to a self-hosted Skein Hub
     Connect {
         hub_url: String,
@@ -727,6 +736,14 @@ async fn main() -> Result<()> {
             non_interactive,
         } => {
             install::run_init_wizard(provider, base_url, model, scratch_max, non_interactive)?;
+        }
+        Commands::Login {
+            hub_url,
+            code,
+            name,
+            runner_config,
+        } => {
+            run_computer_login(&hub_url, &code, name, runner_config).await?;
         }
         Commands::Connect {
             hub_url,
@@ -1564,5 +1581,169 @@ async fn main() -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// One-step Phase 2 computer connection (`skein login <hub-url> <CODE>`).
+/// Exchanges a single-use code for per-computer credentials, saves them with `0600` permissions
+/// (never printing raw keys to stdout), and leaves per-project `can_edit` strictly local.
+async fn run_computer_login(
+    hub_url: &str,
+    code: &str,
+    name: Option<String>,
+    runner_config: Option<PathBuf>,
+) -> Result<()> {
+    let base = hub_url.trim().trim_end_matches('/').to_string();
+    let (pub_nkey, seed) = generate_user_nkey()?;
+    let seed_path = skein_home_dir().join("device.nk");
+    if let Some(p) = seed_path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(&seed_path, &seed)?;
+    skein_core::auth::enforce_owner_only_perms(&seed_path);
+
+    let fp = compute_device_fingerprint();
+    let computer_name = name.unwrap_or_else(|| {
+        std::env::var("HOSTNAME")
+            .or_else(|_| std::env::var("COMPUTERNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                std::process::Command::new("hostname")
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "skein-computer".to_string())
+            })
+    });
+
+    // Detect locally installed agent runtimes
+    let mut detected_agents = Vec::new();
+    for (bin, rt) in [
+        ("claude", "claude"),
+        ("agy", "gemini"),
+        ("gemini", "gemini"),
+        ("codex", "codex"),
+    ] {
+        let ok = std::process::Command::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok();
+        if ok && !detected_agents.iter().any(|a| a == rt) {
+            detected_agents.push(rt.to_string());
+        }
+    }
+
+    let rcfg_path = runner_config.unwrap_or_else(runner::default_runner_config_path);
+    let mut rcfg = if rcfg_path.exists() {
+        runner::load_runner_config(&rcfg_path).unwrap_or_default()
+    } else {
+        runner::RunnerConfig::default()
+    };
+    let projects_meta: Vec<skein_core::types::ComputerProjectInfo> = rcfg
+        .projects
+        .iter()
+        .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
+            slug: slug.clone(),
+            can_edit: p.can_edit,
+        })
+        .collect();
+
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let resp = http
+        .post(format!("{base}/api/v1/computers/connect"))
+        .json(&json!({
+            "code": code.trim(),
+            "name": computer_name,
+            "os": std::env::consts::OS,
+            "public_nkey": pub_nkey,
+            "device_fp": fp,
+            "agents": detected_agents,
+            "projects": projects_meta
+        }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let payload: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    if !status.is_success() {
+        let msg = payload
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Hub refused computer connection");
+        anyhow::bail!("Hub refused connection (HTTP {}): {msg}", status.as_u16());
+    }
+
+    let api_key = payload
+        .get("api_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Hub response missing api_key"))?
+        .to_string();
+    let wake_key = payload
+        .get("wake_key")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("Hub response missing wake_key"))?
+        .to_string();
+    let runner_id = payload
+        .get("runner_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or(&rcfg.runner_id)
+        .to_string();
+    let nats_url = payload
+        .get("nats_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let nats_token = payload
+        .get("nats_token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let owner_name = payload
+        .get("owner_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("owner");
+
+    // Save client credentials (0600, zero secrets printed to stdout!)
+    let mut ccfg = ClientConfig::load_or_default();
+    ccfg.hub_url = base.clone();
+    ccfg.api_key = Some(api_key);
+    ccfg.invite_token = None;
+    ccfg.device_fp = Some(fp);
+    ccfg.nkey_seed_path = Some(seed_path.display().to_string());
+    ccfg.computer_name = Some(computer_name.clone());
+    if let Some(u) = nats_url.clone() {
+        ccfg.nats_url = u;
+    }
+    if let Some(t) = nats_token.clone() {
+        ccfg.nats_token = Some(t);
+    }
+    let client_path = ccfg.save()?;
+
+    // Save runner credentials & identity (preserving local project allowlist & can_edit!)
+    rcfg.runner_id = runner_id.clone();
+    rcfg.name = computer_name.clone();
+    rcfg.hub_url = base.clone();
+    rcfg.wake_key = Some(wake_key);
+    if let Some(u) = nats_url {
+        rcfg.nats_url = u;
+    }
+    if let Some(t) = nats_token {
+        rcfg.nats_token = Some(t);
+    }
+    runner::save_runner_config(&rcfg_path, &rcfg)?;
+
+    println!(
+        "Connected `{computer_name}` to {base} (owner: {owner_name}, runner: {runner_id})."
+    );
+    println!(
+        "Credentials saved privately (0600) to {} and {}.",
+        client_path.display(),
+        rcfg_path.display()
+    );
+    println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner start`.");
     Ok(())
 }

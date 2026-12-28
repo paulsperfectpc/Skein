@@ -17,28 +17,40 @@ use crate::security::sha256_hex;
 pub const ENC_TEXT_PREFIX: &str = "ENC:v1:";
 pub const ENC_BLOB_MAGIC: &[u8; 5] = b"SKNE1";
 
-/// Loads or generates the 32-byte Hub Master Key (`SKEIN_MASTER_KEY` env var or `<data_dir>/master.key`).
-pub fn load_or_create_master_key(data_dir: &Path) -> Result<[u8; 32]> {
+/// Loads or generates the 32-byte Hub Master Key and reports `(key, key_dir, key_outside_data)`.
+/// Prefers `SKEIN_MASTER_KEY`, then `SKEIN_KEY_DIR/master.key`, then `<data_dir>/../.<name>-keys/master.key`
+/// (outside `<data_dir>` for fresh Hubs), while preserving legacy `<data_dir>/master.key` on upgraded Hubs.
+pub fn load_or_create_master_key_with_location(data_dir: &Path) -> Result<([u8; 32], PathBuf, bool)> {
     if let Ok(raw) = std::env::var("SKEIN_MASTER_KEY") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
-            return parse_key_32(trimmed).context("parsing SKEIN_MASTER_KEY");
+            let key = parse_key_32(trimmed).context("parsing SKEIN_MASTER_KEY")?;
+            let (key_dir, _) = crate::auth::resolve_key_location(data_dir);
+            return Ok((key, key_dir, true));
         }
     }
 
-    std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join("master.key");
+    let (key_dir, outside) = crate::auth::resolve_key_location(data_dir);
+    std::fs::create_dir_all(&key_dir)?;
+    let path = key_dir.join("master.key");
     if path.exists() {
+        set_owner_only_perms(&path);
         let raw = std::fs::read_to_string(&path)
             .with_context(|| format!("reading master key {}", path.display()))?;
-        return parse_key_32(raw.trim()).context("parsing master.key");
+        let key = parse_key_32(raw.trim()).context("parsing master.key")?;
+        return Ok((key, key_dir, outside));
     }
 
     let key = generate_dek();
     let hex_key = hex::encode(key);
     std::fs::write(&path, &hex_key)?;
     set_owner_only_perms(&path);
-    Ok(key)
+    Ok((key, key_dir, outside))
+}
+
+/// Loads or generates the 32-byte Hub Master Key (`SKEIN_MASTER_KEY` env var or key directory).
+pub fn load_or_create_master_key(data_dir: &Path) -> Result<[u8; 32]> {
+    Ok(load_or_create_master_key_with_location(data_dir)?.0)
 }
 
 fn parse_key_32(raw: &str) -> Result<[u8; 32]> {
@@ -305,6 +317,68 @@ pub fn load_persisted_memory_config(data_dir: &Path) -> Option<MemoryConfig> {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
+}
+
+// =========================================================================
+// Core-Unified Access Policy & Encrypted Cloudflare API Token Vault
+// =========================================================================
+
+fn cf_vault_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("cf_vault.json")
+}
+
+pub fn save_cf_api_token(data_dir: &Path, master: &[u8; 32], raw_token: &str) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = cf_vault_path(data_dir);
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    let sealed = seal_text(master, trimmed)?;
+    let body = serde_json::json!({ "api_token_enc": sealed });
+    std::fs::write(&path, serde_json::to_string_pretty(&body)?)?;
+    set_owner_only_perms(&path);
+    Ok(())
+}
+
+pub fn load_cf_api_token(data_dir: &Path, master: &[u8; 32]) -> Option<String> {
+    let raw = std::fs::read_to_string(cf_vault_path(data_dir)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let enc = v.get("api_token_enc")?.as_str()?;
+    open_text(master, enc)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn has_cf_api_token(data_dir: &Path, master: &[u8; 32]) -> bool {
+    load_cf_api_token(data_dir, master).is_some()
+}
+
+pub fn save_access_policy(data_dir: &Path, policy: &crate::types::AccessPolicy) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("access_policy.json");
+    std::fs::write(&path, serde_json::to_string_pretty(policy)?)?;
+    set_owner_only_perms(&path);
+    Ok(())
+}
+
+pub fn load_access_policy(data_dir: &Path) -> crate::types::AccessPolicy {
+    let path = data_dir.join("access_policy.json");
+    let mut policy: crate::types::AccessPolicy = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if policy.public_url.trim().is_empty() {
+        if let Ok(u) = std::env::var("SKEIN_PUBLIC_URL") {
+            let trimmed = u.trim().trim_end_matches('/');
+            if !trimmed.is_empty() {
+                policy.public_url = trimmed.to_string();
+            }
+        }
+    }
+    policy
 }
 
 #[cfg(test)]

@@ -1305,6 +1305,11 @@ async fn post_runner_heartbeat(
         ));
     }
     let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
+    if !req.projects_meta.is_empty() {
+        let _ = state
+            .db
+            .update_runner_projects_meta(&runner.runner_id, &req.projects_meta);
+    }
     let wake_key = state
         .db
         .get_runner_wake_key(&runner.runner_id, &state.master_key)

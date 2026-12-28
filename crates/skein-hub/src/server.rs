@@ -63,12 +63,16 @@ pub struct HubState {
     pub scratch_max_bytes: RwLock<u64>,
     pub scratch_ttl_secs: RwLock<u64>,
     pub data_dir: PathBuf,
+    pub key_dir: PathBuf,
+    pub key_outside_data: bool,
     pub scratch_dir: PathBuf,
     pub web_dir: Option<PathBuf>,
     pub admin_key: String,
     pub(crate) master_key: [u8; 32],
     /// Writers of sealed data hold this for reading; changing a project key holds it for writing.
     pub(crate) dek_lock: RwLock<()>,
+    pub access_shield: crate::access_shield::AccessShieldState,
+    pub auth: crate::auth_routes::AuthRuntimeState,
     pub events_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -80,7 +84,9 @@ impl HubState {
         std::fs::create_dir_all(data_dir.join("projects"))?;
 
         let admin_key = load_or_create_admin_key(&data_dir)?;
-        let master_key = crypto::load_or_create_master_key(&data_dir)?;
+        let (master_key, key_dir, key_outside_data) =
+            crypto::load_or_create_master_key_with_location(&data_dir)?;
+        let access_policy = crypto::load_access_policy(&data_dir);
         if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
             cfg.memory = saved;
         }
@@ -107,11 +113,15 @@ impl HubState {
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
             data_dir,
+            key_dir,
+            key_outside_data,
             scratch_dir,
             web_dir,
             admin_key,
             master_key,
             dek_lock: RwLock::new(()),
+            access_shield: crate::access_shield::AccessShieldState::new(access_policy),
+            auth: crate::auth_routes::AuthRuntimeState::new(false, false),
             events_tx,
         }))
     }
@@ -371,6 +381,7 @@ fn load_or_create_admin_key(data_dir: &std::path::Path) -> Result<String> {
     }
     let key_path = data_dir.join("admin.key");
     if key_path.exists() {
+        skein_core::auth::enforce_owner_only_perms(&key_path);
         let raw = std::fs::read_to_string(&key_path)?;
         if !raw.trim().is_empty() {
             return Ok(raw.trim().to_string());
@@ -378,6 +389,7 @@ fn load_or_create_admin_key(data_dir: &std::path::Path) -> Result<String> {
     }
     let (key, _, _) = generate_api_key();
     std::fs::write(&key_path, &key)?;
+    skein_core::auth::enforce_owner_only_perms(&key_path);
     Ok(key)
 }
 
@@ -502,12 +514,20 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/ws", get(ws_handler))
         // v2.0.0 APIs (Handshake, Streamable HTTP /mcp, Overview, Agents, Skills, Git, Runners/Wake, Settings)
         .merge(crate::v2_routes::v2_router())
+        // v3.0 Phase 2 Sign-In, Accounts, Providers, People, Computers, Encryption & Export
+        .merge(crate::auth_routes::auth_router())
+        // Core-Unified Access Shield & Cloudflare Security API Controls (Self-Host + Skein Cloud)
+        .merge(crate::access_shield::access_router())
         // Embedded / static Web UI
         .route("/", get(serve_ui_index))
         .route("/{*path}", get(serve_ui_asset))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             guest::authorize_with_scope,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::access_shield::enforce_access_shield,
         ))
         .layer(cors)
         .with_state(state)
@@ -524,12 +544,56 @@ pub(crate) fn authorize(
     project: Option<&str>,
     require_admin: bool,
 ) -> std::result::Result<IdentityContext, (StatusCode, Json<Value>)> {
-    // An invite key is a guest key in every security mode, including open.
+    // 1. An invite key is a guest key in every security mode, including open.
     if let Some(token) = headers.get(guest::INVITE_HEADER) {
         return guest::authorize_guest(state, token, project, require_admin);
     }
+
+    // 2. Phase 2 browser session cookie (`__Host-skein_session` / `skein_session`) with strict Origin check.
+    if let Some((user, _sid)) =
+        crate::auth_routes::authenticate_session_cookie(state, headers, method, path == "/ws")?
+    {
+        if user.role == "owner" || user.role == "backup" {
+            return Ok(crate::auth_routes::user_to_identity_context(
+                &user,
+                vec!["*".to_string()],
+            ));
+        }
+        if require_admin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "owner permission required",
+                    "code": "ERR:OWNER_REQUIRED"
+                })),
+            ));
+        }
+        let memberships = state
+            .db
+            .list_user_project_memberships(&user.id)
+            .unwrap_or_default();
+        let allowed_slugs: Vec<String> = memberships.iter().map(|m| m.slug.clone()).collect();
+        if let Some(p) = project {
+            if !allowed_slugs.iter().any(|s| s == p) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "error": format!("you do not have access to project '{p}'"),
+                        "code": "ERR:PROJECT_FORBIDDEN"
+                    })),
+                ));
+            }
+        }
+        return Ok(crate::auth_routes::user_to_identity_context(
+            &user,
+            allowed_slugs,
+        ));
+    }
+
+    // 3. Legacy `open` mode ONLY before Phase 2 setup has created an owner account.
     let sec = state.config.read().unwrap().security.clone();
-    if sec.mode == SecurityMode::Open {
+    let has_owner = state.db.has_owner_user().unwrap_or(false);
+    if sec.mode == SecurityMode::Open && !has_owner {
         let mut ctx = IdentityContext::open_dev();
         if let Some(fp) = headers
             .get(&sec.device_fp_header)
@@ -540,6 +604,7 @@ pub(crate) fn authorize(
         return Ok(ctx);
     }
 
+    // 4. Enrolled computer / admin API key (`X-Skein-Key`) — keeps working during `setup` & `signed_out`!
     let provided_key = headers
         .get(&sec.api_key_header)
         .and_then(|v| v.to_str().ok())
@@ -550,8 +615,8 @@ pub(crate) fn authorize(
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({
-                "error": format!("missing required header {}", sec.api_key_header),
-                "code": "ERR:UNAUTHORIZED"
+                "error": format!("authentication required (sign in or send {})", sec.api_key_header),
+                "code": "ERR:AUTH_REQUIRED"
             })),
         ));
     };
@@ -673,19 +738,51 @@ async fn healthz(State(state): State<Arc<HubState>>) -> Json<Value> {
     }))
 }
 
-async fn get_info(State(state): State<Arc<HubState>>) -> Json<HubInfo> {
+async fn get_info(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Json<Value> {
     let cfg = state.config.read().unwrap().clone();
-    let (used_bytes, _) = state.db.scratch_usage().unwrap_or((0, 0));
-    let max_bytes = *state.scratch_max_bytes.read().unwrap();
-    let security_warning = if cfg.security.mode == SecurityMode::Open {
+    let has_owner = state.db.has_owner_user().unwrap_or(false);
+    let session_authed = crate::auth_routes::authenticate_session_cookie(
+        &state,
+        &headers,
+        &Method::GET,
+        false,
+    )
+    .ok()
+    .flatten()
+    .is_some();
+    let key_authed = !session_authed
+        && headers.get(&cfg.security.api_key_header).is_some()
+        && authorize(&state, &headers, &Method::GET, "/api/v1/info", b"", None, false).is_ok();
+    let open_pre_setup = cfg.security.mode == SecurityMode::Open && !has_owner;
+
+    let auth_info = crate::auth_routes::build_auth_state_info(&state, session_authed || key_authed);
+    let security_warning = if open_pre_setup {
         Some(
-            "Hub is running in open mode without authentication. Switch to strict mode before exposing on a shared network."
+            "Hub is running in open mode without authentication. Complete initial setup or switch to strict mode before exposing on a shared network."
                 .to_string(),
         )
     } else {
         None
     };
-    Json(HubInfo {
+
+    // Zero unauthenticated data leak: omit internal Hub state until signed in or holding a valid key!
+    if !(session_authed || key_authed || open_pre_setup) {
+        let mut minimal = json!({
+            "app": APP_NAME,
+            "tagline": TAGLINE,
+            "version": env!("CARGO_PKG_VERSION"),
+            "security_mode": cfg.security.mode,
+            "auth": auth_info
+        });
+        if let Some(w) = security_warning {
+            minimal["security_warning"] = json!(w);
+        }
+        return Json(minimal);
+    }
+
+    let (used_bytes, _) = state.db.scratch_usage().unwrap_or((0, 0));
+    let max_bytes = *state.scratch_max_bytes.read().unwrap();
+    let info = HubInfo {
         app: APP_NAME.to_string(),
         tagline: TAGLINE.to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -699,15 +796,21 @@ async fn get_info(State(state): State<Arc<HubState>>) -> Json<HubInfo> {
         byom_provider: cfg.memory.provider,
         byom_model: cfg.memory.model,
         conversation_idle_hours: cfg.hub.conversation_idle_hours,
-    })
+    };
+    let mut val = serde_json::to_value(info).unwrap_or_else(|_| json!({}));
+    val["auth"] = serde_json::to_value(auth_info).unwrap_or_else(|_| json!({}));
+    Json(val)
 }
 
 async fn list_projects(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let _ctx = authorize(&state, &headers, &Method::GET, "/api/v1/projects", b"", None, false)?;
-    let projects = state.db.list_projects().map_err(err_500)?;
+    let ctx = authorize(&state, &headers, &Method::GET, "/api/v1/projects", b"", None, false)?;
+    let mut projects = state.db.list_projects().map_err(err_500)?;
+    if !ctx.is_admin && !ctx.allowed_projects.iter().any(|p| p == "*") {
+        projects.retain(|p| ctx.can_access_project(&p.slug));
+    }
     Ok(Json(json!({ "projects": projects })))
 }
 
@@ -2748,19 +2851,29 @@ async fn handle_ws(
 ) {
     let mut rx = state.events_tx.subscribe();
     let mut recheck = tokio::time::interval(Duration::from_secs(20));
+    // 30s server keepalive Ping ensures Cloudflare Proxy (~100s WS idle timeout) never drops live streams!
+    let mut cf_keepalive = tokio::time::interval(Duration::from_secs(30));
+    cf_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Send initial metrics snapshot immediately so IDE widgets / dashboard render in <5ms
     if let (None, Ok(m)) = (&guest_token, global_metrics(&state)) {
-        let init = WsEvent {
-            event_type: "metrics".to_string(),
-            project: "global".to_string(),
-            data: serde_json::to_value(m).unwrap_or(json!({})),
-        };
-        if let Ok(txt) = serde_json::to_string(&init) {
-            let _ = socket.send(WsMsg::Text(txt.into())).await;
+        if ctx.is_admin {
+            let init = WsEvent {
+                event_type: "metrics".to_string(),
+                project: "global".to_string(),
+                data: serde_json::to_value(m).unwrap_or(json!({})),
+            };
+            if let Ok(txt) = serde_json::to_string(&init) {
+                let _ = socket.send(WsMsg::Text(txt.into())).await;
+            }
         }
     }
     loop {
         tokio::select! {
+            _ = cf_keepalive.tick() => {
+                if socket.send(WsMsg::Ping(Bytes::from_static(b"skein-ka"))).await.is_err() {
+                    break;
+                }
+            }
             res = rx.recv() => {
                 match res {
                     Ok(ev) => {

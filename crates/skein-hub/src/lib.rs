@@ -1,6 +1,8 @@
 //! `skein-hub` — NATS JetStream/KV/Object Store hub, axum HTTPS/SSE/WS server,
 //! BYOM `claude-mem` memory worker, and Phase-5 security enforcement.
 
+pub mod access_shield;
+pub mod auth_routes;
 pub mod byom;
 pub(crate) mod guest;
 pub mod mcp_http;
@@ -322,6 +324,12 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
 
     let db = SkeinDb::open(&data_dir.join("skein.sqlite3"))?;
     let state = HubState::new(cfg.clone(), db, nats)?;
+    if !state.db.has_owner_user().unwrap_or(false) {
+        info!(
+            "INITIAL SETUP CODE: {} — open the Hub in your browser to claim and finish setup",
+            state.auth.setup_code
+        );
+    }
     let (addr, server_task) = spawn_http_server(state.clone(), &cfg.hub.http_addr).await?;
     let background_task = BackgroundGuard(spawn_hub_background_loop(state.clone()));
 

@@ -252,6 +252,7 @@ pub fn save_runner_config(path: &Path, cfg: &RunnerConfig) -> Result<()> {
         runner: cfg.clone(),
     })?;
     std::fs::write(path, text)?;
+    skein_core::auth::enforce_owner_only_perms(path);
     Ok(())
 }
 
@@ -314,7 +315,9 @@ pub fn run_runner_init(
 
 /// `skein runner allow-edits <project> [--off]`
 pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: bool) -> Result<()> {
-    if std::env::var_os("SKEIN_WAKE_ID").is_some() {
+    if std::env::var_os("SKEIN_WAKE_ID").is_some()
+        || std::env::var_os("SKEIN_RUNNER_CHILD").is_some()
+    {
         anyhow::bail!("a woken agent cannot change its own permissions");
     }
     let path = config_path.unwrap_or_else(default_runner_config_path);
@@ -1313,8 +1316,10 @@ async fn spawn_warm_session(
     let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit);
     for (bin, protocol, args) in candidates {
         let mut cmd = tokio::process::Command::new(bin);
+        // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
+        // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
-            .env("SKEIN_WAKE_ID", &wake.id)
+            .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
@@ -1783,8 +1788,10 @@ async fn run_oneshot_turn(
             ));
         }
         let mut cmd = tokio::process::Command::new(bin);
+        // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
+        // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
-            .env("SKEIN_WAKE_ID", &wake.id)
+            .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
@@ -2227,47 +2234,80 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
     let mut announced = once;
+    let mut last_err_logged: Option<String> = None;
     loop {
+        // Reload runner.toml project metadata dynamically so `can_edit` changes show live on the Hub
+        let live_meta: Vec<skein_core::types::ComputerProjectInfo> = load_runner_config(&rt.config_path)
+            .map(|c| {
+                c.projects
+                    .into_iter()
+                    .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
+                        slug,
+                        can_edit: p.can_edit,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let hb = RunnerHeartbeatRequest {
             runner_id: cfg.runner_id.clone(),
             name: cfg.name.clone(),
             os: std::env::consts::OS.to_string(),
             device_fp: fp.clone(),
             projects: all_projects.clone(),
+            projects_meta: live_meta,
             agents: all_agents.clone(),
             transport: transport.clone(),
             status: if announced { "online" } else { "started" }.to_string(),
         };
         let mut once_handles = Vec::new();
-        if let Ok(resp) = client
+        match client
             .post_json("/api/v1/runners/heartbeat", &serde_json::to_value(&hb)?)
             .await
         {
-            announced = true;
-            // Process signed Stop / End commands FIRST before starting new wakes!
-            if let Some(cmds) = resp["pending_commands"].as_array() {
-                for raw_cmd in cmds {
-                    let bytes = serde_json::to_vec(raw_cmd).unwrap_or_default();
-                    match verify_incoming_command_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
-                        Ok(frame) => handle_runner_command(rt.clone(), frame).await,
-                        Err(reason) => eprintln!("[runner] REJECTED HTTP runner command: {reason}"),
+            Ok(resp) => {
+                if !announced || last_err_logged.is_some() {
+                    println!(
+                        "[runner] Connected to Hub as `{}` ({})",
+                        cfg.name, cfg.runner_id
+                    );
+                }
+                announced = true;
+                last_err_logged = None;
+                // Process signed Stop / End commands FIRST before starting new wakes!
+                if let Some(cmds) = resp["pending_commands"].as_array() {
+                    for raw_cmd in cmds {
+                        let bytes = serde_json::to_vec(raw_cmd).unwrap_or_default();
+                        match verify_incoming_command_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
+                            Ok(frame) => handle_runner_command(rt.clone(), frame).await,
+                            Err(reason) => eprintln!("[runner] REJECTED HTTP runner command: {reason}"),
+                        }
+                    }
+                }
+                if let Some(arr) = resp["pending_wakes"].as_array() {
+                    for raw_item in arr {
+                        let bytes = serde_json::to_vec(raw_item).unwrap_or_default();
+                        match verify_incoming_wake_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
+                            Ok(frame) => {
+                                let h = tokio::spawn(handle_wake_once(rt.clone(), frame));
+                                if once {
+                                    once_handles.push(h);
+                                }
+                            }
+                            Err(reason) => {
+                                eprintln!("[runner] REJECTED HTTP wake frame: {reason}");
+                            }
+                        }
                     }
                 }
             }
-            if let Some(arr) = resp["pending_wakes"].as_array() {
-                for raw_item in arr {
-                    let bytes = serde_json::to_vec(raw_item).unwrap_or_default();
-                    match verify_incoming_wake_bytes(&cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
-                        Ok(frame) => {
-                            let h = tokio::spawn(handle_wake_once(rt.clone(), frame));
-                            if once {
-                                once_handles.push(h);
-                            }
-                        }
-                        Err(reason) => {
-                            eprintln!("[runner] REJECTED HTTP wake frame: {reason}");
-                        }
-                    }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                if last_err_logged.as_deref() != Some(msg.as_str()) {
+                    eprintln!(
+                        "[runner] Hub refused check-in ({msg}). Run `skein login {} <CODE>` from Settings -> Computers to connect this computer.",
+                        client.cfg.hub_url
+                    );
+                    last_err_logged = Some(msg);
                 }
             }
         }

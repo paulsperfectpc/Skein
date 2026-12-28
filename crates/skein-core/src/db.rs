@@ -33,7 +33,12 @@ impl SkeinDb {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("opening sqlite db {}", path.display()))?;
-        Self::init_conn(conn)
+        let db = Self::init_conn(conn)?;
+        crate::auth::enforce_owner_only_perms(path);
+        let s = path.display().to_string();
+        crate::auth::enforce_owner_only_perms(Path::new(&format!("{s}-wal")));
+        crate::auth::enforce_owner_only_perms(Path::new(&format!("{s}-shm")));
+        Ok(db)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -365,6 +370,7 @@ impl SkeinDb {
             conn: Mutex::new(conn),
         };
         db.init_v2_schema()?;
+        db.init_phase2_schema()?;
         db.ensure_project("default", Some("Default Workspace"), WireTier::T1, "")?;
         Ok(db)
     }

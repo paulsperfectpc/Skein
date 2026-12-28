@@ -244,9 +244,19 @@ for raw in sys.stdin:
     let http = reqwest::Client::new();
     let project = "conv-proj";
 
-    // Verify default Hub config `conversation_idle_hours == 8`
+    // Verify unauthenticated `/api/v1/info` leaks zero internal settings, while authenticated returns `conversation_idle_hours == 8`
+    let unauth_info: Value = http
+        .get(format!("{base}/api/v1/info"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(unauth_info.get("conversation_idle_hours").is_none());
     let info: Value = http
         .get(format!("{base}/api/v1/info"))
+        .header("X-Skein-Key", &admin_key)
         .send()
         .await
         .unwrap()

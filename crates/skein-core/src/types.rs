@@ -1319,6 +1319,8 @@ pub struct RunnerHeartbeatRequest {
     #[serde(default)]
     pub projects: Vec<String>,
     #[serde(default)]
+    pub projects_meta: Vec<ComputerProjectInfo>,
+    #[serde(default)]
     pub agents: Vec<String>,
     #[serde(default = "default_runner_transport")]
     pub transport: String, // nats | wss | http
@@ -1817,4 +1819,285 @@ pub struct MemoryImportResponse {
     pub prompts: usize,
     pub observations: usize,
     pub summaries: usize,
+}
+
+// =========================================================================
+// v3.0 Phase 2 — Sign-In, Accounts, Providers, People, Computers, Encryption
+// & Core-Unified Access Shield / Cloudflare Security Controls (Section 10)
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProviderPublic {
+    pub id: String,   // github | google | microsoft
+    pub name: String, // GitHub | Google | Microsoft
+    pub mode: String, // oauth | device
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthStateInfo {
+    pub state: String, // setup | signed_out | signed_in
+    pub password: bool,
+    pub public_hub: bool,
+    #[serde(default)]
+    pub providers: Vec<AuthProviderPublic>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserIdentitySummary {
+    pub provider: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSummary {
+    pub id: String,
+    pub name: String,
+    pub role: String, // owner | member | backup
+    #[serde(default)]
+    pub identities: Vec<UserIdentitySummary>,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UserRecord {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    pub password_hash: String,
+    pub disabled_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebSessionInfo {
+    pub id: String,
+    pub current: bool,
+    pub device: String,
+    pub address: String,
+    pub created_at: String,
+    pub last_seen_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProviderTestResult {
+    pub ok: bool,
+    pub at: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthProviderConfigView {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub mode: String, // oauth | device
+    pub client_id: String,
+    pub tenant: String,
+    pub secret_set: bool,
+    pub return_url: String,
+    pub needs_https: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test: Option<AuthProviderTestResult>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuthProviderStored {
+    pub id: String,
+    pub enabled: bool,
+    pub client_id: String,
+    pub secret_enc: String,
+    pub tenant: String,
+    pub last_test_ok: Option<bool>,
+    pub last_test_at: Option<String>,
+    pub last_test_msg: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonProjectMembership {
+    pub slug: String,
+    pub scopes: InviteScopes,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonSummary {
+    pub id: String,
+    pub name: String,
+    pub role: String,
+    #[serde(default)]
+    pub projects: Vec<PersonProjectMembership>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerProjectInfo {
+    pub slug: String,
+    pub can_edit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputerInfo {
+    pub id: String,
+    pub runner_id: String,
+    pub name: String,
+    pub os: String,
+    pub owner: String,
+    pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<String>,
+    #[serde(default)]
+    pub agents: Vec<String>,
+    #[serde(default)]
+    pub projects: Vec<ComputerProjectInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EncryptionMoveProgress {
+    pub state: String, // idle | running | done | failed
+    pub done: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubEncryptionStatus {
+    pub key_outside_data: bool,
+    pub sqlcipher_active: bool,
+    pub nats_encrypted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key_at: Option<String>,
+    pub plaintext_backup_present: bool,
+    pub move_progress: EncryptionMoveProgress,
+}
+
+// --- Core-Unified Access Shield & Cloudflare Security Controls (Section 10.12) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoBanConfig {
+    pub enabled: bool,
+    pub max_failures: u32,
+    pub window_secs: u64,
+    pub ban_secs: u64,
+}
+
+impl Default for AutoBanConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_failures: 5,
+            window_secs: 300,
+            ban_secs: 900,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudflareSecurityConfig {
+    pub access_enabled: bool,
+    pub team_domain: String, // e.g. "myteam.cloudflareaccess.com"
+    pub aud: String,         // Cloudflare Access Application Audience tag
+    pub require_warp: bool,
+    pub tunnel_configured: bool,
+    pub zone_id: String,
+    #[serde(default)]
+    pub api_token_configured: bool,
+    pub security_level: String, // off | essentially_off | low | medium | high | under_attack
+    pub min_tls_version: String, // 1.2 | 1.3
+    pub always_use_https: bool,
+    pub bot_fight_mode: bool,
+    pub browser_integrity_check: bool,
+    pub hsts_enabled: bool,
+    pub waf_rate_limit_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_ok: Option<bool>,
+    #[serde(default)]
+    pub last_sync_message: String,
+}
+
+impl Default for CloudflareSecurityConfig {
+    fn default() -> Self {
+        Self {
+            access_enabled: false,
+            team_domain: String::new(),
+            aud: String::new(),
+            require_warp: false,
+            tunnel_configured: false,
+            zone_id: String::new(),
+            api_token_configured: false,
+            security_level: "high".to_string(),
+            min_tls_version: "1.2".to_string(),
+            always_use_https: true,
+            bot_fight_mode: true,
+            browser_integrity_check: true,
+            hsts_enabled: true,
+            waf_rate_limit_enabled: true,
+            last_sync_at: None,
+            last_sync_ok: None,
+            last_sync_message: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessPolicy {
+    pub access_mode: String, // local_only | external | ip_allowlist | warp_only | paused
+    pub public_url: String,
+    pub backup_local_only: bool,
+    pub trusted_proxies: Vec<String>,
+    pub ip_allowlist: Vec<String>,
+    pub ip_blocklist: Vec<String>,
+    pub geo_allow_countries: Vec<String>,
+    pub geo_block_countries: Vec<String>,
+    pub auto_ban: AutoBanConfig,
+    pub cloudflare: CloudflareSecurityConfig,
+}
+
+impl Default for AccessPolicy {
+    fn default() -> Self {
+        Self {
+            access_mode: "external".to_string(),
+            public_url: String::new(),
+            backup_local_only: true,
+            trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
+            ip_allowlist: Vec::new(),
+            ip_blocklist: Vec::new(),
+            geo_allow_countries: Vec::new(),
+            geo_block_countries: Vec::new(),
+            auto_ban: AutoBanConfig::default(),
+            cloudflare: CloudflareSecurityConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedIpEvent {
+    pub ip: String,
+    pub country: String,
+    pub path: String,
+    pub reason: String,
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectStorageSummary {
+    pub slug: String,
+    pub file_bytes: u64,
+    pub overflow_bytes: u64,
+    pub file_count: u64,
+    pub overflow_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageSummary {
+    pub max_bytes: u64,
+    pub used_bytes: u64,
+    pub file_bytes: u64,
+    pub overflow_bytes: u64,
+    pub projects: Vec<ProjectStorageSummary>,
 }
