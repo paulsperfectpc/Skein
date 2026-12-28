@@ -680,6 +680,23 @@ impl Restore {
 }
 
 impl SkeinDb {
+    /// Whether nobody has done anything on this Hub yet. Only then a backup may take its place.
+    pub fn is_untouched(&self) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        for table in ["users", "messages", "tasks", "plans", "observations", "user_prompts", "scratch_objects", "devices", "project_invites"] {
+            if conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |r| r.get::<_, bool>(0))? {
+                return Ok(false);
+            }
+        }
+        Ok(conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM projects WHERE slug != 'default')", [], |r| r.get(0))?)
+    }
+
+    /// The owner who has been there the longest.
+    pub fn first_owner(&self) -> Result<String> {
+        let sql = "SELECT id FROM users WHERE role = 'owner' AND disabled_at IS NULL ORDER BY created_at LIMIT 1";
+        Ok(self.conn.lock().unwrap().query_row(sql, [], |r| r.get(0))?)
+    }
+
     /// Puts a finished database in the place of the one in use. The rename is the one moment that counts:
     /// before it the Hub is as empty as it was, after it everything is there.
     pub fn replace_with(&self, new: &Path, master_key: &[u8; 32]) -> Result<()> {

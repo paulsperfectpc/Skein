@@ -69,6 +69,20 @@ export interface HubInfo {
   auth?: AuthInfo;
 }
 
+/** What is in a full backup. */
+export interface BackupContents {
+  created_at: string;
+  skein_version: string;
+  people: number;
+  projects: number;
+  messages: number;
+  memories: number;
+  files: number;
+  file_bytes: number;
+  /** Notes that no model had read yet. They are not in the file. */
+  waiting_notes: number;
+}
+
 export interface AuthInfo {
   state: 'setup' | 'signed_out' | 'signed_in';
   /** Signing in with name and password is allowed. */

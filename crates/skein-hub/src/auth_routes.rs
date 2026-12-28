@@ -42,7 +42,7 @@ pub const GH_FLOW_COOKIE_HTTPS: &str = "__Host-skein_gh_flow";
 
 const MIN_PASSWORD_LEN: usize = 12;
 const MAX_PASSWORD_LEN: usize = 128;
-const SETUP_COOKIE_TTL_SECS: i64 = 900;
+pub(crate) const SETUP_COOKIE_TTL_SECS: i64 = 900;
 const OAUTH_FLOW_TTL_SECS: i64 = 600;
 const COMPUTER_CODE_TTL_SECS: i64 = 600;
 
@@ -538,7 +538,7 @@ async fn setup_claim(
     Ok(resp)
 }
 
-fn require_valid_setup_cookie(state: &HubState, headers: &HeaderMap) -> Result<(), ApiErr> {
+pub(crate) fn require_valid_setup_cookie(state: &HubState, headers: &HeaderMap) -> Result<(), ApiErr> {
     if state.db.has_owner_user().map_err(err_500)? {
         return Err(api_err(
             StatusCode::CONFLICT,
@@ -567,6 +567,14 @@ fn require_valid_setup_cookie(state: &HubState, headers: &HeaderMap) -> Result<(
             "setup session expired; enter the setup code again",
         )),
     }
+}
+
+/// Keeps the setup open for longer than the usual 15 minutes, for a large backup.
+pub(crate) fn extend_setup(state: &HubState, headers: &HeaderMap, caller: &CallerInfo, secs: i64) -> Option<HeaderValue> {
+    let raw = read_cookie(headers, SETUP_COOKIE_HTTPS, SETUP_COOKIE_HTTP)?;
+    state.auth.setup_session.write().unwrap().as_mut()?.expires_at = Utc::now().timestamp() + secs;
+    let https = is_https_req(headers, Some(caller), state);
+    Some(build_set_cookie(https, SETUP_COOKIE_HTTPS, SETUP_COOKIE_HTTP, &raw, secs))
 }
 
 async fn setup_secrets(
@@ -662,6 +670,18 @@ async fn setup_finish(
             }
         })?;
 
+    setup_done(&state, &headers, caller.map(|c| c.0).unwrap_or_default(), user, "auth.setup_finish", json!({})).await
+}
+
+/// Ends the setup and signs the owner in. `more` goes into the answer next to the user.
+pub(crate) async fn setup_done(
+    state: &HubState,
+    headers: &HeaderMap,
+    caller: CallerInfo,
+    user: UserSummary,
+    action: &str,
+    mut more: Value,
+) -> Result<Response, ApiErr> {
     // Clear ephemeral setup session & switch Hub out of legacy `open` mode into `strict`!
     *state.auth.setup_session.write().unwrap() = None;
     {
@@ -669,8 +689,7 @@ async fn setup_finish(
         cfg.security.mode = SecurityMode::Strict;
     }
 
-    let caller = caller.map(|c| c.0).unwrap_or_default();
-    let device = device_label_from_headers(&headers);
+    let device = device_label_from_headers(headers);
     let (_sid, raw_session) = state
         .db
         .create_web_session(&user.id, &device, &caller.ip.to_string())
@@ -682,15 +701,16 @@ async fn setup_finish(
             &user.name,
             &caller.ip.to_string(),
             "https",
-            "auth.setup_finish",
+            action,
             "global",
             b"",
             0,
         )
         .await;
 
-    let https = is_https_req(&headers, Some(&caller), &state);
-    let mut resp = Json(json!({ "user": user })).into_response();
+    let https = is_https_req(headers, Some(&caller), state);
+    more["user"] = json!(user);
+    let mut resp = Json(more).into_response();
     resp.headers_mut().append(
         header::SET_COOKIE,
         build_clear_cookie(https, SETUP_COOKIE_HTTPS, SETUP_COOKIE_HTTP),

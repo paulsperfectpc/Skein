@@ -1,4 +1,4 @@
-import type { AgentRuntime, TaskStatus, WireTier } from './types';
+import type { AgentRuntime, BackupContents, TaskStatus, WireTier } from './types';
 
 export const TIER_LIMITS: Record<WireTier, { name: string; maxChars: number; color: string }> = {
   T0: { name: 'SIGIL', maxChars: 80, color: 'tier-t0' },
@@ -473,6 +473,14 @@ export function waitText(seconds: number): string {
 
 /** Items of a pasted list: one per line, or separated by commas or spaces. */
 export const splitList = (text: string) => text.split(/[\s,;]+/).filter(Boolean);
+
+const count = (n: number, one: string, many = `${one}s`) => `${n.toLocaleString('en-US')} ${n === 1 ? one : many}`;
+/** "2 people, 1 project, 80 messages, 12 memories and 3 files (3.1 MiB)" */
+export function backupContents(c: BackupContents): string {
+  const files = c.files ? `${count(c.files, 'file')} (${formatBytes(c.file_bytes)})` : 'no files';
+  const rest = [count(c.people, 'person', 'people'), count(c.projects, 'project'), count(c.messages, 'message'), count(c.memories, 'memory', 'memories')];
+  return `${rest.join(', ')} and ${files}`;
+}
 
 export function saveAsFile(name: string, text: string): void {
   const link = document.createElement('a');
