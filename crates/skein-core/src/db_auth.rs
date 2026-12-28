@@ -14,6 +14,8 @@ use crate::types::*;
 
 const SESSION_TTL_DAYS: i64 = 30;
 const SESSION_IDLE_DAYS: i64 = 14;
+/// How exact "last seen" is.
+const SEEN_EVERY_MINUTES: i64 = 5;
 
 impl SkeinDb {
     pub fn init_phase2_schema(&self) -> Result<()> {
@@ -606,7 +608,10 @@ impl SkeinDb {
             let _ = self.revoke_web_session(&ses_id);
             return Ok(None);
         }
-        {
+        // Not on every request: an open tab asks all the time, and a write each time keeps the disk and
+        // every copy of the database busy although nothing happens.
+        let seen = chrono::DateTime::parse_from_rfc3339(&last_seen_s).map(|dt| now.signed_duration_since(dt));
+        if seen.map_or(true, |ago| ago > Duration::minutes(SEEN_EVERY_MINUTES)) {
             let conn = self.conn.lock().unwrap();
             let _ = conn.execute(
                 "UPDATE web_sessions SET last_seen_at = ?2 WHERE id = ?1",
@@ -1704,6 +1709,35 @@ fn revoke_left_over_invites(conn: &rusqlite::Connection, user_id: &str, now: &st
 mod tests {
     use super::*;
     use crate::auth::{hash_password, verify_password};
+
+    #[test]
+    fn an_open_tab_does_not_write_all_the_time() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let hash = hash_password("a password").unwrap();
+        let owner = db.create_owner_and_backup_users("Alex", &hash, &hash).unwrap();
+        let (_, token) = db.create_web_session(&owner.id, "Browser", "127.0.0.1").unwrap();
+        let writes = || db.conn.lock().unwrap().query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0)).unwrap();
+        let seen = || db.conn.lock().unwrap().query_row("SELECT last_seen_at FROM web_sessions", [], |r| r.get::<_, String>(0)).unwrap();
+        let ago = |minutes| {
+            let then = (Utc::now() - Duration::minutes(minutes)).to_rfc3339();
+            db.conn.lock().unwrap().execute("UPDATE web_sessions SET last_seen_at = ?1", [&then]).unwrap();
+            then
+        };
+
+        let before = writes();
+        for _ in 0..20 {
+            assert!(db.authenticate_web_session(&token).unwrap().is_some());
+        }
+        assert_eq!(writes(), before);
+
+        let then = ago(SEEN_EVERY_MINUTES + 1);
+        assert!(db.authenticate_web_session(&token).unwrap().is_some());
+        assert!(seen() > then, "still noticed after a while");
+
+        // Whoever stays away for too long is still signed out.
+        ago((SESSION_IDLE_DAYS * 24 + 1) * 60);
+        assert!(db.authenticate_web_session(&token).unwrap().is_none());
+    }
 
     #[test]
     fn phase2_users_sessions_identities_and_computer_codes_work() {
