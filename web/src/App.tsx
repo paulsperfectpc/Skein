@@ -45,7 +45,7 @@ import type {
   WsEnvelope,
   UserSummary,
 } from './types';
-import { copyText, displayHandle, store, stored } from './utils';
+import { copyText, displayHandle, fileTooLarge, store, stored } from './utils';
 
 const TABS: Array<{ id: ActiveView; label: string }> = [
   { id: 'home', label: 'Home' },
@@ -142,6 +142,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
   const [work, setWork] = useState<Map<string, WorkStep[]>>(new Map());
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
   const [plans, setPlans] = useState<PlanMeta[]>([]);
+  const [maxFile, setMaxFile] = useState<number>();
   const [scratchConfig, setScratchConfig] = useState<ScratchConfig | null>(null);
   const [scratchObjects, setScratchObjects] = useState<ScratchObject[]>([]);
   const [transport, setTransport] = useState<LiveTransportState>('reconnecting');
@@ -264,7 +265,10 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
       when(can('can_read_board'), () => api.getMetrics(project)),
     ]);
     if (cfgRes.status === 'fulfilled') setScratchConfig(cfgRes.value);
-    if (listRes.status === 'fulfilled') setScratchObjects(listRes.value.objects || []);
+    if (listRes.status === 'fulfilled') {
+      setScratchObjects(listRes.value.objects || []);
+      setMaxFile(listRes.value.max_file_bytes);
+    }
     if (metRes.status === 'fulfilled') setMetrics(metRes.value);
   }, [project]);
 
@@ -330,7 +334,10 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     if (metRes.status === 'fulfilled') setMetrics(metRes.value);
     if (planRes.status === 'fulfilled') setPlans(planRes.value.plans || []);
     if (scCfgRes.status === 'fulfilled') setScratchConfig(scCfgRes.value);
-    if (scListRes.status === 'fulfilled') setScratchObjects(scListRes.value.objects || []);
+    if (scListRes.status === 'fulfilled') {
+      setScratchObjects(scListRes.value.objects || []);
+      setMaxFile(scListRes.value.max_file_bytes);
+    }
     if (agentsRes.status === 'fulfilled') setProjectAgents(agentsRes.value.agents || []);
     if (skillsRes.status === 'fulfilled') setSkills(skillsRes.value.skills || []);
     if (gitRes.status === 'fulfilled') setGit(gitRes.value);
@@ -638,6 +645,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     const handles: string[] = [];
     for (const file of files) {
       try {
+        if (maxFile && file.size > maxFile) throw new Error(fileTooLarge(file.size, maxFile));
         const res = await api.uploadScratch(project, file, {
           filename: file.name,
           uploader: guest()?.label || userName,
@@ -821,6 +829,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               project={project}
               objects={scratchObjects}
               loaded={loaded}
+              maxFile={maxFile}
               onUpload={handleUpload}
               onRefresh={refreshScratch}
               onOpenFile={(h) => void openFile(h)}

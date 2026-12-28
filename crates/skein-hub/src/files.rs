@@ -1,0 +1,276 @@
+//! Shared files on their way in and out (`/api/v1/projects/{project}/scratch`).
+//!
+//! A file is packed while it arrives, encrypted where it lies and unpacked while it leaves. So it is in
+//! memory once and in its packed form, and `Transfers` keeps several files from adding up.
+
+use std::{
+    io::{Read, Write},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::Result;
+use axum::{
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, Method, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use chrono::Utc;
+use futures::StreamExt;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use skein_core::{config::file_too_large, crypto::ENC_BLOB_HEAD, types::ScratchObject};
+use tokio::{
+    sync::{mpsc, Semaphore, SemaphorePermit},
+    time::timeout,
+};
+
+use crate::guest::{api_err, guest_name, is_guest, ApiErr};
+use crate::server::{authorize_at, err_500, guest_scratch_room, Body as Checked, HubState};
+
+/// How long a file waits for the ones before it. Cloudflare gives up on an answer after 100 seconds.
+const WAIT: Duration = Duration::from_secs(60);
+/// How long the other side may do nothing while it holds one of the places.
+const STALLED: Duration = Duration::from_secs(60);
+const PIECE: usize = 64 * 1024;
+
+/// Keeps the files that move at the same time from filling the memory. Large ones go one after the other.
+/// The rest share a quarter of the limit, so a picture does not wait for somebody's build.
+pub(crate) struct Transfers {
+    pub max_file: u64,
+    large: Semaphore,
+    small: Semaphore,
+}
+
+const SHARES: u32 = 1024;
+
+impl Transfers {
+    pub fn new(max_file: u64) -> Self {
+        Self { max_file, large: Semaphore::new(1), small: Semaphore::new(SHARES as usize) }
+    }
+
+    async fn place(&self, bytes: u64) -> Result<SemaphorePermit<'_>, ApiErr> {
+        let small = self.max_file / 4;
+        let place = if bytes > small {
+            timeout(WAIT, self.large.acquire()).await
+        } else {
+            let shares = (bytes * u64::from(SHARES)).div_ceil(small).max(1);
+            timeout(WAIT, self.small.acquire_many(shares as u32)).await
+        };
+        place.map_err(|_| busy())?.map_err(err_500)
+    }
+}
+
+fn busy() -> ApiErr {
+    api_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ERR:FILES_BUSY",
+        "Other large files are on their way right now. Try again in a minute.",
+    )
+}
+
+fn too_large(bytes: Option<u64>, limit: u64) -> ApiErr {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({ "error": file_too_large(bytes, limit), "code": "ERR:FILE_TOO_LARGE", "max_file_bytes": limit })),
+    )
+}
+
+/// A compressed file with room for the encryption header in front.
+pub(crate) struct Packed {
+    pub buf: Vec<u8>,
+    pub sha256: String,
+    pub raw_bytes: u64,
+}
+
+impl Packed {
+    pub fn of(raw: &[u8]) -> Result<Self> {
+        let mut packer = Packer::new(raw.len())?;
+        packer.add(raw)?;
+        packer.finish()
+    }
+}
+
+struct Packer {
+    zstd: zstd::stream::write::Encoder<'static, Vec<u8>>,
+    sha: Sha256,
+    raw_bytes: u64,
+}
+
+impl Packer {
+    /// Reserves everything at once, because a growing buffer is in memory twice while it moves.
+    fn new(expected: usize) -> Result<Self> {
+        let mut buf = Vec::with_capacity(ENC_BLOB_HEAD + zstd::zstd_safe::compress_bound(expected) + 1024);
+        buf.resize(ENC_BLOB_HEAD, 0);
+        Ok(Self { zstd: zstd::stream::write::Encoder::new(buf, 3)?, sha: Sha256::new(), raw_bytes: 0 })
+    }
+
+    fn add(&mut self, piece: &[u8]) -> Result<()> {
+        self.raw_bytes += piece.len() as u64;
+        self.sha.update(piece);
+        Ok(self.zstd.write_all(piece)?)
+    }
+
+    fn finish(self) -> Result<Packed> {
+        Ok(Packed { buf: self.zstd.finish()?, sha256: hex::encode(self.sha.finalize()), raw_bytes: self.raw_bytes })
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UploadQuery {
+    filename: Option<String>,
+    task_id: Option<String>,
+    uploader: Option<String>,
+    ttl_secs: Option<u64>,
+    pin: Option<bool>,
+}
+
+pub(crate) async fn upload(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<UploadQuery>,
+    body: Body,
+) -> Result<(StatusCode, Json<Value>), ApiErr> {
+    let path = format!("/api/v1/projects/{project}/scratch");
+    let arrived = Utc::now().timestamp();
+    let check = |body| authorize_at(&state, &headers, &Method::POST, &path, body, Some(&project), false, arrived);
+    let room = |ctx: &_, bytes| match is_guest(ctx) {
+        true => guest_scratch_room(&state, bytes).map_err(|m| api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)),
+        false => Ok(()),
+    };
+
+    // Who is asking and how much it is comes first. Until then nothing of the body is read.
+    let ctx = check(Checked::NotYet)?;
+    let limit = state.transfers.max_file;
+    let announced = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if announced.is_some_and(|b| b > limit) {
+        return Err(too_large(announced, limit));
+    }
+    room(&ctx, announced.unwrap_or(0))?;
+
+    let expected = announced.unwrap_or(limit);
+    let _place = state.transfers.place(expected).await?;
+    let mut packer = Packer::new(expected as usize).map_err(err_500)?;
+    let mut pieces = body.into_data_stream();
+    while let Some(piece) = timeout(STALLED, pieces.next())
+        .await
+        .map_err(|_| api_err(StatusCode::REQUEST_TIMEOUT, "ERR:UPLOAD_STALLED", "The upload stopped halfway. Try again."))?
+    {
+        let piece = piece.map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:UPLOAD_BROKEN", e.to_string()))?;
+        if packer.raw_bytes + piece.len() as u64 > limit {
+            return Err(too_large(None, limit));
+        }
+        packer.add(&piece).map_err(err_500)?;
+    }
+    let packed = packer.finish().map_err(err_500)?;
+
+    let ctx = check(Checked::Hashed(&packed.sha256))?;
+    if packed.raw_bytes == 0 {
+        return Err(api_err(StatusCode::BAD_REQUEST, "ERR:EMPTY_BODY", "This file is empty."));
+    }
+    room(&ctx, packed.raw_bytes)?;
+
+    let filename = q.filename.unwrap_or_else(|| "artifact.bin".to_string());
+    let uploader = guest_name(&ctx, &q.uploader.unwrap_or_else(|| ctx.user_id.clone()));
+    let (ttl_secs, pin) = if is_guest(&ctx) { (None, false) } else { (q.ttl_secs, q.pin.unwrap_or(false)) };
+    let (hash, bytes) = (packed.sha256.clone(), packed.raw_bytes);
+    let obj = {
+        let (state, project, uploader) = (state.clone(), project.clone(), uploader.clone());
+        tokio::task::spawn_blocking(move || {
+            state.keep(&project, &filename, packed, q.task_id, &uploader, "file", ttl_secs, pin)
+        })
+        .await
+        .map_err(err_500)?
+        .map_err(|e| match e.to_string() {
+            m if m.contains("ERR:STORAGE_FULL") => api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:STORAGE_FULL", m),
+            _ => err_500(e),
+        })?
+    };
+    state.announce(&obj).await;
+    state.audit_hash(&ctx, &uploader, "http", "nats", "scratch.put", &project, &hash, bytes, 0).await;
+    Ok((StatusCode::CREATED, Json(json!({ "object": obj, "handle": obj.handle }))))
+}
+
+/// Reads and decrypts a stored file. What comes back is still packed, and unpacks as it is read.
+async fn open(state: &Arc<HubState>, obj: &ScratchObject) -> Result<impl Read + Send + 'static> {
+    let (state, project, path) = (state.clone(), obj.project.clone(), state.blob_path(&obj.handle));
+    tokio::task::spawn_blocking(move || {
+        let mut buf = std::fs::read(path)?;
+        let from = state.open_blob(&project, &mut buf)?;
+        let mut packed = std::io::Cursor::new(buf);
+        packed.set_position(from as u64);
+        Ok(zstd::stream::read::Decoder::with_buffer(packed)?)
+    })
+    .await?
+}
+
+/// The first `max` bytes of a file, for a tool that answers with text.
+pub(crate) async fn start_of(state: &Arc<HubState>, obj: &ScratchObject, max: u64) -> Result<Vec<u8>> {
+    let _place = state.transfers.place(obj.stored_bytes).await.map_err(|(_, e)| anyhow::anyhow!("{}", e["error"]))?;
+    let mut start = Vec::new();
+    open(state, obj).await?.take(max).read_to_end(&mut start)?;
+    Ok(start)
+}
+
+pub(crate) async fn download(
+    State(state): State<Arc<HubState>>,
+    Path((project, handle)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/scratch/{handle}");
+    let now = Utc::now().timestamp();
+    authorize_at(&state, &headers, &Method::GET, &path, Checked::Read(b""), Some(&project), false, now)?;
+    let obj = state.db.get_scratch_meta_for_project(&project, &handle).map_err(err_500)?.ok_or_else(|| {
+        api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", format!("scratch handle {handle} not found"))
+    })?;
+
+    let (tx, rx) = mpsc::channel::<std::io::Result<Bytes>>(2);
+    let (ready, opened) = tokio::sync::oneshot::channel();
+    let stored = obj.clone();
+    // Holds its place until the last piece is on its way, also when the reader is slow.
+    tokio::spawn(async move {
+        let _place = match state.transfers.place(stored.stored_bytes).await {
+            Ok(place) => place,
+            Err(e) => return drop(ready.send(Err(e))),
+        };
+        let mut file = match open(&state, &stored).await {
+            Ok(file) => file,
+            Err(e) => return drop(ready.send(Err(err_500(e)))),
+        };
+        if ready.send(Ok(())).is_err() {
+            return;
+        }
+        loop {
+            let mut piece = vec![0; PIECE];
+            let piece = match file.read(&mut piece) {
+                Ok(0) => return,
+                Ok(n) => {
+                    piece.truncate(n);
+                    Ok(Bytes::from(piece))
+                }
+                Err(e) => Err(e),
+            };
+            let broken = piece.is_err();
+            if tx.send_timeout(piece, STALLED).await.is_err() || broken {
+                return;
+            }
+        }
+    });
+    opened.await.map_err(err_500)??;
+
+    let pieces = futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|p| (p, rx)) });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (header::CONTENT_LENGTH, obj.raw_bytes.to_string()),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", obj.filename.replace('"', ""))),
+            (header::HeaderName::from_static("x-skein-sha256"), obj.sha256),
+        ],
+        Body::from_stream(pieces),
+    )
+        .into_response())
+}

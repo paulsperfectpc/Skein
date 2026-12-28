@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use tracing::warn;
 
 use skein_core::{
-    crypto::{open_bytes, open_text, seal_bytes, seal_text, unwrap_dek, ENC_BLOB_MAGIC, ENC_TEXT_PREFIX},
+    crypto::{open_in_place, open_text, seal_in_place, seal_text, unwrap_dek, ENC_BLOB_HEAD, ENC_BLOB_MAGIC, ENC_TEXT_PREFIX},
     guardrails::preview_words,
     types::*,
 };
@@ -185,33 +185,35 @@ impl HubState {
         self.scratch_dir.join(format!("{}.zst", handle.trim_start_matches('#')))
     }
 
-    pub(crate) fn seal_blob(&self, project: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
+    /// Seals a packed file where it lies. `buf` has `ENC_BLOB_HEAD` free bytes in front.
+    pub(crate) fn seal_blob(&self, project: &str, buf: &mut Vec<u8>) -> Result<()> {
         // Always seal files on disk (Phase 2 Wave 3): use per-project DEK when configured,
         // otherwise seal with the domain-separated Hub file key derived from `master_key`.
         let key = match self.db.get_project_dek_for_write(project, &self.master_key)? {
             Some(dek) => dek,
             None => skein_core::crypto::derive_hub_file_key(&self.master_key),
         };
-        seal_bytes(&key, &raw)
+        seal_in_place(&key, buf)
     }
 
-    pub(crate) fn open_blob(&self, project: &str, data: Vec<u8>) -> Result<Vec<u8>> {
-        if !data.starts_with(ENC_BLOB_MAGIC) {
-            return Ok(data);
+    /// Opens a stored file where it lies and says where its content starts.
+    pub(crate) fn open_blob(&self, project: &str, buf: &mut Vec<u8>) -> Result<usize> {
+        if !buf.starts_with(ENC_BLOB_MAGIC) {
+            return Ok(0); // from before files were sealed
         }
         let hub_key = skein_core::crypto::derive_hub_file_key(&self.master_key);
         if let Some(current) = self.db.get_project_dek_for_read(project, &self.master_key)? {
-            if let Ok(pt) = open_bytes(&current, &data) {
-                return Ok(pt);
+            if open_in_place(&current, buf).is_ok() {
+                return Ok(ENC_BLOB_HEAD);
             }
             if let Some(old) = self.previous_dek(project)? {
-                if let Ok(pt) = open_bytes(&old, &data) {
-                    return Ok(pt);
+                if open_in_place(&old, buf).is_ok() {
+                    return Ok(ENC_BLOB_HEAD);
                 }
             }
-            return open_bytes(&hub_key, &data);
         }
-        open_bytes(&hub_key, &data)
+        open_in_place(&hub_key, buf)?;
+        Ok(ENC_BLOB_HEAD)
     }
 
     /// The key from before a rotation, still wrapped by the master key. It exists only until every
@@ -260,17 +262,18 @@ impl HubState {
             .with_context(|| format!("project {project} has no encryption key"))?;
         for obj in self.db.list_scratch(Some(project))? {
             let path = self.blob_path(&obj.handle);
-            let data = match std::fs::read(&path) {
+            let mut data = match std::fs::read(&path) {
                 Ok(d) => d,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
             };
-            if !data.starts_with(ENC_BLOB_MAGIC) || open_bytes(&dek, &data).is_ok() {
+            if !data.starts_with(ENC_BLOB_MAGIC) || open_in_place(&dek, &mut data).is_ok() {
                 continue;
             }
-            let plain = self.open_blob(project, data)?;
+            self.open_blob(project, &mut data)?;
+            seal_in_place(&dek, &mut data)?;
             let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, seal_bytes(&dek, &plain)?)?;
+            std::fs::write(&tmp, &data)?;
             std::fs::rename(&tmp, &path)?;
         }
         std::fs::remove_file(self.previous_dek_path(project))?;

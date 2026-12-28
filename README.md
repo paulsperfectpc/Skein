@@ -91,6 +91,7 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
    - `SKEIN_MEMORY_BASE_URL=http://<ollama-host>:11434` *(defaults to `http://host.docker.internal:11434`)*
    - `SKEIN_MEMORY_MODEL=qwen3:4b`
    - `SKEIN_SCRATCH_MAX_SIZE=2GiB` *(resize live anytime to `10GiB`, `25GiB`, etc.)*
+   - `SKEIN_SCRATCH_MAX_FILE_SIZE=100MB` *(the largest single file. The Hub needs that much free memory while such a file moves, and behind Cloudflare 100 MB is the most)*
    - `SKEIN_GITHUB_TOKEN=<optional-read-only-pat>` *(only needed for private GitHub PR/CI refresh)*
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
 5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
@@ -223,7 +224,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 ## Wire Tiers, Flexible Scratch & Security
 
 - **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
-- **Dedicated Flexible Scratch Workspace (`2 GiB` Default):** Separate `skein_scratch` volume (`zstd` + SHA-256), live resizable anytime (`256 MiB`–`64 GiB+`) in **Settings → Scratch Storage** or via `skein scratch resize <size>` with zero data wipe.
+- **Dedicated Flexible Scratch Workspace (`2 GiB` Default):** Separate `skein_scratch` volume (`zstd` + SHA-256), live resizable anytime (`256 MiB`–`64 GiB+`) in **Settings → Scratch Storage** or via `skein scratch resize <size>` with zero data wipe. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
 - **Security:** Everyone needs an account or a key, and people you invite see only their projects. Encryption on disk is always on (SQLCipher for the database, AES-256-GCM for files, encrypted JetStream), passwords are stored as Argon2 hashes, and `<private>` parts and secrets are removed before anything is saved. Woken agents work under a local list of folders: [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 
 ---

@@ -2,8 +2,8 @@
 //! Encrypted In-App BYOM API Key Vault, Persisted BYOM Config, and Guest Invite Token Generation.
 
 use aes_gcm::{
-    aead::{Aead, KeyInit},
-    Aes256Gcm, Nonce,
+    aead::{Aead, AeadInPlace, KeyInit},
+    Aes256Gcm, Nonce, Tag,
 };
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -220,38 +220,41 @@ pub fn open_text(dek: &[u8; 32], maybe_sealed: &str) -> Result<String> {
     String::from_utf8(pt).context("decrypted payload is not valid UTF-8")
 }
 
-/// Seals binary bytes (e.g. Scratch blobs) with magic header `SKNE1` + 12-byte nonce + AES-256-GCM ciphertext.
-pub fn seal_bytes(dek: &[u8; 32], raw: &[u8]) -> Result<Vec<u8>> {
-    if raw.starts_with(ENC_BLOB_MAGIC) {
-        return Ok(raw.to_vec());
-    }
+/// What a sealed file has in front of its content: the magic and the nonce.
+pub const ENC_BLOB_HEAD: usize = ENC_BLOB_MAGIC.len() + 12;
+const ENC_BLOB_TAG: usize = 16;
+
+/// Seals `buf[ENC_BLOB_HEAD..]` with AES-256-GCM where it lies, so a large file is not in memory twice.
+/// The caller leaves the first `ENC_BLOB_HEAD` bytes free.
+pub fn seal_in_place(dek: &[u8; 32], buf: &mut Vec<u8>) -> Result<()> {
     let cipher = Aes256Gcm::new_from_slice(dek).map_err(|e| anyhow!("{e}"))?;
     let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
-    let ct = cipher
-        .encrypt(Nonce::from_slice(&nonce_bytes), raw)
+    let (head, content) = buf.split_at_mut_checked(ENC_BLOB_HEAD).context("no room for the header of a sealed file")?;
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce_bytes), b"", content)
         .map_err(|e| anyhow!("encrypting blob: {e}"))?;
-    let mut out = Vec::with_capacity(ENC_BLOB_MAGIC.len() + 12 + ct.len());
-    out.extend_from_slice(ENC_BLOB_MAGIC);
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct);
-    Ok(out)
+    head[..ENC_BLOB_MAGIC.len()].copy_from_slice(ENC_BLOB_MAGIC);
+    head[ENC_BLOB_MAGIC.len()..].copy_from_slice(&nonce_bytes);
+    buf.extend_from_slice(&tag);
+    Ok(())
 }
 
-/// Opens binary bytes sealed by `seal_bytes`. Legacy unencrypted blobs pass through unchanged!
-pub fn open_bytes(dek: &[u8; 32], data: &[u8]) -> Result<Vec<u8>> {
-    if !data.starts_with(ENC_BLOB_MAGIC) {
-        return Ok(data.to_vec());
-    }
-    if data.len() <= ENC_BLOB_MAGIC.len() + 12 {
+/// The way back: afterwards the content is `buf[ENC_BLOB_HEAD..]`. With the wrong key it stays sealed as it was,
+/// so the caller can try another one.
+pub fn open_in_place(dek: &[u8; 32], buf: &mut Vec<u8>) -> Result<()> {
+    if !buf.starts_with(ENC_BLOB_MAGIC) || buf.len() < ENC_BLOB_HEAD + ENC_BLOB_TAG {
         bail!("truncated SKNE1 blob");
     }
-    let nonce_bytes = &data[ENC_BLOB_MAGIC.len()..ENC_BLOB_MAGIC.len() + 12];
-    let ct = &data[ENC_BLOB_MAGIC.len() + 12..];
-    let cipher = Aes256Gcm::new_from_slice(dek).map_err(|e| anyhow!("{e}"))?;
-    cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ct)
-        .map_err(|e| anyhow!("decrypting SKNE1 blob: {e}"))
+    let end = buf.len() - ENC_BLOB_TAG;
+    let nonce = *Nonce::from_slice(&buf[ENC_BLOB_MAGIC.len()..ENC_BLOB_HEAD]);
+    let tag = *Tag::from_slice(&buf[end..]);
+    Aes256Gcm::new_from_slice(dek)
+        .map_err(|e| anyhow!("{e}"))?
+        .decrypt_in_place_detached(&nonce, b"", &mut buf[ENC_BLOB_HEAD..end], &tag)
+        .map_err(|e| anyhow!("decrypting SKNE1 blob: {e}"))?;
+    buf.truncate(end);
+    Ok(())
 }
 
 /// Generates a project-scoped guest invite token (`skn_inv_<32hex>`), its display prefix, and SHA-256 hash.
@@ -551,12 +554,23 @@ mod tests {
         assert_eq!(open_text(&dek, &sealed).unwrap(), "secret project note");
         assert_eq!(open_text(&dek, "plain legacy row").unwrap(), "plain legacy row");
 
-        // Binary blob sealing + legacy pass-through
+        // Files are sealed where they lie, and a wrong key changes nothing
         let raw = b"hello zstd scratch bytes";
-        let enc = seal_bytes(&dek, raw).unwrap();
-        assert!(enc.starts_with(ENC_BLOB_MAGIC));
-        assert_eq!(open_bytes(&dek, &enc).unwrap(), raw);
-        assert_eq!(open_bytes(&dek, raw).unwrap(), raw);
+        let mut file = [&[0; ENC_BLOB_HEAD], &raw[..]].concat();
+        seal_in_place(&dek, &mut file).unwrap();
+        assert!(file.starts_with(ENC_BLOB_MAGIC));
+        assert!(!file.windows(raw.len()).any(|w| w == raw));
+        let sealed = file.clone();
+        assert!(open_in_place(&[9; 32], &mut file).is_err());
+        assert_eq!(file, sealed);
+        open_in_place(&dek, &mut file).unwrap();
+        assert_eq!(&file[ENC_BLOB_HEAD..], raw);
+        // What older versions wrote: magic, nonce, ciphertext with the tag at its end
+        let cipher = Aes256Gcm::new_from_slice(&dek).unwrap();
+        let ct = cipher.encrypt(Nonce::from_slice(&[7; 12]), &raw[..]).unwrap();
+        let mut old = [&ENC_BLOB_MAGIC[..], &[7; 12], &ct].concat();
+        open_in_place(&dek, &mut old).unwrap();
+        assert_eq!(&old[ENC_BLOB_HEAD..], raw);
     }
 
     #[test]

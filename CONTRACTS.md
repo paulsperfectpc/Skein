@@ -16,6 +16,7 @@ All `v1.0.0` and `v2.0.0` endpoints, schemas, and invariants remain **100% backw
 | Hub Data Directory | `~/.skein/hub` | `SKEIN_DATA_DIR` |
 | Dedicated Scratch Workspace Dir | `<data_dir>/scratch` (`/var/lib/skein/scratch` in Docker) | `SKEIN_SCRATCH_DIR` |
 | Flexible Scratch Pool Quota | **`2 GiB`** (`2147483648` bytes) | `SKEIN_SCRATCH_MAX_SIZE` |
+| Largest Single File | **`100 MB`** (`100000000` bytes) | `SKEIN_SCRATCH_MAX_FILE_SIZE` |
 | Scratch Pool Floor / Max | Min `256 MiB` (`268435456`) · Max user-defined (e.g. `25 GiB+`) | — |
 | Scratch Default TTL | `72h` (`259200` seconds) | `SKEIN_SCRATCH_TTL_SECS` |
 | Default Wire Tier | `T1` (`TERSE`, ≤280 chars) | `SKEIN_WIRE_TIER` |

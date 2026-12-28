@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
+import { fileTooLarge, keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
 
 const html = (md: string) => renderMarkdownSafe(md).replace(/\n/g, '');
 
@@ -45,4 +45,9 @@ test('codes and keys are accepted however people type them', () => {
   assert.equal(waitText(61), '2 minutes');
   assert.equal(waitText(3600), 'an hour');
   assert.equal(waitText(7201), '3 hours');
+});
+
+test('the page says the same about a large file as the Hub', () => {
+  assert.equal(fileTooLarge(130e6, 100e6), 'This file is 130 MB. This Hub takes files up to 100 MB.');
+  assert.equal(fileTooLarge(100e6 + 1, 100e6), 'This file is 100.1 MB. This Hub takes files up to 100 MB.');
 });
