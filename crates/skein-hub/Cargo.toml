@@ -20,6 +20,7 @@ chrono.workspace = true
 futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
+icu_normalizer.workspace = true
 lettre.workspace = true
 nkeys.workspace = true
 regex.workspace = true

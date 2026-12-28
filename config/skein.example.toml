@@ -36,7 +36,7 @@ model = "qwen3:4b"
 disable_thinking = true
 temperature = 0.1
 num_ctx = 8192
-# Search memory by meaning, not only by words. Needs Ollama with the embedding model below
+# Search by meaning works without this. true = use the model below from Ollama instead of the built-in one
 enable_vectors = false
 embedding_model = "nomic-embed-text"
 # Ignore noisy read-only tool spam during PostToolUse capture

@@ -14,7 +14,7 @@ Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit
 | **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Excels at git diffs, stack traces, and API schemas; set `num_ctx = 8192` to avoid CPU offload. |
 | **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across multi-file refactors and long debugging sessions. |
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait. |
-| **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Finds notes by meaning, not only by words. Fits next to `qwen3:4b` in 8 GB VRAM. |
+| **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. Fits next to `qwen3:4b` in 8 GB VRAM. |
 
 ---
 
@@ -28,7 +28,7 @@ ollama pull qwen3:4b
 # Optional: code-heavy alternative
 # ollama pull qwen2.5-coder:7b
 
-# Optional: search by meaning. Then switch it on in Settings, Memory model, Advanced
+# Optional: another model for search by meaning. Then switch it on in Settings, Memory model, Advanced
 ollama pull nomic-embed-text
 ```
 

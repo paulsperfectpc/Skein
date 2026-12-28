@@ -116,7 +116,7 @@ impl SkeinDb {
             .query_map(params![project, model, obs_type.unwrap_or("")], |r| {
                 let bytes = r.get_ref(1)?.as_blob()?;
                 let likeness = if bytes.len() == query.len() * 4 {
-                    bytes.chunks_exact(4).zip(&query).map(|(b, q)| f32::from_le_bytes([b[0], b[1], b[2], b[3]]) * q).sum()
+                    bytes.as_chunks::<4>().0.iter().zip(&query).map(|(b, q)| f32::from_le_bytes(*b) * q).sum()
                 } else {
                     -1.0
                 };
@@ -156,6 +156,9 @@ mod tests {
         // "Fixed login" is newer, but the other note has two of the words.
         let words = db.search_memory_index("p", Some("colors changed login"), None, 10).unwrap();
         assert_eq!(titles(words), ["Changed colors", "Fixed login"]);
+
+        let words = db.search_memory_index("p", Some("where is the login?"), None, 10).unwrap();
+        assert_eq!(titles(words), ["Fixed login"]);
 
         let near = db.nearest_notes("p", "m", None, &[2.0, 0.0], 1).unwrap();
         assert!(near[0].1 > 0.9 && near[0].1 <= 1.0, "{}", near[0].1);

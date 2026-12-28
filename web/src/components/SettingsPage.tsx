@@ -1071,23 +1071,26 @@ skein doctor --project ${project}`;
               <details>
                 <summary>Advanced</summary>
                 <div class="stack" style="margin-top:12px">
-                  <Check
-                    on={memConfig.enable_vectors}
-                    set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}
-                  >
-                    Also search memory by meaning, not only by words
-                    {memConfig.provider !== 'ollama' && ' (works with Ollama only)'}
-                  </Check>
-                  <Field label="Model for search by meaning">
-                    <input
-                      class="input"
-                      value={memConfig.embedding_model}
-                      placeholder="nomic-embed-text"
-                      onInput={(e) =>
-                        setMemConfig({ ...memConfig, embedding_model: (e.target as HTMLInputElement).value })
-                      }
-                    />
-                  </Field>
+                  {memConfig.provider === 'ollama' && (
+                    <Check
+                      on={memConfig.enable_vectors}
+                      set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}
+                    >
+                      Search by meaning with a model from Ollama instead of the built-in one
+                    </Check>
+                  )}
+                  {memConfig.provider === 'ollama' && memConfig.enable_vectors && (
+                    <Field label="Model for search by meaning">
+                      <input
+                        class="input"
+                        value={memConfig.embedding_model}
+                        placeholder="nomic-embed-text"
+                        onInput={(e) =>
+                          setMemConfig({ ...memConfig, embedding_model: (e.target as HTMLInputElement).value })
+                        }
+                      />
+                    </Field>
+                  )}
                   <Check
                     on={memConfig.allow_oauth_bridge}
                     set={(v) => setMemConfig({ ...memConfig, allow_oauth_bridge: v })}

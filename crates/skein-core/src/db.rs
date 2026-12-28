@@ -221,6 +221,7 @@ impl SkeinDb {
                 created_at_epoch INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_prompts_proj ON user_prompts(project, created_at_epoch);
+            CREATE INDEX IF NOT EXISTS idx_prompts_session ON user_prompts(content_session_id, prompt_number);
 
             CREATE TABLE IF NOT EXISTS observations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -240,6 +241,7 @@ impl SkeinDb {
                 created_at_epoch INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_obs_proj ON observations(project, created_at_epoch);
+            CREATE INDEX IF NOT EXISTS idx_obs_session ON observations(memory_session_id, title);
 
             CREATE TABLE IF NOT EXISTS session_summaries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2683,17 +2685,24 @@ pub fn normalize_handle(handle: &str) -> String {
     }
 }
 
+/// Words that are in nearly every note. They find nothing and cost the most time.
+const FILLER: [&str; 50] = [
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does", "for", "from", "had", "has", "have",
+    "how", "i", "in", "is", "it", "may", "not", "of", "on", "or", "our", "that", "the", "their", "this", "to", "was",
+    "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "you", "your", "me", "my", "its", "there",
+];
+
 fn sanitize_fts_query(raw: &str) -> String {
-    raw.split_whitespace()
-        .map(|tok| {
-            let clean: String = tok
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .collect();
-            clean
-        })
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("\"{s}\"*"))
+    let words: Vec<String> = raw
+        .split_whitespace()
+        .map(|word| word.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect())
+        .filter(|word: &String| !word.is_empty())
+        .collect();
+    let only_filler = words.iter().all(|w| FILLER.contains(&w.to_lowercase().as_str()));
+    words
+        .iter()
+        .filter(|w| only_filler || !FILLER.contains(&w.to_lowercase().as_str()))
+        .map(|w| format!("\"{w}\"*"))
         .collect::<Vec<_>>()
         .join(" OR ")
 }

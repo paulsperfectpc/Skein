@@ -51,8 +51,13 @@ pub struct ByomWorker {
     data_dir: PathBuf,
 }
 
-pub fn can_embed(cfg: &MemoryConfig) -> bool {
-    cfg.enable_vectors && cfg.provider == "ollama"
+/// The model for search by meaning: the built-in one, or one from Ollama when that is switched on.
+pub fn embedding_model(cfg: &MemoryConfig) -> &str {
+    if cfg.enable_vectors && cfg.provider == "ollama" {
+        &cfg.embedding_model
+    } else {
+        crate::meaning::MODEL
+    }
 }
 
 impl ByomWorker {
@@ -224,10 +229,10 @@ impl ByomWorker {
         (summary, processed, 0)
     }
 
-    /// The meaning of a text as numbers, from Ollama. `None` when search by meaning is off or nothing answers.
+    /// The meaning of a text as numbers. `None` when the model does not know the words or Ollama does not answer.
     pub async fn embed_text(&self, cfg: &MemoryConfig, text: &str, is_query: bool) -> Option<Vec<f32>> {
-        if !can_embed(cfg) {
-            return None;
+        if embedding_model(cfg) == crate::meaning::MODEL {
+            return crate::meaning::embed(text);
         }
         // nomic models are trained with these words in front.
         let task = match (cfg.embedding_model.starts_with("nomic"), is_query) {
