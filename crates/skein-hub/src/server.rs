@@ -2495,6 +2495,7 @@ async fn import_claude_mem(
     .map_err(err_500)?
     .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_UPLOAD", format!("{e:#}")))?;
     let (sessions, prompts, observations, summaries) = imported;
+    state.memory_wake.notify_one(); // for the meaning of these notes
     state.sync_metrics_kv("global").await;
     state
         .audit(

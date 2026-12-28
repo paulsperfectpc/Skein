@@ -59,7 +59,7 @@ flowchart LR
         API["REST / SSE / WS · /connect · /handshake\n+ Streamable HTTP POST /mcp (11 Tools)"]
         FW["Wire Guardrails & BPE Counter\nT0–T3 · Auto-Spill · Circuit Breaker"]
         V2["Auto-Skills IR · Visual Git · Wake Router"]
-        MEM["Background memory worker\nQueue in SQLite, word search + optional search by meaning"]
+        MEM["Background memory worker\nQueue in SQLite, search by words and by meaning"]
         SCR["Dedicated Scratch Workspace\nskein_scratch Volume · 2 GiB Default · zstd"]
         UI["Minimalist Web Dashboard\nPreact + Vite -> web/dist (<60 kB gzip)"]
     end
@@ -214,7 +214,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Code-specialized for diffs, traces, and schemas (`num_ctx: 8192`) |
 | **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across large multi-file refactors |
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait |
-| **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Finds notes by meaning, not only by words. Fits next to `qwen3:4b` in 8 GB VRAM. Switch it on in Settings, Memory model, Advanced |
+| **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. For other languages, switch on one from Ollama in Settings, Memory model, Advanced |
 
 > Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings → Memory & BYOM**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 

@@ -7,6 +7,7 @@ pub mod background;
 pub mod byom;
 pub(crate) mod guest;
 pub mod mcp_http;
+pub(crate) mod meaning;
 pub(crate) mod memory;
 pub mod nats_bus;
 pub mod nats_sidecar;

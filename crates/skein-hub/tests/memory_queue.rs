@@ -2,7 +2,7 @@
 
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
-use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::config::{MemoryConfig, SecurityMode, SkeinConfig};
 use skein_hub::{start_hub, RunningHub};
 use std::{
     path::{Path, PathBuf},
@@ -47,6 +47,15 @@ fn folder() -> PathBuf {
 }
 
 async fn hub(dir: &Path, model_url: &str) -> (RunningHub, String) {
+    hub_with(dir, |memory| {
+        memory.provider = "ollama".to_string();
+        memory.base_url = model_url.to_string();
+        memory.enable_vectors = true;
+    })
+    .await
+}
+
+async fn hub_with(dir: &Path, change: impl FnOnce(&mut MemoryConfig)) -> (RunningHub, String) {
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.data_dir = dir.to_string_lossy().to_string();
@@ -54,9 +63,8 @@ async fn hub(dir: &Path, model_url: &str) -> (RunningHub, String) {
     cfg.hub.manage_local_nats = false;
     cfg.scratch.dir = Some(dir.join("scratch").display().to_string());
     cfg.security.mode = SecurityMode::Open;
-    cfg.memory.provider = "ollama".to_string();
-    cfg.memory.base_url = model_url.to_string();
-    cfg.memory.enable_vectors = true;
+    cfg.memory.provider = "deterministic".to_string();
+    change(&mut cfg.memory);
     let hub = start_hub(cfg).await.unwrap();
     let base = format!("http://{}", hub.addr);
     (hub, base)
@@ -133,5 +141,20 @@ async fn waiting_notes_survive_a_restart_and_a_new_project_key() {
 
     let (_hub2, base) = hub(&dir, &fast).await;
     until("both notes after the restart", &base, "", &["Changed colors", "Fixed login"]).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn search_by_meaning_works_without_any_model_server() {
+    let dir = folder();
+    let (hub, base) = hub_with(&dir, |_| {}).await;
+    let project = P.rsplit('/').next().unwrap();
+    let old_notes = ["Users can recover their account by email", "Bumped tokio to 1.40", "\u{1F9F6}"];
+    for title in old_notes {
+        hub.state.db.insert_observation("s0", project, "C", "change", title, None, &[], "", &[], &[], &[], None, 0).unwrap();
+    }
+    // Fixed rules write this note, and it wakes the worker, which also takes the notes from before.
+    send(&base, &format!("{P}/memory/hooks/post_tool_use"), step("ok", "e1")).await;
+    until("found by meaning, past a note without words", &base, "password%20reset", &old_notes[..1]).await;
     let _ = std::fs::remove_dir_all(dir);
 }

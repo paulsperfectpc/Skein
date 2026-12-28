@@ -11,13 +11,13 @@ use skein_core::{
     types::{HookEventPayload, MemorySearchItem},
 };
 
-use crate::server::HubState;
+use crate::{byom::embedding_model, meaning, server::HubState};
 
 /// With more jobs than this waiting, the fixed rules write the notes until the model has caught up.
 const MAX_WAITING: i64 = 200;
-/// Models score unrelated texts well above 0, so less than this is not a match.
-// shortcut: one limit for every model, measure it when a second embedding model is offered
-const MIN_LIKENESS: f32 = 0.55;
+/// Models from Ollama score unrelated texts well above 0, so less than this is not a match.
+// shortcut: one limit for all of them and never measured, the built-in model has its own
+const MIN_LIKENESS_OLLAMA: f32 = 0.55;
 
 pub(crate) fn is_instant(cfg: &MemoryConfig) -> bool {
     matches!(cfg.provider.as_str(), "deterministic" | "none")
@@ -50,7 +50,7 @@ impl HubState {
         Ok(())
     }
 
-    /// Words first, and notes that mean the same when search by meaning is on.
+    /// Finds notes with the same words and notes that mean the same.
     pub(crate) async fn search_memory(
         &self,
         project: &str,
@@ -67,25 +67,28 @@ impl HubState {
         let Ok(Some(vector)) = vector else {
             return Ok(words);
         };
-        let near = self.db.nearest_notes(project, &cfg.embedding_model, obs_type, &vector, limit)?;
-        let near = near.into_iter().filter(|(_, likeness)| *likeness >= MIN_LIKENESS).map(|(item, _)| item);
+        let model = embedding_model(&cfg);
+        let enough = if model == meaning::MODEL { meaning::MIN_LIKENESS } else { MIN_LIKENESS_OLLAMA };
+        let near = self.db.nearest_notes(project, model, obs_type, &vector, limit)?;
+        let near = near.into_iter().filter(|(_, likeness)| *likeness >= enough).map(|(item, _)| item);
         Ok(merge(words, near.collect(), limit))
     }
 
-    /// Turns one batch of notes into numbers. Returns false when there is nothing to do or no model answers.
+    /// Turns one batch of notes into numbers. Returns false when there is nothing to do or Ollama does not answer.
     async fn add_vectors(&self) -> bool {
         let cfg = self.config.read().unwrap().memory.clone();
-        if !crate::byom::can_embed(&cfg) {
-            return false;
-        }
-        let notes = self.db.notes_without_vector(&cfg.embedding_model, 8).unwrap_or_default();
-        for mut note in notes.iter().cloned() {
-            self.open(&note.project, [&mut note.narrative]);
-            let text = format!("{}\n{}\n{}", note.title, note.facts.join("\n"), note.narrative);
-            let Some(vector) = self.byom.embed_text(&cfg, &text, false).await else {
-                return false;
+        let model = embedding_model(&cfg);
+        let notes = self.db.notes_without_vector(model, 64).unwrap_or_default();
+        for note in &notes {
+            // Not the narrative: it is sealed with the key of the project, and the numbers would give parts of it away.
+            let text = format!("{}\n{}", note.title, note.facts.join("\n"));
+            let vector = match self.byom.embed_text(&cfg, &text, false).await {
+                Some(vector) => vector,
+                // No known word. Stored empty, so that the note does not come up again.
+                None if model == meaning::MODEL => Vec::new(),
+                None => return false,
             };
-            if let Err(e) = self.db.store_note_vector(note.id, &note.project, &cfg.embedding_model, &vector) {
+            if let Err(e) = self.db.store_note_vector(note.id, &note.project, model, &vector) {
                 warn!("cannot store the meaning of note {}: {e:#}", note.id);
                 return false;
             }
@@ -202,6 +205,7 @@ pub(crate) async fn write_note(
     );
     state.sync_metrics_kv(project).await;
     state.emit_event("memory", project, json!({"kind": "observation", "record": obs}));
+    state.memory_wake.notify_one(); // for the meaning of this note
     Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": primary_tokens }))
 }
 
