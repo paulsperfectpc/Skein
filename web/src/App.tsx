@@ -16,7 +16,7 @@ import { SharePanel } from './components/SharePanel';
 import { Sidebar } from './components/Sidebar';
 import { SkillsStudioPage } from './components/SkillsStudioPage';
 import { UsagePanel } from './components/UsagePanel';
-import { Weave } from './components/Weave';
+import { Background } from './components/Weave';
 import { Dialog, DialogHeader, Icon } from './components/ui';
 import { allowedViews, can, guest, isHost, setMember } from './guest';
 import type {
@@ -706,7 +706,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
 
   return (
     <div class="app-shell">
-      <Weave runtimes={agents.filter((a) => a.configured).map((a) => a.runtime)} />
+      <Background version={user?.background} runtimes={agents.filter((a) => a.configured).map((a) => a.runtime)} />
       {sidebarOpen && (
         <>
           <div class="mobile-backdrop" onClick={() => showSidebar(false)} />

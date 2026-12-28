@@ -3,6 +3,7 @@
 
 pub mod access_shield;
 pub mod auth_routes;
+pub mod background;
 pub mod byom;
 pub(crate) mod guest;
 pub mod mcp_http;

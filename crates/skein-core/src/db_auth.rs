@@ -105,6 +105,15 @@ impl SkeinDb {
                 token_hash         TEXT NOT NULL DEFAULT '',
                 updated_at         TEXT NOT NULL
             );
+
+            -- A person's own background picture. `version` changes with every new picture.
+            CREATE TABLE IF NOT EXISTS user_backgrounds (
+                user_id    TEXT PRIMARY KEY,
+                version    TEXT NOT NULL,
+                kind       TEXT NOT NULL,
+                picture    BLOB NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )?;
         // Also track reported per-project `can_edit` metadata on wake_runners (read-only mirror of runner.toml)
@@ -177,6 +186,7 @@ impl SkeinDb {
             identities: Vec::new(),
             has_password: !owner_password_hash.is_empty(),
             projects: Vec::new(),
+            background: None,
         })
     }
 
@@ -304,7 +314,44 @@ impl SkeinDb {
             role: rec.role,
             identities,
             has_password: !rec.password_hash.trim().is_empty(),
+            background: self.user_background_version(user_id)?,
         }))
+    }
+
+    // ---------- Own Background Picture ----------
+
+    fn user_background_version(&self, user_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT version FROM user_backgrounds WHERE user_id = ?1", params![user_id], |r| r.get(0))
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_user_background(&self, user_id: &str) -> Result<Option<(String, Vec<u8>)>> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT kind, picture FROM user_backgrounds WHERE user_id = ?1", params![user_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn set_user_background(&self, user_id: &str, kind: &str, picture: &[u8]) -> Result<()> {
+        let version = &sha256_hex(picture)[..16];
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_backgrounds (user_id, version, kind, picture, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(user_id) DO UPDATE SET
+                version = excluded.version, kind = excluded.kind, picture = excluded.picture, updated_at = excluded.updated_at",
+            params![user_id, version, kind, picture, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_user_background(&self, user_id: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM user_backgrounds WHERE user_id = ?1", params![user_id])?;
+        Ok(())
     }
 
     pub fn update_user_name(&self, user_id: &str, name: &str) -> Result<Option<UserSummary>> {
@@ -356,6 +403,7 @@ impl SkeinDb {
         )?;
         tx.execute("DELETE FROM project_members WHERE user_id = ?1", params![user_id])?;
         tx.execute("DELETE FROM identities WHERE user_id = ?1", params![user_id])?;
+        tx.execute("DELETE FROM user_backgrounds WHERE user_id = ?1", params![user_id])?;
         revoke_left_over_invites(&tx, user_id, &now)?;
         let computers: Vec<String> = tx
             .prepare("SELECT device_fp FROM devices WHERE owner_user_id = ?1")?

@@ -1,3 +1,5 @@
+import { useState } from 'preact/hooks';
+import { api } from '../api';
 import { AGENT_CATALOG, runtimeMeta } from '../utils';
 
 const STRANDS = [
@@ -18,4 +20,11 @@ export function Weave({ runtimes }: { runtimes: string[] }) {
       ))}
     </svg>
   );
+}
+
+/** The picture somebody chose for their account, or the threads. */
+export function Background({ version, runtimes }: { version?: string; runtimes: string[] }) {
+  const [failed, setFailed] = useState('');
+  if (!version || failed === version) return <Weave runtimes={runtimes} />;
+  return <img class="own-picture" src={api.backgroundUrl(version)} alt="" onError={() => setFailed(version)} />;
 }
