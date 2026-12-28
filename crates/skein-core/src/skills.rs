@@ -26,6 +26,8 @@ pub fn canonical_runtime(raw: &str) -> String {
         "cursor".to_string()
     } else if s.contains("windsurf") {
         "windsurf".to_string()
+    } else if s == "vscode" || s.contains("visual studio code") || s.contains("copilot") {
+        "vscode".to_string()
     } else if s.is_empty() {
         "claude".to_string()
     } else {
@@ -41,6 +43,7 @@ pub fn default_display_name(runtime: &str) -> String {
         "opencode" => "OpenCode".to_string(),
         "cursor" => "Cursor".to_string(),
         "windsurf" => "Windsurf".to_string(),
+        "vscode" => "VS Code".to_string(),
         other => other.to_string(),
     }
 }
@@ -126,6 +129,8 @@ pub fn detect_runtime_from_client_info(client_name: &str) -> Option<String> {
         Some("cursor".to_string())
     } else if s.contains("windsurf") || s.contains("codeium") {
         Some("windsurf".to_string())
+    } else if s.contains("vscode") || s.contains("visual studio code") || s.contains("copilot") {
+        Some("vscode".to_string())
     } else {
         None
     }

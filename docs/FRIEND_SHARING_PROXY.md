@@ -210,14 +210,28 @@ Your friend does the same in their own account:
 ```sh
 skein login https://skein.example.com K7QP-2M9X
 cd ~/code/our-game && skein runner init --project our-game
-skein runner start
+skein runner on
 ```
 
 Agents woken there can read that one folder. To let them change files, the owner of the computer runs
 `skein runner allow-edits our-game`. Nobody can turn that on from outside.
 
-A computer belongs to one Hub at a time. Signing in to another Hub ends the connection to the first
-and forgets which folders were open to it.
+## Your own Hub and a friend's
+
+A computer can be signed in to several Hubs and uses one at a time. Switch with the Skein icon next to the
+clock, or in a terminal:
+
+```sh
+skein hub list
+skein hub use skein.example.com
+```
+
+Every Hub has its own key and its own folders, so nothing you opened to one is open to the next.
+
+- **On a Hub that belongs to someone else, what you type is only shared from folders you opened to it.**
+  Your other projects stay private, also while that Hub is in use.
+- An agent session that is already open stays with the Hub it began on. Start the app again to switch it.
+- While an agent is working, Skein asks before it switches, because switching stops that agent.
 
 ## If something does not work
 

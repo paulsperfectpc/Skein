@@ -17,12 +17,12 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use skein_core::config::{format_bytes_human, skein_home_dir};
+use skein_core::config::{format_bytes_human, hub_home_dir};
 
 use crate::client::SkeinClient;
 
 fn metrics_cache_path() -> PathBuf {
-    skein_home_dir().join("metrics_cache.json")
+    hub_home_dir().join("metrics_cache.json")
 }
 
 /// Fast (<5ms cached / 250ms live) Claude Code `statusLine` command (`skein statusline`).

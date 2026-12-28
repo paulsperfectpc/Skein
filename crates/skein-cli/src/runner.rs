@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch, Mutex, Semaphore};
 
-use skein_core::config::{expand_tilde, skein_home_dir};
+use skein_core::config::{expand_tilde, hub_home_dir, skein_home_dir, ClientConfig};
 use skein_core::guardrails::redact_sensitive;
 use skein_core::security::{
     compute_device_fingerprint, verify_runner_command, verify_wake_frame, WAKE_MAX_AGE_SECS,
@@ -33,6 +33,7 @@ use skein_core::types::{
 };
 
 use crate::client::SkeinClient;
+use crate::service::{self, WorkerAgent, WorkerState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunnerConfigFile {
@@ -110,11 +111,11 @@ impl RunnerConfig {
 }
 
 pub fn default_runner_config_path() -> PathBuf {
-    skein_home_dir().join("runner.toml")
+    hub_home_dir().join("runner.toml")
 }
 
 pub fn default_runner_key_path() -> PathBuf {
-    skein_home_dir().join("runner.key")
+    hub_home_dir().join("runner.key")
 }
 
 pub fn save_runner_key(path: &Path, key: &str) -> Result<()> {
@@ -313,13 +314,19 @@ pub fn run_runner_init(
     Ok(())
 }
 
-/// `skein runner allow-edits <project> [--off]`
-pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: bool) -> Result<()> {
+/// Which Hub, which folders and what may change there is up to the person at this computer.
+pub fn refuse_for_woken_agents() -> Result<()> {
     if std::env::var_os("SKEIN_WAKE_ID").is_some()
         || std::env::var_os("SKEIN_RUNNER_CHILD").is_some()
     {
         anyhow::bail!("a woken agent cannot change its own permissions");
     }
+    Ok(())
+}
+
+/// `skein runner allow-edits <project> [--off]`
+pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: bool) -> Result<()> {
+    refuse_for_woken_agents()?;
     let path = config_path.unwrap_or_else(default_runner_config_path);
     let mut cfg = load_runner_config(&path)?;
     let entry = cfg
@@ -761,11 +768,17 @@ struct RunnerRuntime {
     active_turns: Mutex<HashMap<ConvKey, ActiveTurnHandle>>,
     /// Tracked live process group PIDs for guaranteed cleanup on runner exit.
     live_pgids: Mutex<HashSet<u32>>,
+    /// Where the key for this Hub is. The agents started here use the same one.
+    hub_dir: PathBuf,
+    /// Why the last check-in with the Hub failed. None: it worked.
+    problem: std::sync::Mutex<Option<String>>,
 }
 
 impl RunnerRuntime {
-    fn new(cfg: Arc<RunnerConfig>, config_path: PathBuf, client: Arc<SkeinClient>) -> Arc<Self> {
+    fn new(cfg: Arc<RunnerConfig>, config_path: PathBuf, hub_dir: PathBuf, client: Arc<SkeinClient>) -> Arc<Self> {
         Arc::new(Self {
+            hub_dir,
+            problem: std::sync::Mutex::new(Some("connecting".into())),
             slots: Semaphore::new(cfg.max_concurrent_wakes.max(1)),
             cfg,
             config_path,
@@ -777,6 +790,28 @@ impl RunnerRuntime {
             active_turns: Mutex::new(HashMap::new()),
             live_pgids: Mutex::new(HashSet::new()),
         })
+    }
+
+    async fn state(&self) -> WorkerState {
+        let agent = |k: &ConvKey, working| WorkerAgent {
+            project: k.project.clone(),
+            agent: k.agent_id.split('@').next().unwrap_or_default().to_string(),
+            working,
+        };
+        let mut agents: Vec<_> = self.active_turns.lock().await.keys().map(|k| agent(k, true)).collect();
+        agents.extend(self.warm_pool.lock().await.keys().map(|k| agent(k, false)));
+        // Several people can talk to the same agent. It counts once, as working if it works for anyone.
+        agents.sort_by(|a, b| (&a.project, &a.agent, !a.working).cmp(&(&b.project, &b.agent, !b.working)));
+        agents.dedup_by(|b, a| a.project == b.project && a.agent == b.agent);
+        let problem = self.problem.lock().unwrap().clone();
+        WorkerState {
+            pid: std::process::id(),
+            hub: self.cfg.hub_url.clone(),
+            connected: problem.is_none(),
+            problem,
+            agents,
+            updated_at: Utc::now().timestamp(),
+        }
     }
 
     /// Read from disk for every message, so `allow-edits --off` also counts for a program that is already open.
@@ -1320,6 +1355,7 @@ async fn spawn_warm_session(
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
             .env("SKEIN_RUNNER_CHILD", "1")
+            .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
@@ -1792,6 +1828,7 @@ async fn run_oneshot_turn(
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
             .env("SKEIN_RUNNER_CHILD", "1")
+            .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
@@ -2073,7 +2110,15 @@ async fn handle_runner_command(rt: Arc<RunnerRuntime>, frame: SignedRunnerComman
 }
 
 pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Result<()> {
-    let path = config_path.unwrap_or_else(default_runner_config_path);
+    // Services of older versions name this file, which today only belongs to the first Hub.
+    let config_path = config_path.filter(|p| *p != skein_home_dir().join("runner.toml"));
+    // Key and folders come from the same place, or one Hub's key would go to another.
+    let hub_dir = hub_home_dir();
+    let path = config_path.unwrap_or_else(|| hub_dir.join("runner.toml"));
+    let mut client = SkeinClient::from_config(ClientConfig::load_from(&hub_dir));
+    if client.invite().is_some() && !path.exists() && !once {
+        return idle_as_guest(&client.cfg.hub_url).await;
+    }
     let cfg = load_runner_config(&path).with_context(|| {
         format!(
             "runner config not found at {} — run `skein runner init --project <slug>` first",
@@ -2081,7 +2126,6 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         )
     })?;
 
-    let mut client = SkeinClient::load();
     client.cfg.hub_url = cfg.hub_url.clone();
     client.cfg.nats_url = cfg.nats_url.clone();
     if cfg.nats_token.is_some() {
@@ -2105,7 +2149,24 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
 
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
-    let rt = RunnerRuntime::new(cfg.clone(), path.clone(), client.clone());
+    let rt = RunnerRuntime::new(cfg.clone(), path.clone(), hub_dir, client.clone());
+    let state_handle = (!once).then(|| {
+        let rt = rt.clone();
+        tokio::spawn(async move {
+            let mut last = WorkerState::default();
+            loop {
+                let mut now = rt.state().await;
+                let at = now.updated_at;
+                now.updated_at = last.updated_at;
+                if now != last || at - last.updated_at >= service::STATE_EVERY_SECS {
+                    now.updated_at = at;
+                    let _ = service::save_worker_state(&now);
+                    last = now;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        })
+    });
 
     let all_projects: Vec<String> = cfg.projects.keys().cloned().collect();
     let mut all_agents_set = HashSet::new();
@@ -2296,6 +2357,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
                 }
                 announced = true;
                 last_err_logged = None;
+                *rt.problem.lock().unwrap() = None;
                 // Process signed Stop / End commands FIRST before starting new wakes!
                 if let Some(cmds) = resp["pending_commands"].as_array() {
                     for raw_cmd in cmds {
@@ -2325,6 +2387,8 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
             }
             Err(e) => {
                 let msg = format!("{e:#}");
+                let refused = ["HTTP 401", "HTTP 403"].iter().any(|s| msg.starts_with(s));
+                *rt.problem.lock().unwrap() = Some(if refused { "refused" } else { "unreachable" }.into());
                 if last_err_logged.as_deref() != Some(msg.as_str()) {
                     eprintln!(
                         "[runner] Hub refused check-in ({msg}). Run `skein login {} <CODE>` from Settings -> Computers to connect this computer.",
@@ -2369,7 +2433,41 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
 
     reaper_handle.abort();
+    if let Some(h) = state_handle {
+        h.abort();
+        service::forget_worker_state();
+    }
     rt.shutdown_all().await;
+    Ok(())
+}
+
+/// Someone who joined with an invite starts no agents here. The worker stays, so that switching back
+/// to a Hub of their own needs nothing but the switch.
+async fn idle_as_guest(hub: &str) -> Result<()> {
+    println!("[runner] {hub} is joined with an invite, so no agents are started on this computer.");
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let stop = async {
+        #[cfg(unix)]
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = sigterm.recv() => {} }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(stop);
+    loop {
+        service::save_worker_state(&WorkerState {
+            pid: std::process::id(),
+            hub: hub.to_string(),
+            problem: Some("guest".into()),
+            updated_at: Utc::now().timestamp(),
+            ..Default::default()
+        })?;
+        tokio::select! {
+            _ = &mut stop => break,
+            _ = tokio::time::sleep(Duration::from_secs(service::STATE_EVERY_SECS as u64)) => {}
+        }
+    }
+    service::forget_worker_state();
     Ok(())
 }
 
@@ -2846,7 +2944,7 @@ mod tests {
         std::fs::write(&file, old).unwrap();
 
         let cfg = Arc::new(load_runner_config(&file).unwrap());
-        let rt = RunnerRuntime::new(cfg, file.clone(), Arc::new(SkeinClient::load()));
+        let rt = RunnerRuntime::new(cfg, file.clone(), hub_home_dir(), Arc::new(SkeinClient::load()));
         let key = |project: &str, owner: &str| ConvKey {
             project: project.into(),
             agent_id: "claude@mac".into(),

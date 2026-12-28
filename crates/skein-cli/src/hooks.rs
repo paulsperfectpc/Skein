@@ -1,10 +1,10 @@
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::io::{self, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use skein_core::config::skein_home_dir;
+use skein_core::config::{hub_home_dir, ClientConfig};
 use skein_core::guardrails::redact_sensitive;
 use skein_core::security::compute_device_fingerprint;
 
@@ -14,7 +14,6 @@ use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
 /// tight timeout, automatic offline disk spool + replay on reconnect, Antigravity protojson support,
 /// and silent Git snapshot push on SessionStart/Stop).
 pub async fn run_hook(
-    client: &SkeinClient,
     event: &str,
     project_override: Option<&str>,
     runtime_override: Option<&str>,
@@ -28,14 +27,6 @@ pub async fn run_hook(
                 .unwrap_or(false)
         });
 
-    // Hooks fire in every folder. A guest's prompts and tool output are not for the host's Hub.
-    if client.invite().is_some() {
-        if is_antigravity {
-            println!("{{}}");
-        }
-        return Ok(());
-    }
-
     // Read stdin JSON (Claude Code / Codex / Antigravity camelCase protojson) without hanging if empty
     let mut stdin_buf = String::new();
     if !atty_stdin() {
@@ -43,8 +34,23 @@ pub async fn run_hook(
     }
     let raw: Value = serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}));
 
-    let project = project_override
-        .map(str::to_string)
+    let session = raw.get("session_id").or_else(|| raw.get("conversationId")).and_then(|v| v.as_str());
+    let hub = crate::hubs::hub_dir_of_session(session, event.eq_ignore_ascii_case("session-end"));
+    let client = &SkeinClient::from_config(ClientConfig::load_from(&hub));
+    let folder = raw["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let opened = client.cfg.is_member.then(|| crate::hubs::open_project(&hub, &folder)).flatten();
+    // Hooks fire in every folder. What we type and do is not for somebody else's Hub, except in the
+    // folders that were opened to it. Nor for any Hub once we signed out of the one this session began on.
+    let signed_out = hub != hub_home_dir() && !hub.join("client.toml").exists();
+    if client.invite().is_some() || (client.cfg.is_member && opened.is_none()) || signed_out {
+        if is_antigravity {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
+
+    let project = opened
+        .or_else(|| project_override.map(str::to_string))
         .or_else(|| wake_env("SKEIN_PROJECT"))
         .or_else(|| {
             raw.get("cwd")
@@ -58,10 +64,7 @@ pub async fn run_hook(
         .or_else(detect_project_slug_from_cwd)
         .unwrap_or_else(|| client.resolve_project(None));
 
-    let session_id = raw
-        .get("session_id")
-        .or_else(|| raw.get("conversationId"))
-        .and_then(|v| v.as_str())
+    let session_id = session
         .map(str::to_string)
         .unwrap_or_else(|| format!("sess-{}", chrono::Utc::now().format("%Y%m%d-%H")));
 
@@ -190,7 +193,7 @@ pub async fn run_hook(
     });
 
     // Drain any offline spooled events first (best effort)
-    let _ = flush_spool(client).await;
+    let _ = flush_spool(client, &hub).await;
 
     let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
     let fast_http = reqwest::Client::builder()
@@ -273,7 +276,7 @@ pub async fn run_hook(
         }
         Err(_) => {
             // Offline spool: never block or fail the IDE hook!
-            let _ = spool_event(&path, &payload);
+            let _ = spool_event(&hub, &path, &payload);
             if is_antigravity {
                 println!("{{}}");
             }
@@ -299,12 +302,8 @@ pub async fn run_hook(
     Ok(())
 }
 
-fn spool_dir() -> PathBuf {
-    skein_home_dir().join("spool")
-}
-
-fn spool_event(path: &str, payload: &Value) -> Result<()> {
-    let dir = spool_dir();
+fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
+    let dir = hub.join("spool");
     std::fs::create_dir_all(&dir)?;
     let fname = format!("{}-{}.json", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4());
     let record = json!({ "path": path, "payload": payload });
@@ -312,8 +311,8 @@ fn spool_event(path: &str, payload: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn flush_spool(client: &SkeinClient) -> Result<()> {
-    let dir = spool_dir();
+async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> {
+    let dir = hub.join("spool");
     if !dir.exists() {
         return Ok(());
     }

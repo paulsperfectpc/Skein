@@ -532,7 +532,9 @@ CREATE TABLE IF NOT EXISTS project_keys (
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
 | `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 11-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
-| `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer |
+| `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service\|on\|off` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer, and its switch |
+| `skein hub list [--json]\|use <hub> [--force]\|remove <hub>\|agents` | Several Hubs per computer. `list --json` is what `skein-tray` reads. `use` and `runner off` answer `AGENT_WORKING` while an agent works, unless `--force` |
+| `skein tray [--at-login true\|false]` | Opens `skein-tray`, the icon next to the clock |
 | `skein hook <event> [--format claude\|antigravity]` | <5ms lifecycle hook runner (also auto-pushes git snapshot on `session-start`/`stop`) |
 | `skein post\|sync\|wait\|tasks\|plan\|scratch\|mem\|import\|config\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 commands preserved 100% |
 
@@ -753,7 +755,7 @@ On first boot with zero `owner` rows, the Hub prints a one-time setup code (e.g.
 ### 10.8 Connecting a Computer (`skein login <hub> <CODE>`, Wave 2)
 Replaces manual `enroll` + `devices approve` + key copy-paste.
 - **`POST /api/v1/computers/code`** *(signed in)* → `201 {"code": "K7QP-2M9X", "expires_in": 600, "command": "skein login <hub_url> K7QP-2M9X"}` (single-use, 10-min TTL, Crockford Base32).
-- **`POST /api/v1/computers/connect`** *(called by `skein login`, rate-limited)* — body `{code, name, os, public_nkey, device_fp?, agents?: string[], projects?: [{slug, can_edit: bool}]}` → `201 {"computer_id", "runner_id", "api_key", "wake_key", "nats_url?", "nats_token?", "hub_url", "owner_name"}`.
+- **`POST /api/v1/computers/connect`** *(called by `skein login`, rate-limited)* — body `{code, name, os, public_nkey, device_fp?, agents?: string[], projects?: [{slug, can_edit: bool}]}` → `201 {"computer_id", "runner_id", "api_key", "wake_key", "nats_url?", "nats_token?", "hub_url", "owner_name", "is_member"}`. `is_member`: the Hub belongs to someone else, so the hooks on this computer only report from folders that were opened to it.
   - `skein login` saves credentials directly into the OS keychain (`0600` fallback on headless Linux) and writes `client.toml` / `runner.toml` without printing secrets to stdout.
   - Hub emits WS/SSE event **`computer_connected`** (`{computer_id, runner_id, name, os, owner}`) so the UI modal advances automatically.
   - When the Hub refuses a runner (401/403), `skein runner` prints the exact reason and remediation command and NEVER prints `"connected"`.

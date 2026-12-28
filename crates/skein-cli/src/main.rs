@@ -1,6 +1,7 @@
 mod client;
 mod git_sync;
 mod hooks;
+mod hubs;
 mod hud;
 mod install;
 mod mcp;
@@ -14,7 +15,7 @@ use std::path::PathBuf;
 
 use skein_core::{
     config::{
-        default_config_path, parse_byte_size, skein_home_dir, ClientConfig, SecurityMode,
+        active_hub, default_config_path, hub_dir, parse_byte_size, skein_home_dir, ClientConfig, SecurityMode,
         SkeinConfig, WireTier,
     },
     db::SkeinDb,
@@ -72,6 +73,17 @@ enum Commands {
         scratch_max: Option<String>,
         #[arg(long)]
         non_interactive: bool,
+    },
+    /// The Hubs this computer is signed in to: list them, switch, sign out
+    Hub {
+        #[command(subcommand)]
+        action: HubCmd,
+    },
+    /// Show the Skein icon next to the clock (Mac, Windows, Linux)
+    Tray {
+        /// Only set whether it opens at login
+        #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
+        at_login: Option<bool>,
     },
     /// Connect this computer to a Skein Hub using a one-time code from Settings -> Computers
     Login {
@@ -649,10 +661,38 @@ enum RunnerCmd {
     },
     /// Remove the login service
     UninstallService,
+    /// Switch the worker on, now and at every login
+    On,
+    /// Switch the worker off. It stays off until you switch it on
+    Off {
+        /// Also while an agent is working, which stops it
+        #[arg(long)]
+        force: bool,
+    },
     Status {
         #[arg(long)]
         project: Option<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum HubCmd {
+    List {
+        /// With the state of the worker, for the Skein icon
+        #[arg(long)]
+        json: bool,
+    },
+    /// Use another Hub from now on. Each one has its own key and its own folders
+    Use {
+        hub: String,
+        /// Also while an agent is working, which stops it
+        #[arg(long)]
+        force: bool,
+    },
+    /// Sign out of a Hub and delete its key from this computer
+    Remove { hub: String },
+    /// Agents that are awake or can be woken, on every computer of the Hub in use
+    Agents,
 }
 
 #[derive(Subcommand)]
@@ -767,7 +807,14 @@ async fn main() -> Result<()> {
             api_key,
             invite,
         } => {
-            let mut cfg = ClientConfig::load_or_default();
+            // An invite to somebody's Hub goes next to our own Hub, not in its place.
+            let ours = ClientConfig::load_or_default().invite_token.is_none();
+            let hub_id = if invite.is_none() && ours && !hubs::is_known(&hub_url) {
+                active_hub()
+            } else {
+                hubs::id_for(&hub_url)
+            };
+            let mut cfg = ClientConfig::load_from(&hub_dir(&hub_id));
             // Joining again with the same key must not use up another of its uses.
             let resume = invite.is_some() && cfg.invite_token == invite && cfg.hub_url == hub_url;
             cfg.hub_url = hub_url;
@@ -804,8 +851,11 @@ async fn main() -> Result<()> {
                 println!("Memory hooks stay off while you are a guest, so your prompts are not sent to the host.");
                 cfg.default_project = Some(joined);
             }
-            let saved = cfg.save()?;
+            let saved = cfg.save_to(&hub_dir(&hub_id))?;
             println!("Saved Skein client config to {}", saved.display());
+            if hub_id != active_hub() {
+                hubs::switch_to(&hub_id, false)?;
+            }
         }
         Commands::Invite { action } => {
             let client = SkeinClient::load();
@@ -1045,7 +1095,13 @@ async fn main() -> Result<()> {
             } => {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());
+                let ours = config.is_none();
                 runner::run_runner_init(config, proj, path, agents, name)?;
+                if ours {
+                    if let Err(e) = service::restart_if_on(false) {
+                        println!("The worker does not know this folder yet: {e:#}. Then: skein runner off, skein runner on");
+                    }
+                }
             }
             RunnerCmd::AllowEdits { project, off, config } => {
                 runner::run_runner_allow_edits(config, &project, off)?;
@@ -1058,6 +1114,17 @@ async fn main() -> Result<()> {
             }
             RunnerCmd::InstallService { config, dry_run } => service::install_service(config, dry_run)?,
             RunnerCmd::UninstallService => service::uninstall_service()?,
+            RunnerCmd::On => {
+                runner::refuse_for_woken_agents()?;
+                service::turn_on()?;
+                println!("The worker is on.");
+            }
+            RunnerCmd::Off { force } => {
+                runner::refuse_for_woken_agents()?;
+                hubs::refuse_while_working(force)?;
+                service::turn_off()?;
+                println!("The worker is off. Nobody can wake agents on this computer until you run `skein runner on`.");
+            }
             RunnerCmd::Status { project } => {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());
@@ -1075,15 +1142,28 @@ async fn main() -> Result<()> {
             let client = SkeinClient::load();
             mcp::run_mcp_server(client, runtime, project, agent).await?;
         }
+        Commands::Hub { action } => match action {
+            HubCmd::List { json: true } => println!("{}", hubs::overview()),
+            HubCmd::List { json: false } => hubs::print_list(),
+            HubCmd::Use { hub, force } => {
+                runner::refuse_for_woken_agents()?;
+                hubs::use_hub(&hub, force)?;
+            }
+            HubCmd::Remove { hub } => {
+                runner::refuse_for_woken_agents()?;
+                hubs::remove(&hub)?;
+            }
+            HubCmd::Agents => println!("{}", hubs::agents().await?),
+        },
+        Commands::Tray { at_login: Some(on) } => service::set_tray_at_login(on)?,
+        Commands::Tray { at_login: None } => service::open_tray()?,
         Commands::Hook {
             event,
             project,
             runtime,
             format,
         } => {
-            let client = SkeinClient::load();
             hooks::run_hook(
-                &client,
                 &event,
                 project.as_deref(),
                 runtime.as_deref(),
@@ -1626,9 +1706,12 @@ async fn run_computer_login(
     name: Option<String>,
     runner_config: Option<PathBuf>,
 ) -> Result<()> {
+    runner::refuse_for_woken_agents()?;
     let base = hub_url.trim().trim_end_matches('/').to_string();
+    let hub_id = hubs::id_for(&base);
+    let dir = hub_dir(&hub_id);
     let (pub_nkey, seed) = generate_user_nkey()?;
-    let seed_path = skein_home_dir().join("device.nk");
+    let seed_path = dir.join("device.nk");
     if let Some(p) = seed_path.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -1671,7 +1754,7 @@ async fn run_computer_login(
         }
     }
 
-    let rcfg_path = runner_config.unwrap_or_else(runner::default_runner_config_path);
+    let rcfg_path = runner_config.unwrap_or_else(|| dir.join("runner.toml"));
     let mut rcfg = if rcfg_path.exists() {
         runner::load_runner_config(&rcfg_path).unwrap_or_default()
     } else {
@@ -1749,10 +1832,11 @@ async fn run_computer_login(
         .unwrap_or("owner");
 
     // Save client credentials (0600, zero secrets printed to stdout!)
-    let mut ccfg = ClientConfig::load_or_default();
+    let mut ccfg = ClientConfig::load_from(&dir);
     ccfg.hub_url = base.clone();
     ccfg.api_key = Some(api_key);
     ccfg.invite_token = None;
+    ccfg.is_member = payload["is_member"].as_bool().unwrap_or(false);
     ccfg.device_fp = Some(fp);
     ccfg.nkey_seed_path = Some(seed_path.display().to_string());
     ccfg.computer_name = Some(computer_name.clone());
@@ -1760,7 +1844,7 @@ async fn run_computer_login(
     let nats_url = nats_url.unwrap_or_default();
     ccfg.nats_url = nats_url.clone();
     ccfg.nats_token = nats_token.clone();
-    let client_path = ccfg.save()?;
+    let client_path = ccfg.save_to(&dir)?;
 
     // Save runner credentials & identity (preserving local project allowlist & can_edit!)
     rcfg.runner_id = runner_id.clone();
@@ -1784,6 +1868,13 @@ async fn run_computer_login(
             left_behind.join(", ")
         );
     }
-    println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner start`.");
+    if let Err(e) = hubs::switch_to(&hub_id, false) {
+        println!("Saved, but not in use yet: {e:#}. When it is done: skein hub use {base}");
+        return Ok(());
+    }
+    if payload["is_member"] == true {
+        println!("This Hub belongs to someone else, so what you type is only shared from folders you open to it.");
+    }
+    println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner on`.");
     Ok(())
 }

@@ -98,8 +98,15 @@ One command on every system. It checks your allowlist, writes the service file a
 
 ```sh
 skein runner install-service             # add --dry-run to only print the service file
+skein runner off                         # nobody can wake agents here, also after the next login
+skein runner on
 skein runner uninstall-service           # stop it and remove the service file
 ```
+
+Nothing runs hidden: on a computer with a screen, `install-service` also shows the Skein icon next to the
+clock. It says whether the worker runs and which Hub it uses, and turns it off with one click. You can also
+end the worker like any other program. It then stays away until the next login or until you turn it on.
+Only when it crashes does the system start it again.
 
 The service runs as you, in your own session, because that is where your agent CLIs are signed in and
 where desktop notifications appear. It needs no admin rights and no inbound firewall rule. After you

@@ -295,6 +295,9 @@ pub struct ClientConfig {
     pub default_sprint: String,
     pub api_key: Option<String>,
     pub invite_token: Option<String>,
+    /// This Hub belongs to someone else and we have an account on it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_member: bool,
     pub device_fp: Option<String>,
     pub nkey_seed_path: Option<String>,
     pub mcp_stats_footer: bool,
@@ -314,6 +317,7 @@ impl Default for ClientConfig {
             default_sprint: "s1".to_string(),
             api_key: None,
             invite_token: None,
+            is_member: false,
             device_fp: None,
             nkey_seed_path: None,
             mcp_stats_footer: false,
@@ -431,8 +435,11 @@ impl SkeinConfig {
 
 impl ClientConfig {
     pub fn load_or_default() -> Self {
-        let p = default_client_config_path();
-        if let Ok(raw) = std::fs::read_to_string(&p) {
+        Self::load_from(&hub_home_dir())
+    }
+
+    pub fn load_from(hub_dir: &Path) -> Self {
+        if let Ok(raw) = std::fs::read_to_string(hub_dir.join("client.toml")) {
             if let Ok(cfg) = toml::from_str::<Self>(&raw) {
                 return cfg;
             }
@@ -441,7 +448,11 @@ impl ClientConfig {
     }
 
     pub fn save(&self) -> Result<PathBuf> {
-        let p = default_client_config_path();
+        self.save_to(&hub_home_dir())
+    }
+
+    pub fn save_to(&self, hub_dir: &Path) -> Result<PathBuf> {
+        let p = hub_dir.join("client.toml");
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -464,8 +475,37 @@ pub fn default_config_path() -> PathBuf {
     skein_home_dir().join("config.toml")
 }
 
-pub fn default_client_config_path() -> PathBuf {
-    skein_home_dir().join("client.toml")
+/// Address, key and allowed folders of the Hub in use. The first Hub of a computer keeps them in the
+/// home folder itself, every further one in `hubs/<name>`. The file `active-hub` names the one in use.
+pub fn hub_home_dir() -> PathBuf {
+    // Woken agents stay with the Hub that woke them, also when someone switches meanwhile.
+    match std::env::var_os("SKEIN_HUB_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => hub_dir(&active_hub()),
+    }
+}
+
+/// Empty for the first Hub.
+pub fn active_hub() -> String {
+    std::fs::read_to_string(skein_home_dir().join("active-hub"))
+        .map(|s| s.trim().to_string())
+        .ok()
+        .filter(|s| is_hub_name(s))
+        .unwrap_or_default()
+}
+
+pub fn hub_dir(name: &str) -> PathBuf {
+    if name.is_empty() {
+        skein_home_dir()
+    } else {
+        skein_home_dir().join("hubs").join(name)
+    }
+}
+
+/// It becomes a folder name, so it must not lead anywhere else.
+pub fn is_hub_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
 }
 
 pub fn expand_tilde(raw: &str) -> PathBuf {

@@ -72,6 +72,7 @@ pub async fn run_mcp_server(
             }
             loop {
                 let snap = id_c.read().unwrap().clone();
+                crate::service::save_open_app(&snap.runtime, &snap.project, &hb_client.cfg.hub_url);
                 let res = hb_client
                     .post_json(
                         &format!("/api/v1/projects/{}/presence/heartbeat", snap.project),
@@ -223,6 +224,7 @@ pub async fn run_mcp_server(
     // Session closed: stop heartbeat task and mark offline immediately if we were awake on the Hub.
     hb_stop.notify_waiters();
     let _ = hb_task.await;
+    crate::service::forget_open_app();
     if sent_awake.load(Ordering::Relaxed) {
         let snap = identity.read().unwrap().clone();
         let off_client = SkeinClient {

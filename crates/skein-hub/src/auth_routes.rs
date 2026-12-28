@@ -2297,7 +2297,8 @@ async fn connect_computer(
             "nats_url": nats_url,
             "nats_token": nats_token,
             "hub_url": hub_url,
-            "owner_name": owner_name
+            "owner_name": owner_name,
+            "is_member": is_member
         })),
     ))
 }

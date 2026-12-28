@@ -1,20 +1,42 @@
 //! `skein runner install-service`: starts the outbound runner at login, as the logged-in user.
 //! It must run in the user's own session: that is where the agent CLIs are signed in.
+//! Also the on/off switch, what the worker tells the tray icon, and the icon's own start at login.
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::runner::{default_runner_config_path, load_runner_config};
 use skein_core::config::skein_home_dir;
+use skein_core::security::sha256_hex;
 
-const LAUNCHD_LABEL: &str = "dev.skein.runner";
-const SYSTEMD_UNIT: &str = "skein-runner.service";
-const WINDOWS_TASK: &str = "Skein Runner";
+/// A second Skein folder on one computer (`SKEIN_HOME`) has a service of its own.
+fn suffix() -> String {
+    let home = skein_home_dir();
+    if dirs::home_dir().is_some_and(|h| h.join(".skein") == home) {
+        return String::new();
+    }
+    format!("-{}", &sha256_hex(home.display().to_string().as_bytes())[..8])
+}
+
+fn launchd_label() -> String {
+    format!("dev.skein.runner{}", suffix())
+}
+
+fn systemd_unit_name() -> String {
+    format!("skein-runner{}.service", suffix())
+}
+
+fn windows_task() -> String {
+    format!("Skein Runner{}", suffix())
+}
 
 struct ServiceSpec {
     exe: String,
-    config: String,
+    /// Only when asked for. Without it the worker follows the Hub in use.
+    config: Option<String>,
     log: String,
     /// Services start with a bare PATH, which would hide `claude`, `codex` and `agy`.
     env: Vec<(&'static str, String)>,
@@ -31,26 +53,29 @@ fn launchd_plist(s: &ServiceSpec) -> String {
         .iter()
         .map(|(k, v)| format!("    <key>{k}</key><string>{}</string>\n", xml(v)))
         .collect();
-    let (exe, config, log) = (xml(&s.exe), xml(&s.config), xml(&s.log));
+    let (exe, log, label) = (xml(&s.exe), xml(&s.log), launchd_label());
+    let config: String = s
+        .config
+        .iter()
+        .map(|c| format!("    <string>--config</string>\n    <string>{}</string>\n", xml(c)))
+        .collect();
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>{LAUNCHD_LABEL}</string>
+  <key>Label</key><string>{label}</string>
   <key>ProgramArguments</key>
   <array>
     <string>{exe}</string>
     <string>runner</string>
     <string>start</string>
-    <string>--config</string>
-    <string>{config}</string>
-  </array>
+{config}  </array>
   <key>EnvironmentVariables</key>
   <dict>
 {env}  </dict>
   <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ThrottleInterval</key><integer>30</integer>
   <key>StandardOutPath</key><string>{log}</string>
   <key>StandardErrorPath</key><string>{log}</string>
@@ -67,10 +92,10 @@ fn systemd_unit(s: &ServiceSpec) -> String {
     let env: String = s.env.iter().map(|(k, v)| format!("Environment={}\n", quote(&format!("{k}={v}")))).collect();
     format!(
         "[Unit]\nDescription=Skein outbound runner\n\n\
-         [Service]\nExecStart={} runner start --config {}\n{env}Restart=always\nRestartSec=30\n\n\
+         [Service]\nExecStart={} runner start{}\n{env}Restart=on-failure\nRestartSec=30\n\n\
          [Install]\nWantedBy=default.target\n",
         arg(&s.exe),
-        arg(&s.config)
+        s.config.iter().map(|c| format!(" --config {}", arg(c))).collect::<String>()
     )
 }
 
@@ -78,9 +103,9 @@ fn windows_task_xml(s: &ServiceSpec) -> String {
     let ps = |v: &str| format!("'{}'", v.replace('\'', "''"));
     // PowerShell only hides the console window, which would otherwise stay open all day.
     let args = format!(
-        "-NoProfile -WindowStyle Hidden -Command \"& {} runner start --config {}\"",
+        "-NoProfile -WindowStyle Hidden -Command \"& {} runner start{}\"",
         ps(&s.exe),
-        ps(&s.config)
+        s.config.iter().map(|c| format!(" --config {}", ps(c))).collect::<String>()
     );
     let (user, args) = (xml(&s.user), xml(&args));
     format!(
@@ -115,14 +140,14 @@ fn service_file(s: &ServiceSpec) -> Result<(PathBuf, String)> {
     let home = dirs::home_dir().context("cannot find your home folder")?;
     match std::env::consts::OS {
         "macos" => Ok((
-            home.join("Library/LaunchAgents").join(format!("{LAUNCHD_LABEL}.plist")),
+            home.join("Library/LaunchAgents").join(format!("{}.plist", launchd_label())),
             launchd_plist(s),
         )),
         "linux" => Ok((
             dirs::config_dir()
                 .unwrap_or_else(|| home.join(".config"))
                 .join("systemd/user")
-                .join(SYSTEMD_UNIT),
+                .join(systemd_unit_name()),
             systemd_unit(s),
         )),
         "windows" => Ok((skein_home_dir().join("runner-task.xml"), windows_task_xml(s))),
@@ -147,33 +172,299 @@ fn launchd_domain() -> Result<String> {
     Ok(format!("gui/{}", String::from_utf8_lossy(&out.stdout).trim()))
 }
 
-fn stop_service() -> Result<()> {
+fn launchd_target() -> Result<String> {
+    Ok(format!("{}/{}", launchd_domain()?, launchd_label()))
+}
+
+fn definition() -> Result<PathBuf> {
+    let nothing = ServiceSpec { exe: String::new(), config: None, log: String::new(), env: vec![], user: String::new() };
+    Ok(service_file(&nothing)?.0)
+}
+
+pub fn is_installed() -> bool {
+    definition().is_ok_and(|p| p.exists())
+}
+
+/// On: it runs now and starts again at the next login.
+pub fn is_on() -> bool {
+    is_installed()
+        && match std::env::consts::OS {
+            "macos" => launchd_target().is_ok_and(|t| run("launchctl", &["print", &t]).is_ok()),
+            "linux" => run("systemctl", &["--user", "is-enabled", &systemd_unit_name()]).is_ok(),
+            // The words of schtasks depend on the language of Windows, its XML does not.
+            _ => Command::new("schtasks").args(["/Query", "/XML", "/TN", &windows_task()]).output().is_ok_and(|o| {
+                o.status.success() && !String::from_utf8_lossy(&o.stdout).replace('\0', "").contains("<Enabled>false</Enabled>")
+            }),
+        }
+}
+
+/// Stops it until `start`, and waits until it is gone: a new one may not start next to it.
+pub fn stop() -> Result<()> {
     match std::env::consts::OS {
-        "macos" => run("launchctl", &["bootout", &format!("{}/{LAUNCHD_LABEL}", launchd_domain()?)]),
-        "linux" => run("systemctl", &["--user", "disable", "--now", SYSTEMD_UNIT]),
+        "macos" => {
+            let target = launchd_target()?;
+            let asked = run("launchctl", &["bootout", &target]);
+            let since = Instant::now();
+            while run("launchctl", &["print", &target]).is_ok() {
+                if since.elapsed() > Duration::from_secs(20) {
+                    asked?;
+                    bail!("the worker does not stop");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(())
+        }
+        "linux" => run("systemctl", &["--user", "stop", &systemd_unit_name()]),
         _ => {
-            let _ = run("schtasks", &["/End", "/TN", WINDOWS_TASK]);
-            run("schtasks", &["/Delete", "/F", "/TN", WINDOWS_TASK])
+            let worker = worker_state();
+            let _ = run("schtasks", &["/End", "/TN", &windows_task()]);
+            // Ending the task ends the PowerShell around the worker, not always the worker itself.
+            if let Some(w) = worker {
+                let _ = run("taskkill", &["/T", "/F", "/PID", &w.pid.to_string()]);
+            }
+            forget_worker_state();
+            Ok(())
         }
     }
 }
 
+pub fn start() -> Result<()> {
+    match std::env::consts::OS {
+        "macos" => run("launchctl", &["bootstrap", &launchd_domain()?, &definition()?.display().to_string()]),
+        "linux" => run("systemctl", &["--user", "start", &systemd_unit_name()]),
+        _ => run("schtasks", &["/Run", "/TN", &windows_task()]),
+    }
+}
+
+/// Off stays off, also after the next login.
+pub fn turn_off() -> Result<()> {
+    if !is_on() {
+        if worker_state().is_some() {
+            bail!("the worker was started in a terminal window. Stop it there with Ctrl+C");
+        }
+        return Ok(());
+    }
+    stop()?;
+    match std::env::consts::OS {
+        "macos" => run("launchctl", &["disable", &launchd_target()?]),
+        "linux" => run("systemctl", &["--user", "disable", &systemd_unit_name()]),
+        _ => run("schtasks", &["/Change", "/DISABLE", "/TN", &windows_task()]),
+    }
+}
+
+pub fn turn_on() -> Result<()> {
+    if !is_installed() {
+        return install_service(None, false);
+    }
+    if is_on() {
+        // Somebody may have ended the process by hand.
+        return if worker_state().is_some() { Ok(()) } else { stop().and_then(|()| start()) };
+    }
+    match std::env::consts::OS {
+        "macos" => run("launchctl", &["enable", &launchd_target()?])?,
+        "linux" => run("systemctl", &["--user", "enable", &systemd_unit_name()])?,
+        _ => run("schtasks", &["/Change", "/ENABLE", "/TN", &windows_task()])?,
+    }
+    start()
+}
+
+/// The worker reads its folders and its key once, when it starts.
+pub fn restart_if_on(force: bool) -> Result<()> {
+    if !is_on() {
+        return Ok(());
+    }
+    crate::hubs::refuse_while_working(force)?;
+    stop()?;
+    start()
+}
+
+/// What the worker says about itself. A file, because the tray icon only has to read it.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerState {
+    pub pid: u32,
+    pub hub: String,
+    pub connected: bool,
+    /// `refused`: the Hub does not accept this computer. `unreachable`: it does not answer.
+    pub problem: Option<String>,
+    pub agents: Vec<WorkerAgent>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerAgent {
+    pub project: String,
+    pub agent: String,
+    /// Or it only waits for the next message.
+    pub working: bool,
+}
+
+pub const STATE_EVERY_SECS: i64 = 10;
+
+fn worker_state_path() -> PathBuf {
+    skein_home_dir().join("worker.json")
+}
+
+pub fn save_worker_state(state: &WorkerState) -> Result<()> {
+    let path = worker_state_path();
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, serde_json::to_vec(state)?)?;
+    skein_core::auth::enforce_owner_only_perms(&tmp);
+    Ok(std::fs::rename(&tmp, &path)?)
+}
+
+pub fn forget_worker_state() {
+    let _ = std::fs::remove_file(worker_state_path());
+}
+
+/// None when no worker runs. One that crashed leaves its last words, which are too old then.
+pub fn worker_state() -> Option<WorkerState> {
+    let state: WorkerState = serde_json::from_slice(&std::fs::read(worker_state_path()).ok()?).ok()?;
+    let age = chrono::Utc::now().timestamp() - state.updated_at;
+    (age < 3 * STATE_EVERY_SECS).then_some(state)
+}
+
+/// An app on this computer that is connected through `skein mcp`.
+#[derive(Serialize, Deserialize)]
+pub struct OpenApp {
+    pub agent: String,
+    pub project: String,
+    pub hub: String,
+    updated_at: i64,
+}
+
+fn apps_dir() -> PathBuf {
+    skein_home_dir().join("apps")
+}
+
+/// Every app has its own file, so that nobody has to wait for anybody.
+pub fn save_open_app(agent: &str, project: &str, hub: &str) {
+    let app = OpenApp {
+        agent: agent.into(),
+        project: project.into(),
+        hub: hub.into(),
+        updated_at: chrono::Utc::now().timestamp(),
+    };
+    let _ = std::fs::create_dir_all(apps_dir());
+    let _ = std::fs::write(
+        apps_dir().join(std::process::id().to_string()),
+        serde_json::to_vec(&app).unwrap_or_default(),
+    );
+}
+
+pub fn forget_open_app() {
+    let _ = std::fs::remove_file(apps_dir().join(std::process::id().to_string()));
+}
+
+/// They report every 15 seconds. One that was killed is forgotten after three times that.
+pub fn open_apps() -> Vec<OpenApp> {
+    let now = chrono::Utc::now().timestamp();
+    let mut apps = Vec::new();
+    for file in std::fs::read_dir(apps_dir()).into_iter().flatten().flatten() {
+        let app = std::fs::read(file.path()).ok().and_then(|b| serde_json::from_slice::<OpenApp>(&b).ok());
+        match app {
+            Some(app) if now - app.updated_at <= 45 => apps.push(app),
+            Some(_) => drop(std::fs::remove_file(file.path())),
+            None => {} // being written right now
+        }
+    }
+    apps
+}
+
+/// The program with the icon, next to this one. Servers do not have it.
+fn tray_exe() -> Result<PathBuf> {
+    let here = std::env::current_exe()?;
+    let name = format!("skein-tray{}", std::env::consts::EXE_SUFFIX);
+    let mut exe = here.with_file_name(&name);
+    if !exe.exists() {
+        exe = here.canonicalize()?.with_file_name(&name); // Homebrew and winget only put a link on the PATH
+    }
+    if !exe.exists() {
+        bail!("{} is missing. It is part of the Skein download for Mac, Windows and Linux", exe.display());
+    }
+    Ok(exe)
+}
+
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn tray_login_file() -> Option<PathBuf> {
+    match std::env::consts::OS {
+        "macos" => Some(dirs::home_dir()?.join(format!("Library/LaunchAgents/dev.skein.tray{}.plist", suffix()))),
+        "linux" => Some(dirs::config_dir()?.join(format!("autostart/skein-tray{}.desktop", suffix()))),
+        _ => None,
+    }
+}
+
+pub fn tray_at_login() -> bool {
+    match tray_login_file() {
+        Some(f) => f.exists(),
+        None => run("reg", &["query", RUN_KEY, "/v", &format!("Skein{}", suffix())]).is_ok(),
+    }
+}
+
+pub fn set_tray_at_login(on: bool) -> Result<()> {
+    let name = format!("Skein{}", suffix());
+    let Some(file) = tray_login_file() else {
+        if on {
+            let exe = format!("\"{}\"", tray_exe()?.display());
+            return run("reg", &["add", RUN_KEY, "/v", &name, "/t", "REG_SZ", "/d", &exe, "/f"]);
+        }
+        return if tray_at_login() { run("reg", &["delete", RUN_KEY, "/v", &name, "/f"]) } else { Ok(()) };
+    };
+    if !on {
+        return match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        };
+    }
+    let exe = tray_exe()?.display().to_string();
+    let text = if cfg!(target_os = "macos") {
+        // With the PATH of now: the icon may later have to set up the worker, which needs `claude` on it.
+        let env: String = service_env().iter().map(|(k, v)| format!("<key>{k}</key><string>{}</string>", xml(v))).collect();
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>\n\
+             <key>Label</key><string>dev.skein.tray{}</string>\n\
+             <key>ProgramArguments</key><array><string>{}</string></array>\n\
+             <key>EnvironmentVariables</key><dict>{env}</dict>\n\
+             <key>RunAtLoad</key><true/>\n<key>LimitLoadToSessionType</key><string>Aqua</string>\n\
+             </dict></plist>\n",
+            suffix(),
+            xml(&exe)
+        )
+    } else {
+        format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=\"{}\"\nTerminal=false\n", exe.replace('%', "%%"))
+    };
+    std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
+    Ok(std::fs::write(&file, text)?)
+}
+
+/// Shows the icon, and lets go of it: closing this terminal must not close the icon.
+pub fn open_tray() -> Result<()> {
+    use std::process::Stdio;
+    let mut cmd = Command::new(tray_exe()?);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
+    cmd.spawn()?;
+    Ok(())
+}
+
+fn service_env() -> Vec<(&'static str, String)> {
+    ["PATH", "SKEIN_HOME"].into_iter().filter_map(|k| std::env::var(k).ok().map(|v| (k, v))).collect()
+}
+
 pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
-    let config = std::path::absolute(config.unwrap_or_else(default_runner_config_path))?;
     let spec = ServiceSpec {
         exe: std::env::current_exe()?.display().to_string(),
-        config: config.display().to_string(),
+        config: config.as_ref().map(std::path::absolute).transpose()?.map(|c| c.display().to_string()),
         log: skein_home_dir().join("runner.log").display().to_string(),
-        env: ["PATH", "SKEIN_HOME"]
-            .into_iter()
-            .filter_map(|k| std::env::var(k).ok().map(|v| (k, v)))
-            .collect(),
+        env: service_env(),
         user: format!(
             "{}\\{}",
             std::env::var("USERDOMAIN").unwrap_or_default(),
             std::env::var("USERNAME").unwrap_or_default()
         ),
     };
+    let config = config.unwrap_or_else(default_runner_config_path);
     let (path, text) = service_file(&spec)?;
     if dry_run {
         println!("# {}\n{text}", path.display());
@@ -188,8 +479,9 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
 
     std::fs::create_dir_all(skein_home_dir())?;
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    if path.exists() {
-        let _ = stop_service();
+    if is_on() {
+        crate::hubs::refuse_while_working(false)?;
+        stop()?;
     }
     // schtasks only accepts the UTF-16 that the XML header declares.
     let bytes = if cfg!(windows) {
@@ -200,37 +492,44 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
     std::fs::write(&path, bytes)?;
     let file = path.display().to_string();
     match std::env::consts::OS {
-        "macos" => run("launchctl", &["bootstrap", &launchd_domain()?, &file])?,
+        "macos" => {
+            // Switched off once, launchd would refuse it for good.
+            run("launchctl", &["enable", &launchd_target()?])?;
+            start()?;
+        }
         "linux" => {
             run("systemctl", &["--user", "daemon-reload"])?;
-            run("systemctl", &["--user", "enable", "--now", SYSTEMD_UNIT])?;
+            run("systemctl", &["--user", "enable", "--now", &systemd_unit_name()])?;
             println!("To keep it running while you are logged out: loginctl enable-linger");
         }
         _ => {
-            run("schtasks", &["/Create", "/F", "/TN", WINDOWS_TASK, "/XML", &file])?;
-            run("schtasks", &["/Run", "/TN", WINDOWS_TASK])?;
+            run("schtasks", &["/Create", "/F", "/TN", &windows_task(), "/XML", &file])?;
+            start()?;
         }
     }
     println!("The runner is installed and starts at every login ({file}).");
     println!("Allowed projects: {}", cfg.projects.keys().cloned().collect::<Vec<_>>().join(", "));
-    println!("Remove it with: skein runner uninstall-service");
+    println!("Switch it with: skein runner off, skein runner on. Remove it with: skein runner uninstall-service");
+    // Nothing runs hidden: where there is an icon, it shows that the worker is there.
+    let screen = !cfg!(target_os = "linux") || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some());
+    if screen && tray_exe().is_ok() && set_tray_at_login(true).and_then(|()| open_tray()).is_ok() {
+        println!("The Skein icon shows whether it runs and which Hub it uses.");
+    }
     Ok(())
 }
 
 pub fn uninstall_service() -> Result<()> {
-    let path = service_file(&ServiceSpec {
-        exe: String::new(),
-        config: String::new(),
-        log: String::new(),
-        env: vec![],
-        user: String::new(),
-    })?
-    .0;
+    let path = definition()?;
     if !path.exists() {
         println!("The runner service is not installed.");
         return Ok(());
     }
-    let stopped = stop_service();
+    let stopped = if is_on() { stop() } else { Ok(()) };
+    match std::env::consts::OS {
+        "macos" => {}
+        "linux" => drop(run("systemctl", &["--user", "disable", &systemd_unit_name()])),
+        _ => run("schtasks", &["/Delete", "/F", "/TN", &windows_task()])?,
+    }
     std::fs::remove_file(&path)?;
     if std::env::consts::OS == "linux" {
         let _ = run("systemctl", &["--user", "daemon-reload"]);
@@ -249,7 +548,7 @@ mod tests {
     fn spec() -> ServiceSpec {
         ServiceSpec {
             exe: "/opt/A & B/100%/skein".into(),
-            config: "/home/o'neil/$x/runner.toml".into(),
+            config: Some("/home/o'neil/$x/runner.toml".into()),
             log: "/tmp/runner.log".into(),
             env: vec![("PATH", "/a b/bin:/usr/bin".into())],
             user: "PC\\Sam & Co".into(),
