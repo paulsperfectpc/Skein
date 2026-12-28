@@ -60,7 +60,9 @@ export function EncryptionPanel({ user, onNotify }: EncryptionPanelProps) {
                 <strong>{p.name}</strong>
                 <small>{p.ok ? p.good : p.bad}</small>
               </div>
-              <span class={p.ok ? 'quiet' : 'error-text'}>{p.ok ? 'Encrypted' : 'Needs you'}</span>
+              <span class={p.ok ? 'quiet' : 'error-text'}>
+                {!p.ok ? 'Needs you' : p.name === 'Key' ? 'Separate' : 'Encrypted'}
+              </span>
             </li>
           ))}
         </ul>

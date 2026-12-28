@@ -8,6 +8,7 @@ import type {
   CreatedInvite,
   DeviceRecord,
   DeviceSignIn,
+  EmailConfig,
   EncryptionStatus,
   GitOverview,
   GuestSession,
@@ -34,6 +35,7 @@ import type {
   ProjectHandshakesResponse,
   ProjectSettings,
   ProjectSkill,
+  PublicAddressTest,
   ScratchConfig,
   ScratchObject,
   SendPayload,
@@ -230,6 +232,13 @@ export const api = {
     post<AccessSettings>('/api/v1/settings/access/unblock', { ip, add_to_allowlist: allow }),
   sendToCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/sync', {}).then((r) => r.access),
   importFromCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/import', {}).then((r) => r.access),
+  testPublicAddress: (public_url: string) =>
+    post<PublicAddressTest>('/api/v1/settings/access/test-public', { public_url }),
+  getEmail: () => requestJson<EmailConfig>('/api/v1/settings/email'),
+  saveEmail: (config: Partial<EmailConfig> & { password?: string }) =>
+    send<EmailConfig>('PUT', '/api/v1/settings/email', config),
+  testEmail: (to: string) =>
+    post<{ last_test: NonNullable<EmailConfig['last_test']> }>('/api/v1/settings/email/test', { to }),
   getEncryptionStatus: () => requestJson<EncryptionStatus>('/api/v1/settings/encryption'),
   newRecoveryKey: (password: string) =>
     post<{ recovery_key: string }>('/api/v1/settings/encryption/recovery-key', { password }),
@@ -501,6 +510,7 @@ export const api = {
       max_uses: number;
       wire_tier: WireTier;
       scopes: InviteScopes;
+      email?: string;
     }
   ) =>
     requestJson<CreatedInvite>(`/api/v1/projects/${enc(project)}/invites`, {

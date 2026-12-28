@@ -1,7 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, api } from '../api';
-import type { AccessChange, AccessMode, AccessSettings, CloudflareSettings } from '../types';
+import type { AccessChange, AccessMode, AccessSettings, CloudflareSettings, PublicAddressTest } from '../types';
 import { formatTimeAgo, splitList, waitText } from '../utils';
 import { signInError } from './Gate';
 
@@ -42,11 +42,23 @@ const typed = (s: AccessSettings) => ({
 });
 type Form = ReturnType<typeof typed>;
 
+const CHECKS: Record<PublicAddressTest['step'], string> = {
+  ok: 'This address leads here. Friends can join.',
+  invalid_url: 'Enter the whole address, like https://skein.example.com.',
+  https_required: 'The address must begin with https://.',
+  dns_failed: 'This name is not known on the internet yet. Check its DNS entry. New ones can take a while.',
+  tls_failed: 'The address answers, but its certificate is not valid. Check the HTTPS settings of your proxy.',
+  unreachable:
+    'No answer. Check that the proxy runs and passes visitors on to this Hub. Some routers do not let you reach your own address from inside, so also try it with your phone, without Wi-Fi.',
+  wrong_service: 'Something else answers at this address, not this Hub.',
+};
+
 export function AccessPanel({ onNotify }: { onNotify: Notify }) {
   const [saved, setSaved] = useState<AccessSettings | null>(null);
   const [form, setForm] = useState<Form | null>(null);
   /** A change the Hub refused because it would shut out the person making it. */
   const [lockout, setLockout] = useState<AccessChange | null>(null);
+  const [checked, setChecked] = useState<PublicAddressTest | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function act(run: () => Promise<AccessSettings>, done = '') {
@@ -184,17 +196,42 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
               provides that and passes visitors on to this Hub at port 8787.
             </p>
           </div>
-          <label class="field">
-            <span>Public address of this Hub</span>
-            <input
-              class="input mono"
-              type="url"
-              placeholder="https://skein.example.com"
-              value={form.public_url}
-              onInput={(e) => set({ public_url: (e.target as HTMLInputElement).value })}
-            />
+          <div class="field">
+            <label for="public-address">Public address of this Hub</label>
+            <div class="input-with-btn">
+              <input
+                id="public-address"
+                class="input mono"
+                type="url"
+                placeholder="https://skein.example.com"
+                value={form.public_url}
+                onInput={(e) => {
+                  set({ public_url: (e.target as HTMLInputElement).value });
+                  setChecked(null);
+                }}
+              />
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                disabled={busy || !form.public_url.trim()}
+                onClick={() => {
+                  setBusy(true);
+                  void api
+                    .testPublicAddress(form.public_url.trim())
+                    .then(setChecked, (err) => onNotify(signInError(err), 'error'))
+                    .finally(() => setBusy(false));
+                }}
+              >
+                Check
+              </button>
+            </div>
             <small class="quiet">Used in invite links and for signing in with GitHub, Google or Microsoft.</small>
-          </label>
+          </div>
+          {checked && (
+            <div class={checked.ok ? 'info-banner' : 'warning-banner'} role="status">
+              {CHECKS[checked.step]}
+            </div>
+          )}
           {list(
             'trusted_proxies',
             'Proxies this Hub believes',
@@ -264,6 +301,8 @@ function Blocked({
   busy: boolean;
   onUnblock: (ip: string, allow: boolean) => void;
 }) {
+  // The list tells what happened, so an address stays on it after it may come in again.
+  const [settled, setSettled] = useState<string[]>([]);
   // Newest first. One line per address and reason, however often it tried.
   const lines = [...new Map([...events].reverse().map((e) => [`${e.ip} ${e.reason}`, e])).values()].reverse().slice(0, 12);
   return (
@@ -279,12 +318,15 @@ function Blocked({
                 {[e.country, REASONS[e.reason] || e.reason, formatTimeAgo(e.at)].filter(Boolean).join(', ')}
               </small>
             </div>
-            {['auto_ban', 'ip_blocklist', 'ip_not_allowed'].includes(e.reason) && (
+            {['auto_ban', 'ip_blocklist', 'ip_not_allowed'].includes(e.reason) && !settled.includes(e.ip) && (
               <button
                 type="button"
                 class="btn btn-sm"
                 disabled={busy}
-                onClick={() => onUnblock(e.ip, e.reason === 'ip_not_allowed')}
+                onClick={() => {
+                  onUnblock(e.ip, e.reason === 'ip_not_allowed');
+                  setSettled([...settled, e.ip]);
+                }}
               >
                 {e.reason === 'ip_not_allowed' ? 'Allow' : 'Unblock'}
               </button>

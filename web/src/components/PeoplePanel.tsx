@@ -5,6 +5,7 @@ import type { Invite, OverviewProjectSummary, Person } from '../types';
 import { formatTimeAgo } from '../utils';
 import { signInError } from './Gate';
 import { ScopeFields } from './SharePanel';
+import { EmailSettings } from './EmailSettings';
 import { ConfirmButton } from './ui';
 
 interface PeoplePanelProps {
@@ -176,6 +177,7 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
           </ul>
         </section>
       )}
+      <EmailSettings onNotify={onNotify} />
     </>
   );
 }

@@ -444,6 +444,9 @@ export interface CreatedInvite {
   token: string;
   join_url: string;
   friend_prompt: string;
+  /** Only when it was to be sent by email. */
+  email_sent?: boolean;
+  email_error?: string;
 }
 
 export interface GuestSession {
@@ -501,6 +504,23 @@ export interface AccessChange extends Partial<AccessRules> {
   cloudflare?: Partial<CloudflareSettings> & { api_token?: string };
   /** Save it even if it shuts out the person saving it. */
   force?: boolean;
+}
+
+export interface PublicAddressTest {
+  ok: boolean;
+  step: 'ok' | 'invalid_url' | 'https_required' | 'dns_failed' | 'tls_failed' | 'unreachable' | 'wrong_service';
+}
+
+export interface EmailConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  security: 'starttls' | 'tls' | 'none';
+  username: string;
+  password_set: boolean;
+  from_address: string;
+  from_name: string;
+  last_test?: { ok: boolean; at: string; message: string };
 }
 
 export interface EncryptionStatus {

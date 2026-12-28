@@ -1273,6 +1273,10 @@ fieldset.plain legend {
   cursor: pointer;
 }
 
+.switch-row small {
+  display: block;
+}
+
 input[type='checkbox'],
 input[type='radio'] {
   flex-shrink: 0;

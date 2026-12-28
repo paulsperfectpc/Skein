@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api } from '../api';
+import { ApiError, api } from '../api';
 import { expiresIn } from '../guest';
 import type { CreatedInvite, Invite, InviteScopes, WireTier } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
@@ -32,10 +32,6 @@ const EXPIRY = [
   { label: '30 days', secs: 2592000 },
   { label: 'Never', secs: 0 },
 ];
-
-const ADDRESS_STORAGE = 'skein_public_url';
-const isPrivateHost = (url: string) =>
-  /^https?:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
 
 /** What somebody may do in one project. */
 export function ScopeFields({
@@ -80,16 +76,12 @@ export function ScopeFields({
 }
 
 export function SharePanel({ project, securityMode, inviteTick, onNotify }: SharePanelProps) {
-  const [address, setAddress] = useState(() => {
-    try {
-      return localStorage.getItem(ADDRESS_STORAGE) || '';
-    } catch {
-      return '';
-    }
-  });
   const [label, setLabel] = useState('');
+  /** Null while this Hub cannot send email. */
+  const [email, setEmail] = useState<string | null>(null);
+  const [needsHttps, setNeedsHttps] = useState(false);
   const [expiry, setExpiry] = useState(86400);
-  const [maxUses, setMaxUses] = useState(0);
+  const [maxUses, setMaxUses] = useState(1);
   const [tier, setTier] = useState<WireTier>('T1');
   const [scopes, setScopes] = useState(
     () => Object.fromEntries(SCOPES.map((s) => [s.id, s.on])) as unknown as InviteScopes
@@ -106,6 +98,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
   }, [project, inviteTick]);
 
   useEffect(() => setCreated(null), [project]);
+  useEffect(() => void api.getEmail().then((c) => c.enabled && setEmail(''), fail), []);
 
   async function act(run: () => Promise<void>) {
     setBusy(true);
@@ -121,14 +114,23 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
   const create = (e: Event) => {
     e.preventDefault();
     void act(async () => {
-      const made = await api.createInvite(project, {
-        label: label.trim(),
-        expires_in_secs: expiry,
-        max_uses: maxUses,
-        wire_tier: tier,
-        scopes,
-      });
+      setNeedsHttps(false);
+      const made = await api
+        .createInvite(project, {
+          label: label.trim(),
+          expires_in_secs: expiry,
+          max_uses: maxUses,
+          wire_tier: tier,
+          scopes,
+          email: email?.trim() || undefined,
+        })
+        .catch((err) => {
+          if (err instanceof ApiError && err.code === 'ERR:HTTPS_REQUIRED') return setNeedsHttps(true);
+          throw err;
+        });
+      if (!made) return;
       setCreated(made);
+      if (email) setEmail('');
       setInvites((prev) => [made.invite, ...prev.filter((i) => i.id !== made.invite.id)]);
       setLabel('');
     });
@@ -141,12 +143,6 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
       if (created?.invite.id === inv.id) setCreated(null);
       onNotify(`${inv.label} no longer has access`, 'ok');
     });
-
-  // The Hub builds links from the address it sees, which a friend may not be able to reach.
-  const base = address.trim().replace(/\/+$/, '');
-  const publicText = (text: string) =>
-    created && base ? text.split(new URL(created.join_url).origin).join(base) : text;
-  const link = created ? publicText(created.join_url) : '';
 
   async function copy(text: string, what: string) {
     const ok = await copyText(text);
@@ -223,28 +219,26 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
               <option value="T2">800 characters</option>
             </select>
           </div>
-          <div class="field">
-            <label for="share-address">Address of this Hub from outside (optional)</label>
-            <input
-              id="share-address"
-              class="input mono"
-              type="url"
-              pattern="https?://.+"
-              placeholder="https://skein.example.com"
-              value={address}
-              onInput={(e) => {
-                const v = (e.target as HTMLInputElement).value;
-                setAddress(v);
-                try {
-                  localStorage.setItem(ADDRESS_STORAGE, v);
-                } catch {
-                  // Ignore storage quota errors
-                }
-              }}
-            />
-          </div>
+          {email !== null && (
+            <div class="field">
+              <label for="share-email">Email address, to send them the link (optional)</label>
+              <input
+                id="share-email"
+                class="input"
+                type="email"
+                value={email}
+                onInput={(e) => setEmail((e.target as HTMLInputElement).value)}
+              />
+            </div>
+          )}
         </div>
         <ScopeFields legend="They can" scopes={scopes} onChange={setScopes} />
+        {needsHttps && (
+          <div class="warning-banner" role="alert">
+            Friends can only join over HTTPS, and this Hub has no such address yet. Set it up under{' '}
+            <a href="/settings/access">Access from outside</a>, then create the link.
+          </div>
+        )}
         <button type="submit" class="btn btn-primary" disabled={busy} style="align-self:flex-start">
           Create link
         </button>
@@ -254,21 +248,21 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
         <section class="card" aria-live="polite">
           <h2 class="card-title">The link for {created.invite.label} is ready</h2>
           <p class="card-subtitle">Copy it now. It is not stored, so it cannot be shown again.</p>
-          <pre class="prompt-box">{link}</pre>
-          {isPrivateHost(link) && (
-            <div class="warning-banner" style="margin:10px 0">
-              This link only works on your own network. Fill in the public address above to share it
-              further.
+          <pre class="prompt-box">{created.join_url}</pre>
+          {created.email_sent && <p class="card-subtitle">It is also on its way by email.</p>}
+          {created.email_error && (
+            <div class="warning-banner" style="margin:10px 0" role="alert">
+              The email was not sent, so give them the link yourself. {created.email_error}
             </div>
           )}
           <div class="pill-row" style="margin-top:10px">
-            <button type="button" class="btn btn-primary" onClick={() => void copy(link, 'the link')}>
+            <button type="button" class="btn btn-primary" onClick={() => void copy(created.join_url, 'the link')}>
               Copy link
             </button>
             <button
               type="button"
               class="btn"
-              onClick={() => void copy(publicText(created.friend_prompt), 'the prompt')}
+              onClick={() => void copy(created.friend_prompt, 'the prompt')}
             >
               Copy a prompt for their agent
             </button>
