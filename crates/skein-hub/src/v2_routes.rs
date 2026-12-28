@@ -1944,6 +1944,7 @@ async fn post_send(
     let path = format!("/api/v1/projects/{project}/send");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    crate::access_shield::check_agents_allowed(&state)?;
     let cleaned = redact_sensitive(&req.text).trim().to_string();
     if cleaned.is_empty() && req.files.is_empty() {
         return Err((
@@ -2321,6 +2322,7 @@ async fn create_wake(
     let path = format!("/api/v1/projects/{project}/wake");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    crate::access_shield::check_agents_allowed(&state)?;
     if req.prompt.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,

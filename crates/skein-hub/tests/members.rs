@@ -308,12 +308,74 @@ async fn the_owner_cannot_lock_themselves_out() {
     assert_eq!(status, 201);
     assert!(made["join_url"].as_str().unwrap().starts_with("https://skein.example.com/join#"));
 
-    // Pausing stops the work, not the owner's way back.
-    assert_eq!(call("PATCH", access, json!({"access_mode": "paused"})).await.0, 200);
-    assert_eq!(call("GET", "/api/v1/projects", Value::Null).await.0, 503);
-    assert_eq!(call("GET", "/api/v1/info", Value::Null).await.0, 200);
-    assert_eq!(call("PATCH", access, json!({"access_mode": "external"})).await.0, 200);
-    assert_eq!(call("GET", "/api/v1/projects", Value::Null).await.0, 200);
+    // "Only admins" means a signed-in admin. With just a key, nobody could switch it off again.
+    let r = call("PATCH", access, json!({"access_mode": "paused"})).await;
+    assert_eq!((r.0, r.1["code"].as_str()), (400, Some("ERR:LOCKOUT_GUARD")));
+    let _ = std::fs::remove_dir_all(tmp);
+}
+
+/// The owner keeps working, everyone else is out at once: friends, keys, and what is already connected.
+#[tokio::test]
+async fn only_admins_shuts_everyone_else_out() {
+    let tmp = std::env::temp_dir().join(format!("skein_only_admins_{}", uuid::Uuid::new_v4()));
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.security.mode = SecurityMode::Strict;
+    cfg.memory.provider = "deterministic".to_string();
+    let hub = start_hub(cfg).await.expect("start hub");
+    let db = &hub.state.db;
+    let base = format!("http://{}", hub.addr);
+    let as_caller = |header, value: String| Caller { http: Client::new(), base: base.clone(), header: (header, value) };
+    let browser = |id: &str| as_caller("Cookie", format!("skein_session={}", db.create_web_session(id, "test", "127.0.0.1").unwrap().1));
+    let nobody = as_caller("X-Test", "1".to_string());
+
+    let pw = hash_password("owner-test-password").unwrap();
+    let owner = browser(&db.create_owner_and_backup_users("Alex", &pw, &pw).unwrap().id);
+    assert!(owner.call("POST", "/api/v1/projects", json!({"slug": "garden", "name": "Garden"})).await.0.is_success());
+    let body = json!({"label": "Robin", "max_uses": 1, "scopes": {"can_read_board": true, "can_wake_runners": true}});
+    let link = owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].clone();
+    let body = json!({"token": link, "name": "Robin", "password": "friend-test-password"});
+    let robin = browser(nobody.call("POST", "/api/v1/invites/accept", body).await.1["user"]["id"].as_str().unwrap());
+    let body = json!({"label": "Guest", "scopes": {"can_read_board": true}});
+    let link = owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].clone();
+    let guest = as_caller("X-Skein-Invite", link.as_str().unwrap().to_string());
+    let code = owner.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+    let body = json!({"code": code["code"], "name": "Studio", "device_fp": "aaaaaaaaaa11", "projects": [{"slug": "garden", "can_edit": false}]});
+    let computer = nobody.call("POST", "/api/v1/computers/connect", body).await.1;
+    let agent = as_caller("X-Skein-Key", computer["api_key"].as_str().unwrap().to_string());
+    let admin_key = as_caller("X-Skein-Key", hub.state.admin_key.clone());
+    let hello = json!({"type": "hello", "runner_id": computer["computer_id"], "name": "Studio", "os": "macos", "projects": ["garden"], "agents": ["claude"], "status": "online"});
+    let mut worker = Live::open(&base, &agent, &hello).await;
+    assert_eq!(worker.next().await["type"], "welcome");
+
+    let board = "/api/v1/projects/garden/messages?sprint=s1";
+    let others = [("friend", &robin), ("guest link", &guest), ("agent", &agent), ("admin key", &admin_key)];
+    for (who, caller) in others {
+        assert_eq!(caller.get(board).await.0, 200, "{who} before");
+    }
+    let access = "/api/v1/settings/access";
+    assert_eq!(owner.call("PATCH", access, json!({"access_mode": "paused"})).await.0, 200);
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(2), worker.0.next()).await, Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_))))), "the worker's line is cut");
+    for (who, caller) in others {
+        for path in [board, "/api/v1/me", access] {
+            let (status, r) = caller.get(path).await;
+            assert_eq!((status.as_u16(), r["code"].as_str()), (503, Some("ERR:HUB_PAUSED")), "{who} {path}");
+        }
+    }
+    // Everyone still reaches the sign-in page, and the owner everything. Only agents do not start.
+    assert_eq!(nobody.get("/api/v1/info").await.0, 200);
+    for path in [board, "/api/v1/me", "/api/v1/people", access] {
+        assert_eq!(owner.get(path).await.0, 200, "owner {path}");
+    }
+    let (status, r) = owner.call("POST", "/api/v1/projects/garden/send", json!({"text": "hi", "targets": ["*"], "sprint": "s1"})).await;
+    assert_eq!((status.as_u16(), r["code"].as_str()), (503, Some("ERR:HUB_PAUSED")));
+
+    assert_eq!(owner.call("PATCH", access, json!({"access_mode": "external"})).await.0, 200);
+    for (who, caller) in others {
+        assert_eq!(caller.get(board).await.0, 200, "{who} after");
+    }
     let _ = std::fs::remove_dir_all(tmp);
 }
 

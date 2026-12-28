@@ -65,8 +65,13 @@ export function SignInSettings({ onNotify }: { onNotify: Notify }) {
       <section class="card">
         <h2 class="card-title">Sign-in</h2>
         <p class="card-subtitle">
-          Everyone can sign in with a name and password. Here you can also allow GitHub, Google or Microsoft. Only
-          people you invited get in, whichever way they use.
+          The standard way is a name and a password. The name can be an email address. It works everywhere and needs no
+          setup.
+        </p>
+        <p class="card-subtitle">
+          GitHub, Google and Microsoft are extra. Google and Microsoft need an address for this Hub with your own domain
+          and HTTPS, which you enter under Access from outside. GitHub also works without one, but then only in your own
+          network. Only people you invited get in, whichever way they use.
         </p>
       </section>
       {providers?.map((p) => (

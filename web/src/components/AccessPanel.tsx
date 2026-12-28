@@ -1,22 +1,35 @@
-import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, api } from '../api';
-import type { AccessChange, AccessMode, AccessSettings, CloudflareSettings, PublicAddressTest } from '../types';
+import type { AccessChange, AccessMode, AccessSettings, PublicAddressTest } from '../types';
 import { formatTimeAgo, splitList, waitText } from '../utils';
 import { signInError } from './Gate';
 
 type Notify = (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 
 const MODES: { id: AccessMode; label: string; hint: string }[] = [
-  { id: 'external', label: 'Everyone with an account', hint: 'From anywhere, over HTTPS. All others only see the sign-in page.' },
-  { id: 'local_only', label: 'Only this network', hint: 'Your home or office network, and Tailscale.' },
-  { id: 'ip_allowlist', label: 'This network, and addresses I allow', hint: 'Enter the addresses below.' },
-  { id: 'warp_only', label: 'Only through Cloudflare Access', hint: 'Cloudflare checks every visitor first. Needs the team domain below.' },
-  { id: 'paused', label: 'Nobody for now', hint: 'Friends and agents stop at once. You can still sign in and switch this back.' },
+  {
+    id: 'external',
+    label: 'Everyone with an account',
+    hint: 'From anywhere, over HTTPS. Passwords always work, and so do GitHub, Google and Microsoft once you set them up under Sign-in. All others only see the sign-in page.',
+  },
+  { id: 'local_only', label: 'Only this network', hint: 'Your home or office network, and Tailscale. Nobody from the internet.' },
+  { id: 'ip_allowlist', label: 'This network, and addresses I allow', hint: 'The same, plus addresses on the internet that you enter.' },
+  {
+    id: 'paused',
+    label: 'Only admins',
+    hint: 'You sign in and use everything as always. Friends and all agents, yours too, are out at once and until you change this.',
+  },
 ];
 
+/** No longer offered. A Hub that was set up this way keeps it until its owner picks something else. */
+const THROUGH_CLOUDFLARE: (typeof MODES)[number] = {
+  id: 'warp_only',
+  label: 'Only through Cloudflare Access',
+  hint: 'Set up earlier. It stays until you choose something else, and is not offered after that.',
+};
+
 const REASONS: Record<string, string> = {
-  hub_paused: 'the Hub was paused',
+  hub_paused: 'only admins were allowed',
   ip_blocklist: 'on your list of blocked addresses',
   auto_ban: 'too many failed sign-ins',
   geo_block: 'from a blocked country',
@@ -39,6 +52,7 @@ const typed = (s: AccessSettings) => ({
   geo_allow_countries: s.geo_allow_countries.join(', '),
   geo_block_countries: s.geo_block_countries.join(', '),
   auto_ban: s.auto_ban.enabled,
+  tunnel: s.cloudflare.tunnel_configured,
 });
 type Form = ReturnType<typeof typed>;
 
@@ -92,7 +106,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
   const set = (part: Partial<Form>) => setForm({ ...form, ...part });
   const before = typed(saved);
   const isChanged = (Object.keys(before) as (keyof Form)[]).some((k) => before[k] !== form[k]);
-  const behindCloudflare = saved.cloudflare.tunnel_configured;
+  const modes = saved.access_mode === 'warp_only' ? [...MODES, THROUGH_CLOUDFLARE] : MODES;
 
   function submit(e: Event) {
     e.preventDefault();
@@ -105,6 +119,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
       geo_allow_countries: splitList(form!.geo_allow_countries),
       geo_block_countries: splitList(form!.geo_block_countries),
       auto_ban: { ...saved!.auto_ban, enabled: form!.auto_ban },
+      cloudflare: { tunnel_configured: form!.tunnel },
     });
   }
 
@@ -170,13 +185,12 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
           )}
           <fieldset class="plain stack">
             <legend>Who can reach this Hub</legend>
-            {MODES.map((m) => (
+            {modes.map((m) => (
               <label class="switch-row" key={m.id}>
                 <input
                   type="radio"
                   name="access-mode"
                   checked={form.access_mode === m.id}
-                  disabled={m.id === 'warp_only' && !saved.cloudflare.team_domain}
                   onChange={() => set({ access_mode: m.id })}
                 />
                 <span>
@@ -186,6 +200,8 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
               </label>
             ))}
           </fieldset>
+          {form.access_mode === 'ip_allowlist' &&
+            list('ip_allowlist', 'Allowed addresses', 'One per line, like 203.0.113.7 or 203.0.113.0/24.')}
         </section>
 
         <section class="card stack">
@@ -244,15 +260,23 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             'Proxies this Hub believes',
             'The address your proxy has on the way to the Hub, one per line. Only a proxy on this list may tell the Hub who is visiting.'
           )}
+          <label class="switch-row">
+            <input
+              type="checkbox"
+              checked={form.tunnel}
+              onChange={(e) => set({ tunnel: (e.target as HTMLInputElement).checked })}
+            />
+            <span>
+              Visitors come through a Cloudflare Tunnel
+              <small class="quiet">Without this, the Hub cannot tell visitors behind a tunnel apart.</small>
+            </span>
+          </label>
         </section>
 
         <section class="card stack">
           <h2 class="card-title">Rules</h2>
-          <div class="form-grid">
-            {list('ip_allowlist', 'Allowed addresses', 'One per line, like 203.0.113.7 or 203.0.113.0/24.')}
-            {list('ip_blocklist', 'Blocked addresses', 'These never get in, whatever else you chose.')}
-          </div>
-          {behindCloudflare && (
+          {list('ip_blocklist', 'Blocked addresses', 'One per line. These never get in, whatever else you chose.')}
+          {form.tunnel && (
             <div class="form-grid">
               {countries('geo_allow_countries', 'Only allow these countries')}
               {countries('geo_block_countries', 'Block these countries')}
@@ -294,7 +318,6 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
       </form>
 
       <Blocked events={saved.recently_blocked} busy={busy} onUnblock={(ip, allow) => void act(() => api.unblock(ip, allow), `${ip} can come in again`)} />
-      <Cloudflare saved={saved.cloudflare} busy={busy} onChange={change} onAct={act} />
     </>
   );
 }
@@ -342,160 +365,5 @@ function Blocked({
         ))}
       </ul>
     </section>
-  );
-}
-
-function Cloudflare({
-  saved,
-  busy,
-  onChange,
-  onAct,
-}: {
-  saved: CloudflareSettings;
-  busy: boolean;
-  onChange: (body: AccessChange, done?: string) => Promise<void>;
-  onAct: (run: () => Promise<AccessSettings>) => Promise<void>;
-}) {
-  const [cf, setCf] = useState(saved);
-  const [token, setToken] = useState('');
-  useEffect(() => setCf(saved), [saved]);
-  const set = (part: Partial<CloudflareSettings>) => setCf({ ...cf, ...part });
-  const isChanged = !!token || (Object.keys(saved) as (keyof CloudflareSettings)[]).some((k) => saved[k] !== cf[k]);
-  const canSync = saved.api_token_configured && !!saved.zone_id && !isChanged;
-
-  const text = (key: 'team_domain' | 'aud' | 'zone_id', label: ComponentChildren, placeholder = '') => (
-    <label class="field">
-      <span>{label}</span>
-      <input
-        class="input mono"
-        autocomplete="off"
-        spellcheck={false}
-        placeholder={placeholder}
-        value={cf[key]}
-        onInput={(e) => set({ [key]: (e.target as HTMLInputElement).value })}
-      />
-    </label>
-  );
-  const check = (key: 'tunnel_configured' | 'always_use_https' | 'browser_integrity_check' | 'hsts_enabled', label: string) => (
-    <label class="switch-row">
-      <input type="checkbox" checked={cf[key]} onChange={(e) => set({ [key]: (e.target as HTMLInputElement).checked })} />
-      <span>{label}</span>
-    </label>
-  );
-
-  return (
-    <details class="card provider" open={saved.tunnel_configured}>
-      <summary>
-        <strong>Cloudflare</strong>
-        <span class="quiet">{saved.tunnel_configured ? 'In front of this Hub' : 'Not used'}</span>
-      </summary>
-      <form
-        class="stack"
-        onSubmit={(e) => {
-          e.preventDefault();
-          const { tunnel_configured, team_domain, aud, zone_id, always_use_https, browser_integrity_check, hsts_enabled } = cf;
-          void onChange({
-            cloudflare: {
-              tunnel_configured,
-              team_domain: team_domain.trim(),
-              aud: aud.trim(),
-              zone_id: zone_id.trim(),
-              always_use_https,
-              browser_integrity_check,
-              hsts_enabled,
-              security_level: cf.security_level,
-              min_tls_version: cf.min_tls_version,
-              ...(token && { api_token: token.trim() }),
-            },
-          }).then(() => setToken(''));
-        }}
-      >
-        <p class="card-subtitle">
-          A Cloudflare Tunnel gives this Hub an HTTPS address without opening a port on your router. Create the tunnel
-          in the Cloudflare dashboard and point it at <span class="mono">http://skein-hub:8787</span>. Then start the
-          connector with your tunnel token:
-        </p>
-        <pre class="prompt-box">CLOUDFLARE_TUNNEL_TOKEN=... docker compose --profile cloudflare up -d</pre>
-        {check('tunnel_configured', 'All visitors from outside come through Cloudflare')}
-        <div class="form-grid">
-          {text('team_domain', 'Team domain, for Cloudflare Access', 'myteam.cloudflareaccess.com')}
-          {text('aud', 'Audience tag of the Access application')}
-        </div>
-        <div class="form-grid">
-          {text('zone_id', 'Zone ID of your domain')}
-          <label class="field">
-            <span>API token that may edit zone settings</span>
-            <input
-              class="input mono"
-              type="password"
-              autocomplete="off"
-              placeholder={saved.api_token_configured ? 'Saved. Leave empty to keep it.' : ''}
-              value={token}
-              onInput={(e) => setToken((e.target as HTMLInputElement).value)}
-            />
-          </label>
-        </div>
-        <div class="form-grid">
-          <label class="field">
-            <span>How strict Cloudflare is with visitors</span>
-            <select
-              class="select"
-              value={cf.security_level}
-              onChange={(e) => set({ security_level: (e.target as HTMLSelectElement).value })}
-            >
-              <option value="essentially_off">Hardly at all</option>
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="under_attack">Under attack: check every visitor</option>
-            </select>
-          </label>
-          <label class="field">
-            <span>Oldest TLS version allowed</span>
-            <select
-              class="select"
-              value={cf.min_tls_version}
-              onChange={(e) => set({ min_tls_version: (e.target as HTMLSelectElement).value })}
-            >
-              <option value="1.2">1.2</option>
-              <option value="1.3">1.3</option>
-            </select>
-          </label>
-        </div>
-        {check('always_use_https', 'Send visitors from http to https')}
-        {check('hsts_enabled', 'Tell browsers to only use HTTPS here for a year')}
-        {check('browser_integrity_check', 'Turn away clients that look like bad bots')}
-        {cf.security_level === 'under_attack' && (
-          <div class="warning-banner">Agents and computers cannot pass that check. They lose their connection to this Hub.</div>
-        )}
-        {saved.last_sync_message && (
-          <div class={saved.last_sync_ok ? 'info-banner' : 'warning-banner'} role="status">
-            {saved.last_sync_message}
-            {saved.last_sync_at && `, ${formatTimeAgo(saved.last_sync_at)}`}
-          </div>
-        )}
-        <div class="pill-row form-end">
-          <button
-            type="button"
-            class="btn"
-            disabled={busy || !canSync}
-            onClick={() => void onAct(api.importFromCloudflare)}
-          >
-            Read from Cloudflare
-          </button>
-          <button
-            type="button"
-            class="btn"
-            disabled={busy || !canSync}
-            onClick={() => void onAct(api.sendToCloudflare)}
-          >
-            Send to Cloudflare
-          </button>
-          <button type="submit" class="btn btn-primary" disabled={busy || !isChanged}>
-            Save
-          </button>
-        </div>
-      </form>
-    </details>
   );
 }

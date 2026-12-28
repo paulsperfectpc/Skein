@@ -3,7 +3,7 @@
 //! Runs identically on Self-Hosted Hubs (including free Cloudflare Tunnel + Cloudflare WARP)
 //! and Skein Cloud (`/dashboard`). Enforces:
 //! - Real-caller IP & country extraction from trusted proxies (`CF-Connecting-IP`, `X-Forwarded-For`, `CF-IPCountry`)
-//! - Access modes: `local_only | external | ip_allowlist | warp_only | paused`
+//! - Access modes: `local_only | external | ip_allowlist | warp_only | paused` (`paused`: only admins)
 //! - IP blocklist (wins), IP allowlist, country/geo allow & block lists, automatic login-failure bans
 //! - Cloudflare Access / WARP RS256 JWT verification (`Cf-Access-Jwt-Assertion`) with cached JWKS
 //! - Live Cloudflare Zone Security API sync/import + portable JSON security profile export/import
@@ -30,6 +30,7 @@ use skein_core::{
     types::*,
 };
 
+use crate::auth_routes::read_session_cookie;
 use crate::guest::{api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
 
@@ -240,6 +241,26 @@ pub fn is_cloud_mode() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+/// "Only admins" is on and this is not an admin's browser. Keys do not count, agents carry them too.
+pub(crate) fn shut_out(state: &HubState, policy: &AccessPolicy, headers: &HeaderMap) -> bool {
+    policy.access_mode == "paused"
+        && !read_session_cookie(headers)
+            .and_then(|raw| state.db.authenticate_web_session(&raw).ok().flatten())
+            .is_some_and(|(user, _)| matches!(user.role.as_str(), "owner" | "backup"))
+}
+
+/// Agents do not start while only admins may use the Hub: their answer could not come back in.
+pub(crate) fn check_agents_allowed(state: &HubState) -> Result<(), ApiErr> {
+    if state.access_shield.policy.read().unwrap().access_mode != "paused" {
+        return Ok(());
+    }
+    Err(api_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ERR:HUB_PAUSED",
+        "agents are shut out right now, because only admins can use this Hub. Change it in Settings, Access from outside",
+    ))
+}
+
 /// The address the outermost trusted proxy saw. Proxies append on the right, so anything left of the
 /// first unknown address is what the caller wrote themselves.
 fn forwarded_for(headers: &HeaderMap, trusted: &[String]) -> Option<IpAddr> {
@@ -337,9 +358,17 @@ async fn refusal(
     let no = |reason, code, message: String| {
         Some(Refusal { reason, status: StatusCode::FORBIDDEN, code, message })
     };
+    // Everyone may load the page and sign in, so an admin can get in to change this.
+    let open_to_all = matches!(route, "/" | "/{*path}" | "/api/v1/info") || route.starts_with("/api/v1/auth/");
+    let only_admins = (!open_to_all && shut_out(state, policy, headers)).then(|| Refusal {
+        reason: "hub_paused",
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "ERR:HUB_PAUSED",
+        message: "only admins can use this Skein Hub right now".to_string(),
+    });
     // The way back in when everything else fails: a browser on the machine itself.
     if caller.ip.is_loopback() && !caller.forwarded {
-        return None;
+        return only_admins;
     }
 
     if caller.readable_on_the_way {
@@ -352,17 +381,8 @@ async fn refusal(
         );
     }
 
-    // While paused the owner can still load the page, sign in and switch the Hub back on.
-    let way_back = matches!(route, "/" | "/{*path}" | "/api/v1/info" | "/api/v1/me")
-        || route.starts_with("/api/v1/auth/")
-        || route.starts_with("/api/v1/settings/access");
-    if policy.access_mode == "paused" && !way_back {
-        return Some(Refusal {
-            reason: "hub_paused",
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "ERR:HUB_PAUSED",
-            message: "this Skein Hub is currently paused by its owner".to_string(),
-        });
+    if only_admins.is_some() {
+        return only_admins;
     }
 
     if ip_matches_any(caller.ip, &policy.ip_blocklist) {

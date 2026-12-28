@@ -617,7 +617,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
       setMessages((prev) => (prev.some((m) => String(m.id) === String(message.id)) ? prev : [...prev, message]));
       return true;
     } catch (err) {
-      notify(`Not sent. ${err instanceof Error ? err.message : 'The Hub did not answer'}`, 'error');
+      notify(`Not sent: ${err instanceof Error ? err.message : 'The Hub did not answer'}`, 'error');
       return false;
     }
   }

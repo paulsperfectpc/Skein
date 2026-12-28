@@ -7,7 +7,9 @@ import { DeviceSignIn } from './DeviceSignIn';
 import { SetupPage } from './SetupPage';
 import { Weave } from './Weave';
 
-type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | null;
+type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | 'only-admins' | null;
+
+const onlyAdmins = (err: unknown) => err instanceof ApiError && err.code === 'ERR:HUB_PAUSED';
 
 /** Decides what this browser sees: setup on a new Hub, sign-in, or the app. */
 export function Gate({
@@ -30,24 +32,53 @@ export function Gate({
       if (!auth) setShowing('key');
       return;
     }
-    const me = auth && (await api.me().catch(() => undefined));
+    const me = auth && (await api.me().catch((err) => err));
+    if (onlyAdmins(me)) return setShowing('only-admins');
     setShowing({ app: true, user: me?.user });
   }
 
   useEffect(() => {
     void look(false);
     const onRefused = () => void look(true);
+    // Anything between here and the Hub can answer 503, so ask the Hub itself whether this person is out.
+    const onOnlyAdmins = () => void api.me().catch((err) => onlyAdmins(err) && setShowing('only-admins'));
     window.addEventListener('skein-signed-out', onRefused);
-    return () => window.removeEventListener('skein-signed-out', onRefused);
+    window.addEventListener('skein-only-admins', onOnlyAdmins);
+    return () => {
+      window.removeEventListener('skein-signed-out', onRefused);
+      window.removeEventListener('skein-only-admins', onOnlyAdmins);
+    };
   }, []);
 
-  function enter(user: UserSummary) {
+  function enter() {
     forgetKey();
-    setShowing({ app: true, user });
+    void look(false);
   }
 
   if (!showing) return null;
   if (showing === 'key') return <KeyPage />;
+  if (showing === 'only-admins') {
+    return (
+      <GatePage>
+        <section class="card stack">
+          <h1 class="card-title">Only admins can use this Hub right now</h1>
+          <p class="card-subtitle">
+            Its owner closed it for everyone else. Your account and your projects are still there, so try again later.
+          </p>
+          <button type="button" class="btn btn-primary" onClick={() => window.location.reload()}>
+            Try again
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onClick={() => void api.signOut().finally(() => look(false))}
+          >
+            Sign in as an admin
+          </button>
+        </section>
+      </GatePage>
+    );
+  }
   if ('app' in showing) return <>{children(showing.user, (user) => setShowing({ app: true, user }))}</>;
   return showing.auth.state === 'setup' ? (
     <SetupPage onDone={enter} onTaken={() => look(false)} />
@@ -72,6 +103,7 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   'ERR:LOCKOUT_GUARD': 'Not saved. Read the warning below the rules.',
   'ERR:INVALID_CREDENTIALS': 'Name or password is wrong.',
   'ERR:BACKUP_LOCAL_ONLY': 'The backup password only works from the network of the Hub, or over Tailscale.',
+  'ERR:HUB_PAUSED': 'Only admins can use this Hub right now. Try again later, or ask its owner.',
   'ERR:NOT_INVITED': 'This account has no access to this Hub. Ask its owner for an invite.',
   'ERR:CODE_INVALID': 'This code is not right. Copy the newest one from the log.',
   'ERR:CODE_EXPIRED': 'This is no longer valid. Ask for a new one.',

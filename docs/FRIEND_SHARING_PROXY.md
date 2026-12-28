@@ -178,7 +178,8 @@ Give Traefik a fixed address too, as shown for BunkerWeb.
    CLOUDFLARE_TUNNEL_TOKEN=... docker compose --profile cloudflare up -d
    ```
 
-3. Follow the three steps above. The rest is in **Settings, Access from outside, Cloudflare**.
+3. Follow the three steps above. In **Settings, Access from outside**, also tick **Visitors come through a
+   Cloudflare Tunnel**.
 
 - Cloudflare ends the encryption, so it can read messages and keys.
 - The free plan takes uploads up to 100 MB.

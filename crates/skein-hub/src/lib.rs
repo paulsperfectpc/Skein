@@ -143,7 +143,10 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
             prev_online_runners = cur_online;
 
             // 2. 20-second unacked delivery -> automatic wake fallback
-            let due = state.db.due_fallback_deliveries(now).unwrap_or_default();
+            let due = match crate::access_shield::check_agents_allowed(&state) {
+                Ok(()) => state.db.due_fallback_deliveries(now).unwrap_or_default(),
+                Err(_) => Vec::new(),
+            };
             for mut dlv in due {
                 state.open(&dlv.project, [&mut dlv.text]);
                 let wake_prompt = crate::v2_routes::format_wake_prompt_with_files(

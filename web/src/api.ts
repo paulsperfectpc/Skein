@@ -230,8 +230,6 @@ export const api = {
   updateAccess: (change: AccessChange) => send<AccessSettings>('PATCH', '/api/v1/settings/access', change),
   unblock: (ip: string, allow: boolean) =>
     post<AccessSettings>('/api/v1/settings/access/unblock', { ip, add_to_allowlist: allow }),
-  sendToCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/sync', {}).then((r) => r.access),
-  importFromCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/import', {}).then((r) => r.access),
   testPublicAddress: (public_url: string) =>
     post<PublicAddressTest>('/api/v1/settings/access/test-public', { public_url }),
   getEmail: () => requestJson<EmailConfig>('/api/v1/settings/email'),
@@ -857,6 +855,8 @@ export class LiveStreamClient {
         `/api/v1/projects/${enc(this.project)}/events?sprint=${enc(this.sprint)}`,
         { signal: abort.signal }
       );
+      // Perhaps the owner just closed the Hub for everyone but admins.
+      if (res.status === 503) window.dispatchEvent(new Event('skein-only-admins'));
       if (!res.ok || !res.body) throw new ApiError(res.status, 'Live updates are not available');
       this.onState('sse');
       const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();

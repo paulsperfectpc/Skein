@@ -480,6 +480,9 @@ enum Listener {
 }
 
 fn listener(state: &HubState, headers: &HeaderMap) -> Listener {
+    if crate::access_shield::shut_out(state, &state.access_shield.policy.read().unwrap(), headers) {
+        return Listener::Gone;
+    }
     let projects_of = |user: &UserSummary| {
         Listener::Only(user.projects.iter().filter_map(|p| member_invite(user, &p.slug)).collect())
     };

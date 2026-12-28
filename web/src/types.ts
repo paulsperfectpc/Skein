@@ -466,18 +466,6 @@ export type AccessMode = 'external' | 'local_only' | 'ip_allowlist' | 'warp_only
 
 export interface CloudflareSettings {
   tunnel_configured: boolean;
-  team_domain: string;
-  aud: string;
-  zone_id: string;
-  api_token_configured: boolean;
-  security_level: string;
-  min_tls_version: string;
-  always_use_https: boolean;
-  browser_integrity_check: boolean;
-  hsts_enabled: boolean;
-  last_sync_at?: string;
-  last_sync_ok?: boolean;
-  last_sync_message: string;
 }
 
 interface AccessRules {
@@ -501,7 +489,7 @@ export interface AccessSettings extends AccessRules {
 }
 
 export interface AccessChange extends Partial<AccessRules> {
-  cloudflare?: Partial<CloudflareSettings> & { api_token?: string };
+  cloudflare?: Partial<CloudflareSettings>;
   /** Save it even if it shuts out the person saving it. */
   force?: boolean;
 }
