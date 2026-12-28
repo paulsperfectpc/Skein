@@ -163,4 +163,7 @@ test('with accounts, only your own messages are yours', () => {
   assert.deepEqual([m('usr_1'), m('usr_2'), m(), m('usr_1', 'agent')].map((x) => isMine(x, owner)), [true, false, true, false]);
   assert.deepEqual([m('usr_1'), m('usr_2'), m()].map((x) => isMine(x, friend)), [false, true, false]);
   assert.equal(isMine(m()), true);
+  // The Hub sends a friend's messages with the type `guest`.
+  assert.deepEqual([m('usr_2', 'guest'), m('usr_1', 'guest'), m(undefined, 'guest')].map((x) => isMine(x, friend)), [true, false, false]);
+  assert.equal(isMine(m('usr_2', 'guest'), owner), false);
 });

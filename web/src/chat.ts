@@ -81,7 +81,7 @@ function cleanText(m: Message): string {
 
 /** Messages from before accounts belong to the owner of the Hub, who was the only person then. */
 export const isMine = (m: Message, user?: UserSummary) =>
-  m.sender_type === 'human' && (!user || (m.user_id ? m.user_id === user.id : user.role !== 'member'));
+  isPerson(m) && (user && m.user_id ? m.user_id === user.id : m.sender_type === 'human' && user?.role !== 'member');
 
 /**
  * Splits the board into the conversation (people, and agents talking to people or to everyone)

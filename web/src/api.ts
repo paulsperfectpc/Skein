@@ -101,9 +101,10 @@ export function setStoredAuth(apiKey: string, deviceFp: string): void {
 /** An account replaces the key this browser may have kept. Both at once would make signing out useless. */
 export const forgetKey = () => setStoredAuth('', getStoredAuth().deviceFp);
 
-function buildHeaders(extra?: Record<string, string>): HeadersInit {
+function buildHeaders(path: string, extra?: Record<string, string>): HeadersInit {
   const headers: Record<string, string> = { ...(extra || {}) };
   if (isGuestPage) {
+    if (SIGN_IN_PATHS.test(path)) return headers;
     headers['X-Skein-Invite'] = getInvite();
     return headers;
   }
@@ -120,7 +121,7 @@ const SIGN_IN_PATHS = /^\/api\/v1\/(auth|setup|info|me|invites\/accept)(\/|$)/;
 async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, {
     ...init,
-    headers: buildHeaders(init?.headers as Record<string, string>),
+    headers: buildHeaders(path, init?.headers as Record<string, string>),
   });
   if (res.status !== 401 || SIGN_IN_PATHS.test(path)) return res;
   if (!isGuestPage) window.dispatchEvent(new Event('skein-signed-out'));
