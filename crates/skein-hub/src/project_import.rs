@@ -347,6 +347,33 @@ async fn read_import_upload(
     })
 }
 
+fn map_import_err(err: ProjectImportError) -> ApiErr {
+    match err {
+        ProjectImportError::TooLarge(max) => api_err(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "ERR:TOO_LARGE",
+            format!("export file exceeds {} MiB", max / (1024 * 1024)),
+        ),
+        ProjectImportError::BadSchema(msg) => {
+            api_err(StatusCode::BAD_REQUEST, "ERR:BAD_SCHEMA", msg)
+        }
+        ProjectImportError::InvalidData(msg) => {
+            api_err(StatusCode::BAD_REQUEST, "ERR:INVALID_EXPORT", msg)
+        }
+        ProjectImportError::ProjectExists(slug) => api_err(
+            StatusCode::CONFLICT,
+            "ERR:PROJECT_EXISTS",
+            format!("project '{slug}' already exists"),
+        ),
+        ProjectImportError::ProjectDeleted(slug) => api_err(
+            StatusCode::GONE,
+            "ERR:PROJECT_DELETED",
+            format!("Project '{slug}' was deleted. Only an owner can re-import that project name."),
+        ),
+        ProjectImportError::Other(e) => err_500(e),
+    }
+}
+
 /// Imports a single-project `skein.export.v1` JSON file (raw body or multipart field `file`)
 /// into a brand-new project with a free slug. Never writes into an existing project, never
 /// wakes agents, never imports foreign vectors, does all CPU work outside the DB lock, and only
@@ -384,35 +411,19 @@ async fn import_project(
     };
 
     let st = state.clone();
-    let result = tokio::task::spawn_blocking(move || {
+    let caller_is_admin = ctx.is_admin;
+    let result = tokio::task::spawn_blocking(move || -> std::result::Result<ProjectImportResult, ApiErr> {
         // Parse, validate, serialize JSON fields, parse plan sections, and seal every text
         // BEFORE taking dek_lock or the SQLite connection lock!
-        let prepared = prepare_project_import(&st.master_key, &received.bytes, &opts)?;
+        let prepared = prepare_project_import(&st.master_key, &received.bytes, &opts).map_err(map_import_err)?;
         drop(received.bytes);
         let _no_rotation = st.dek_lock.read().unwrap();
-        st.db.commit_prepared_import(prepared)
+        st.db
+            .commit_prepared_import_with_policy(prepared, caller_is_admin)
+            .map_err(map_import_err)
     })
     .await
-    .map_err(err_500)?
-    .map_err(|err| match err {
-        ProjectImportError::TooLarge(max) => api_err(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "ERR:TOO_LARGE",
-            format!("export file exceeds {} MiB", max / (1024 * 1024)),
-        ),
-        ProjectImportError::BadSchema(msg) => {
-            api_err(StatusCode::BAD_REQUEST, "ERR:BAD_SCHEMA", msg)
-        }
-        ProjectImportError::InvalidData(msg) => {
-            api_err(StatusCode::BAD_REQUEST, "ERR:INVALID_EXPORT", msg)
-        }
-        ProjectImportError::ProjectExists(slug) => api_err(
-            StatusCode::CONFLICT,
-            "ERR:PROJECT_EXISTS",
-            format!("project '{slug}' already exists"),
-        ),
-        ProjectImportError::Other(e) => err_500(e),
-    })?;
+    .map_err(err_500)??;
 
     state
         .audit(

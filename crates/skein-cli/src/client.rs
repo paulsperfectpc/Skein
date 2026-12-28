@@ -195,6 +195,18 @@ impl SkeinClient {
     }
 
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<Value> {
+        let (status, val) = self.post_json_with_status(path, body).await?;
+        if !status.is_success() {
+            bail!("HTTP {status}: {val}");
+        }
+        Ok(val)
+    }
+
+    pub async fn post_json_with_status(
+        &self,
+        path: &str,
+        body: &Value,
+    ) -> Result<(reqwest::StatusCode, Value)> {
         let base = self.cfg.hub_url.trim_end_matches('/');
         let clean_path = path.split('?').next().unwrap_or(path);
         let bytes = serde_json::to_vec(body)?;
@@ -210,10 +222,7 @@ impl SkeinClient {
             .with_context(|| format!("POST {base}{path}"))?;
         let status = resp.status();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            bail!("HTTP {status}: {val}");
-        }
-        Ok(val)
+        Ok((status, val))
     }
 
     pub async fn patch_json(&self, path: &str, body: &Value) -> Result<Value> {

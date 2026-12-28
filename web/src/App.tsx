@@ -455,6 +455,20 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
           void refreshOverview();
           break;
         }
+        case 'messages_pruned': {
+          void loadWorkspace();
+          break;
+        }
+        case 'project_deleted': {
+          const gone = (env.data as { project?: string } | undefined)?.project;
+          if (gone && gone === project) {
+            const fallback = projects.find((p) => p.slug !== gone)?.slug;
+            if (fallback) selectProject(fallback, 'home');
+            else selectView('projects');
+          }
+          void loadWorkspace();
+          break;
+        }
         case 'git_updated': {
           void refreshGit();
           void refreshOverview();
@@ -918,6 +932,16 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               onImportedProject={(slug) => {
                 void loadWorkspace();
                 selectProject(slug);
+              }}
+              onDeletedProject={(deletedSlug) => {
+                const fallback = projects.find((p) => p.slug !== deletedSlug)?.slug;
+                setProjectSection('general');
+                if (fallback) {
+                  selectProject(fallback, 'home');
+                } else {
+                  selectView('projects');
+                }
+                void loadWorkspace();
               }}
               onNotify={notify}
               activity={

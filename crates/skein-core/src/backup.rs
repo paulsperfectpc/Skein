@@ -73,6 +73,7 @@ const TABLES: &[Table] = &[
     // A provider without its secret cannot sign anybody in, so it waits until the secret is there again.
     Table { name: "auth_providers", sealed: &[], instead: &[("enabled", "0"), ("secret_enc", "''"), ("last_test_ok", "0")] },
     all("projects"),
+    all("deleted_projects"),
     Table {
         name: "project_settings",
         sealed: &[],
@@ -110,8 +111,7 @@ const TABLES: &[Table] = &[
 ];
 
 /// Everything else, and why. A test makes sure that no table is forgotten.
-#[cfg(test)]
-const LEFT_OUT: &[(&str, &str)] = &[
+pub(crate) const LEFT_OUT: &[(&str, &str)] = &[
     ("project_keys", "keys: the new Hub makes its own"),
     ("devices", "keys of computers and agents"),
     ("computer_codes", "codes to connect a computer"),
@@ -128,8 +128,26 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("observation_vectors", "the Hub makes them again"),
     ("scratch_objects", "comes with the files"),
     ("hub_settings", "has keys: what may move is in the manifest"),
+    ("pending_deletes", "cleanup still waiting on this Hub for NATS or files"),
     ("sqlite_sequence", "SQLite's own"),
 ];
+
+/// Every table listed in `TABLES` or `LEFT_OUT` that carries a `project` column, excluding
+/// `audit_events` (audit trails are append-only and never erased when a project is deleted).
+/// Single source of truth shared between backup and project deletion.
+pub fn project_scoped_tables(conn: &Connection) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for name in TABLES.iter().map(|t| t.name).chain(LEFT_OUT.iter().map(|(n, _)| *n)) {
+        if name == "audit_events" || name == "sqlite_sequence" {
+            continue;
+        }
+        let cols = columns_of(conn, name)?;
+        if cols.iter().any(|c| c == "project") {
+            out.push(name.to_string());
+        }
+    }
+    Ok(out)
+}
 
 /// What the file has from `hub_settings`. Access rules are left out on purpose: they are about the old
 /// network, and in a new one they could lock everybody out.
@@ -693,7 +711,7 @@ impl SkeinDb {
     /// Whether nobody has done anything on this Hub yet. Only then a backup may take its place.
     pub fn is_untouched(&self) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
-        for table in ["users", "messages", "tasks", "plans", "observations", "user_prompts", "scratch_objects", "devices", "project_invites"] {
+        for table in ["users", "messages", "tasks", "plans", "observations", "user_prompts", "scratch_objects", "devices", "project_invites", "deleted_projects"] {
             if conn.query_row(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), [], |r| r.get::<_, bool>(0))? {
                 return Ok(false);
             }
@@ -1016,5 +1034,209 @@ mod tests {
         let projects = again.list_project_slugs().unwrap();
         assert!(projects.contains(&"afterwards".to_string()) && projects.contains(&"sealed".to_string()));
         assert!(!path.exists() && !home.join("restore.sqlite3-wal").exists());
+    }
+
+    #[test]
+    fn t40_delete_project_clears_every_table_except_audit_keeps_other_byte_for_byte_and_frees_pages() {
+        let path = dir().join("t40_full.sqlite3");
+        let db = full_hub(&path);
+        // Add non-`project`-column child rows (plan_sections, invite_uses) and per-project hub_settings
+        // plus real FTS5-indexed observations/prompts/summaries for both projects.
+        {
+            let conn = db.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO plans (id, project, sprint, version, title, format, sha256, bytes, content, created_at)
+                 VALUES ('plan_open', 'open', 's1', 1, 'Open Plan', 'md', 'h1', 10, '# Open', '2026-01-01T00:00:00Z'),
+                        ('plan_sealed', 'sealed', 's1', 1, 'Sealed Plan', 'md', 'h2', 10, '# Sealed', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO plan_sections (plan_id, idx, slug, level, heading, est_tokens, content)
+                 VALUES ('plan_open', 0, 'open-sec', 1, 'Open', 5, 'keep open section'),
+                        ('plan_sealed', 0, 'sealed-sec', 1, 'Sealed', 5, 'delete sealed section')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO project_invites (id, project, label, token_prefix, token_hash, scopes_json, wire_tier, max_uses, use_count, created_by, created_at)
+                 VALUES ('inv_open', 'open', 'O', 'skn_inv_o', 'ho', '{}', 'T1', 5, 1, 'u', '2026-01-01T00:00:00Z'),
+                        ('inv_sealed', 'sealed', 'S', 'skn_inv_s', 'hs', '{}', 'T1', 5, 1, 'u', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO invite_uses (invite_id, user_id) VALUES ('inv_open', 'u_open'), ('inv_sealed', 'u_sealed')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO hub_settings (name, value)
+                 VALUES ('github_token/open', '\"gh_open\"'),
+                        ('previous_key/open', '\"pk_open\"'),
+                        ('github_token/sealed', '\"gh_sealed\"'),
+                        ('previous_key/sealed', '\"pk_sealed\"')",
+                [],
+            )
+            .unwrap();
+            // Insert distinctive FTS-searchable observations and bulk messages to verify freed pages.
+            conn.execute(
+                "INSERT INTO observations (memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, created_at_epoch)
+                 VALUES ('ms_o', 'open', 'A', 'note', 'KeepOpenNeedle', '', '[]', 'open body', '[]', '[]', '[]', 1000),
+                        ('ms_s', 'sealed', 'A', 'note', 'DeleteSealedNeedle', '', '[]', 'sealed body', '[]', '[]', '[]', 1000)",
+                [],
+            )
+            .unwrap();
+            let big = "x".repeat(4000);
+            for i in 0..80 {
+                conn.execute(
+                    "INSERT INTO messages (project, sprint, sender, recipient, kind, tag, tier, text, created_at)
+                     VALUES ('sealed', 's1', 'A', 'All', 'handoff', '', 'T1', ?1, '2025-01-01T00:00:00Z')",
+                    rusqlite::params![format!("{big}-{i}")],
+                )
+                .unwrap();
+            }
+        }
+
+        let (live_before, _, _) = db.live_database_bytes().unwrap();
+
+        // Snapshot every table's rows that belong to `open` (or are global) before deleting `sealed`.
+        let all_tables = {
+            let conn = db.conn.lock().unwrap();
+            tables(&conn)
+        };
+        let mut open_rows_before: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for t in &all_tables {
+            if matches!(t.as_str(), "sqlite_sequence" | "deleted_projects" | "pending_deletes") {
+                continue;
+            }
+            let rows: Vec<String> = dump(&db, &OLD, t)
+                .into_iter()
+                .filter(|line| {
+                    !line.contains("project=Text(\"sealed\")")
+                        && !line.contains("slug=Text(\"sealed\")")
+                        && !line.contains("plan_id=Text(\"plan_sealed\")")
+                        && !line.contains("invite_id=Text(\"inv_sealed\")")
+                        && !line.contains("name=Text(\"github_token/sealed\")")
+                        && !line.contains("name=Text(\"previous_key/sealed\")")
+                })
+                .collect();
+            open_rows_before.insert(t.clone(), rows);
+        }
+
+        let summary = db.delete_project("sealed", false).unwrap();
+        assert_eq!(summary.slug, "sealed");
+        assert!(!summary.files.is_empty(), "must return scratch_objects handles for file deletion");
+        assert!(db.is_project_deleted("sealed").unwrap());
+
+        // 1. Every table (except append-only audit_events) has ZERO rows for `sealed`, and `open` is byte-for-byte identical.
+        for t in &all_tables {
+            if matches!(t.as_str(), "sqlite_sequence" | "deleted_projects" | "pending_deletes") {
+                continue;
+            }
+            let after = dump(&db, &OLD, t);
+            if t != "audit_events" {
+                for row in &after {
+                    assert!(!row.contains("project=Text(\"sealed\")"), "leftover sealed row in {t}: {row}");
+                    assert!(!row.contains("slug=Text(\"sealed\")"), "leftover sealed slug in {t}: {row}");
+                    assert!(!row.contains("plan_id=Text(\"plan_sealed\")"), "leftover plan_sections row: {row}");
+                    assert!(!row.contains("invite_id=Text(\"inv_sealed\")"), "leftover invite_uses row: {row}");
+                    assert!(!row.contains("github_token/sealed"), "leftover github_token in hub_settings: {row}");
+                    assert!(!row.contains("previous_key/sealed"), "leftover previous_key in hub_settings: {row}");
+                }
+                assert_eq!(after, open_rows_before[t], "non-deleted rows changed in table {t}");
+            } else {
+                // Audit log stays intact (never erased on delete).
+                assert!(after.iter().any(|r| r.contains("project=Text(\"sealed\")")));
+            }
+        }
+
+        // 2. FTS5 search indexes pass integrity-check and deleted tokens are gone while `open` stays searchable.
+        {
+            let conn = db.conn.lock().unwrap();
+            for fts in ["observations_fts", "user_prompts_fts", "session_summaries_fts"] {
+                conn.execute(&format!("INSERT INTO {fts}({fts}) VALUES('integrity-check')"), [])
+                    .unwrap_or_else(|e| panic!("{fts} integrity-check failed: {e}"));
+            }
+            let sealed_hits: i64 = conn
+                .query_row("SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH 'DeleteSealedNeedle'", [], |r| r.get(0))
+                .unwrap();
+            let open_hits: i64 = conn
+                .query_row("SELECT COUNT(*) FROM observations_fts WHERE observations_fts MATCH 'KeepOpenNeedle'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(sealed_hits, 0, "FTS5 must drop deleted project's tokens");
+            assert_eq!(open_hits, 1, "FTS5 must preserve other project's tokens");
+        }
+
+        // 3. Freed SQLite pages count as room (live_bytes drops without running VACUUM).
+        let (live_after, _, free_after) = db.live_database_bytes().unwrap();
+        assert!(free_after > 0, "deleting bulk rows must produce freelist pages");
+        assert!(live_after < live_before, "live bytes must drop ({live_after} < {live_before})");
+
+        // 4. deleted_projects marker survives full backup & restore.
+        let backup_bytes = write(&db);
+        let (restored, _) = read(&backup_bytes, PASSWORD, FILES, 7919).unwrap();
+        assert!(restored.is_project_deleted("sealed").unwrap());
+
+        // 5. Deleting "default" does NOT bring it back on DB reopen, and deleting the last project is refused.
+        db.delete_project("default", false).unwrap();
+        drop(db);
+        let reopened = SkeinDb::open_encrypted(&path, &OLD).unwrap();
+        let slugs = reopened.list_project_slugs().unwrap();
+        assert_eq!(slugs, vec!["open".to_string()], "deleted 'default' must NOT come back on reopen");
+        assert!(matches!(reopened.delete_project("open", false), Err(crate::db::DbError::LastProject(_))));
+    }
+
+    #[test]
+    fn t40_delete_project_recovers_when_existing_db_fts_index_is_out_of_step() {
+        let path = dir().join("t40_fts_drift.sqlite3");
+        let db = SkeinDb::open_encrypted(&path, &OLD).unwrap();
+        db.create_project_explicit("drifted", Some("Drifted"), WireTier::T1, "").unwrap();
+        {
+            let conn = db.conn.lock().unwrap();
+            // Simulate an older DB whose observations_fts drifted out of step with observations.
+            conn.execute_batch("DROP TRIGGER obs_ai; DROP TRIGGER obs_ad;").unwrap();
+            conn.execute(
+                "INSERT INTO observations (memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, created_at_epoch)
+                 VALUES ('ms1', 'drifted', 'A', 'note', 'UnindexedNote', '', '[]', 'body', '[]', '[]', '[]', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        drop(db);
+
+        // Reopen installs obs_ad trigger on the existing DB; delete MUST NOT fail on the out-of-step row.
+        let reopened = SkeinDb::open_encrypted(&path, &OLD).unwrap();
+        reopened.delete_project("drifted", false).unwrap();
+        assert!(reopened.is_project_deleted("drifted").unwrap());
+        let conn = reopened.conn.lock().unwrap();
+        conn.execute("INSERT INTO observations_fts(observations_fts) VALUES('integrity-check')", [])
+            .unwrap();
+    }
+
+    #[test]
+    fn t40_import_from_claude_mem_clears_deleted_project_marker() {
+        let work = dir();
+        let db = SkeinDb::open_encrypted(&work.join("skein.sqlite3"), &OLD).unwrap();
+        db.create_project_explicit("revive-cm", Some("Revive"), WireTier::T1, "").unwrap();
+        db.delete_project("revive-cm", false).unwrap();
+        assert!(db.is_project_deleted("revive-cm").unwrap());
+
+        let cm = work.join("claude-mem.db");
+        let src = rusqlite::Connection::open(&cm).unwrap();
+        src.execute_batch(
+            "CREATE TABLE sdk_sessions (content_session_id TEXT, memory_session_id TEXT, project TEXT, user_prompt TEXT, started_at TEXT, started_at_epoch INTEGER, completed_at TEXT, completed_at_epoch INTEGER, status TEXT, prompt_counter INTEGER);
+             CREATE TABLE user_prompts (content_session_id TEXT, prompt_number INTEGER, prompt_text TEXT, created_at TEXT, created_at_epoch INTEGER);
+             CREATE TABLE observations (memory_session_id TEXT, project TEXT, type TEXT, title TEXT, subtitle TEXT, facts TEXT, narrative TEXT, concepts TEXT, files_read TEXT, files_modified TEXT, prompt_number INTEGER, discovery_tokens INTEGER, created_at TEXT, created_at_epoch INTEGER);
+             CREATE TABLE session_summaries (memory_session_id TEXT, project TEXT, request TEXT, investigated TEXT, learned TEXT, completed TEXT, next_steps TEXT, files_read TEXT, files_edited TEXT, notes TEXT, prompt_number INTEGER, discovery_tokens INTEGER, created_at TEXT, created_at_epoch INTEGER);
+             INSERT INTO sdk_sessions VALUES ('cs1','ms1','revive-cm','hi','2026-01-01T00:00:00Z',1000,NULL,NULL,'active',1);",
+        )
+        .unwrap();
+        drop(src);
+
+        let (s, _, _, _) = db.import_from_claude_mem(&cm).unwrap();
+        assert_eq!(s, 1);
+        assert!(!db.is_project_deleted("revive-cm").unwrap());
+        assert!(db.project_exists("revive-cm").unwrap());
     }
 }

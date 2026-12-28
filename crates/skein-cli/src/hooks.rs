@@ -207,8 +207,8 @@ pub async fn run_hook(
     // Send what is still waiting from before, but never let the agent wait long for it.
     let _ = tokio::time::timeout(Duration::from_millis(1500), flush_spool(&fast_client, &hub)).await;
 
-    match fast_client.post_json(&path, &payload).await {
-        Ok(resp) => {
+    match fast_client.post_json_with_status(&path, &payload).await {
+        Ok((status, resp)) if status.is_success() => {
             let pending_chat: Vec<String> = resp
                 .get("pending_messages")
                 .and_then(|v| v.as_array())
@@ -275,8 +275,14 @@ pub async fn run_hook(
                 }
             }
         }
-        Err(_) => {
-            // Offline spool: never block or fail the IDE hook!
+        Ok((status, _)) if should_drop_spooled_status(status) => {
+            // Permanent client/deleted/too-large rejection (400/410/413): drop cleanly, never spool.
+            if is_antigravity {
+                println!("{{}}");
+            }
+        }
+        Ok(_) | Err(_) => {
+            // Offline, auth/rate-limit, 507 full DB, or transient error: spool to retry later!
             let _ = spool_event(&hub, &path, &payload);
             if is_antigravity {
                 println!("{{}}");
@@ -312,7 +318,13 @@ fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> {
+/// Only drop a spooled hook on permanent client rejections (400, 410, 413).
+/// Never drop on 401, 403, 404, 408, 429, 507 (full DB), or 5xx: those conditions can pass.
+pub(crate) fn should_drop_spooled_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 400 | 410 | 413)
+}
+
+pub(crate) async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> {
     let dir = hub.join("spool");
     if !dir.exists() {
         return Ok(());
@@ -331,10 +343,13 @@ async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> {
                         // Written by an older version. The file name is unique and stays the same.
                         pl["event_id"] = json!(path.file_stem().map(|n| n.to_string_lossy()));
                     }
-                    if client.post_json(ep, &pl).await.is_ok() {
-                        let _ = std::fs::remove_file(&path);
-                    } else {
-                        break;
+                    match client.post_json_with_status(ep, &pl).await {
+                        Ok((status, _)) if status.is_success() || should_drop_spooled_status(status) => {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                        Ok(_) | Err(_) => {
+                            break;
+                        }
                     }
                 }
             }
@@ -347,4 +362,62 @@ fn atty_stdin() -> bool {
     // Check if stdin is a TTY using crossterm
     use crossterm::tty::IsTty;
     io::stdin().is_tty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn flush_spool_drops_only_2xx_400_410_413_and_keeps_transient_or_507() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
+                    let code: u16 = path.rsplit('/').next().and_then(|s| s.parse().ok()).unwrap_or(500);
+                    let resp = format!(
+                        "HTTP/1.1 {code} Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let hub_dir = std::env::temp_dir().join(format!("skein_spool_test_{}", uuid::Uuid::new_v4()));
+        let spool_dir = hub_dir.join("spool");
+        std::fs::create_dir_all(&spool_dir).unwrap();
+
+        let cfg = ClientConfig {
+            hub_url: format!("http://{addr}"),
+            ..ClientConfig::default()
+        };
+        let client = SkeinClient::from_config(cfg);
+
+        // 2xx, 400, 410, 413 must ALL be dropped cleanly without blocking later files.
+        for (i, code) in [200u16, 400, 410, 413].into_iter().enumerate() {
+            let f = spool_dir.join(format!("0{i}-{code}.json"));
+            std::fs::write(&f, serde_json::to_vec(&json!({ "path": format!("/status/{code}"), "payload": {} })).unwrap()).unwrap();
+        }
+        flush_spool(&client, &hub_dir).await.unwrap();
+        assert_eq!(std::fs::read_dir(&spool_dir).unwrap().count(), 0, "200/400/410/413 must be dropped");
+
+        // 401, 403, 404, 408, 429, 500, 503, 507 must NEVER be dropped.
+        for code in [401u16, 403, 404, 408, 429, 500, 503, 507] {
+            let f = spool_dir.join(format!("keep-{code}.json"));
+            std::fs::write(&f, serde_json::to_vec(&json!({ "path": format!("/status/{code}"), "payload": {} })).unwrap()).unwrap();
+            flush_spool(&client, &hub_dir).await.unwrap();
+            assert!(f.exists(), "HTTP {code} must keep spooled event for later retry");
+            std::fs::remove_file(&f).unwrap();
+        }
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&hub_dir);
+    }
 }

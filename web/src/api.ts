@@ -304,6 +304,27 @@ export const api = {
 
   // 5.2 Projects & Sprints
   listProjects: () => requestJson<{ projects: Project[] }>('/api/v1/projects'),
+  deleteProject: (project: string, confirm: string) =>
+    send<{
+      deleted: boolean;
+      pending_cleanup?: boolean;
+      nats_pending?: boolean;
+      files_pending?: number;
+      nats_purged: boolean;
+      files_deleted: number;
+      project: string;
+      name: string;
+      warning?: string;
+    }>('DELETE', `/api/v1/projects/${enc(project)}`, { confirm }),
+  previewPruneMessages: (project: string, olderThanDays: 30 | 90 | 365) =>
+    requestJson<{ project: string; older_than_days: number; cutoff: string; count: number }>(
+      `/api/v1/projects/${enc(project)}/messages/prune?older_than_days=${olderThanDays}`
+    ),
+  pruneMessages: (project: string, olderThanDays: 30 | 90 | 365) =>
+    send<{ project: string; older_than_days: number; cutoff: string; deleted: number }>(
+      'DELETE',
+      `/api/v1/projects/${enc(project)}/messages?older_than_days=${olderThanDays}`
+    ),
   createProject: (body: CreateProjectPayload) =>
     requestJson<{ project: Project; agents?: ProjectAgent[]; skills_bootstrapped?: number }>(
       '/api/v1/projects',

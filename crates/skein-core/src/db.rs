@@ -18,8 +18,31 @@ pub enum DbError {
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("project deleted: {0}")]
+    ProjectDeleted(String),
+    #[error("last project: {0}")]
+    LastProject(String),
+    #[error("agent running: {0}")]
+    AgentRunning(String),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+#[derive(Debug, Clone)]
+pub struct DeletedProjectSummary {
+    pub slug: String,
+    pub name: String,
+    pub files: Vec<ScratchObject>,
+    pub rows_deleted: BTreeMap<String, usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingDelete {
+    pub id: i64,
+    pub kind: String,
+    pub target: String,
+    pub scope: String,
+    pub created_at: String,
 }
 
 pub struct SkeinDb {
@@ -106,6 +129,20 @@ impl SkeinDb {
                 wire_tier TEXT NOT NULL DEFAULT 'T1',
                 repo_fingerprint TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS deleted_projects (
+                slug TEXT PRIMARY KEY,
+                deleted_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS pending_deletes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(kind, target)
             );
 
             CREATE TABLE IF NOT EXISTS messages (
@@ -293,6 +330,11 @@ impl SkeinDb {
                 INSERT INTO observations_fts(rowid, title, subtitle, facts, narrative, concepts)
                 VALUES (new.id, new.title, coalesce(new.subtitle,''), new.facts, new.narrative, new.concepts);
             END;
+            DROP TRIGGER IF EXISTS obs_ad;
+            CREATE TRIGGER obs_ad AFTER DELETE ON observations BEGIN
+                INSERT INTO observations_fts(observations_fts, rowid, title, subtitle, facts, narrative, concepts)
+                VALUES ('delete', old.id, old.title, coalesce(old.subtitle,''), old.facts, old.narrative, old.concepts);
+            END;
 
             CREATE VIRTUAL TABLE IF NOT EXISTS user_prompts_fts USING fts5(
                 prompt_text,
@@ -306,6 +348,11 @@ impl SkeinDb {
                 INSERT INTO user_prompts_fts(user_prompts_fts, rowid, prompt_text)
                 VALUES ('delete', old.id, old.prompt_text);
                 INSERT INTO user_prompts_fts(rowid, prompt_text) VALUES (new.id, new.prompt_text);
+            END;
+            DROP TRIGGER IF EXISTS prompts_ad;
+            CREATE TRIGGER prompts_ad AFTER DELETE ON user_prompts BEGIN
+                INSERT INTO user_prompts_fts(user_prompts_fts, rowid, prompt_text)
+                VALUES ('delete', old.id, old.prompt_text);
             END;
 
             CREATE VIRTUAL TABLE IF NOT EXISTS session_summaries_fts USING fts5(
@@ -322,6 +369,11 @@ impl SkeinDb {
                 VALUES ('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps);
                 INSERT INTO session_summaries_fts(rowid, request, investigated, learned, completed, next_steps)
                 VALUES (new.id, new.request, new.investigated, new.learned, new.completed, new.next_steps);
+            END;
+            DROP TRIGGER IF EXISTS summaries_ad;
+            CREATE TRIGGER summaries_ad AFTER DELETE ON session_summaries BEGIN
+                INSERT INTO session_summaries_fts(session_summaries_fts, rowid, request, investigated, learned, completed, next_steps)
+                VALUES ('delete', old.id, old.request, old.investigated, old.learned, old.completed, old.next_steps);
             END;
 
             -- Metrics & savings accounting
@@ -436,11 +488,87 @@ impl SkeinDb {
         };
         db.init_v2_schema()?;
         db.init_phase2_schema()?;
-        db.ensure_project("default", Some("Default Workspace"), WireTier::T1, "")?;
+        let has_any_project: i64 = db
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))?;
+        if has_any_project == 0 {
+            db.create_project_explicit("default", Some("Default Workspace"), WireTier::T1, "")?;
+        }
         Ok(db)
     }
 
     // ---------- Projects ----------
+
+    pub fn is_project_deleted(&self, slug: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM deleted_projects WHERE slug = ?1 LIMIT 1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn project_exists(&self, slug: &str) -> Result<bool> {
+        let conn = self.conn.lock().unwrap();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM projects WHERE slug = ?1 LIMIT 1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_deleted_projects(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT slug FROM deleted_projects ORDER BY deleted_at DESC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Explicit owner-initiated project creation: clears any prior `deleted_projects` marker so
+    /// an owner can intentionally reuse a name later.
+    pub fn create_project_explicit(
+        &self,
+        slug: &str,
+        name: Option<&str>,
+        wire_tier: WireTier,
+        repo_fp: &str,
+    ) -> Result<Project> {
+        let now = Utc::now().to_rfc3339();
+        let display = name.unwrap_or(slug);
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM deleted_projects WHERE slug = ?1", params![slug])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
+             VALUES (?1, ?2, 's1', ?3, ?4, ?5)",
+            params![slug, display, wire_tier.as_str(), repo_fp, now],
+        )?;
+        let row = tx.query_row(
+            "SELECT slug, name, default_sprint, wire_tier, repo_fingerprint, created_at FROM projects WHERE slug = ?1",
+            params![slug],
+            |r| {
+                let tier_s: String = r.get(3)?;
+                Ok(Project {
+                    slug: r.get(0)?,
+                    name: r.get(1)?,
+                    default_sprint: r.get(2)?,
+                    wire_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
+                    repo_fingerprint: r.get(4)?,
+                    created_at: r.get(5)?,
+                })
+            },
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
 
     pub fn ensure_project(
         &self,
@@ -452,6 +580,16 @@ impl SkeinDb {
         let now = Utc::now().to_rfc3339();
         let display = name.unwrap_or(slug);
         let conn = self.conn.lock().unwrap();
+        let deleted: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM deleted_projects WHERE slug = ?1 LIMIT 1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if deleted.is_some() {
+            anyhow::bail!("ERR:PROJECT_DELETED: project '{slug}' was deleted");
+        }
         conn.execute(
             "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
              VALUES (?1, ?2, 's1', ?3, ?4, ?5)",
@@ -473,6 +611,316 @@ impl SkeinDb {
             },
         )?;
         Ok(row)
+    }
+
+    /// Deletes a project and all of its database rows in one atomic transaction (leaving
+    /// `audit_events` intact), records its slug in `deleted_projects`, and queues file + optional
+    /// NATS cleanup in `pending_deletes` so a crash or unreachable backend retries at next start.
+    pub fn delete_project(
+        &self,
+        slug: &str,
+        queue_nats_purge: bool,
+    ) -> std::result::Result<DeletedProjectSummary, DbError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| DbError::Other(e.into()))?;
+
+        let proj_name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM projects WHERE slug = ?1 LIMIT 1",
+                params![slug],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| DbError::Other(e.into()))?;
+        let Some(name) = proj_name else {
+            let was_deleted: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM deleted_projects WHERE slug = ?1 LIMIT 1",
+                    params![slug],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| DbError::Other(e.into()))?;
+            if was_deleted.is_some() {
+                return Err(DbError::ProjectDeleted(format!("Project '{slug}' was already deleted.")));
+            }
+            return Err(DbError::NotFound(format!("Project '{slug}' not found.")));
+        };
+
+        let total_projects: i64 = tx
+            .query_row("SELECT COUNT(*) FROM projects", [], |r| r.get(0))
+            .map_err(|e| DbError::Other(e.into()))?;
+        if total_projects <= 1 {
+            return Err(DbError::LastProject(
+                "Cannot delete the last project on this Hub.".to_string(),
+            ));
+        }
+
+        // Refuse deletion while a woken agent is actively running in this project.
+        let mut running_agents: Vec<String> = Vec::new();
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT COALESCE(NULLIF(target_agent_id, ''), target_agent)
+                     FROM wake_requests
+                     WHERE project = ?1 AND status = 'running'",
+                )
+                .map_err(|e| DbError::Other(e.into()))?;
+            let rows = stmt
+                .query_map(params![slug], |r| r.get::<_, String>(0))
+                .map_err(|e| DbError::Other(e.into()))?;
+            for r in rows.flatten() {
+                if !r.trim().is_empty() && !running_agents.contains(&r) {
+                    running_agents.push(r);
+                }
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT agent_id
+                     FROM agent_conversations
+                     WHERE project = ?1 AND state = 'working' AND ended_at IS NULL",
+                )
+                .map_err(|e| DbError::Other(e.into()))?;
+            let rows = stmt
+                .query_map(params![slug], |r| r.get::<_, String>(0))
+                .map_err(|e| DbError::Other(e.into()))?;
+            for r in rows.flatten() {
+                if !r.trim().is_empty() && !running_agents.contains(&r) {
+                    running_agents.push(r);
+                }
+            }
+        }
+        if !running_agents.is_empty() {
+            running_agents.sort();
+            return Err(DbError::AgentRunning(format!(
+                "Stop running agents before deleting this project (still running: {}).",
+                running_agents.join(", ")
+            )));
+        }
+
+        // Collect every stored file handle for post-commit local + remote storage deletion.
+        let files: Vec<ScratchObject> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT handle, project, filename, sha256, raw_bytes, stored_bytes,
+                            task_id, uploader, kind, pinned, ttl_secs, expires_at_epoch, created_at
+                     FROM scratch_objects
+                     WHERE project = ?1",
+                )
+                .map_err(|e| DbError::Other(e.into()))?;
+            let rows = stmt
+                .query_map(params![slug], |r| {
+                    Ok(ScratchObject {
+                        handle: r.get(0)?,
+                        project: r.get(1)?,
+                        filename: r.get(2)?,
+                        sha256: r.get(3)?,
+                        raw_bytes: r.get::<_, i64>(4)? as u64,
+                        stored_bytes: r.get::<_, i64>(5)? as u64,
+                        task_id: r.get(6)?,
+                        uploader: r.get(7)?,
+                        kind: r.get(8)?,
+                        pinned: r.get::<_, i64>(9)? != 0,
+                        ttl_secs: r.get::<_, i64>(10)? as u64,
+                        expires_at_epoch: r.get(11)?,
+                        created_at: r.get(12)?,
+                    })
+                })
+                .map_err(|e| DbError::Other(e.into()))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| DbError::Other(e.into()))?
+        };
+
+        let mut rows_deleted = BTreeMap::new();
+
+        // Delete child rows in tables that reference a project indirectly (no `project` column).
+        let n_plan_sections = tx
+            .execute(
+                "DELETE FROM plan_sections WHERE plan_id IN (SELECT id FROM plans WHERE project = ?1)",
+                params![slug],
+            )
+            .map_err(|e| DbError::Other(e.into()))?;
+        if n_plan_sections > 0 {
+            rows_deleted.insert("plan_sections".to_string(), n_plan_sections);
+        }
+        let n_invite_uses = tx
+            .execute(
+                "DELETE FROM invite_uses WHERE invite_id IN (SELECT id FROM project_invites WHERE project = ?1)",
+                params![slug],
+            )
+            .map_err(|e| DbError::Other(e.into()))?;
+        if n_invite_uses > 0 {
+            rows_deleted.insert("invite_uses".to_string(), n_invite_uses);
+        }
+
+        // Delete from every project-scoped table discovered from backup.rs (single source of truth).
+        let scoped_tables = crate::backup::project_scoped_tables(&tx).map_err(DbError::Other)?;
+        for table in scoped_tables {
+            let fts_name = match table.as_str() {
+                "observations" => Some("observations_fts"),
+                "user_prompts" => Some("user_prompts_fts"),
+                "session_summaries" => Some("session_summaries_fts"),
+                _ => None,
+            };
+            let sql = format!("DELETE FROM \"{table}\" WHERE project = ?1");
+            let deleted = match tx.execute(&sql, params![slug]) {
+                Ok(n) => n,
+                Err(_) if fts_name.is_some() => {
+                    // Existing databases whose FTS5 index drifted out of step must not fail delete:
+                    // rebuild the external-content FTS5 index inside the transaction and retry once.
+                    let fts = fts_name.unwrap();
+                    tx.execute(&format!("INSERT INTO {fts}({fts}) VALUES('rebuild')"), [])
+                        .map_err(|e| DbError::Other(e.into()))?;
+                    tx.execute(&sql, params![slug])
+                        .map_err(|e| DbError::Other(e.into()))?
+                }
+                Err(e) => return Err(DbError::Other(e.into())),
+            };
+            if deleted > 0 {
+                rows_deleted.insert(table, deleted);
+            }
+        }
+
+        // Remove per-project keys in `hub_settings`.
+        let gh_key = format!("github_token/{slug}");
+        let prev_key = format!("previous_key/{slug}");
+        let n_settings = tx
+            .execute(
+                "DELETE FROM hub_settings WHERE name IN (?1, ?2)",
+                params![gh_key, prev_key],
+            )
+            .map_err(|e| DbError::Other(e.into()))?;
+        if n_settings > 0 {
+            rows_deleted.insert("hub_settings".to_string(), n_settings);
+        }
+
+        tx.execute("DELETE FROM projects WHERE slug = ?1", params![slug])
+            .map_err(|e| DbError::Other(e.into()))?;
+        rows_deleted.insert("projects".to_string(), 1);
+
+        tx.execute(
+            "INSERT OR REPLACE INTO deleted_projects (slug, deleted_at) VALUES (?1, ?2)",
+            params![slug, now],
+        )
+        .map_err(|e| DbError::Other(e.into()))?;
+
+        // Queue post-commit file and NATS cleanup durably inside the same transaction.
+        for obj in &files {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_deletes (kind, target, scope, created_at)
+                 VALUES ('scratch_blob', ?1, ?2, ?3)",
+                params![obj.handle, slug, now],
+            )
+            .map_err(|e| DbError::Other(e.into()))?;
+        }
+        if queue_nats_purge {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_deletes (kind, target, scope, created_at)
+                 VALUES ('nats_project', ?1, ?1, ?2)",
+                params![slug, now],
+            )
+            .map_err(|e| DbError::Other(e.into()))?;
+        }
+
+        tx.commit().map_err(|e| DbError::Other(e.into()))?;
+        Ok(DeletedProjectSummary {
+            slug: slug.to_string(),
+            name,
+            files,
+            rows_deleted,
+        })
+    }
+
+    pub fn list_pending_deletes(&self) -> Result<Vec<PendingDelete>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, target, scope, created_at FROM pending_deletes ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PendingDelete {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                target: r.get(2)?,
+                scope: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn clear_pending_delete(&self, kind: &str, target: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM pending_deletes WHERE kind = ?1 AND target = ?2",
+            params![kind, target],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_pending_delete(&self, kind: &str, target: &str, scope: &str) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO pending_deletes (kind, target, scope, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![kind, target, scope, now],
+        )?;
+        Ok(())
+    }
+
+    /// Counts messages in `project` whose `created_at` is strictly older than `cutoff_rfc3339`.
+    pub fn count_messages_older_than(&self, project: &str, cutoff_rfc3339: &str) -> Result<usize> {
+        let conn = self.conn.lock().unwrap();
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE project = ?1 AND created_at < ?2",
+            params![project, cutoff_rfc3339],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Deletes messages in `project` strictly older than `cutoff_rfc3339` (and their delivery
+    /// records) in one transaction. Tasks, plans, notes, and files are untouched.
+    pub fn prune_messages_older_than(&self, project: &str, cutoff_rfc3339: &str) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM message_deliveries
+             WHERE project = ?1
+               AND message_id IN (SELECT id FROM messages WHERE project = ?1 AND created_at < ?2)",
+            params![project, cutoff_rfc3339],
+        )?;
+        let deleted = tx.execute(
+            "DELETE FROM messages WHERE project = ?1 AND created_at < ?2",
+            params![project, cutoff_rfc3339],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// Returns `(live_bytes, total_bytes, freelist_bytes)` from SQLite page pragmas so tests and
+    /// quota checks count freed pages as available room without running VACUUM.
+    pub fn live_database_bytes(&self) -> Result<(u64, u64, u64)> {
+        let conn = self.conn.lock().unwrap();
+        let read_pragma_u64 = |pragma: &str| -> Result<u64> {
+            let val: rusqlite::types::Value = conn.query_row(pragma, [], |r| r.get(0))?;
+            match val {
+                rusqlite::types::Value::Integer(n) => Ok(n.max(0) as u64),
+                rusqlite::types::Value::Text(s) => Ok(s.trim().parse::<u64>().unwrap_or(0)),
+                _ => Ok(0),
+            }
+        };
+        let ps = read_pragma_u64("PRAGMA page_size")?;
+        let page_count = read_pragma_u64("PRAGMA page_count")?;
+        let freelist_count = read_pragma_u64("PRAGMA freelist_count")?;
+        let total = page_count.saturating_mul(ps);
+        let free = freelist_count.saturating_mul(ps);
+        Ok((total.saturating_sub(free), total, free))
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>> {
@@ -2119,6 +2567,7 @@ impl SkeinDb {
 
         let now_rfc3339 = Utc::now().to_rfc3339();
         for slug in imported_projects {
+            let _ = tx.execute("DELETE FROM deleted_projects WHERE slug = ?1", params![slug]);
             let _ = tx.execute(
                 "INSERT OR IGNORE INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
                  VALUES (?1, ?1, 's1', 'T1', '', ?2)",

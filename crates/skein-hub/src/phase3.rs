@@ -161,6 +161,9 @@ async fn serve_runner(
                 }
             }
             Some((project, text)) = rx.recv() => {
+                if project.as_deref().is_some_and(|p| state.db.is_project_deleted(p).unwrap_or(false)) {
+                    continue;
+                }
                 if project.is_some_and(|p| !guest::may_open(state, headers, &p)) {
                     continue;
                 }

@@ -50,6 +50,8 @@ pub enum ProjectImportError {
     InvalidData(String),
     #[error("project '{0}' already exists")]
     ProjectExists(String),
+    #[error("project '{0}' was deleted")]
+    ProjectDeleted(String),
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -1492,12 +1494,35 @@ impl SkeinDb {
         &self,
         prep: PreparedProjectImport,
     ) -> std::result::Result<ProjectImportResult, ProjectImportError> {
+        self.commit_prepared_import_with_policy(prep, true)
+    }
+
+    /// Same as `commit_prepared_import`, optionally refusing to clear a `deleted_projects` marker
+    /// unless `allow_recreate_deleted` is true (owners/admins only).
+    pub fn commit_prepared_import_with_policy(
+        &self,
+        prep: PreparedProjectImport,
+        allow_recreate_deleted: bool,
+    ) -> std::result::Result<ProjectImportResult, ProjectImportError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(anyhow::Error::from)?;
 
         let new_slug = pick_free_slug(&tx, prep.explicit_slug.as_deref(), &prep.fallback_slug)?;
+        if !allow_recreate_deleted {
+            let deleted: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM deleted_projects WHERE slug = ?1 LIMIT 1",
+                    params![new_slug],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(anyhow::Error::from)?;
+            if deleted.is_some() {
+                return Err(ProjectImportError::ProjectDeleted(new_slug));
+            }
+        }
         let display_name = match (prep.explicit_name, prep.settings_name.trim()) {
             (Some(name), _) => name,
             (None, "") => new_slug.clone(),
@@ -1517,6 +1542,9 @@ impl SkeinDb {
                 free
             }
         };
+
+        tx.execute("DELETE FROM deleted_projects WHERE slug = ?1", params![new_slug])
+            .map_err(anyhow::Error::from)?;
 
         tx.execute(
             "INSERT INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)

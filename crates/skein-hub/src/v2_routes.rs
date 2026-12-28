@@ -207,6 +207,9 @@ async fn post_handshake(
         Some(&req.project),
         false,
     );
+    if auth_res.as_ref().is_err_and(|(st, _)| *st == StatusCode::GONE) {
+        return Err(auth_res.unwrap_err());
+    }
     if guest.is_some() {
         auth_res.as_ref().map_err(Clone::clone)?;
     }
@@ -1320,6 +1323,11 @@ pub(crate) fn accept_heartbeat(
         req.projects.retain(|p| mine(p));
         req.projects_meta.retain(|p| mine(&p.slug));
     }
+    // Never let a runner heartbeat carry or trigger work for deleted projects.
+    req.projects
+        .retain(|p| !state.db.is_project_deleted(p).unwrap_or(false));
+    req.projects_meta
+        .retain(|p| !state.db.is_project_deleted(&p.slug).unwrap_or(false));
     let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
     if !req.projects_meta.is_empty() {
         let _ = state.db.update_runner_projects_meta(&runner.runner_id, &req.projects_meta);
@@ -1336,6 +1344,7 @@ pub(crate) fn accept_heartbeat(
     };
     let now = chrono::Utc::now().timestamp();
     let mut wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
+    wakes.retain(|w| !state.db.is_project_deleted(&w.project).unwrap_or(false));
     wakes.retain(|w| {
         let allowed = guest::may_still_wake(state, w);
         if !allowed {

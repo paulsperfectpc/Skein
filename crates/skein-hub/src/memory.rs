@@ -79,7 +79,11 @@ impl HubState {
         let cfg = self.config.read().unwrap().memory.clone();
         let model = embedding_model(&cfg);
         let notes = self.db.notes_without_vector(model, 64).unwrap_or_default();
+        let mut progressed = false;
         for note in &notes {
+            if self.db.is_project_deleted(&note.project).unwrap_or(false) {
+                continue;
+            }
             // Not the narrative: it is sealed with the key of the project, and the numbers would give parts of it away.
             let text = format!("{}\n{}", note.title, note.facts.join("\n"));
             let vector = match self.byom.embed_text(&cfg, &text, false).await {
@@ -92,8 +96,9 @@ impl HubState {
                 warn!("cannot store the meaning of note {}: {e:#}", note.id);
                 return false;
             }
+            progressed = true;
         }
-        !notes.is_empty()
+        progressed
     }
 }
 
@@ -152,6 +157,9 @@ pub(crate) async fn run_worker(state: Arc<HubState>) {
 }
 
 async fn write(state: &Arc<HubState>, job: &skein_core::db_memory::MemoryJob, cfg: &MemoryConfig) -> Result<Value> {
+    if state.db.is_project_deleted(&job.project).unwrap_or(false) {
+        return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
+    }
     let mut text = job.payload.clone();
     state.open(&job.project, [&mut text]);
     let payload: HookEventPayload = serde_json::from_str(&text)?;
@@ -169,6 +177,9 @@ pub(crate) async fn write_note(
 ) -> Result<Value> {
     let (extracted, byom_tokens, primary_tokens) =
         state.byom.extract_observation(cfg, payload).await;
+    if state.db.is_project_deleted(project).unwrap_or(false) {
+        return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
+    }
     let mut obs = {
         let _no_rotation = state.dek_lock.read().unwrap();
         let narrative = state.seal(project, &extracted.narrative)?;
@@ -223,6 +234,9 @@ pub(crate) async fn write_summary(
         .unwrap_or_default();
     let (extracted, byom_tokens, primary_tokens) =
         state.byom.synthesize_summary(cfg, &prompts, &obs).await;
+    if state.db.is_project_deleted(project).unwrap_or(false) {
+        return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
+    }
     let mut summary = {
         let _no_rotation = state.dek_lock.read().unwrap();
         let seal = |t: &str| state.seal(project, t);

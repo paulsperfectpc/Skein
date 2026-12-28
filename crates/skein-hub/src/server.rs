@@ -10,7 +10,7 @@ use axum::{
         sse::{Event as SseEvent, KeepAlive, Sse},
         Html, IntoResponse, Response,
     },
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -27,7 +27,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
-use tracing::info;
+use tracing::{info, warn};
 
 use skein_core::{
     config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
@@ -410,7 +410,84 @@ impl HubState {
     }
 
     pub async fn remove_scratch_storage(&self, obj: &ScratchObject) {
-        let _ = std::fs::remove_file(self.blob_path(&obj.handle));
+        let _ = self.remove_scratch_storage_checked(obj).await;
+    }
+
+    /// Removes a stored scratch/working file blob from local disk (and remote storage when carried
+    /// into hosted builds). `NotFound` counts as already removed; any real I/O failure is returned
+    /// so `pending_deletes` keeps the entry and retries on next startup.
+    pub async fn remove_scratch_storage_checked(&self, obj: &ScratchObject) -> Result<()> {
+        let path = self.blob_path(&obj.handle);
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("removing {}: {e}", path.display())),
+        }
+    }
+
+    /// Retries any project NATS purges or blob deletions that failed earlier (e.g. NATS or disk
+    /// unavailable during deletion). Runs on every Hub start until every entry succeeds.
+    pub async fn run_pending_deletes(&self) {
+        let pending = match self.db.list_pending_deletes() {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("cannot list pending_deletes at startup: {e:#}");
+                return;
+            }
+        };
+        if pending.is_empty() {
+            return;
+        }
+        let remaining = self.db.list_project_slugs().unwrap_or_default();
+        for item in pending {
+            match item.kind.as_str() {
+                "nats_project" => {
+                    if let Some(nats) = &self.nats {
+                        match nats.purge_project(&item.target, &remaining).await {
+                            Ok(()) => {
+                                let _ = self.db.clear_pending_delete("nats_project", &item.target);
+                                info!("completed pending NATS purge for deleted project '{}'", item.target);
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "pending NATS purge for deleted project '{}' failed (will retry at next start): {e:#}",
+                                    item.target
+                                );
+                            }
+                        }
+                    }
+                }
+                "scratch_blob" => {
+                    let stub = ScratchObject {
+                        handle: item.target.clone(),
+                        project: item.scope.clone(),
+                        filename: String::new(),
+                        sha256: String::new(),
+                        raw_bytes: 0,
+                        stored_bytes: 0,
+                        task_id: None,
+                        uploader: String::new(),
+                        kind: "file".to_string(),
+                        pinned: false,
+                        ttl_secs: 0,
+                        expires_at_epoch: 0,
+                        created_at: item.created_at.clone(),
+                    };
+                    match self.remove_scratch_storage_checked(&stub).await {
+                        Ok(()) => {
+                            let _ = self.db.clear_pending_delete("scratch_blob", &item.target);
+                        }
+                        Err(e) => {
+                            warn!(
+                                "pending file removal for '{}' failed (will retry at next start): {e:#}",
+                                item.target
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -444,10 +521,17 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/v1/info", get(get_info))
         .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/projects/{project}", delete(delete_project_route))
         .route("/api/v1/projects/{project}/kickoff", get(get_kickoff))
         .route(
             "/api/v1/projects/{project}/messages",
-            get(list_messages).post(post_message),
+            get(list_messages)
+                .post(post_message)
+                .delete(prune_project_messages),
+        )
+        .route(
+            "/api/v1/projects/{project}/messages/prune",
+            get(preview_prune_project_messages),
         )
         .route("/api/v1/projects/{project}/sync", get(sync_snapshot))
         .route("/api/v1/projects/{project}/events", get(sse_events))
@@ -606,6 +690,35 @@ pub(crate) enum Body<'a> {
 /// `now` is when the request came in. A large body can take longer than a signature is valid.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authorize_at(
+    state: &HubState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    body: Body<'_>,
+    project: Option<&str>,
+    require_admin: bool,
+    now: i64,
+) -> std::result::Result<IdentityContext, (StatusCode, Json<Value>)> {
+    let ctx = authorize_at_inner(state, headers, method, path, body, project, require_admin, now)?;
+    if let Some(p) = project {
+        let is_explicit_create = *method == Method::POST && path == "/api/v1/projects" && ctx.is_admin;
+        let is_memory_hook =
+            *method == Method::POST && path.starts_with("/api/v1/projects/") && path.contains("/memory/hooks/");
+        if !is_explicit_create && !is_memory_hook && state.db.is_project_deleted(p).unwrap_or(false) {
+            return Err((
+                StatusCode::GONE,
+                Json(json!({
+                    "error": format!("Project '{p}' was deleted."),
+                    "code": "ERR:PROJECT_DELETED"
+                })),
+            ));
+        }
+    }
+    Ok(ctx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_at_inner(
     state: &HubState,
     headers: &HeaderMap,
     method: &Method,
@@ -911,7 +1024,7 @@ async fn create_project(
         .unwrap_or_else(|| state.config.read().unwrap().wire.default_tier);
     let proj = state
         .db
-        .ensure_project(
+        .create_project_explicit(
             &req.slug,
             req.name.as_deref(),
             tier,
@@ -978,6 +1091,300 @@ async fn create_project(
             "skills_bootstrapped": skills_bootstrapped
         })),
     ))
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteProjectRequest {
+    #[serde(default)]
+    confirm: Option<String>,
+}
+
+async fn delete_project_route(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> std::result::Result<(StatusCode, Json<Value>), ApiErr> {
+    let path = format!("/api/v1/projects/{project}");
+    let (ctx, _) = crate::auth_routes::require_owner_session_or_admin(
+        &state,
+        &headers,
+        &Method::DELETE,
+        &path,
+        &body,
+    )?;
+
+    if !body.is_empty() {
+        let req: DeleteProjectRequest = serde_json::from_slice(&body)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?;
+        if let Some(confirm) = req.confirm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let existing = state
+                .db
+                .list_projects()
+                .map_err(err_500)?
+                .into_iter()
+                .find(|p| p.slug == project);
+            if let Some(p) = existing {
+                if confirm != p.name && confirm != p.slug {
+                    return Err(api_err(
+                        StatusCode::BAD_REQUEST,
+                        "ERR:CONFIRM_MISMATCH",
+                        format!("Type '{}' to confirm deleting this project.", p.name),
+                    ));
+                }
+            }
+        }
+    }
+
+    let nats_url = state.config.read().unwrap().hub.nats_url.trim().to_string();
+    let nats_configured = !nats_url.is_empty()
+        && !nats_url.eq_ignore_ascii_case("none")
+        && !nats_url.eq_ignore_ascii_case("disabled");
+
+    let summary = state
+        .db
+        .delete_project(&project, nats_configured)
+        .map_err(|e| match e {
+            DbError::NotFound(m) => api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", m),
+            DbError::ProjectDeleted(m) => api_err(StatusCode::GONE, "ERR:PROJECT_DELETED", m),
+            DbError::LastProject(m) => api_err(StatusCode::CONFLICT, "ERR:LAST_PROJECT", m),
+            DbError::AgentRunning(m) => api_err(StatusCode::CONFLICT, "ERR:AGENT_RUNNING", m),
+            other => err_500(other),
+        })?;
+
+    // Clear in-memory presence for the deleted project.
+    {
+        let mut map = state.presence.write().unwrap();
+        map.retain(|(p, _), _| p != &project);
+    }
+
+    // Purge NATS JetStream subjects and KV buckets belonging to this project only.
+    // If NATS is configured but unreachable or fails, keep the marker & pending_deletes entry,
+    // retry on next startup, and tell the owner instead of claiming fully deleted.
+    let mut nats_purged = false;
+    let mut nats_pending = false;
+    if nats_configured {
+        if let Some(nats) = &state.nats {
+            let remaining = state.db.list_project_slugs().unwrap_or_default();
+            match nats.purge_project(&project, &remaining).await {
+                Ok(()) => {
+                    let _ = state.db.clear_pending_delete("nats_project", &project);
+                    nats_purged = true;
+                }
+                Err(e) => {
+                    warn!("NATS purge failed while deleting project '{project}': {e:#}");
+                    nats_pending = true;
+                }
+            }
+        } else {
+            nats_pending = true;
+        }
+    }
+
+    // Delete files AFTER the database transaction commits. Any failed removal stays in
+    // `pending_deletes` so startup retries it with zero orphans.
+    let mut files_deleted = 0usize;
+    let mut files_pending = 0usize;
+    for obj in &summary.files {
+        match state.remove_scratch_storage_checked(obj).await {
+            Ok(()) => {
+                let _ = state.db.clear_pending_delete("scratch_blob", &obj.handle);
+                files_deleted += 1;
+            }
+            Err(e) => {
+                warn!("file removal failed for '{}' during project '{project}' delete: {e:#}", obj.handle);
+                files_pending += 1;
+            }
+        }
+    }
+
+    // One audit line under "global" with only the project's name/slug and zero content.
+    // Prior audit_events rows remain intact (append-only audit trail).
+    let audit_label = if summary.name != summary.slug {
+        format!("{} ({})", summary.name, summary.slug)
+    } else {
+        summary.slug.clone()
+    };
+    state
+        .audit(
+            &ctx,
+            &audit_label,
+            "http",
+            "https",
+            "project.delete",
+            "global",
+            summary.slug.as_bytes(),
+            0,
+        )
+        .await;
+
+    state.emit_event(
+        "project_deleted",
+        "global",
+        json!({ "project": summary.slug, "name": summary.name }),
+    );
+
+    if nats_pending || files_pending > 0 {
+        let mut reasons = Vec::new();
+        if nats_pending {
+            reasons.push("NATS could not be reached to purge its cached copies");
+        }
+        if files_pending > 0 {
+            reasons.push("some stored files could not be removed yet");
+        }
+        let warning = format!(
+            "Project '{}' was removed from the database, but {}. Skein kept the deleted-project marker and will finish cleanup automatically at the next Hub start.",
+            summary.name,
+            reasons.join(" and ")
+        );
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "deleted": false,
+                "pending_cleanup": true,
+                "nats_pending": nats_pending,
+                "files_pending": files_pending,
+                "nats_purged": nats_purged,
+                "files_deleted": files_deleted,
+                "project": summary.slug,
+                "name": summary.name,
+                "warning": warning
+            })),
+        ));
+    }
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "deleted": true,
+            "pending_cleanup": false,
+            "nats_pending": false,
+            "files_pending": 0,
+            "nats_purged": nats_purged,
+            "files_deleted": files_deleted,
+            "project": summary.slug,
+            "name": summary.name
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct PruneMessagesQuery {
+    older_than_days: Option<i64>,
+}
+
+fn parse_prune_days(raw: Option<i64>) -> std::result::Result<i64, ApiErr> {
+    match raw {
+        Some(d @ (30 | 90 | 365)) => Ok(d),
+        _ => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "ERR:BAD_REQUEST",
+            "older_than_days must be 30, 90, or 365.",
+        )),
+    }
+}
+
+async fn preview_prune_project_messages(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<PruneMessagesQuery>,
+) -> std::result::Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/messages/prune");
+    let _ = crate::auth_routes::require_owner_session_or_admin(
+        &state,
+        &headers,
+        &Method::GET,
+        &path,
+        b"",
+    )?;
+    if state.db.is_project_deleted(&project).unwrap_or(false) {
+        return Err(api_err(
+            StatusCode::GONE,
+            "ERR:PROJECT_DELETED",
+            format!("Project '{project}' was deleted."),
+        ));
+    }
+    if !state.db.project_exists(&project).map_err(err_500)? {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "ERR:NOT_FOUND",
+            format!("Project '{project}' not found."),
+        ));
+    }
+    let days = parse_prune_days(q.older_than_days)?;
+    let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+    let count = state
+        .db
+        .count_messages_older_than(&project, &cutoff)
+        .map_err(err_500)?;
+    Ok(Json(json!({
+        "project": project,
+        "older_than_days": days,
+        "cutoff": cutoff,
+        "count": count
+    })))
+}
+
+async fn prune_project_messages(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<PruneMessagesQuery>,
+) -> std::result::Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/projects/{project}/messages");
+    let (ctx, _) = crate::auth_routes::require_owner_session_or_admin(
+        &state,
+        &headers,
+        &Method::DELETE,
+        &path,
+        b"",
+    )?;
+    if state.db.is_project_deleted(&project).unwrap_or(false) {
+        return Err(api_err(
+            StatusCode::GONE,
+            "ERR:PROJECT_DELETED",
+            format!("Project '{project}' was deleted."),
+        ));
+    }
+    if !state.db.project_exists(&project).map_err(err_500)? {
+        return Err(api_err(
+            StatusCode::NOT_FOUND,
+            "ERR:NOT_FOUND",
+            format!("Project '{project}' not found."),
+        ));
+    }
+    let days = parse_prune_days(q.older_than_days)?;
+    let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+    let deleted = state
+        .db
+        .prune_messages_older_than(&project, &cutoff)
+        .map_err(err_500)?;
+
+    let summary_bytes = format!("older_than_days={days}&deleted={deleted}");
+    state
+        .audit(
+            &ctx,
+            "hub",
+            "http",
+            "https",
+            "messages.prune",
+            &project,
+            summary_bytes.as_bytes(),
+            0,
+        )
+        .await;
+    state.emit_event(
+        "messages_pruned",
+        &project,
+        json!({ "older_than_days": days, "deleted": deleted }),
+    );
+    Ok(Json(json!({
+        "project": project,
+        "older_than_days": days,
+        "cutoff": cutoff,
+        "deleted": deleted
+    })))
 }
 
 #[derive(Deserialize)]
@@ -2040,6 +2447,16 @@ async fn handle_memory_hook(
     let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
     let body_bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+
+    // Deleted projects must never be recreated silently by laptops still sending lifecycle hooks.
+    // Return 200 OK with `ignored: true` so existing CLIs drop the event cleanly without spooling.
+    if state.db.is_project_deleted(&project).unwrap_or(false) {
+        return Ok(Json(json!({
+            "ignored": true,
+            "reason": "project_deleted",
+            "pending_messages": []
+        })));
+    }
 
     let mem_cfg = state.config.read().unwrap().memory.clone();
     let default_tier = state.config.read().unwrap().wire.default_tier;

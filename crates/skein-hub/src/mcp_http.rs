@@ -149,7 +149,7 @@ pub(crate) async fn post_mcp(
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            if let Some((status, Json(err))) = tool_denied(&ctx, guest.as_deref(), name, &args) {
+            if let Some((status, Json(err))) = tool_denied(&state, &ctx, guest.as_deref(), &default_project, name, &args) {
                 return make_mcp_response(
                     status,
                     &session_id,
@@ -223,8 +223,10 @@ fn visible_tools(guest: Option<&InviteRecord>) -> Value {
 
 /// A tool call names its own project, so the project check on the URL is not enough.
 fn tool_denied(
+    state: &HubState,
     ctx: &IdentityContext,
     guest: Option<&InviteRecord>,
+    default_project: &str,
     tool: &str,
     args: &Value,
 ) -> Option<guest::ApiErr> {
@@ -239,6 +241,14 @@ fn tool_denied(
     }
     if guest.is_some_and(|inv| !guest::tool_scope(tool).is_some_and(|allowed| allowed(&inv.scopes))) {
         return Some(guest::scope_denied(&format!("the tool `{tool}`")));
+    }
+    let effective = project.unwrap_or(default_project);
+    if state.db.is_project_deleted(effective).unwrap_or(false) {
+        return Some(guest::api_err(
+            StatusCode::GONE,
+            "ERR:PROJECT_DELETED",
+            format!("Project '{effective}' was deleted."),
+        ));
     }
     None
 }

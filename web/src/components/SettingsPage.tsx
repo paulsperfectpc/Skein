@@ -65,6 +65,7 @@ interface SettingsPageProps {
   onRefreshAll: () => Promise<void>;
   onOpenConnect: () => void;
   onImportedProject?: (slug: string) => void;
+  onDeletedProject?: (slug: string, warning?: string) => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
@@ -190,6 +191,7 @@ export function SettingsPage({
   onRefreshAll,
   onOpenConnect,
   onImportedProject,
+  onDeletedProject,
   onNotify,
 }: SettingsPageProps) {
   const sections = SECTIONS[scope].filter(
@@ -219,6 +221,18 @@ export function SettingsPage({
   const [exportingProject, setExportingProject] = useState(false);
   const [importingProject, setImportingProject] = useState(false);
   const [exportSizeWarning, setExportSizeWarning] = useState<string | null>(null);
+
+  // Old message pruning (owner only)
+  const [pruneDays, setPruneDays] = useState<30 | 90 | 365>(90);
+  const [pruneCount, setPruneCount] = useState<number | null>(null);
+  const [loadingPruneCount, setLoadingPruneCount] = useState(false);
+  const [confirmingPrune, setConfirmingPrune] = useState(false);
+  const [pruningMessages, setPruningMessages] = useState(false);
+
+  // Project deletion (owner only, last section of Project Settings -> General)
+  const [deleteConfirm, setDeleteConfirm] = useState('');
+  const [deletingProject, setDeletingProject] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Roster toggles
   const [selectedRuntimes, setSelectedRuntimes] = useState<AgentRuntime[]>(() =>
@@ -298,7 +312,31 @@ export function SettingsPage({
 
   useEffect(() => {
     setExportSizeWarning(null);
+    setDeleteConfirm('');
+    setDeleteError(null);
+    setConfirmingPrune(false);
   }, [project]);
+
+  useEffect(() => {
+    if (scope !== 'project' || section !== 'general' || !isHost()) return;
+    let cancelled = false;
+    setLoadingPruneCount(true);
+    setConfirmingPrune(false);
+    api
+      .previewPruneMessages(project, pruneDays)
+      .then((res) => {
+        if (!cancelled) setPruneCount(res.count);
+      })
+      .catch(() => {
+        if (!cancelled) setPruneCount(null);
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPruneCount(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scope, section, project, pruneDays]);
 
   useEffect(() => {
     setSelectedRuntimes([...new Set(projectAgents.filter((a) => a.configured && a.enabled).map((a) => a.runtime))]);
@@ -519,6 +557,48 @@ export function SettingsPage({
     }
   }
 
+  async function confirmPruneOldMessages() {
+    setPruningMessages(true);
+    try {
+      const res = await api.pruneMessages(project, pruneDays);
+      setConfirmingPrune(false);
+      setPruneCount(0);
+      onNotify(
+        res.deleted === 1
+          ? `Deleted 1 message older than ${pruneDays} days`
+          : `Deleted ${res.deleted} messages older than ${pruneDays} days`,
+        'ok'
+      );
+      await onRefreshAll();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not delete old messages', 'error');
+    } finally {
+      setPruningMessages(false);
+    }
+  }
+
+  async function confirmDeleteCurrentProject() {
+    const expectedName = settings.name.trim() || project;
+    if (deleteConfirm.trim() !== expectedName) return;
+    setDeletingProject(true);
+    setDeleteError(null);
+    try {
+      const res = await api.deleteProject(project, deleteConfirm.trim());
+      if (res.warning || !res.deleted) {
+        onNotify(res.warning || 'Cleanup is still pending and will retry at the next Hub start.', 'info');
+      } else {
+        onNotify(`Deleted "${expectedName}"`, 'ok');
+      }
+      onDeletedProject?.(project, res.warning);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Could not delete this project';
+      setDeleteError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setDeletingProject(false);
+    }
+  }
+
   async function importClaudeMem(file?: File) {
     if (!file) return;
     setImporting(true);
@@ -714,6 +794,145 @@ skein doctor --project ${project}`;
             {exportSizeWarning && <p class="card-subtitle">{exportSizeWarning}</p>}
           </section>
         )}
+
+        {section === 'general' && isHost() && (
+          <section class="card stack">
+            <div>
+              <h2 class="card-title">Delete old messages</h2>
+              <p class="card-subtitle">
+                Remove messages in this project older than the chosen age. Tasks, plans, notes and
+                files stay. Nothing is ever deleted by itself.
+              </p>
+            </div>
+            <div class="pill-row" role="group" aria-label="Message age">
+              {([30, 90, 365] as const).map((days) => (
+                <button
+                  key={days}
+                  type="button"
+                  class={`filter-pill ${pruneDays === days ? 'active' : ''}`}
+                  aria-pressed={pruneDays === days}
+                  disabled={pruningMessages}
+                  onClick={() => setPruneDays(days)}
+                >
+                  Older than {days} days
+                </button>
+              ))}
+            </div>
+            <p class="card-subtitle" role="status">
+              {loadingPruneCount
+                ? 'Counting messages…'
+                : pruneCount === null
+                  ? 'Could not count old messages right now.'
+                  : pruneCount === 0
+                    ? `No messages older than ${pruneDays} days.`
+                    : pruneCount === 1
+                      ? `1 message is older than ${pruneDays} days.`
+                      : `${pruneCount} messages are older than ${pruneDays} days.`}
+            </p>
+            {confirmingPrune ? (
+              <div class="warning-banner stack" role="alert">
+                <p>
+                  Delete {pruneCount === 1 ? '1 message' : `${pruneCount} messages`} older than{' '}
+                  {pruneDays} days from {settings.name.trim() || project}? Tasks, plans and notes
+                  stay. This cannot be undone.
+                </p>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    class="btn btn-danger"
+                    disabled={pruningMessages}
+                    onClick={() => void confirmPruneOldMessages()}
+                  >
+                    {pruningMessages ? 'Deleting…' : 'Confirm delete'}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={pruningMessages}
+                    onClick={() => setConfirmingPrune(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="btn btn-danger"
+                  disabled={loadingPruneCount || !pruneCount || pruningMessages}
+                  onClick={() => setConfirmingPrune(true)}
+                >
+                  Delete old messages
+                </button>
+              </div>
+            )}
+          </section>
+        )}
+
+        {section === 'general' && isHost() && (() => {
+          const expectedName = settings.name.trim() || project;
+          const isLastProject = projects.length <= 1;
+          const confirmed = deleteConfirm.trim() === expectedName;
+          return (
+            <section class="card stack">
+              <div>
+                <h2 class="card-title">Delete project</h2>
+                <p class="card-subtitle">
+                  Deletes this project and all of its chats, tasks, plans, notes, skills, files and
+                  invite links. This cannot be undone. The project name (<code>{project}</code>) is
+                  kept so computers still sending hooks do not bring it back silently. You can still
+                  create a new project with that name yourself.
+                </p>
+              </div>
+              {isLastProject ? (
+                <p class="card-subtitle">
+                  This is the only project on the Hub. The last project cannot be deleted.
+                </p>
+              ) : (
+                <>
+                  <Field label={`Type "${expectedName}" to confirm`}>
+                    <input
+                      class="input"
+                      value={deleteConfirm}
+                      placeholder={expectedName}
+                      disabled={deletingProject}
+                      onInput={(e) => {
+                        setDeleteConfirm((e.target as HTMLInputElement).value);
+                        setDeleteError(null);
+                      }}
+                    />
+                  </Field>
+                  {deleteError && (
+                    <div class="warning-banner" role="alert">
+                      {deleteError}
+                    </div>
+                  )}
+                </>
+              )}
+              <div class="row-actions">
+                <button
+                  type="button"
+                  class="btn"
+                  disabled={exportingProject || deletingProject}
+                  onClick={() => void exportCurrentProject()}
+                >
+                  {exportingProject ? 'Downloading…' : 'Download the project first'}
+                </button>
+                {!isLastProject && (
+                  <button
+                    type="button"
+                    class="btn btn-danger"
+                    disabled={!confirmed || deletingProject}
+                    onClick={() => void confirmDeleteCurrentProject()}
+                  >
+                    {deletingProject ? 'Deleting…' : 'Delete project'}
+                  </button>
+                )}
+              </div>
+            </section>
+          );
+        })()}
 
         {section === 'agents' && (
           <section class="card">

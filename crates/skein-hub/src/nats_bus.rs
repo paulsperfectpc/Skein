@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use async_nats::jetstream::{self, kv, stream};
 use async_nats::HeaderMap;
+use futures::StreamExt;
 use std::time::Duration;
 use tracing::info;
 
@@ -280,6 +281,159 @@ impl NatsBus {
         self.client.publish(subject, payload.into()).await?;
         Ok(())
     }
+
+    /// Purges all NATS JetStream messages and KV entries belonging ONLY to `project`
+    /// (`SKEIN_BOARD`, `SKEIN_MEM_INGEST`, `TASKS`, `PRESENCE`, `METRICS`).
+    /// `SKEIN_AUDIT` is intentionally never purged.
+    ///
+    /// Safe against prefix slugs (`game` vs `game-2`) via dot-delimited subject/key boundaries,
+    /// and safe against sanitized-token collisions (`my.app` vs `my_app`) by inspecting payload
+    /// `project` fields whenever another live project shares the same sanitized token.
+    pub async fn purge_project(&self, project: &str, remaining_slugs: &[String]) -> Result<()> {
+        if self.client.connection_state() != async_nats::connection::State::Connected {
+            anyhow::bail!("NATS client is not connected");
+        }
+        tokio::time::timeout(Duration::from_secs(5), self.purge_project_inner(project, remaining_slugs))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out purging NATS data for project '{project}'"))?
+    }
+
+    async fn purge_project_inner(&self, project: &str, remaining_slugs: &[String]) -> Result<()> {
+        let tok = sanitize_subject_token(project);
+        let kv_proj = sanitize_kv_key(project);
+        let tok_collides = remaining_slugs
+            .iter()
+            .any(|s| s != project && sanitize_subject_token(s) == tok);
+        let kv_collides = remaining_slugs
+            .iter()
+            .any(|s| s != project && sanitize_kv_key(s) == kv_proj);
+
+        // 1. SKEIN_BOARD (messages, system events, wakes for this project only)
+        let board = self
+            .js
+            .get_stream("SKEIN_BOARD")
+            .await
+            .context("loading SKEIN_BOARD stream")?;
+        if !tok_collides {
+            board
+                .purge()
+                .filter(format!("skein.{tok}.>"))
+                .await
+                .context("purging SKEIN_BOARD subjects")?;
+        } else {
+            // Another live project shares the same sanitized NATS token: delete only sequences
+            // whose JSON payload explicitly belongs to `project`.
+            let info = board.get_info().await.context("reading SKEIN_BOARD info")?;
+            let first = info.state.first_sequence;
+            let last = info.state.last_sequence;
+            if last > 0 && first <= last {
+                for seq in first..=last {
+                    let Ok(raw) = board.get_raw_message(seq).await else {
+                        continue;
+                    };
+                    if !raw.subject.starts_with(&format!("skein.{tok}.")) {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw.payload) {
+                        let matches = val.get("project").and_then(|v| v.as_str()) == Some(project)
+                            || val
+                                .get("wake")
+                                .and_then(|w| w.get("project"))
+                                .and_then(|v| v.as_str())
+                                == Some(project);
+                        if matches {
+                            let _ = board.delete_message(seq).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. SKEIN_MEM_INGEST (queued memory ingest events for this project only)
+        let mem = self
+            .js
+            .get_stream("SKEIN_MEM_INGEST")
+            .await
+            .context("loading SKEIN_MEM_INGEST stream")?;
+        if !tok_collides {
+            mem.purge()
+                .filter(format!("skein.{tok}.>"))
+                .await
+                .context("purging SKEIN_MEM_INGEST subjects")?;
+        }
+
+        // 3. TASKS KV (key format: `{kv_proj}.{sprint}.{id}` — trailing dot isolates `game` from `game-2`)
+        purge_kv_prefix(&self.tasks_kv, &format!("{kv_proj}."), kv_collides.then_some(project))
+            .await
+            .context("purging TASKS KV keys")?;
+
+        // 4. PRESENCE KV (key format: `{kv_proj}.{agent_id}`)
+        purge_kv_prefix(&self.presence_kv, &format!("{kv_proj}."), kv_collides.then_some(project))
+            .await
+            .context("purging PRESENCE KV keys")?;
+
+        // 5. METRICS KV (exact key `savings.{kv_proj}`, never prefix match)
+        if !kv_collides {
+            let mkey = format!("savings.{kv_proj}");
+            if self
+                .metrics_kv
+                .get(&mkey)
+                .await
+                .context("checking METRICS KV key")?
+                .is_some()
+            {
+                self.metrics_kv
+                    .purge(&mkey)
+                    .await
+                    .context("purging METRICS KV key")?;
+            }
+        }
+
+        // Confirm round-trip reachability with NATS server.
+        self.client.flush().await.context("flushing NATS connection")?;
+        Ok(())
+    }
+}
+
+async fn purge_kv_prefix(
+    store: &kv::Store,
+    prefix: &str,
+    verify_json_project: Option<&str>,
+) -> Result<()> {
+    let mut keys = match store.keys().await {
+        Ok(stream) => stream,
+        Err(err) => {
+            // An empty KV bucket can return NoMessages on keys() in some JetStream states.
+            let msg = err.to_string();
+            if msg.contains("no message") || msg.contains("404") {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+    };
+    let mut to_purge = Vec::new();
+    while let Some(res) = keys.next().await {
+        let key = res?;
+        if !key.starts_with(prefix) {
+            continue;
+        }
+        if let Some(expected_proj) = verify_json_project {
+            if let Some(bytes) = store.get(&key).await? {
+                let matches = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    .ok()
+                    .and_then(|v| v.get("project").and_then(|p| p.as_str()).map(|s| s == expected_proj))
+                    .unwrap_or(false);
+                if !matches {
+                    continue;
+                }
+            }
+        }
+        to_purge.push(key);
+    }
+    for key in to_purge {
+        store.purge(&key).await?;
+    }
+    Ok(())
 }
 
 pub fn sanitize_subject_token(raw: &str) -> String {

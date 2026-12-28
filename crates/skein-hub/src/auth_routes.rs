@@ -279,7 +279,7 @@ fn require_signed_in_user(
     ))
 }
 
-fn require_owner_session_or_admin(
+pub(crate) fn require_owner_session_or_admin(
     state: &HubState,
     headers: &HeaderMap,
     method: &Method,
