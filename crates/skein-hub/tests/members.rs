@@ -187,3 +187,51 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     }
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[tokio::test]
+async fn the_owner_cannot_lock_themselves_out() {
+    let tmp = std::env::temp_dir().join(format!("skein_lockout_{}", uuid::Uuid::new_v4()));
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.security.mode = SecurityMode::Strict;
+    cfg.memory.provider = "deterministic".to_string();
+    let hub = start_hub(cfg).await.expect("start hub");
+    let base = format!("http://{}", hub.addr);
+    let key = hub.state.admin_key.clone();
+    // The owner, on the road, behind the trusted proxy on this machine.
+    let call = |method: &'static str, path: &'static str, body: Value| {
+        let req = Client::new()
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), format!("{base}{path}"))
+            .header("X-Skein-Key", &key)
+            .header("X-Forwarded-For", "203.0.113.9")
+            .json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let access = "/api/v1/settings/access";
+    for change in [
+        json!({"access_mode": "local_only"}),
+        json!({"access_mode": "warp_only"}),
+        json!({"access_mode": "ip_allowlist", "ip_allowlist": ["198.51.100.0/24"]}),
+        json!({"ip_blocklist": ["203.0.113.0/24"]}),
+        json!({"cloudflare": {"access_enabled": true}}),
+        json!({"trusted_proxies": [], "access_mode": "local_only"}),
+    ] {
+        let (status, r) = call("PATCH", access, change.clone()).await;
+        assert_eq!((status, r["code"].as_str()), (400, Some("ERR:LOCKOUT_GUARD")), "{change}");
+    }
+    let profile = json!({"policy": {"access_mode": "local_only"}});
+    assert_eq!(call("POST", "/api/v1/settings/access/import", profile).await.0, 400);
+
+    // Pausing stops the work, not the owner's way back.
+    assert_eq!(call("PATCH", access, json!({"access_mode": "paused"})).await.0, 200);
+    assert_eq!(call("GET", "/api/v1/projects", Value::Null).await.0, 503);
+    assert_eq!(call("GET", "/api/v1/info", Value::Null).await.0, 200);
+    assert_eq!(call("PATCH", access, json!({"access_mode": "external"})).await.0, 200);
+    assert_eq!(call("GET", "/api/v1/projects", Value::Null).await.0, 200);
+    let _ = std::fs::remove_dir_all(tmp);
+}

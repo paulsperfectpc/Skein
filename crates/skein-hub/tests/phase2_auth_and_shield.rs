@@ -563,6 +563,16 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
     let admin_key = hub.state.admin_key.clone();
     let http = reqwest::Client::new();
 
+    // Cloudflare's headers only count once the owner says Cloudflare is in front.
+    let behind_cf = http
+        .patch(format!("{base}/api/v1/settings/access"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"cloudflare": {"tunnel_configured": true}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(behind_cf.status(), 200);
+
     // 1. Test Lockout Guard when trying to block own external IP
     let lockout = http
         .patch(format!("{base}/api/v1/settings/access"))

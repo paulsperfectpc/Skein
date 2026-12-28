@@ -19,8 +19,8 @@ use std::sync::{Arc, RwLock};
 use skein_core::{
     auth::{
         generate_backup_password, generate_pkce_pair, generate_recovery_key,
-        generate_session_token, generate_setup_code, hash_password, is_local_or_tailscale_ip,
-        normalize_code, read_recovery_wrap_meta, recovery_key_last6, verify_password,
+        generate_session_token, generate_setup_code, hash_password, normalize_code,
+        read_recovery_wrap_meta, recovery_key_last6, verify_password,
         verify_password_or_dummy, write_recovery_wrap,
     },
     config::{SecurityMode, WireTier},
@@ -776,7 +776,7 @@ async fn auth_backup(
 ) -> Result<Response, ApiErr> {
     let caller = caller.map(|c| c.0).unwrap_or_default();
     let backup_local_only = state.access_shield.policy.read().unwrap().backup_local_only;
-    if backup_local_only && !is_local_or_tailscale_ip(caller.ip) {
+    if backup_local_only && !caller.is_local {
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:BACKUP_LOCAL_ONLY",
@@ -1693,7 +1693,7 @@ async fn github_device_start(
 ) -> Result<Response, ApiErr> {
     let caller = caller.map(|c| c.0).unwrap_or_default();
     // Decision 1 (LOCKED): Device Flow is strictly local/LAN/Tailscale only (prevents public phishing!).
-    if state.access_shield.is_public_hub() || !is_local_or_tailscale_ip(caller.ip) {
+    if state.access_shield.is_public_hub() || !caller.is_local {
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:DEVICE_FLOW_LOCAL_ONLY",
@@ -1821,7 +1821,7 @@ async fn github_device_poll(
     caller: Option<Extension<CallerInfo>>,
 ) -> Result<Response, ApiErr> {
     let caller = caller.map(|c| c.0).unwrap_or_default();
-    if state.access_shield.is_public_hub() || !is_local_or_tailscale_ip(caller.ip) {
+    if state.access_shield.is_public_hub() || !caller.is_local {
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:DEVICE_FLOW_LOCAL_ONLY",
@@ -2267,7 +2267,7 @@ async fn connect_computer(
         let cfg = state.config.read().unwrap();
         // Only hand out NATS connection details to local/LAN/Tailscale callers (NATS is never public!).
         // Nor to a member's computer: NATS knows no projects, its token opens every message.
-        if is_local_or_tailscale_ip(caller.ip) && state.nats.is_some() && !is_member {
+        if caller.is_local && state.nats.is_some() && !is_member {
             (Some(cfg.hub.nats_url.clone()), cfg.hub.nats_token.clone())
         } else {
             (None, None)

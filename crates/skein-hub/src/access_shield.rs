@@ -45,6 +45,11 @@ pub struct CallerInfo {
     pub forwarded: bool,
     pub country: String,
     pub is_https: bool,
+    /// On the home network or Tailscale. False when a proxy hides who is really calling: seen from
+    /// the Hub, the whole internet would otherwise come from the proxy's own local address.
+    pub is_local: bool,
+    /// A proxy sits in between, but it does not say (or we may not believe) for whom.
+    pub hidden_by_proxy: bool,
 }
 
 impl Default for CallerInfo {
@@ -56,6 +61,8 @@ impl Default for CallerInfo {
             forwarded: false,
             country: String::new(),
             is_https: false,
+            is_local: false,
+            hidden_by_proxy: false,
         }
     }
 }
@@ -230,60 +237,189 @@ pub fn is_cloud_mode() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Resolves real caller IP, country, and HTTPS status using ONLY configured trusted proxies (or `SKEIN_CLOUD_MODE=1`).
-pub fn resolve_caller_info(
-    headers: &HeaderMap,
-    peer_ip: IpAddr,
-    policy: &AccessPolicy,
-) -> CallerInfo {
-    let norm_peer = normalize_ip(peer_ip);
-    let via_trusted = is_cloud_mode() || ip_matches_any(norm_peer, &policy.trusted_proxies);
+/// The address the outermost trusted proxy saw. Proxies append on the right, so anything left of the
+/// first unknown address is what the caller wrote themselves.
+fn forwarded_for(headers: &HeaderMap, trusted: &[String]) -> Option<IpAddr> {
+    let entries: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect();
+    let mut seen = None;
+    for raw in entries.iter().rev() {
+        let ip = raw.parse::<IpAddr>().ok().or_else(|| Some(raw.parse::<SocketAddr>().ok()?.ip()))?;
+        seen = Some(normalize_ip(ip));
+        if !ip_matches_any(normalize_ip(ip), trusted) {
+            break;
+        }
+    }
+    seen
+}
 
-    let forwarded_ip = if via_trusted {
-        headers
-            .get("cf-connecting-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            .or_else(|| {
-                headers
-                    .get("x-forwarded-for")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.split(',').next())
-                    .and_then(|s| s.trim().parse::<IpAddr>().ok())
-            })
-            .map(normalize_ip)
+/// Works out who is calling, using proxy headers only from `trusted_proxies` (or in cloud mode), and
+/// Cloudflare's headers only where Cloudflare is in front. Any other proxy passes them on unchecked.
+pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &AccessPolicy) -> CallerInfo {
+    let peer_ip = normalize_ip(peer_ip);
+    let via_trusted_proxy = is_cloud_mode() || ip_matches_any(peer_ip, &policy.trusted_proxies);
+    let behind_cloudflare = via_trusted_proxy
+        && (is_cloud_mode()
+            || policy.cloudflare.tunnel_configured
+            || policy.cloudflare.access_enabled
+            || policy.access_mode == "warp_only");
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
+
+    let real_ip = if behind_cloudflare {
+        text("cf-connecting-ip").and_then(|s| s.parse::<IpAddr>().ok()).map(normalize_ip)
     } else {
         None
-    };
-    let forwarded = forwarded_ip.is_some();
-    let ip = forwarded_ip.unwrap_or(norm_peer);
+    }
+    .or_else(|| via_trusted_proxy.then(|| forwarded_for(headers, &policy.trusted_proxies)).flatten());
 
-    let country = if via_trusted {
-        headers
-            .get("cf-ipcountry")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_ascii_uppercase())
+    let forwarded = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "forwarded", "cf-connecting-ip"]
+        .iter()
+        .any(|h| headers.contains_key(*h));
+    let proxied = forwarded || (via_trusted_proxy && !peer_ip.is_loopback());
+    let hidden_by_proxy = proxied && real_ip.is_none();
+    let ip = real_ip.unwrap_or(peer_ip);
+
+    let country = if behind_cloudflare {
+        text("cf-ipcountry")
+            .map(str::to_ascii_uppercase)
             .filter(|s| s.len() == 2 && s != "XX" && s != "T1")
             .unwrap_or_default()
     } else {
         String::new()
     };
-
-    let is_https = (via_trusted
-        && headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https")))
+    let is_https = (via_trusted_proxy && text("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https")))
         || policy.public_url.trim().to_ascii_lowercase().starts_with("https://");
 
     CallerInfo {
         ip,
-        peer_ip: norm_peer,
-        via_trusted_proxy: via_trusted,
+        peer_ip,
+        via_trusted_proxy,
         forwarded,
         country,
         is_https,
+        is_local: !hidden_by_proxy && is_local_or_tailscale_ip(ip),
+        hidden_by_proxy,
     }
+}
+
+/// Why a request may not come in.
+struct Refusal {
+    reason: &'static str,
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+/// Applies a policy to one caller. Settings use it too, to refuse a change that would lock out
+/// the person making it.
+async fn refusal(
+    state: &HubState,
+    policy: &AccessPolicy,
+    caller: &CallerInfo,
+    headers: &HeaderMap,
+    route: &str,
+) -> Option<Refusal> {
+    let no = |reason, code, message: String| {
+        Some(Refusal { reason, status: StatusCode::FORBIDDEN, code, message })
+    };
+    // The way back in when everything else fails: a browser on the machine itself.
+    if caller.ip.is_loopback() && !caller.forwarded {
+        return None;
+    }
+
+    // While paused the owner can still load the page, sign in and switch the Hub back on.
+    let way_back = matches!(route, "/" | "/{*path}" | "/api/v1/info" | "/api/v1/me")
+        || route.starts_with("/api/v1/auth/")
+        || route.starts_with("/api/v1/settings/access");
+    if policy.access_mode == "paused" && !way_back {
+        return Some(Refusal {
+            reason: "hub_paused",
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "ERR:HUB_PAUSED",
+            message: "this Skein Hub is currently paused by its owner".to_string(),
+        });
+    }
+
+    if ip_matches_any(caller.ip, &policy.ip_blocklist) {
+        return no("ip_blocklist", "ERR:IP_BLOCKED", "access refused by Hub IP blocklist".to_string());
+    }
+
+    // Countries are only known behind Cloudflare (`CF-IPCountry`).
+    if !caller.country.is_empty() {
+        let listed = |list: &[String]| list.iter().any(|c| c.eq_ignore_ascii_case(&caller.country));
+        if listed(&policy.geo_block_countries) {
+            let msg = format!("access from region '{}' is blocked by Hub policy", caller.country);
+            return no("geo_block", "ERR:GEO_BLOCKED", msg);
+        }
+        if !policy.geo_allow_countries.is_empty() && !listed(&policy.geo_allow_countries) {
+            let msg = format!("region '{}' is not in the Hub's allowed country list", caller.country);
+            return no("geo_not_allowed", "ERR:GEO_BLOCKED", msg);
+        }
+    }
+
+    match policy.access_mode.as_str() {
+        "local_only" if !caller.is_local => {
+            let msg = if caller.hidden_by_proxy {
+                format!("this Hub only allows the local network, and the proxy at {} is not set up as trusted", caller.peer_ip)
+            } else {
+                "this Hub is restricted to local network access only".to_string()
+            };
+            return no("local_only", "ERR:IP_BLOCKED", msg);
+        }
+        // The home network stays allowed so nobody locks themselves out; in the cloud there is none.
+        "ip_allowlist"
+            if (is_cloud_mode() || !caller.is_local)
+                && !policy.ip_allowlist.is_empty()
+                && !ip_matches_any(caller.ip, &policy.ip_allowlist) =>
+        {
+            return no("ip_not_allowed", "ERR:IP_BLOCKED", "your IP address is not on this Hub's allowlist".to_string());
+        }
+        _ => {}
+    }
+
+    if policy.access_mode == "warp_only" || policy.cloudflare.access_enabled {
+        if let Err((reason, message)) = check_cloudflare_access(state, policy, headers).await {
+            return no(reason, "ERR:WARP_REQUIRED", message);
+        }
+    }
+    None
+}
+
+/// Verifies the signed note Cloudflare Access adds to every request it lets through.
+async fn check_cloudflare_access(
+    state: &HubState,
+    policy: &AccessPolicy,
+    headers: &HeaderMap,
+) -> Result<(), (&'static str, String)> {
+    let token = headers
+        .get("cf-access-jwt-assertion")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            let msg = "Cloudflare WARP / Zero Trust Access authentication is required for this Hub";
+            ("warp_missing_jwt", msg.to_string())
+        })?;
+    let team = normalize_team_domain(&policy.cloudflare.team_domain);
+    let jwks = state
+        .access_shield
+        .get_cf_access_jwks(&team)
+        .await
+        .map_err(|e| ("warp_jwks_err", format!("unable to verify Cloudflare Access certificate: {e}")))?;
+    let issuer = if team.starts_with("http://") || team.starts_with("https://") {
+        team
+    } else {
+        format!("https://{team}")
+    };
+    let aud = Some(policy.cloudflare.aud.trim()).filter(|a| !a.is_empty());
+    verify_rs256_jwt(token, &jwks, aud, Some(&issuer), Utc::now().timestamp())
+        .map(|_| ())
+        .map_err(|e| ("warp_invalid_jwt", format!("invalid Cloudflare Access / WARP assertion: {e}")))
 }
 
 /// Middleware enforcing the Core-Unified Access Shield on every incoming request.
@@ -313,32 +449,13 @@ pub(crate) async fn enforce_access_shield(
         return next.run(req).await;
     }
 
-    let is_loopback_direct = caller.ip.is_loopback() && !caller.forwarded;
-
-    // 1. Paused kill-switch (blocks everything except direct localhost recovery or owner access settings)
-    if policy.access_mode == "paused" && !is_loopback_direct && !route.starts_with("/api/v1/settings/access") {
-        state.access_shield.record_blocked(caller.ip, &caller.country, &route, "hub_paused");
-        return api_err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ERR:HUB_PAUSED",
-            "this Skein Hub is currently paused by its owner",
-        )
-        .into_response();
+    if let Some(r) = refusal(&state, &policy, &caller, req.headers(), &route).await {
+        state.access_shield.record_blocked(caller.ip, &caller.country, &route, r.reason);
+        return api_err(r.status, r.code, r.message).into_response();
     }
 
-    // 2. Explicit IP Blocklist always wins (except direct loopback)
-    if !is_loopback_direct && ip_matches_any(caller.ip, &policy.ip_blocklist) {
-        state.access_shield.record_blocked(caller.ip, &caller.country, &route, "ip_blocklist");
-        return api_err(
-            StatusCode::FORBIDDEN,
-            "ERR:IP_BLOCKED",
-            "access refused by Hub IP blocklist",
-        )
-        .into_response();
-    }
-
-    // 3. Automatic temporary ban from repeated failed sign-ins
-    if !is_loopback_direct {
+    // Automatic temporary ban after repeated failed sign-ins
+    if !caller.ip.is_loopback() || caller.forwarded {
         if let Some(retry_after) = state.access_shield.remaining_auto_ban(caller.ip) {
             state.access_shield.record_blocked(caller.ip, &caller.country, &route, "auto_ban");
             return (
@@ -350,140 +467,6 @@ pub(crate) async fn enforce_access_shield(
                 })),
             )
                 .into_response();
-        }
-    }
-
-    // 4. Country / Geo Block & Allow lists (when Cloudflare provides `CF-IPCountry`)
-    if !caller.country.is_empty() && !is_loopback_direct {
-        let blocked = policy
-            .geo_block_countries
-            .iter()
-            .any(|c| c.eq_ignore_ascii_case(&caller.country));
-        if blocked {
-            state.access_shield.record_blocked(caller.ip, &caller.country, &route, "geo_block");
-            return api_err(
-                StatusCode::FORBIDDEN,
-                "ERR:GEO_BLOCKED",
-                format!("access from region '{}' is blocked by Hub policy", caller.country),
-            )
-            .into_response();
-        }
-        if !policy.geo_allow_countries.is_empty()
-            && !policy
-                .geo_allow_countries
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(&caller.country))
-        {
-            state.access_shield.record_blocked(caller.ip, &caller.country, &route, "geo_not_allowed");
-            return api_err(
-                StatusCode::FORBIDDEN,
-                "ERR:GEO_BLOCKED",
-                format!("region '{}' is not in the Hub's allowed country list", caller.country),
-            )
-            .into_response();
-        }
-    }
-
-    // 5. Mode-specific enforcement (`local_only` / `ip_allowlist` / `warp_only`)
-    match policy.access_mode.as_str() {
-        "local_only" => {
-            if !is_local_or_tailscale_ip(caller.ip) {
-                state.access_shield.record_blocked(caller.ip, &caller.country, &route, "local_only");
-                return api_err(
-                    StatusCode::FORBIDDEN,
-                    "ERR:IP_BLOCKED",
-                    "this Hub is restricted to local network access only",
-                )
-                .into_response();
-            }
-        }
-        "ip_allowlist" => {
-            // Loopback and local/Tailscale stay allowed so self-hosters never lock out their LAN/server,
-            // UNLESS we are in cloud mode (where only loopback direct is exempt).
-            let local_exempt = if is_cloud_mode() {
-                is_loopback_direct
-            } else {
-                is_local_or_tailscale_ip(caller.ip)
-            };
-            if !local_exempt
-                && !policy.ip_allowlist.is_empty()
-                && !ip_matches_any(caller.ip, &policy.ip_allowlist)
-            {
-                state.access_shield.record_blocked(caller.ip, &caller.country, &route, "ip_not_allowed");
-                return api_err(
-                    StatusCode::FORBIDDEN,
-                    "ERR:IP_BLOCKED",
-                    "your IP address is not on this Hub's allowlist",
-                )
-                .into_response();
-            }
-        }
-        _ => {}
-    }
-
-    // 6. Cloudflare Access / WARP JWT Verification (when `warp_only` OR `cloudflare.access_enabled`)
-    let require_cf_access = policy.access_mode == "warp_only" || policy.cloudflare.access_enabled;
-    if require_cf_access && !is_loopback_direct {
-        let jwt = req
-            .headers()
-            .get("cf-access-jwt-assertion")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let Some(token) = jwt else {
-            state.access_shield.record_blocked(caller.ip, &caller.country, &route, "warp_missing_jwt");
-            return api_err(
-                StatusCode::FORBIDDEN,
-                "ERR:WARP_REQUIRED",
-                "Cloudflare WARP / Zero Trust Access authentication is required for this Hub",
-            )
-            .into_response();
-        };
-        let jwks = match state
-            .access_shield
-            .get_cf_access_jwks(&policy.cloudflare.team_domain)
-            .await
-        {
-            Ok(d) => d,
-            Err(e) => {
-                state.access_shield.record_blocked(caller.ip, &caller.country, &route, "warp_jwks_err");
-                return api_err(
-                    StatusCode::FORBIDDEN,
-                    "ERR:WARP_REQUIRED",
-                    format!("unable to verify Cloudflare Access certificate: {e}"),
-                )
-                .into_response();
-            }
-        };
-        let expected_iss = if policy.cloudflare.team_domain.trim().is_empty() {
-            None
-        } else {
-            let td = normalize_team_domain(&policy.cloudflare.team_domain);
-            Some(if td.starts_with("http://") || td.starts_with("https://") {
-                td
-            } else {
-                format!("https://{td}")
-            })
-        };
-        let expected_aud = if policy.cloudflare.aud.trim().is_empty() {
-            None
-        } else {
-            Some(policy.cloudflare.aud.trim())
-        };
-        if let Err(e) = verify_rs256_jwt(
-            token,
-            &jwks,
-            expected_aud,
-            expected_iss.as_deref(),
-            Utc::now().timestamp(),
-        ) {
-            state.access_shield.record_blocked(caller.ip, &caller.country, &route, "warp_invalid_jwt");
-            return api_err(
-                StatusCode::FORBIDDEN,
-                "ERR:WARP_REQUIRED",
-                format!("invalid Cloudflare Access / WARP assertion: {e}"),
-            )
-            .into_response();
         }
     }
 
@@ -571,6 +554,8 @@ fn build_access_response(state: &HubState, caller: &CallerInfo) -> Value {
         "trusted_proxies": policy.trusted_proxies,
         "caller_ip": caller.ip.to_string(),
         "caller_country": caller.country,
+        // Set when a proxy the owner has not confirmed is in between: the page offers to trust it.
+        "unknown_proxy": (caller.hidden_by_proxy && !caller.via_trusted_proxy).then(|| caller.peer_ip.to_string()),
         "ip_allowlist": policy.ip_allowlist,
         "ip_blocklist": policy.ip_blocklist,
         "geo_allow_countries": policy.geo_allow_countries,
@@ -656,6 +641,24 @@ struct PatchAccessRequest {
     cloudflare: Option<PatchCloudflareInput>,
     #[serde(default)]
     force: bool,
+}
+
+/// Refuses a policy under which this very request would no longer come in.
+async fn check_lockout(
+    state: &HubState,
+    next: &AccessPolicy,
+    caller: &CallerInfo,
+    headers: &HeaderMap,
+) -> Result<(), ApiErr> {
+    let then = resolve_caller_info(headers, caller.peer_ip, next);
+    match refusal(state, next, &then, headers, "/api/v1/settings/access").await {
+        Some(r) => Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "ERR:LOCKOUT_GUARD",
+            format!("this change would lock you out at {}: {}", then.ip, r.message),
+        )),
+        None => Ok(()),
+    }
 }
 
 async fn patch_access_settings(
@@ -781,33 +784,8 @@ async fn patch_access_settings(
         }
     }
 
-    // Anti-lockout guard: refuse changes that would lock out the caller's own external IP unless `force: true`
-    let is_loopback_direct = caller.ip.is_loopback() && !caller.forwarded;
-    if !req.force && !is_loopback_direct {
-        if ip_matches_any(caller.ip, &next.ip_blocklist) {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "ERR:LOCKOUT_GUARD",
-                format!(
-                    "this change would block your own IP ({}); pass force=true only if intended",
-                    caller.ip
-                ),
-            ));
-        }
-        if next.access_mode == "ip_allowlist"
-            && !next.ip_allowlist.is_empty()
-            && !is_local_or_tailscale_ip(caller.ip)
-            && !ip_matches_any(caller.ip, &next.ip_allowlist)
-        {
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "ERR:LOCKOUT_GUARD",
-                format!(
-                    "your current IP ({}) is not in ip_allowlist; add it first or pass force=true",
-                    caller.ip
-                ),
-            ));
-        }
+    if !req.force {
+        check_lockout(&state, &next, &caller, &headers).await?;
     }
 
     crypto::save_access_policy(&state.data_dir, &next).map_err(err_500)?;
@@ -922,6 +900,8 @@ struct ImportAccessProfileRequest {
     policy: Option<AccessPolicy>,
     #[serde(flatten)]
     direct: Option<AccessPolicy>,
+    #[serde(default)]
+    force: bool,
 }
 
 async fn import_access_profile(
@@ -956,9 +936,12 @@ async fn import_access_profile(
     ) {
         imported.access_mode = "external".to_string();
     }
+    let caller = caller.map(|c| c.0).unwrap_or_default();
+    if !req.force {
+        check_lockout(&state, &imported, &caller, &headers).await?;
+    }
     crypto::save_access_policy(&state.data_dir, &imported).map_err(err_500)?;
     *state.access_shield.policy.write().unwrap() = imported;
-    let caller = caller.map(|c| c.0).unwrap_or_default();
     let resp = build_access_response(&state, &caller);
     state.emit_event("access_updated", "global", resp.clone());
     state
@@ -1226,4 +1209,58 @@ async fn import_cloudflare_security(
         "imported": imported_count,
         "access": resp_val
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caller(peer: &str, trusted: &[&str], cloudflare: bool, headers: &[(&'static str, &str)]) -> CallerInfo {
+        let mut policy = AccessPolicy::default();
+        policy.trusted_proxies.extend(trusted.iter().map(|s| s.to_string()));
+        policy.cloudflare.tunnel_configured = cloudflare;
+        let mut map = HeaderMap::new();
+        for (name, value) in headers {
+            map.append(*name, value.parse().unwrap());
+        }
+        resolve_caller_info(&map, peer.parse().unwrap(), &policy)
+    }
+
+    #[test]
+    fn nobody_outside_can_pass_as_local() {
+        let proxy = "172.18.0.5";
+        let seen = |c: CallerInfo| (c.ip.to_string(), c.is_local);
+
+        // The proxy appends the real address; what the caller wrote stands to the left of it.
+        let spoofed = [("x-forwarded-for", "192.168.1.5, 203.0.113.9")];
+        assert_eq!(seen(caller(proxy, &[proxy], false, &spoofed)), ("203.0.113.9".into(), false));
+        let two_lines = [("x-forwarded-for", "192.168.1.5"), ("x-forwarded-for", "203.0.113.9")];
+        assert_eq!(seen(caller(proxy, &[proxy], false, &two_lines)), ("203.0.113.9".into(), false));
+        // Two trusted proxies in a row.
+        let chain = [("x-forwarded-for", "10.0.0.1, 203.0.113.9, 172.18.0.9")];
+        assert_eq!(seen(caller(proxy, &["172.18.0.0/16"], false, &chain)), ("203.0.113.9".into(), false));
+
+        // Cloudflare's header through a proxy that is not Cloudflare is just the caller's text.
+        let cf = [("cf-connecting-ip", "192.168.1.5"), ("x-forwarded-for", "203.0.113.9")];
+        assert_eq!(seen(caller(proxy, &[proxy], false, &cf)), ("203.0.113.9".into(), false));
+        let cf = [("cf-connecting-ip", "203.0.113.9"), ("cf-ipcountry", "DE")];
+        let c = caller("127.0.0.1", &[], true, &cf);
+        assert_eq!((c.country.as_str(), seen(c.clone())), ("DE", ("203.0.113.9".into(), false)));
+
+        // A proxy nobody confirmed, or one that does not say for whom it asks, is never "local".
+        let c = caller(proxy, &[], false, &[("x-forwarded-for", "192.168.1.5")]);
+        assert_eq!((c.is_local, c.hidden_by_proxy), (false, true));
+        assert!(!caller(proxy, &[proxy], false, &[]).is_local);
+        assert!(!caller("127.0.0.1", &[], false, &[("x-forwarded-for", "unknown")]).is_local);
+    }
+
+    #[test]
+    fn home_network_and_tailscale_stay_local() {
+        assert!(caller("127.0.0.1", &[], false, &[]).is_local);
+        assert!(caller("192.168.1.20", &[], false, &[]).is_local);
+        assert!(caller("100.101.102.103", &[], false, &[]).is_local);
+        assert!(!caller("203.0.113.9", &[], false, &[]).is_local);
+        let through_proxy = [("x-forwarded-for", "192.168.1.20")];
+        assert!(caller("172.18.0.5", &["172.18.0.5"], false, &through_proxy).is_local);
+    }
 }
