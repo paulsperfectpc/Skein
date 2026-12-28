@@ -30,12 +30,15 @@ import {
   formatTtl,
   runtimeMeta,
 } from '../utils';
+import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
 import { ComputersPanel } from './ComputersPanel';
+import { EncryptionPanel } from './EncryptionPanel';
 import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
 import { SignInSettings } from './SignInSettings';
+import { StorageUse } from './StorageUse';
 import { Strand } from './ui';
 
 interface SettingsPageProps {
@@ -122,6 +125,8 @@ const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; 
     { id: 'account', label: 'My account' },
     { id: 'people', label: 'People' },
     { id: 'sign-in', label: 'Sign-in' },
+    { id: 'access', label: 'Access from outside' },
+    { id: 'encryption', label: 'Encryption' },
     { id: 'computers', label: 'Computers' },
     { id: 'memory', label: 'Memory model' },
     { id: 'storage', label: 'Storage' },
@@ -823,6 +828,8 @@ skein doctor --project ${project}`;
           <PeoplePanel projects={projects} project={project} tick={inviteTick} onInvite={onInvite} onNotify={onNotify} />
         )}
         {section === 'sign-in' && <SignInSettings onNotify={onNotify} />}
+        {section === 'access' && <AccessPanel onNotify={onNotify} />}
+        {section === 'encryption' && <EncryptionPanel user={user} onNotify={onNotify} />}
 
         {section === 'computers' && (
           <>
@@ -1228,6 +1235,13 @@ skein doctor --project ${project}`;
               {savingScratch ? 'Saving…' : 'Save'}
             </button>
           </section>
+        )}
+        {section === 'storage' && (
+          <StorageUse
+            names={Object.fromEntries(projects.map((p) => [p.slug, p.name]))}
+            onChanged={onRefreshScratch}
+            onNotify={onNotify}
+          />
         )}
 
         {section === 'limits' && (

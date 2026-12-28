@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, api } from '../api';
 import type { SetupSecrets, UserSummary } from '../types';
-import { copyText, keyEnd, tidyCode } from '../utils';
+import { keyEnd, saveAsFile, tidyCode } from '../utils';
 import { GatePage, PasswordField, signInError } from './Gate';
+import { Secret } from './ui';
 
 /** Set while this tab may go on without the code. The keys themselves are never stored. */
 const CLAIMED = 'skein_setup_claimed';
@@ -78,11 +79,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
 
   function saveFile() {
     const text = `Skein Hub ${window.location.origin}\n\nBackup password: ${keys!.backup_password}\nRecovery key: ${keys!.recovery_key}\n`;
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
-    link.download = 'skein-recovery.txt';
-    link.click();
-    URL.revokeObjectURL(link.href);
+    saveAsFile('skein-recovery.txt', text);
   }
 
   const ready = step === 1 ? code.trim() : step === 2 ? end.trim() : name.trim() && password.length >= 12;
@@ -198,26 +195,5 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
         )}
       </form>
     </GatePage>
-  );
-}
-
-function Secret({ label, value, children }: { label: string; value: string; children: string }) {
-  const [copied, setCopied] = useState(false);
-  return (
-    <div class="secret">
-      <div class="secret-head">
-        <strong>{label}</strong>
-        <button
-          type="button"
-          class="btn btn-sm"
-          aria-label={`Copy ${label.toLowerCase()}`}
-          onClick={async () => setCopied(await copyText(value))}
-        >
-          {copied ? 'Copied' : 'Copy'}
-        </button>
-      </div>
-      <code>{value}</code>
-      <small class="quiet">{children}</small>
-    </div>
   );
 }

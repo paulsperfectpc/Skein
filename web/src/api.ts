@@ -1,4 +1,6 @@
 import type {
+  AccessChange,
+  AccessSettings,
   AgentRuntime,
   AuditEvent,
   Computer,
@@ -6,6 +8,7 @@ import type {
   CreatedInvite,
   DeviceRecord,
   DeviceSignIn,
+  EncryptionStatus,
   GitOverview,
   GuestSession,
   HealthResponse,
@@ -28,7 +31,6 @@ import type {
   Project,
   ProjectAccess,
   ProjectAgent,
-  ProjectEncryption,
   ProjectHandshakesResponse,
   ProjectSettings,
   ProjectSkill,
@@ -41,6 +43,7 @@ import type {
   SignInProvider,
   SkillBundle,
   SkillRevision,
+  StorageSummary,
   Task,
   UserPrompt,
   UserSummary,
@@ -219,6 +222,21 @@ export const api = {
     post<{ user: UserSummary; project: string }>('/api/v1/invites/accept', body),
   acceptInviteWith: (token: string, provider: string) =>
     post<{ url: string }>('/api/v1/invites/accept/oauth', { token, provider }),
+
+  // Access from outside, encryption and storage, owner only
+  getAccess: () => requestJson<AccessSettings>('/api/v1/settings/access'),
+  updateAccess: (change: AccessChange) => send<AccessSettings>('PATCH', '/api/v1/settings/access', change),
+  unblock: (ip: string, allow: boolean) =>
+    post<AccessSettings>('/api/v1/settings/access/unblock', { ip, add_to_allowlist: allow }),
+  sendToCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/sync', {}).then((r) => r.access),
+  importFromCloudflare: () => post<{ access: AccessSettings }>('/api/v1/settings/access/cloudflare/import', {}).then((r) => r.access),
+  getEncryptionStatus: () => requestJson<EncryptionStatus>('/api/v1/settings/encryption'),
+  newRecoveryKey: (password: string) =>
+    post<{ recovery_key: string }>('/api/v1/settings/encryption/recovery-key', { password }),
+  removeReadableCopy: () => post<void>('/api/v1/settings/encryption/remove-plaintext', { confirm: true }),
+  exportAll: () => requestJson<unknown>('/api/v1/export'),
+  getStorage: () => requestJson<StorageSummary>('/api/v1/storage/summary'),
+  purgeLongMessages: () => post<{ freed_bytes: number }>('/api/v1/storage/purge-overflow', {}),
 
   // Computers
   listComputers: () => requestJson<{ computers: Computer[] }>('/api/v1/computers'),
@@ -470,7 +488,7 @@ export const api = {
       body: file,
     }),
 
-  // v2.1 Guest invites & per-project encryption
+  // v2.1 Guest invites
   guestSession: (resume: boolean) =>
     requestJson<GuestSession>(`/api/v1/guest/session${resume ? '?resume=1' : ''}`),
   listInvites: (project: string) =>
@@ -493,13 +511,6 @@ export const api = {
     requestJson<{ invite: Invite }>(`/api/v1/projects/${enc(project)}/invites/${enc(id)}/revoke`, {
       method: 'POST',
       body: '{}',
-    }),
-  getEncryption: (project: string) =>
-    requestJson<ProjectEncryption>(`/api/v1/projects/${enc(project)}/encryption`),
-  setEncryption: (project: string, enabled: boolean) =>
-    requestJson<ProjectEncryption>(`/api/v1/projects/${enc(project)}/encryption`, {
-      method: 'POST',
-      body: JSON.stringify({ enabled }),
     }),
 
   // 5.10 Phase-5 Admin Endpoints

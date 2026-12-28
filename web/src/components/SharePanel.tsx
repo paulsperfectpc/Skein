@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { expiresIn } from '../guest';
-import type { CreatedInvite, Invite, InviteScopes, ProjectEncryption, WireTier } from '../types';
+import type { CreatedInvite, Invite, InviteScopes, WireTier } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
 import { ConfirmButton } from './ui';
 
@@ -96,7 +96,6 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
   );
   const [created, setCreated] = useState<CreatedInvite | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
-  const [encryption, setEncryption] = useState<ProjectEncryption | null>(null);
   const [busy, setBusy] = useState(false);
 
   const fail = (err: unknown) =>
@@ -106,10 +105,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
     api.listInvites(project).then((r) => setInvites(r.invites), fail);
   }, [project, inviteTick]);
 
-  useEffect(() => {
-    setCreated(null);
-    api.getEncryption(project).then(setEncryption, fail);
-  }, [project]);
+  useEffect(() => setCreated(null), [project]);
 
   async function act(run: () => Promise<void>) {
     setBusy(true);
@@ -312,36 +308,6 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
             )}
           </div>
         ))}
-      </section>
-
-      <section class="card">
-        <h2 class="card-title">Encryption</h2>
-        <label class="switch-row">
-          <input
-            type="checkbox"
-            disabled={busy || !encryption}
-            checked={encryption?.enabled || false}
-            onChange={(e) => {
-              const enabled = (e.target as HTMLInputElement).checked;
-              void act(async () => {
-                setEncryption(await api.setEncryption(project, enabled));
-                onNotify(enabled ? 'New data is now encrypted' : 'New data is no longer encrypted', 'ok');
-              });
-            }}
-          />
-          Encrypt messages and files on the Hub's disk
-        </label>
-        <p class="card-subtitle">
-          Covers new messages, prompts, session summaries and shared files. Tasks, plans, skills, file
-          names and memory titles stay readable on disk so that search keeps working. Removing a guest
-          never affects your own access.
-          {encryption?.enabled && (
-            <>
-              {' '}
-              Key fingerprint: <span class="mono">{encryption.key_fingerprint}</span>
-            </>
-          )}
-        </p>
       </section>
     </div>
   );

@@ -99,7 +99,7 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
                     )}
                     <ConfirmButton
                       label="Remove"
-                      ask={`${p.name} is signed out at once and cannot come back.`}
+                      ask={`${p.name} is signed out at once. Their invite link and computers stop working, too.`}
                       disabled={busy}
                       onConfirm={() => void act(() => api.removePerson(p.id))}
                     />

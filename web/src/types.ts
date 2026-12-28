@@ -35,6 +35,8 @@ export type GlobalSection =
   | 'account'
   | 'people'
   | 'sign-in'
+  | 'access'
+  | 'encryption'
   | 'computers'
   | 'memory'
   | 'storage'
@@ -457,10 +459,67 @@ export interface GuestSession {
   friend_prompt: string;
 }
 
-export interface ProjectEncryption {
-  project: string;
-  enabled: boolean;
-  key_fingerprint: string;
+export type AccessMode = 'external' | 'local_only' | 'ip_allowlist' | 'warp_only' | 'paused';
+
+export interface CloudflareSettings {
+  tunnel_configured: boolean;
+  team_domain: string;
+  aud: string;
+  zone_id: string;
+  api_token_configured: boolean;
+  security_level: string;
+  min_tls_version: string;
+  always_use_https: boolean;
+  browser_integrity_check: boolean;
+  hsts_enabled: boolean;
+  last_sync_at?: string;
+  last_sync_ok?: boolean;
+  last_sync_message: string;
+}
+
+interface AccessRules {
+  access_mode: AccessMode;
+  public_url: string;
+  trusted_proxies: string[];
+  ip_allowlist: string[];
+  ip_blocklist: string[];
+  geo_allow_countries: string[];
+  geo_block_countries: string[];
+  auto_ban: { enabled: boolean; max_failures: number; window_secs: number; ban_secs: number };
+}
+
+export interface AccessSettings extends AccessRules {
+  caller_ip: string;
+  caller_country: string;
+  /** A proxy in between that the owner has not confirmed. */
+  unknown_proxy: string | null;
+  cloudflare: CloudflareSettings;
+  recently_blocked: { ip: string; country: string; path: string; reason: string; at: string }[];
+}
+
+export interface AccessChange extends Partial<AccessRules> {
+  cloudflare?: Partial<CloudflareSettings> & { api_token?: string };
+  /** Save it even if it shuts out the person saving it. */
+  force?: boolean;
+}
+
+export interface EncryptionStatus {
+  key_outside_data: boolean;
+  sqlcipher_active: boolean;
+  nats_encrypted: boolean;
+  recovery_key_at: string | null;
+  plaintext_backup_present: boolean;
+}
+
+export interface StorageSummary {
+  overflow_bytes: number;
+  projects: {
+    slug: string;
+    file_bytes: number;
+    overflow_bytes: number;
+    file_count: number;
+    overflow_count: number;
+  }[];
 }
 
 export interface MemoryTestResponse {

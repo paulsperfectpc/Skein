@@ -455,3 +455,14 @@ export function waitText(seconds: number): string {
   const minutes = Math.ceil(seconds / 60);
   return minutes < 60 ? `${minutes} minutes` : minutes < 120 ? 'an hour' : `${Math.ceil(minutes / 60)} hours`;
 }
+
+/** Items of a pasted list: one per line, or separated by commas or spaces. */
+export const splitList = (text: string) => text.split(/[\s,;]+/).filter(Boolean);
+
+export function saveAsFile(name: string, text: string): void {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  link.download = name;
+  link.click();
+  URL.revokeObjectURL(link.href);
+}

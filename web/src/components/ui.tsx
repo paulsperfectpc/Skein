@@ -1,7 +1,7 @@
 import type { ComponentChildren, RefObject } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type { Reach } from '../chat';
-import { runtimeMeta } from '../utils';
+import { copyText, runtimeMeta } from '../utils';
 
 const ICONS = {
   plus: 'M12 5v14M5 12h14',
@@ -171,5 +171,27 @@ export function ConfirmButton({
         {label}
       </button>
     </>
+  );
+}
+
+/** Something shown once, to be saved elsewhere. */
+export function Secret({ label, value, children }: { label: string; value: string; children: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <div class="secret">
+      <div class="secret-head">
+        <strong>{label}</strong>
+        <button
+          type="button"
+          class="btn btn-sm"
+          aria-label={`Copy ${label.toLowerCase()}`}
+          onClick={async () => setCopied(await copyText(value))}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <code>{value}</code>
+      <small class="quiet">{children}</small>
+    </div>
   );
 }
