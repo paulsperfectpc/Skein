@@ -30,3 +30,7 @@ test('nothing an agent writes becomes markup', () => {
   assert.ok(!html('[x](javascript:alert(1))').includes('<a'));
   assert.ok(!html('[x](https://a.b/"onmouseover="alert(1))').includes('"onmouseover'));
 });
+
+test('a link to a file on the agent\'s computer shows its name only', () => {
+  assert.match(renderMarkdownSafe('Made [a.txt](file:///Users/x/a.txt#L4).'), /Made <code>a\.txt<\/code>\./);
+});

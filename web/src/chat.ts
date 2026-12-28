@@ -170,6 +170,7 @@ export function wakeLines(
     if (talk === 'working') return line('working');
     if (w.status === 'failed' || w.status === 'rejected') {
       if (updated < lastChat) return [];
+      if (w.result_note === 'Stopped by user') return [];
       return line('failed', `${name} could not start${w.result_note ? `: ${w.result_note}` : ''}`);
     }
     if (recent && w.status === 'running') return line('working');

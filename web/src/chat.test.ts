@@ -121,6 +121,7 @@ test('wake lines show only the latest state, and forget wakes that never reporte
   assert.deepEqual(lines(wake({ status: 'queued', runner_id: '' })), []);
   assert.deepEqual(lines(wake({ status: 'running', updated_at: '2026-12-27T11:00:00Z' })), []);
   assert.deepEqual(lines(wake({ status: 'failed', result_note: 'not allowed' })), ['Claude could not start: not allowed']);
+  assert.deepEqual(lines(wake({ status: 'failed', result_note: 'Stopped by user' })), []);
   assert.deepEqual(
     lines(wake({ status: 'completed' }), wake({ status: 'running', created_at: '2026-12-27T11:50:00Z' })),
     []
