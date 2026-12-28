@@ -1864,6 +1864,9 @@ pub struct UserSummary {
     /// What a `member` may open. Empty for the owner, who may open everything.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<PersonProjectMembership>,
+    /// Version of the person's own background picture, if they chose one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
 }
 
 #[derive(Debug, Clone)]

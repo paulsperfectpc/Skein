@@ -737,6 +737,9 @@ On first boot with zero `owner` rows, the Hub prints a one-time setup code (e.g.
 - `GET /api/v1/me/sessions` → `200 {"sessions": [{id, current: bool, device, address, created_at, last_seen_at}]}`
 - `DELETE /api/v1/me/sessions/:id` → `204`
 - `DELETE /api/v1/me/sessions` → `204` (revokes all sessions *except* current)
+- `PUT /api/v1/me/background` — body: the bytes of a JPEG, PNG or WebP picture, 3 MB at most → `200 {"user": UserSummary}` with a new `background` version (`413 ERR:TOO_LARGE`, `415 ERR:NOT_A_PICTURE`; the type is read from the bytes, not from the header). Kept in the encrypted database.
+- `GET /api/v1/me/background?v=<background>` → the picture, only ever the caller's own. `404` when none is chosen.
+- `DELETE /api/v1/me/background` → `200 {"user": UserSummary}` without `background`.
 
 ### 10.6 Sign-In Providers Settings (Owner Only, Wave 2)
 - `GET /api/v1/settings/sign-in` →

@@ -85,6 +85,8 @@ export interface UserSummary {
   has_password: boolean;
   /** What a member may do, by project. Not sent for the owner, who may do everything. */
   projects?: ProjectAccess[];
+  /** Version of their own background picture. Missing while they use Skein's. */
+  background?: string;
 }
 
 export interface ProjectAccess {

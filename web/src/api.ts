@@ -209,6 +209,10 @@ export const api = {
   listMySessions: () => requestJson<{ sessions: WebSession[] }>('/api/v1/me/sessions'),
   /** Without an id: every session but this one. */
   endSession: (id?: string) => send<void>('DELETE', `/api/v1/me/sessions${id ? `/${enc(id)}` : ''}`),
+  backgroundUrl: (version: string) => `/api/v1/me/background?v=${enc(version)}`,
+  setBackground: (picture: Blob) =>
+    requestJson<{ user: UserSummary }>('/api/v1/me/background', { method: 'PUT', body: picture }),
+  removeBackground: () => send<{ user: UserSummary }>('DELETE', '/api/v1/me/background'),
 
   // Accounts of this Hub, owner only
   getSignInSettings: () =>

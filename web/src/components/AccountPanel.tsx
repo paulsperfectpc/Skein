@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { ApiError, api } from '../api';
+import { PICTURE_TYPES, shrinkPicture } from '../picture';
 import type { AuthInfo, UserSummary, WebSession } from '../types';
 import { formatTimeAgo } from '../utils';
 import { DeviceSignIn } from './DeviceSignIn';
@@ -88,6 +89,48 @@ export function AccountPanel({ user, auth, onUserChanged, onNotify }: AccountPan
           Save
         </button>
       </form>
+
+      <section class="card">
+        <h2 class="card-title">Background</h2>
+        <p class="card-subtitle">
+          Only you see your picture, wherever you are signed in. On a phone it shows in the side menu.
+          {window.matchMedia('(prefers-reduced-transparency: reduce)').matches &&
+            ' This device asks for less transparency, so it shows no background at all.'}
+        </p>
+        <div class="background-pick">
+          {user.background && <img src={api.backgroundUrl(user.background)} alt="Your picture" />}
+          <label class={`btn ${busy ? 'disabled' : ''}`}>
+            {user.background ? 'Choose another picture' : 'Choose a picture'}
+            <input
+              type="file"
+              class="visually-hidden"
+              accept={PICTURE_TYPES}
+              disabled={busy}
+              onChange={(e) => {
+                const input = e.currentTarget;
+                const file = input.files?.[0];
+                input.value = '';
+                if (!file) return;
+                void act(async () => {
+                  const picture = await shrinkPicture(file);
+                  if (!picture) return onNotify('This file cannot be used. Choose a JPEG, PNG or WebP picture.', 'error');
+                  onUserChanged((await api.setBackground(picture)).user);
+                });
+              }}
+            />
+          </label>
+          {user.background && (
+            <button
+              type="button"
+              class="btn"
+              disabled={busy}
+              onClick={() => void act(async () => onUserChanged((await api.removeBackground()).user))}
+            >
+              Use Skein's background
+            </button>
+          )}
+        </div>
+      </section>
 
       <section class="card">
         <h2 class="card-title">Ways to sign in</h2>

@@ -232,6 +232,64 @@ small {
     radial-gradient(400px 62px at calc(50% + 131px) calc(100% - 64px), #000 50%, transparent);
 }
 
+/*
+ * A picture somebody chose. Any picture is possible, so two things keep text readable: what is read sits on the
+ * plain ground, and the glass evens out what is behind it. The numbers hold for pure white and pure black.
+ */
+.own-picture {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.app-shell:has(.own-picture) {
+  --glass: rgba(44, 46, 54, 0.64);
+  --glass-tone: saturate(1.5) brightness(0.24);
+}
+
+html[data-theme='light'] .app-shell:has(.own-picture) {
+  --glass: rgba(255, 255, 255, 0.82);
+  --glass-tone: contrast(0.2) brightness(1.6);
+}
+
+.own-picture ~ .sidebar {
+  -webkit-backdrop-filter: blur(22px) var(--glass-tone);
+  backdrop-filter: blur(22px) var(--glass-tone);
+}
+
+.own-picture ~ .main-stage :is(.topbar, .glance, .chat-search, .chat, .page-wrap) {
+  background: var(--bg);
+}
+
+/* The ground ends softly, outside of the text. */
+.own-picture ~ .main-stage :is(.chat, .page-wrap) {
+  box-shadow: 0 0 24px 28px var(--bg);
+}
+
+.own-picture ~ .main-stage .page-wrap {
+  min-height: 100%;
+}
+
+.background-pick {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.background-pick img {
+  width: 128px;
+  height: 80px;
+  margin-right: 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  object-fit: cover;
+}
+
 .main-stage {
   flex: 1;
   min-width: 0;
@@ -314,6 +372,7 @@ main {
 
 .nav-item[aria-current='page'] {
   background: var(--bg-active);
+  color: var(--text);
   font-weight: 550;
 }
 
@@ -1983,6 +2042,20 @@ label.icon-btn:focus-within {
   .weave {
     display: none;
   }
+  /* There is no room next to the text, so the picture is only in the side menu. */
+  .own-picture {
+    position: fixed;
+    z-index: 40;
+    inset: 0 auto 0 0;
+    /* The menu and the gap next to it. */
+    width: min(300px, calc(100vw - 50px));
+  }
+  .app-shell:not(:has(.mobile-backdrop)) .own-picture {
+    display: none;
+  }
+  .own-picture ~ .sidebar {
+    background: var(--glass);
+  }
   .topbar {
     padding: 8px 14px 4px;
   }
@@ -2049,6 +2122,17 @@ label.icon-btn:focus-within {
   }
   .row-main {
     flex-basis: 60%;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .own-picture {
+    display: none;
+  }
+  .own-picture ~ .sidebar {
+    background: var(--glass-solid);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 }
 
