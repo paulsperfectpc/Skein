@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod icon;
+mod tray;
 
 use icon::Look;
 use serde_json::{json, Value};
@@ -14,8 +15,7 @@ use std::time::Duration;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
 use tao::window::{Window, WindowBuilder};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray::{Entry, Tray};
 use wry::{WebView, WebViewBuilder};
 
 enum Msg {
@@ -92,49 +92,48 @@ fn summary(state: &Value) -> (String, Look) {
     }
 }
 
-fn build_menu(state: &Value) -> Menu {
-    let menu = Menu::new();
-    let info = |text: &str| MenuItem::new(text, false, None);
-    let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
-    let line = PredefinedMenuItem::separator;
+/// What the menu says, the same on every system.
+fn menu(state: &Value) -> Vec<Entry> {
+    let item = |id: &str, text: &str| Entry::Item { id: id.into(), text: text.into() };
+    let check = |id: String, text: &str, on: bool| Entry::Check { id, text: text.into(), on };
     let hub = active_hub(state);
     let on = !state["worker"].is_null();
-    let _ = menu.append(&info(&summary(state).0));
+    let mut menu = vec![Entry::Info(summary(state).0)];
     if hub.is_some() {
-        let _ = menu.append(&CheckMenuItem::with_id("power", "Worker on", true, on, None));
+        menu.push(check("power".into(), "Worker on", on));
     }
-    let _ = menu.append(&line());
+    menu.push(Entry::Line);
 
-    let agents = state["here"].as_array().cloned().unwrap_or_default();
-    for a in &agents {
-        let what = match a["state"].as_str() {
-            Some("working") => "working",
-            Some("waiting") => "waiting for a message",
-            _ => "open",
-        };
-        let (app, project) = (a["agent"].as_str().unwrap_or_default(), a["project"].as_str().unwrap_or_default());
-        let _ = menu.append(&info(&format!("{} on {project}, {what}", app_name(app))));
-    }
     if hub.is_some() {
-        if agents.is_empty() {
-            let _ = menu.append(&info("No agents on this computer"));
+        let agents = state["here"].as_array().map(Vec::as_slice).unwrap_or_default();
+        for a in agents {
+            let what = match a["state"].as_str() {
+                Some("working") => "working",
+                Some("waiting") => "waiting for a message",
+                _ => "open",
+            };
+            let (app, project) = (a["agent"].as_str().unwrap_or_default(), a["project"].as_str().unwrap_or_default());
+            menu.push(Entry::Info(format!("{} on {project}, {what}", app_name(app))));
         }
-        let _ = menu.append(&line());
+        if agents.is_empty() {
+            menu.push(Entry::Info("No agents on this computer".into()));
+        }
+        menu.push(Entry::Line);
     }
 
-    let switch = Submenu::new("Switch Hub", true);
+    let mut hubs: Vec<Entry> = Vec::new();
     for h in state["hubs"].as_array().into_iter().flatten() {
         let (url, name) = (h["url"].as_str().unwrap_or_default(), h["name"].as_str().unwrap_or_default());
-        let _ = switch.append(&CheckMenuItem::with_id(format!("use {url}"), name, true, h["active"] == true, None));
+        hubs.push(check(format!("use {url}"), name, h["active"] == true));
     }
-    let _ = switch.append(&item("add", "Add a Hub…"));
-    let _ = menu.append(&switch);
+    hubs.push(item("add", "Add a Hub…"));
+    menu.push(Entry::Sub("Switch Hub", hubs));
     if hub.is_some() {
-        let _ = menu.append(&item("open", "Open Skein"));
+        menu.push(item("open", "Open Skein"));
     }
-    let _ = menu.append(&item("settings", "Settings…"));
-    let _ = menu.append(&line());
-    let _ = menu.append(&item("quit", if on { "Quit and turn the worker off" } else { "Quit" }));
+    menu.push(item("settings", "Settings…"));
+    menu.push(Entry::Line);
+    menu.push(item("quit", if on { "Quit and turn the worker off" } else { "Quit" }));
     menu
 }
 
@@ -207,7 +206,7 @@ fn command(ask: &Value) -> Option<Vec<&str>> {
 
 struct App {
     proxy: EventLoopProxy<Msg>,
-    tray: Option<TrayIcon>,
+    tray: Option<Tray>,
     state: Value,
     agents: Value,
     settings: Option<Settings>,
@@ -221,13 +220,7 @@ impl App {
     fn show(&self) {
         let Some(tray) = &self.tray else { return };
         let (text, look) = summary(&self.state);
-        let icon = Some(icon::draw(look));
-        #[cfg(target_os = "macos")]
-        let _ = tray.set_icon_templated(icon);
-        #[cfg(not(target_os = "macos"))]
-        let _ = tray.set_icon(icon);
-        let _ = tray.set_tooltip(Some(format!("Skein: {text}")));
-        tray.set_menu(Some(Box::new(build_menu(&self.state))));
+        tray.show(&format!("Skein: {text}"), look, menu(&self.state));
     }
 
     fn tell_page(&self, what: Value) {
@@ -379,7 +372,7 @@ fn main() {
     let (look_again, clicked) = mpsc::channel();
     let window_open = Arc::new(AtomicBool::new(false));
     let to_loop = events.create_proxy();
-    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| drop(to_loop.send_event(Msg::Menu(e.id.0))))));
+    let mut on_click = Some(move |id| drop(to_loop.send_event(Msg::Menu(id))));
 
     let mut app = App {
         proxy: proxy.clone(),
@@ -400,7 +393,7 @@ fn main() {
             Event::NewEvents(tao::event::StartCause::Init) => {
                 #[cfg(target_os = "macos")]
                 edit_menu();
-                app.tray = TrayIconBuilder::new().build().ok();
+                app.tray = on_click.take().and_then(Tray::new);
                 app.show();
                 if app.state["hubs"].as_array().is_none_or(Vec::is_empty) {
                     app.open_settings(target, Some(json!({ "show": "add" })));
@@ -422,6 +415,7 @@ fn main() {
 /// Without this menu, Command+V does nothing in the window: that is how the Mac does it.
 #[cfg(target_os = "macos")]
 fn edit_menu() {
+    use tray_icon::menu::{Menu, PredefinedMenuItem, Submenu};
     let edit = Submenu::new("Edit", true);
     let _ = edit.append_items(&[
         &PredefinedMenuItem::undo(None),
@@ -454,6 +448,26 @@ mod tests {
             assert!(said == text && looks == look, "{said}");
         }
         assert_eq!(summary(&json!({"hubs": []})).0, "Not signed in to a Hub");
+    }
+
+    #[test]
+    fn the_menu_only_offers_what_works_now() {
+        fn ids(menu: &[Entry]) -> Vec<String> {
+            menu.iter()
+                .flat_map(|e| match e {
+                    Entry::Item { id, .. } => vec![id.clone()],
+                    Entry::Check { id, on, .. } => vec![format!("{id}={on}")],
+                    Entry::Sub(_, inside) => ids(inside),
+                    Entry::Info(_) | Entry::Line => vec![],
+                })
+                .collect()
+        }
+        assert_eq!(ids(&menu(&json!({"hubs": []}))), ["add", "settings", "quit"]);
+        let hubs = json!([{"name": "a", "url": "https://a", "active": true}, {"name": "b", "url": "https://b"}]);
+        let here = json!([{"agent": "claude", "project": "garden", "state": "working"}]);
+        let with_hub = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": here}));
+        assert_eq!(ids(&with_hub), ["power=true", "use https://a=true", "use https://b=false", "add", "open", "settings", "quit"]);
+        assert!(with_hub.iter().any(|e| matches!(e, Entry::Info(t) if t == "Claude on garden, working")));
     }
 
     #[test]

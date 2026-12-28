@@ -98,7 +98,7 @@ build_one() {
   else
     cargo build --release --locked --bin skein --features skein-hub/embed-ui --target "$base_target"
     if [[ "$base_target" == *linux* ]] && ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
-      echo "    NOTE: without skein-tray. It needs libgtk-3-dev, libwebkit2gtk-4.1-dev and libayatana-appindicator3-dev."
+      echo "    NOTE: without skein-tray. It needs libgtk-3-dev and libwebkit2gtk-4.1-dev."
     else
       cargo build --release --locked -p skein-tray --target "$base_target"
     fi

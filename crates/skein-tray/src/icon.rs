@@ -1,7 +1,5 @@
 //! The Skein mark, drawn here so that no image files have to be shipped.
 
-use tray_icon::Icon;
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Look {
     Connected,
@@ -72,10 +70,6 @@ pub fn pixels(look: Look, mask: bool) -> Vec<u8> {
         }
     }
     out
-}
-
-pub fn draw(look: Look) -> Icon {
-    Icon::from_rgba(pixels(look, cfg!(target_os = "macos")), SIZE, SIZE).expect("the icon has the right size")
 }
 
 #[cfg(test)]
