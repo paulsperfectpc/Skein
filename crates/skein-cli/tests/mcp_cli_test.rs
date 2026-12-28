@@ -1,5 +1,6 @@
 use serde_json::Value;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::{Command, Stdio};
 
 #[test]
@@ -15,6 +16,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
     // 2. MCP stdio initialize + tools/list
     let mut child = Command::new(bin)
         .arg("mcp")
+        .env("SKEIN_HOME", std::env::temp_dir().join("skein_mcp_test")) // not the settings of whoever runs the tests
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -77,4 +79,43 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
     let sl_txt = String::from_utf8_lossy(&sl_out.stdout);
     assert!(sl_txt.contains("Skein"));
     assert!(sl_txt.contains("Ctx: 32%"));
+}
+
+#[test]
+fn a_woken_agent_reports_to_the_project_it_was_woken_for() {
+    let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+    let home = std::env::temp_dir().join(format!("skein_wake_env_{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("client.toml"),
+        format!("hub_url = \"http://{}\"\ndefault_project = \"another-one\"\n", hub.local_addr().unwrap()),
+    )
+    .unwrap();
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_skein"))
+        .args(["hook", "stop"])
+        .env("SKEIN_HOME", &home)
+        .env("SKEIN_PROJECT", "the-right-one")
+        .env("SKEIN_AGENT_ID", "claude@test-mac")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    write!(hook.stdin.take().unwrap(), r#"{{"session_id":"s","cwd":"/work/folder-name"}}"#).unwrap();
+
+    let (mut conn, _) = hub.accept().unwrap();
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !String::from_utf8_lossy(&seen).contains("claude@test-mac") {
+        match conn.read(&mut buf) {
+            Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}");
+    let _ = hook.wait();
+    let _ = std::fs::remove_dir_all(&home);
+    let seen = String::from_utf8_lossy(&seen);
+    assert!(seen.starts_with("POST /api/v1/projects/the-right-one/memory/hooks/stop"), "{seen}");
+    assert!(seen.contains("claude@test-mac"), "{seen}");
 }

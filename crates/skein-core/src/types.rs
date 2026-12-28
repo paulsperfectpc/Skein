@@ -1323,7 +1323,7 @@ pub struct RunnerHeartbeatRequest {
     #[serde(default = "default_runner_transport")]
     pub transport: String, // nats | wss | http
     #[serde(default = "default_online_status")]
-    pub status: String, // online | busy
+    pub status: String, // online | busy | started (first check-in after the runner starts)
 }
 
 fn default_os_name() -> String {

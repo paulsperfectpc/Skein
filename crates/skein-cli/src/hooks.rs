@@ -8,7 +8,7 @@ use skein_core::config::skein_home_dir;
 use skein_core::guardrails::redact_sensitive;
 use skein_core::security::compute_device_fingerprint;
 
-use crate::client::{detect_project_slug_from_cwd, SkeinClient};
+use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
 
 /// Executes a non-blocking, claude-mem-compatible lifecycle hook (<5ms local path,
 /// tight timeout, automatic offline disk spool + replay on reconnect, Antigravity protojson support,
@@ -45,6 +45,7 @@ pub async fn run_hook(
 
     let project = project_override
         .map(str::to_string)
+        .or_else(|| wake_env("SKEIN_PROJECT"))
         .or_else(|| {
             raw.get("cwd")
                 .and_then(|v| v.as_str())

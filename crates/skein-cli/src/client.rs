@@ -48,6 +48,10 @@ impl SkeinClient {
         explicit_agent: Option<&str>,
     ) -> (String, String, String, String) {
         let default_comp = self.computer_slug();
+        let woken_as = wake_env("SKEIN_AGENT_ID");
+        let explicit_agent = explicit_agent
+            .filter(|s| !s.trim().is_empty())
+            .or(woken_as.as_deref());
         if let Some(exp) = explicit_agent.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((rt, comp)) = parse_agent_id(exp) {
                 let display = self
@@ -98,6 +102,9 @@ impl SkeinClient {
         }
         if let Some(p) = explicit.filter(|s| !s.trim().is_empty()) {
             return sanitize_slug(p);
+        }
+        if let Some(p) = wake_env("SKEIN_PROJECT") {
+            return sanitize_slug(&p);
         }
         if let Some(p) = &self.cfg.default_project {
             if !p.trim().is_empty() {
@@ -385,6 +392,11 @@ impl SkeinClient {
         }
         Ok(None)
     }
+}
+
+/// What the runner told an agent it started: its project and its name.
+pub fn wake_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 
 pub fn detect_project_slug_from_cwd() -> Option<String> {

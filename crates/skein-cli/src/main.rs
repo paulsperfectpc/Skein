@@ -590,7 +590,7 @@ enum RunnerCmd {
         project: Option<String>,
         #[arg(long)]
         path: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, value_delimiter = ',')]
         agents: Vec<String>,
         #[arg(long)]
         name: Option<String>,

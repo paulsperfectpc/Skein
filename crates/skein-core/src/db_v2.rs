@@ -1347,6 +1347,20 @@ impl SkeinDb {
                     now
                 ],
             )?;
+            // Agents end with their runner, so what was open before this start was interrupted.
+            if req.status == "started" {
+                conn.execute(
+                    "UPDATE wake_requests SET status = 'failed', updated_at = ?1,
+                            result_note = 'The computer or its Skein worker was restarted before the agent finished'
+                     WHERE runner_id = ?2 AND status = 'running'",
+                    params![now, req.runner_id],
+                )?;
+                conn.execute(
+                    "UPDATE agent_conversations SET state = 'saved', running_json = '[]'
+                     WHERE runner_id = ?1 AND state IN ('working', 'ready')",
+                    params![req.runner_id],
+                )?;
+            }
             let enc: String = conn
                 .query_row(
                     "SELECT wake_key_enc FROM wake_runners WHERE runner_id = ?1",
@@ -1755,8 +1769,10 @@ impl SkeinDb {
             target_agent
         });
         let mut stmt = conn.prepare(
+            // A message that names another wake answers that one, for example the message sent just before.
             "SELECT sender, sender_agent_id FROM messages
-             WHERE project = ?1 AND sprint = ?2 AND sender_type = 'agent' AND created_at >= ?3",
+             WHERE project = ?1 AND sprint = ?2 AND sender_type = 'agent' AND created_at >= ?3
+               AND COALESCE(wake_id, '') = ''",
         )?;
         let rows = stmt.query_map(params![project, sprint, since_rfc3339], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -3611,6 +3627,26 @@ mod tests {
     use crate::skills::compile_skill_bundle;
 
     #[test]
+    fn an_answer_to_one_wake_does_not_count_for_the_next() {
+        let db = SkeinDb::open_in_memory().unwrap();
+        let say = |wake: Option<&str>| {
+            db.insert_message_v3(
+                "p", "s1", "Claude", Some("claude@mac"), "agent", "Paul", "reply", "", None, WireTier::T1, "hi",
+                "chat", &[], wake, None, 1, 0, None, None,
+            )
+            .unwrap();
+        };
+        let answered =
+            |wake: &str| db.agent_posted_since("p", "s1", "claude@mac", "claude", "2000-01-01T00:00:00Z", wake).unwrap();
+        say(Some("wk_1"));
+        assert!(answered("wk_1"));
+        assert!(!answered("wk_2"));
+        // An agent that posts by itself may not know its wake.
+        say(None);
+        assert!(answered("wk_2"));
+    }
+
+    #[test]
     fn bootstrap_swap_agent_evolve_and_revert_skills() {
         let db = SkeinDb::open_in_memory().unwrap();
         let (skills, count) = db
@@ -3812,6 +3848,46 @@ mod tests {
             .unwrap();
         assert_eq!(done.status, "completed");
         assert!(db.pending_wakes_for_runner(&runner).unwrap().is_empty());
+
+        // A wake that was running when the computer went down must not block the agent for good.
+        let check_in = |status: &str| {
+            db.upsert_wake_runner(&RunnerHeartbeatRequest {
+                runner_id: runner.runner_id.clone(),
+                name: runner.name.clone(),
+                os: runner.os.clone(),
+                device_fp: runner.device_fp.clone(),
+                projects: runner.projects.clone(),
+                agents: runner.agents.clone(),
+                transport: runner.transport.clone(),
+                status: status.into(),
+            })
+            .unwrap()
+        };
+        let ask = |prompt: &str| {
+            db.create_wake_request(
+                "skein",
+                &CreateWakeRequest {
+                    sprint: "s1".into(),
+                    target_agent: "claude".into(),
+                    requested_by: "Paul".into(),
+                    prompt: prompt.into(),
+                    resume_session_id: "".into(),
+                    fork_session: false,
+                    post_to_board: true,
+                },
+                &runner.runner_id,
+            )
+            .unwrap()
+        };
+        let cut_off = ask("long job");
+        assert!(db.claim_wake_request("skein", &cut_off.id, &runner.runner_id).unwrap());
+        let waiting = ask("next question");
+        check_in("online");
+        assert!(db.pending_wakes_for_runner(&runner).unwrap().is_empty());
+        check_in("started");
+        let pending = db.pending_wakes_for_runner(&runner).unwrap();
+        assert_eq!(pending.iter().map(|w| &w.id).collect::<Vec<_>>(), [&waiting.id]);
+        assert_eq!(db.get_wake_request("skein", &cut_off.id).unwrap().unwrap().status, "failed");
     }
 
     #[test]

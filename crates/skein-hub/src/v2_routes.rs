@@ -1332,6 +1332,10 @@ async fn post_runner_heartbeat(
         };
     for p in &runner.projects {
         state.emit_event("runner_updated", p, serde_json::to_value(&runner).unwrap_or(json!({})));
+        if req.status == "started" {
+            // Interrupted wakes were closed: open windows load the list again.
+            state.emit_event("wake_updated", p, json!({}));
+        }
     }
     Ok(Json(json!({
         "runner": runner,

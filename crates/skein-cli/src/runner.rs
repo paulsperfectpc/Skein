@@ -607,7 +607,7 @@ impl ActivityTracker {
                 };
                 let step_type = su.get("step_type").and_then(|s| s.as_str()).unwrap_or("");
                 let state_s = su.get("state").and_then(|s| s.as_str()).unwrap_or("");
-                let done = state_s.eq_ignore_ascii_case("DONE");
+                let done = state_s.eq_ignore_ascii_case("DONE") || state_s.eq_ignore_ascii_case("ERROR");
                 let idx = su.get("step_index").and_then(|x| x.as_i64()).unwrap_or(-1);
 
                 if step_type.eq_ignore_ascii_case("tool") || step_type.contains("tool") {
@@ -622,6 +622,7 @@ impl ActivityTracker {
                         .get("tool_input")
                         .or_else(|| su.get("input"))
                         .or_else(|| su.get("arguments"))
+                        .or_else(|| su.pointer("/tool_info/parameters"))
                         .map(|inp| self.summarize_tool_input(tool_name, Some(inp)))
                         .filter(|s| !s.is_empty())
                         .or_else(|| {
@@ -1137,6 +1138,10 @@ fn parse_turn_result(protocol: StreamProtocol, v: &Value) -> Option<(String, Opt
             if v.get("type").and_then(|s| s.as_str()) != Some("result") {
                 return None;
             }
+            // Claude reports on its background tasks in a turn of its own. That is not the answer to a message.
+            if v.pointer("/origin/kind").and_then(|s| s.as_str()) == Some("task-notification") {
+                return None;
+            }
             let text = v
                 .get("result")
                 .and_then(|s| s.as_str())
@@ -1204,7 +1209,7 @@ fn looks_like_resume_error(text: &str) -> bool {
 fn build_wake_prompt(wake: &WakeRequest, include_handoff: bool) -> String {
     let core = format!(
         "[Skein Remote Wake from {} · project={} · sprint={}] {}\n\
-         Reply concisely on the Skein board (`board_post`) when finished.",
+         Skein shows your final message in the chat, so answer there and do not post the answer with `board_post`.",
         wake.requested_by, wake.project, wake.sprint, wake.prompt
     );
     if include_handoff && !wake.handoff_context.trim().is_empty() {
@@ -1240,6 +1245,7 @@ async fn spawn_warm_session(
         cmd.current_dir(dir)
             .env("SKEIN_WAKE_ID", &wake.id)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1337,6 +1343,16 @@ async fn spawn_warm_session(
                                         };
                                         let is_idle_ready =
                                             rt_r.warm_pool.lock().await.contains_key(&key_r);
+                                        let in_turn = rt_r
+                                            .active_turns
+                                            .lock()
+                                            .await
+                                            .get(&key_r)
+                                            .is_some_and(|a| a.pid == pid);
+                                        // A program that is being stopped still says its tasks are gone. Don't report it as working.
+                                        if !is_idle_ready && !in_turn {
+                                            continue;
+                                        }
                                         let st = if is_idle_ready { "ready" } else { "working" };
                                         rt_r.report_conversation_status(
                                             &key_r,
@@ -1686,6 +1702,7 @@ async fn run_oneshot_turn(
         cmd.current_dir(dir)
             .env("SKEIN_WAKE_ID", &wake.id)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_PROJECT", &wake.project)
             .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -2134,6 +2151,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
+    let mut announced = once;
     loop {
         let hb = RunnerHeartbeatRequest {
             runner_id: cfg.runner_id.clone(),
@@ -2143,13 +2161,14 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
             projects: all_projects.clone(),
             agents: all_agents.clone(),
             transport: transport.clone(),
-            status: "online".to_string(),
+            status: if announced { "online" } else { "started" }.to_string(),
         };
         let mut once_handles = Vec::new();
         if let Ok(resp) = client
             .post_json("/api/v1/runners/heartbeat", &serde_json::to_value(&hb)?)
             .await
         {
+            announced = true;
             // Process signed Stop / End commands FIRST before starting new wakes!
             if let Some(cmds) = resp["pending_commands"].as_array() {
                 for raw_cmd in cmds {
@@ -2546,6 +2565,18 @@ mod tests {
         assert_eq!(sid.as_deref(), Some("cl-sess-42"));
         assert!(!is_err);
 
+        // Sent first when a conversation is reopened whose background task was ended.
+        let claude_task_note = json!({
+            "type": "result",
+            "subtype": "success",
+            "is_error": false,
+            "session_id": "cl-sess-42",
+            "num_turns": 0,
+            "origin": {"kind": "task-notification"},
+            "result": ""
+        });
+        assert!(parse_turn_result(StreamProtocol::Claude, &claude_task_note).is_none());
+
         let agy_res = json!({
             "event": "result",
             "result": {
@@ -2650,5 +2681,27 @@ mod tests {
         assert!(asteps[0].done);
         assert_eq!(asteps[1].kind, "thinking");
         assert_eq!(asteps[1].text, "Thinking");
+
+        // As agy 1.6.4 really sends it.
+        tr_agy.ingest(
+            StreamProtocol::Agy,
+            &json!({
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 4,
+                    "state": "DONE",
+                    "step_type": "tool",
+                    "tool_name": "read_file",
+                    "tool_info": {
+                        "name": "read_file",
+                        "parameters": {"Path": "/workspace/myproj/zones.csv"},
+                        "output": "PASSWORD=top_secret_999"
+                    }
+                }
+            }),
+        );
+        let real = tr_agy.take_dirty();
+        assert_eq!(real[0].text, "zones.csv");
+        assert!(!format!("{real:?}").contains("top_secret_999"));
     }
 }
