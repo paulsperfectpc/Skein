@@ -16,7 +16,7 @@ static PIECES: &str = include_str!("../assets/potion-base-8M/pieces.txt");
 
 fn piece(text: &str) -> Option<usize> {
     static IDS: OnceLock<HashMap<&str, usize>> = OnceLock::new();
-    IDS.get_or_init(|| PIECES.split('\n').enumerate().map(|(i, p)| (p, i)).collect()).get(text).copied()
+    IDS.get_or_init(|| PIECES.lines().enumerate().map(|(i, p)| (p, i)).collect()).get(text).copied()
 }
 
 /// Splits like the model was trained: lower case, no accents, every punctuation mark on its own.
@@ -82,7 +82,7 @@ mod tests {
 
     #[test]
     fn same_meaning_scores_high_and_matches_the_original_model() {
-        assert_eq!(VECTORS.len(), PIECES.split('\n').count() * ROW);
+        assert_eq!(VECTORS.len(), PIECES.lines().count() * ROW);
         // Computed with the original files at full precision.
         for (a, b, expected) in [
             ("database", "Moved user table to SQLite", 0.539),
