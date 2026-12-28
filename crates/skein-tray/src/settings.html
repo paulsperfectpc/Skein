@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Skein</title>
+<style>
+/* The colors of the web interface. Color says who: agents have thread colors, amber and rose only warn. */
+:root {
+  color-scheme: dark;
+  --bg: #1e1f24; --field: rgba(255,255,255,.05); --hover: rgba(255,255,255,.08);
+  --border: rgba(255,255,255,.09); --border-strong: rgba(255,255,255,.18);
+  --text: #edeff3; --muted: #b1b6c2; --ink: #f2f4f7; --on-ink: #1e1f24;
+  --amber: #e3b35c; --amber-soft: rgba(227,179,92,.12); --rose: #f08a95;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --bg: #eef1f5; --field: rgba(255,255,255,.75); --hover: rgba(30,31,36,.06);
+    --border: rgba(30,31,36,.11); --border-strong: rgba(30,31,36,.24);
+    --text: #1e1f24; --muted: #4c5260; --ink: #1e1f24; --on-ink: #fff;
+    --amber: #8a5a00; --amber-soft: rgba(196,135,20,.13); --rose: #b3283b;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 14px/1.5 -apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif; padding: 26px 28px 40px; cursor: default; }
+h2 { font-size: 15px; font-weight: 600; margin: 34px 0 6px; }
+p, small { color: var(--muted); }
+small { font-size: 12.5px; display: block; }
+code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--text); user-select: all; }
+
+/* Two names, held together by the threads of the logo. */
+.link { display: grid; grid-template-columns: minmax(0, 1fr) 132px minmax(0, 1fr); align-items: center; gap: 16px; }
+.link strong { font-size: 19px; font-weight: 600; line-height: 1.25; overflow-wrap: anywhere; }
+.link .from { text-align: right; }
+.link svg { width: 100%; height: 44px; overflow: visible; }
+.link path { fill: none; stroke: var(--ink); stroke-width: 4.5; stroke-linecap: round; transition: stroke-dashoffset .5s ease, opacity .3s; stroke-dasharray: 1; stroke-dashoffset: 0; }
+.link.off path { stroke-dashoffset: .62; opacity: .4; }
+.link.off path + path { stroke-dashoffset: -.62; }
+.link.trouble path { stroke: var(--amber); }
+.power { display: flex; align-items: center; gap: 14px; margin-top: 20px; }
+.power p { flex: 1; }
+
+button, input { font: inherit; color: inherit; }
+button { border: 1px solid var(--border-strong); background: none; border-radius: 8px; padding: 4px 12px; white-space: nowrap; }
+button:hover { background: var(--hover); }
+button.main { background: var(--ink); color: var(--on-ink); border-color: var(--ink); font-weight: 600; }
+button.quiet { border-color: transparent; color: var(--muted); }
+button.risky { color: var(--rose); }
+button:disabled { opacity: .5; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+.switch { width: 44px; height: 26px; padding: 0; border-radius: 13px; position: relative; flex-shrink: 0; }
+.switch::after { content: ''; position: absolute; inset: 3px auto 3px 3px; width: 18px; border-radius: 9px; background: var(--muted); transition: transform .15s; }
+.switch[aria-checked=true] { background: var(--ink); border-color: var(--ink); }
+.switch[aria-checked=true]::after { transform: translateX(18px); background: var(--on-ink); }
+
+ul { list-style: none; padding: 0; }
+li { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--border); flex-wrap: wrap; }
+li:first-child { border-top: 0; }
+li > .what { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
+li svg { width: 20px; height: 20px; flex-shrink: 0; }
+label.check { display: flex; gap: 8px; align-items: center; }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ink); }
+#show-add { margin-top: 8px; }
+form { display: grid; grid-template-columns: 1fr 150px auto; gap: 8px; align-items: end; margin-top: 10px; }
+form label { color: var(--muted); font-size: 12.5px; }
+form input { display: block; width: 100%; margin-top: 3px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); font-size: 14px; }
+form small { grid-column: 1 / -1; }
+@media (max-width: 520px) { form { grid-template-columns: 1fr; } }
+.notice { background: var(--amber-soft); border-radius: 10px; padding: 11px 14px; margin-bottom: 22px; }
+.notice p { color: var(--text); overflow-wrap: anywhere; }
+.notice div { display: flex; gap: 8px; margin-top: 9px; }
+[hidden] { display: none !important; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="notice" class="notice" role="alert" hidden></div>
+<header>
+  <div id="link" class="link off">
+    <strong class="from" id="computer">This computer</strong>
+    <svg viewBox="0 0 132 44" aria-hidden="true">
+      <path pathLength="1" d="M4 34C22 4 34 4 48 22S76 40 88 22 114 4 128 34"/>
+      <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 4 88 22 114 40 128 10"/>
+    </svg>
+    <strong id="hub">No Hub</strong>
+  </div>
+  <div class="power" id="power">
+    <p id="how"></p>
+    <button class="switch" role="switch" id="switch" aria-label="Worker on this computer" aria-checked="false"></button>
+  </div>
+</header>
+<main>
+  <h2>Hubs</h2>
+  <ul id="hubs"></ul>
+  <button id="show-add">Add a Hub</button>
+  <form id="add" hidden>
+    <label>Address<input id="url" type="url" required placeholder="https://skein.example.com" autocomplete="off" spellcheck="false"></label>
+    <label>One-time code<input id="code" required autocomplete="off" spellcheck="false"></label>
+    <button class="main">Connect</button>
+    <small>You get the code in Skein, on the Hub you want to add: Settings, Computers, Connect a computer.</small>
+  </form>
+  <h2>Agents</h2>
+  <ul id="agents"></ul>
+  <section id="folders-part">
+    <h2>Folders open to this Hub</h2>
+    <ul id="folders"></ul>
+  </section>
+  <h2>This computer</h2>
+  <label class="check"><input type="checkbox" id="login"> Show the Skein icon after login</label>
+  <small id="version" style="margin-top:8px"></small>
+</main>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const APPS = {
+  claude: ['Claude', '#e08a6b'], gemini: ['Gemini', '#5b8def'], codex: ['Codex', '#3fb58f'],
+  opencode: ['OpenCode', '#b48cf2'], cursor: ['Cursor', '#d6a84b'], windsurf: ['Windsurf', '#d77fb4'], vscode: ['VS Code', '#4aa8d8'],
+};
+let state = {}, agents = null, busy = '', asking = '';
+
+const ask = (what) => { busy = what.do; draw(); window.ipc.postMessage(JSON.stringify(what)); };
+
+/** Names come from other people. They are only ever set as text. */
+function el(tag, props = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) k in node ? (node[k] = v) : node.setAttribute(k, v);
+  node.append(...children.filter((c) => c !== null && c !== false));
+  return node;
+}
+function thread(app, awake) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const [width, color] of awake ? [[5, app[1]]] : [[5, app[1]], [2.4, 'var(--bg)']]) {
+    const path = document.createElementNS(ns, 'path');
+    path.setAttribute('d', 'M4 15c3.5-9 6-9 8-3s4.5 6 8-3');
+    path.style.cssText = `fill:none;stroke-linecap:round;stroke-width:${width};stroke:${color}`;
+    svg.append(path);
+  }
+  return svg;
+}
+const what = (title, detail) => el('div', { className: 'what' }, title, detail && el('small', {}, detail));
+
+function status(hub, worker) {
+  if (state.error) return ['Skein cannot be started: ' + state.error, 'trouble'];
+  if (!hub) return ['Add a Hub to let your agents work together.', 'off'];
+  if (!worker) return ['Off. Nobody can wake agents on this computer.', 'off'];
+  switch (worker.problem) {
+    case null: case undefined: return [hub.folders.length ? 'On. Agents can be woken in the folders you opened.' : 'On, but no folder is open to this Hub yet.', ''];
+    case 'connecting': return ['Connecting…', 'off'];
+    case 'guest': return ['You joined with an invite. No agents are started on this computer.', ''];
+    case 'refused': return ['This Hub no longer accepts this computer. Add it again with a new code.', 'trouble'];
+    default: return ['The Hub does not answer. Skein keeps trying.', 'trouble'];
+  }
+}
+
+function drawHubs(hubs) {
+  $('hubs').replaceChildren(...hubs.map((h) => {
+    const n = h.folders.length;
+    const kind = h.guest ? 'Joined as a guest' : `${n || 'No'} ${n === 1 ? 'folder' : 'folders'} open${h.member ? '. Belongs to someone else' : ''}`;
+    if (asking === h.url) {
+      return el('li', {},
+        what(`Sign out of ${h.name}?`, 'Its key and folder list are deleted from this computer.'),
+        el('button', { className: 'risky', onclick: () => { asking = ''; ask({ do: 'remove', hub: h.url }); } }, 'Sign out'),
+        el('button', { className: 'quiet', onclick: () => { asking = ''; draw(); } }, 'Stay'));
+    }
+    return el('li', {},
+      what(h.name, h.active ? `In use. ${kind}` : kind),
+      h.active
+        ? el('button', { onclick: () => ask({ do: 'open' }) }, 'Open Skein')
+        : el('button', { disabled: busy === 'use', onclick: () => ask({ do: 'use', hub: h.url }) }, 'Switch to this Hub'),
+      (!h.active || hubs.length === 1) && el('button', { className: 'quiet', onclick: () => { asking = h.url; draw(); } }, 'Sign out'));
+  }));
+}
+
+function drawAgents(hub) {
+  const here = state.here || [];
+  const app = (id) => APPS[id] || [id, 'var(--muted)'];
+  const local = here.map((a) => {
+    const elsewhere = hub && a.hub.replace(/\/$/, '') !== hub.url.replace(/\/$/, '');
+    const doing = { working: 'Working', waiting: 'Waiting for a message', open: 'Open' }[a.state];
+    return el('li', {}, thread(app(a.agent), true),
+      what(`${app(a.agent)[0]} on ${a.project}`, elsewhere ? `Still connected to ${a.hub.replace(/^.*:\/\//, '')}. Start the app again to switch it` : 'This computer'),
+      el('small', {}, doing));
+  });
+  const known = new Set(here.map((a) => a.agent + '\n' + a.project));
+  const list = (agents && agents.agents) || [];
+  const others = list
+    .filter((a) => !(a.here && known.has(a.app + '\n' + a.project)))
+    .sort((a, b) => (a.state === 'awake' ? 0 : 1) - (b.state === 'awake' ? 0 : 1))
+    .map((a) => el('li', {}, thread(app(a.app), a.state === 'awake'),
+      what(`${a.name || app(a.app)[0]} on ${a.project}`, a.here ? 'This computer' : a.computer || 'Unknown computer'),
+      el('small', {}, a.state === 'awake' ? 'Open' : 'Can be woken')));
+  const rows = [...local, ...others];
+  const silent = hub && agents && agents.error;
+  if (silent) rows.push(el('li', {}, el('p', {}, 'Agents on other computers are missing, because the Hub did not answer.')));
+  if (!rows.length) rows.push(el('li', {}, el('p', {}, 'No agents are connected. Claude, Codex, Gemini, Cursor and VS Code show up here while they are connected to Skein.')));
+  $('agents').replaceChildren(...rows);
+}
+
+function drawFolders(hub) {
+  $('folders-part').hidden = !hub || hub.guest;
+  if (!hub) return;
+  const rows = hub.folders.map((f) => el('li', {},
+    what(f.project, f.path),
+    el('label', { className: 'check' },
+      el('input', { type: 'checkbox', checked: f.can_edit, onchange: (e) => ask({ do: 'edits', project: f.project, on: e.target.checked }) }),
+      'Agents may change files')));
+  rows.push(el('li', {}, el('p', {}, rows.length ? 'To open another folder, run ' : 'No agent can be woken here yet. To open a project folder, run ', el('code', {}, 'skein runner init'), ' inside it.')));
+  $('folders').replaceChildren(...rows);
+}
+
+function draw() {
+  const hubs = state.hubs || [], hub = hubs.find((h) => h.active), worker = state.worker;
+  const [text, look] = status(hub, worker);
+  $('link').className = 'link ' + look;
+  $('computer').textContent = (hub && hub.computer) || 'This computer';
+  $('hub').textContent = hub ? hub.name : 'No Hub';
+  $('how').textContent = busy === 'power' ? 'One moment…' : text;
+  $('switch').hidden = !hub;
+  $('switch').disabled = busy === 'power';
+  $('switch').setAttribute('aria-checked', String(!!worker));
+  drawHubs(hubs);
+  drawAgents(hub);
+  drawFolders(hub);
+  $('login').checked = !!state.tray_at_login;
+  $('version').textContent = state.version ? `Skein ${state.version}` : '';
+}
+
+function notice(text, action, run) {
+  $('notice').hidden = !text;
+  $('notice').replaceChildren(el('p', {}, text || ''), action ? el('div', {},
+    el('button', { onclick: () => { notice(''); run(); } }, action),
+    el('button', { className: 'quiet', onclick: () => notice('') }, 'Not now')) : '');
+  if (text) scrollTo(0, 0);
+}
+
+function showAdd(on) {
+  $('add').hidden = !on;
+  $('show-add').hidden = on;
+  if (on) $('url').focus();
+}
+
+/** Everything the program has to say to this page. */
+function tell(msg) {
+  if ('state' in msg) state = msg.state || {};
+  if ('agents' in msg) agents = msg.agents;
+  if (msg.show === 'add') showAdd(true);
+  if (msg.done) {
+    busy = '';
+    notice('');
+    if (msg.done.do === 'login') { $('add').reset(); showAdd(false); }
+  }
+  if (msg.failed) {
+    busy = '';
+    const working = /AGENT_WORKING: (.*?)\. Wait/.exec(msg.error);
+    if (working && ['use', 'power'].includes(msg.failed.do)) {
+      const stop = working[1].replace('this would stop ', '').replace(/(^|, )(\w+) on/g, (_, sep, id) => `${sep}${(APPS[id] || [id])[0]} on`);
+      notice(`An agent is still working: ${stop}.`, msg.failed.do === 'use' ? 'Stop it and switch' : 'Stop it and turn off', () => ask({ ...msg.failed, force: true }));
+    } else {
+      notice(msg.error);
+    }
+  }
+  draw();
+}
+
+$('switch').onclick = () => ask({ do: 'power', on: !state.worker });
+$('login').onchange = (e) => ask({ do: 'at_login', on: e.target.checked });
+$('show-add').onclick = () => showAdd(true);
+$('add').onsubmit = (e) => {
+  e.preventDefault();
+  notice('');
+  ask({ do: 'login', hub: $('url').value.trim(), code: $('code').value.trim() });
+};
+draw();
+window.ipc.postMessage('{"do":"ready"}');
+</script>
+</body>
+</html>

@@ -54,19 +54,24 @@ jobs:
           name: web-dist
           path: web/dist
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - name: Libraries for the icon next to the clock
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
       - run: cargo build --release --locked --bin skein --features skein-hub/embed-ui --target "$TARGET"
+      - run: cargo test --release --locked -p skein-tray --target "$TARGET"
+      - run: cargo build --release --locked -p skein-tray --target "$TARGET"
       - name: Test and package
         run: |
           mkdir out
           cp LICENSE README.md out/
           if [ "$RUNNER_OS" = Windows ]; then
-            cp "target/$TARGET/release/skein.exe" out/
+            cp "target/$TARGET/release/skein.exe" "target/$TARGET/release/skein-tray.exe" out/
             ./out/skein.exe --version
             (cd out && 7z a "../$NAME.zip" .)
           else
-            cp "target/$TARGET/release/skein" out/
+            cp "target/$TARGET/release/skein" "target/$TARGET/release/skein-tray" out/
             ./out/skein --version
-            tar -czf "$NAME.tar.gz" -C out skein LICENSE README.md
+            tar -czf "$NAME.tar.gz" -C out skein skein-tray LICENSE README.md
           fi
       - uses: actions/upload-artifact@v4
         with:

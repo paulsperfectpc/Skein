@@ -90,8 +90,18 @@ build_one() {
       exit 1
     fi
     cargo zigbuild --release --locked --bin skein --features skein-hub/embed-ui --target "$cargo_target"
+    if [[ "$base_target" == *windows* ]]; then
+      cargo zigbuild --release --locked -p skein-tray --target "$cargo_target"
+    else
+      echo "    NOTE: without skein-tray. Its Linux build needs GTK, so it comes from .github/workflows/release.yml."
+    fi
   else
     cargo build --release --locked --bin skein --features skein-hub/embed-ui --target "$base_target"
+    if [[ "$base_target" == *linux* ]] && ! pkg-config --exists webkit2gtk-4.1 2>/dev/null; then
+      echo "    NOTE: without skein-tray. It needs libgtk-3-dev, libwebkit2gtk-4.1-dev and libayatana-appindicator3-dev."
+    else
+      cargo build --release --locked -p skein-tray --target "$base_target"
+    fi
   fi
 
   local stage
@@ -99,9 +109,12 @@ build_one() {
   cp "$ROOT/LICENSE" "$ROOT/README.md" "$stage/"
 
   if [[ "$kind" == "zip" ]]; then
-    cp "$ROOT/target/$base_target/release/skein.exe" "$stage/skein.exe"
+    cp "$ROOT/target/$base_target/release/skein.exe" "$ROOT/target/$base_target/release/skein-tray.exe" "$stage/"
+    # Built with the GNU tools, the icon's window needs this file next to it.
+    find "$ROOT/target/$base_target/release/build" -path '*/x64/WebView2Loader.dll' -exec cp {} "$stage/" \; -quit
+    [[ -f "$stage/WebView2Loader.dll" ]] || { echo "ERROR: WebView2Loader.dll not found" >&2; exit 1; }
     rm -f "$OUT_DIR/$name.zip"
-    (cd "$stage" && zip -q "$OUT_DIR/$name.zip" skein.exe LICENSE README.md)
+    (cd "$stage" && zip -q "$OUT_DIR/$name.zip" *)
     echo "    Packaged $OUT_DIR/$name.zip"
   else
     cp "$ROOT/target/$base_target/release/skein" "$stage/skein"
@@ -114,7 +127,10 @@ build_one() {
       "$stage/skein" --version
     fi
     rm -f "$OUT_DIR/$name.tar.gz"
-    tar -czf "$OUT_DIR/$name.tar.gz" -C "$stage" skein LICENSE README.md
+    if [[ -f "$ROOT/target/$base_target/release/skein-tray" ]]; then
+      cp "$ROOT/target/$base_target/release/skein-tray" "$stage/"
+    fi
+    tar -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
     echo "    Packaged $OUT_DIR/$name.tar.gz"
   fi
   rm -rf "$stage"

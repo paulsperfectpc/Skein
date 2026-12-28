@@ -65,6 +65,14 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
     surfaceHint: 'IDE',
     tagline: 'HTTP /mcp + IDE status-bar pill',
   },
+  {
+    id: 'vscode',
+    label: 'VS Code',
+    short: 'VS Code',
+    color: '#4aa8d8',
+    surfaceHint: 'IDE',
+    tagline: 'HTTP /mcp + IDE status-bar pill',
+  },
 ];
 
 export const STACK_PRESETS = [

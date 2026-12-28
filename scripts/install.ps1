@@ -31,9 +31,12 @@
         Expand-Archive "$tmp\$asset" "$tmp\out"
         New-Item -ItemType Directory -Force $dir | Out-Null
         try {
-            Copy-Item -Force "$tmp\out\skein.exe" "$dir\skein.exe"
+            # The icon next to the clock came later than skein.exe. The DLL is only in some builds.
+            foreach ($file in 'skein.exe', 'skein-tray.exe', 'WebView2Loader.dll') {
+                if (Test-Path "$tmp\out\$file") { Copy-Item -Force "$tmp\out\$file" "$dir\$file" }
+            }
         } catch {
-            throw "Could not replace $dir\skein.exe. If Skein is running, close it (or run 'skein runner uninstall-service') and try again."
+            throw "Could not replace $dir\$file. If Skein is running, quit it (right-click its icon next to the clock, or run 'skein runner off') and try again."
         }
     } finally {
         Remove-Item -Recurse -Force $tmp
@@ -52,6 +55,7 @@
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
     Write-Host "Installed $(& "$dir\skein.exe" --version) to $dir\skein.exe"
+    if (Test-Path "$dir\skein-tray.exe") { Write-Host 'Show Skein next to the clock: skein tray' }
     if (-not (Get-Command nats-server -ErrorAction SilentlyContinue)) {
         Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
     }

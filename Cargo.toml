@@ -4,6 +4,7 @@ members = [
     "crates/skein-core",
     "crates/skein-hub",
     "crates/skein-cli",
+    "crates/skein-tray",
 ]
 
 [workspace.package]

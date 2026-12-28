@@ -1,0 +1,473 @@
+//! The Skein icon next to the clock: which Hub this computer uses, which agents work here, on and off.
+//! It decides nothing itself. Everything goes through the `skein` program next to it, so the terminal
+//! and the icon always do the same.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod icon;
+
+use icon::Look;
+use serde_json::{json, Value};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{TrayIcon, TrayIconBuilder};
+use wry::{WebView, WebViewBuilder};
+
+enum Msg {
+    /// What `skein hub list --json` says.
+    State(Value),
+    /// What `skein hub agents` says.
+    Agents(Value),
+    Menu(String),
+    /// A click in the settings window.
+    Page(String),
+    /// Something the person asked for has ended: which button, and what went wrong.
+    Done(Value, Result<String, String>),
+}
+
+/// Runs `skein` and returns what it printed.
+fn skein(args: &[&str]) -> Result<String, String> {
+    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let name = format!("skein{}", std::env::consts::EXE_SUFFIX);
+    let mut exe = here.with_file_name(&name);
+    if !exe.exists() {
+        exe = here.canonicalize().unwrap_or(here).with_file_name(&name); // started through a link
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args(args).stdin(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no black window
+    let out = cmd.output().map_err(|e| format!("{}: {e}", exe.display()))?;
+    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
+    if out.status.success() {
+        Ok(text(&out.stdout))
+    } else {
+        Err(text(&out.stderr).trim_start_matches("Error: ").to_string())
+    }
+}
+
+fn skein_json(args: &[&str]) -> Value {
+    skein(args).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())).unwrap_or_else(|e| json!({ "error": e }))
+}
+
+fn active_hub(state: &Value) -> Option<&Value> {
+    state["hubs"].as_array()?.iter().find(|h| h["active"] == true)
+}
+
+fn app_name(id: &str) -> &str {
+    match id {
+        "claude" => "Claude",
+        "gemini" => "Gemini",
+        "codex" => "Codex",
+        "opencode" => "OpenCode",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "vscode" => "VS Code",
+        other => other,
+    }
+}
+
+/// One line about how things are, and how the icon looks.
+fn summary(state: &Value) -> (String, Look) {
+    if state["error"].is_string() {
+        return ("Skein cannot be started".into(), Look::Attention);
+    }
+    let Some(hub) = active_hub(state) else {
+        return ("Not signed in to a Hub".into(), Look::Off);
+    };
+    let name = hub["name"].as_str().unwrap_or_default();
+    let worker = &state["worker"];
+    match worker["problem"].as_str() {
+        _ if worker.is_null() => (format!("Off, {name}"), Look::Off),
+        None => (format!("Connected to {name}"), Look::Connected),
+        Some("connecting") => (format!("Connecting to {name}"), Look::Off),
+        Some("guest") => (format!("Guest on {name}"), Look::Connected),
+        Some("refused") => (format!("{name} no longer accepts this computer"), Look::Attention),
+        Some(_) => (format!("{name} does not answer"), Look::Attention),
+    }
+}
+
+fn build_menu(state: &Value) -> Menu {
+    let menu = Menu::new();
+    let info = |text: &str| MenuItem::new(text, false, None);
+    let item = |id: &str, text: &str| MenuItem::with_id(id, text, true, None);
+    let line = PredefinedMenuItem::separator;
+    let hub = active_hub(state);
+    let on = !state["worker"].is_null();
+    let _ = menu.append(&info(&summary(state).0));
+    if hub.is_some() {
+        let _ = menu.append(&CheckMenuItem::with_id("power", "Worker on", true, on, None));
+    }
+    let _ = menu.append(&line());
+
+    let agents = state["here"].as_array().cloned().unwrap_or_default();
+    for a in &agents {
+        let what = match a["state"].as_str() {
+            Some("working") => "working",
+            Some("waiting") => "waiting for a message",
+            _ => "open",
+        };
+        let (app, project) = (a["agent"].as_str().unwrap_or_default(), a["project"].as_str().unwrap_or_default());
+        let _ = menu.append(&info(&format!("{} on {project}, {what}", app_name(app))));
+    }
+    if hub.is_some() {
+        if agents.is_empty() {
+            let _ = menu.append(&info("No agents on this computer"));
+        }
+        let _ = menu.append(&line());
+    }
+
+    let switch = Submenu::new("Switch Hub", true);
+    for h in state["hubs"].as_array().into_iter().flatten() {
+        let (url, name) = (h["url"].as_str().unwrap_or_default(), h["name"].as_str().unwrap_or_default());
+        let _ = switch.append(&CheckMenuItem::with_id(format!("use {url}"), name, true, h["active"] == true, None));
+    }
+    let _ = switch.append(&item("add", "Add a Hub…"));
+    let _ = menu.append(&switch);
+    if hub.is_some() {
+        let _ = menu.append(&item("open", "Open Skein"));
+    }
+    let _ = menu.append(&item("settings", "Settings…"));
+    let _ = menu.append(&line());
+    let _ = menu.append(&item("quit", if on { "Quit and turn the worker off" } else { "Quit" }));
+    menu
+}
+
+/// Opens the Hub in the browser. The address comes from a file, so only real web addresses count.
+fn open_in_browser(url: &str) {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return;
+    }
+    let mut cmd = match std::env::consts::OS {
+        "macos" => Command::new("open"),
+        "windows" => {
+            let mut c = Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        }
+        _ => Command::new("xdg-open"),
+    };
+    let _ = cmd.arg(url).spawn();
+}
+
+struct Settings {
+    window: Window,
+    view: WebView,
+}
+
+fn open_settings(target: &EventLoopWindowTarget<Msg>, proxy: &EventLoopProxy<Msg>) -> Option<Settings> {
+    let window = WindowBuilder::new()
+        .with_title("Skein")
+        .with_inner_size(tao::dpi::LogicalSize::new(620.0, 640.0))
+        .with_min_inner_size(tao::dpi::LogicalSize::new(440.0, 420.0))
+        .build(target)
+        .ok()?;
+    let proxy = proxy.clone();
+    let view = WebViewBuilder::new()
+        .with_html(include_str!("settings.html"))
+        .with_ipc_handler(move |req| drop(proxy.send_event(Msg::Page(req.into_body()))))
+        // Our own page and nothing else.
+        .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:text/html"));
+    #[cfg(not(target_os = "linux"))]
+    let view = view.build(&window).ok()?;
+    #[cfg(target_os = "linux")]
+    let view = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        view.build_gtk(window.default_vbox()?).ok()?
+    };
+    window.set_focus();
+    Some(Settings { window, view })
+}
+
+/// What a button in the window or the menu stands for. `--`: an address is never read as an option.
+fn command(ask: &Value) -> Option<Vec<&str>> {
+    let text = |k: &str| ask[k].as_str().unwrap_or_default();
+    let on = ask["on"] == true;
+    let force = ask["force"] == true;
+    Some(match ask["do"].as_str()? {
+        "power" if on => vec!["runner", "on"],
+        "power" if force => vec!["runner", "off", "--force"],
+        "power" => vec!["runner", "off"],
+        "use" if force => vec!["hub", "use", "--force", "--", text("hub")],
+        "use" => vec!["hub", "use", "--", text("hub")],
+        "remove" => vec!["hub", "remove", "--", text("hub")],
+        "login" => vec!["login", "--", text("hub"), text("code")],
+        "edits" if on => vec!["runner", "allow-edits", "--", text("project")],
+        "edits" => vec!["runner", "allow-edits", "--off", "--", text("project")],
+        "at_login" => vec!["tray", "--at-login", if on { "true" } else { "false" }],
+        _ => return None,
+    })
+}
+
+struct App {
+    proxy: EventLoopProxy<Msg>,
+    tray: Option<TrayIcon>,
+    state: Value,
+    agents: Value,
+    settings: Option<Settings>,
+    /// Shown as soon as the page is there.
+    waiting: Option<Value>,
+    window_open: Arc<AtomicBool>,
+    look_again: mpsc::Sender<()>,
+}
+
+impl App {
+    fn show(&self) {
+        let Some(tray) = &self.tray else { return };
+        let (text, look) = summary(&self.state);
+        let icon = Some(icon::draw(look));
+        #[cfg(target_os = "macos")]
+        let _ = tray.set_icon_templated(icon);
+        #[cfg(not(target_os = "macos"))]
+        let _ = tray.set_icon(icon);
+        let _ = tray.set_tooltip(Some(format!("Skein: {text}")));
+        tray.set_menu(Some(Box::new(build_menu(&self.state))));
+    }
+
+    fn tell_page(&self, what: Value) {
+        if let Some(s) = &self.settings {
+            let _ = s.view.evaluate_script(&format!("tell({what})"));
+        }
+    }
+
+    fn tell_page_all(&mut self) {
+        self.tell_page(json!({ "state": self.state, "agents": self.agents }));
+        if let Some(w) = self.waiting.take() {
+            self.tell_page(w);
+        }
+    }
+
+    fn open_settings(&mut self, target: &EventLoopWindowTarget<Msg>, then: Option<Value>) {
+        self.waiting = then;
+        if let Some(s) = &self.settings {
+            s.window.set_minimized(false);
+            s.window.set_focus();
+            return self.tell_page_all();
+        }
+        self.settings = open_settings(target, &self.proxy);
+        self.window_open.store(true, Ordering::Relaxed);
+        let _ = self.look_again.send(());
+    }
+
+    fn ask(&self, ask: Value) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = command(&ask).map_or(Err("unknown button".into()), |args| skein(&args));
+            // Not the one-time code, the page does not need it again.
+            let ask = json!({ "do": ask["do"], "hub": ask["hub"], "on": ask["on"] });
+            let _ = proxy.send_event(Msg::Done(ask, result));
+        });
+    }
+
+    fn open_hub(&self) {
+        if let Some(url) = active_hub(&self.state).and_then(|h| h["url"].as_str()) {
+            open_in_browser(url);
+        }
+    }
+
+    fn handle(&mut self, msg: Msg, target: &EventLoopWindowTarget<Msg>) -> ControlFlow {
+        match msg {
+            Msg::State(state) => {
+                // An open menu closes when it is replaced, so only when something changed.
+                let same = |a: &Value, b: &Value| {
+                    let strip = |v: &Value| {
+                        let mut v = v.clone();
+                        if let Some(w) = v["worker"].as_object_mut() {
+                            w.remove("updated_at");
+                        }
+                        v
+                    };
+                    strip(a) == strip(b)
+                };
+                if !same(&state, &self.state) {
+                    self.state = state;
+                    self.show();
+                    self.tell_page(json!({ "state": self.state }));
+                }
+            }
+            Msg::Agents(agents) => {
+                self.agents = agents;
+                self.tell_page(json!({ "agents": self.agents }));
+            }
+            Msg::Menu(id) => match id.as_str() {
+                "power" => self.ask(json!({ "do": "power", "on": self.state["worker"].is_null() })),
+                "add" => self.open_settings(target, Some(json!({ "show": "add" }))),
+                "settings" => self.open_settings(target, None),
+                "open" => self.open_hub(),
+                "quit" if self.state["worker"].is_null() => return ControlFlow::Exit,
+                "quit" => self.ask(json!({ "do": "power", "on": false, "hub": "quit" })),
+                id => {
+                    if let Some(url) = id.strip_prefix("use ") {
+                        self.ask(json!({ "do": "use", "hub": url }));
+                    }
+                }
+            },
+            Msg::Page(text) => {
+                let ask: Value = serde_json::from_str(&text).unwrap_or_default();
+                match ask["do"].as_str() {
+                    Some("ready") => self.tell_page_all(),
+                    Some("open") => self.open_hub(),
+                    _ => self.ask(ask),
+                }
+            }
+            Msg::Done(ask, result) => {
+                let _ = self.look_again.send(());
+                match result {
+                    Ok(_) if ask["hub"] == "quit" => return ControlFlow::Exit,
+                    Ok(_) => self.tell_page(json!({ "done": ask })),
+                    // Also from the menu: a refusal needs a place where it can be read and answered.
+                    Err(e) => self.open_settings(target, Some(json!({ "failed": ask, "error": e }))),
+                }
+                self.show(); // the system already moved the check mark
+            }
+        }
+        ControlFlow::Wait
+    }
+}
+
+/// Looks every three seconds, or at once after something was clicked. The agents on other computers
+/// come from the Hub, so only while somebody looks at them.
+fn watch(proxy: EventLoopProxy<Msg>, window_open: Arc<AtomicBool>, clicked: mpsc::Receiver<()>) {
+    let mut round = 0u32;
+    loop {
+        if proxy.send_event(Msg::State(skein_json(&["hub", "list", "--json"]))).is_err() {
+            return;
+        }
+        if !window_open.load(Ordering::Relaxed) {
+            round = 0;
+        } else {
+            if round.is_multiple_of(5) {
+                let _ = proxy.send_event(Msg::Agents(skein_json(&["hub", "agents"])));
+            }
+            round += 1;
+        }
+        match clicked.recv_timeout(Duration::from_secs(3)) {
+            Ok(()) => round = 0,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn main() {
+    let state = skein_json(&["hub", "list", "--json"]);
+    // One icon is enough. The lock ends with this program, however it ends.
+    let lock = state["home"].as_str().map(|home| {
+        let _ = std::fs::create_dir_all(home);
+        std::fs::File::create(std::path::Path::new(home).join("tray.lock"))
+    });
+    if let Some(Ok(file)) = &lock {
+        if matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+            return;
+        }
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut events = EventLoopBuilder::<Msg>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        events.set_activation_policy(ActivationPolicy::Accessory); // no icon in the Dock
+    }
+    let proxy = events.create_proxy();
+    let (look_again, clicked) = mpsc::channel();
+    let window_open = Arc::new(AtomicBool::new(false));
+    let to_loop = events.create_proxy();
+    MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| drop(to_loop.send_event(Msg::Menu(e.id.0))))));
+
+    let mut app = App {
+        proxy: proxy.clone(),
+        tray: None,
+        state,
+        agents: Value::Null,
+        settings: None,
+        waiting: None,
+        window_open: window_open.clone(),
+        look_again,
+    };
+    let mut start = Some((proxy, window_open, clicked));
+    events.run(move |event, target, flow| {
+        let _keep = &lock;
+        *flow = ControlFlow::Wait;
+        match event {
+            // The Mac only takes the icon once the program really runs.
+            Event::NewEvents(tao::event::StartCause::Init) => {
+                #[cfg(target_os = "macos")]
+                edit_menu();
+                app.tray = TrayIconBuilder::new().build().ok();
+                app.show();
+                if app.state["hubs"].as_array().is_none_or(Vec::is_empty) {
+                    app.open_settings(target, Some(json!({ "show": "add" })));
+                }
+                if let Some((proxy, window_open, clicked)) = start.take() {
+                    std::thread::spawn(move || watch(proxy, window_open, clicked));
+                }
+            }
+            Event::UserEvent(msg) => *flow = app.handle(msg, target),
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.settings = None;
+                app.window_open.store(false, Ordering::Relaxed);
+            }
+            _ => {}
+        }
+    });
+}
+
+/// Without this menu, Command+V does nothing in the window: that is how the Mac does it.
+#[cfg(target_os = "macos")]
+fn edit_menu() {
+    let edit = Submenu::new("Edit", true);
+    let _ = edit.append_items(&[
+        &PredefinedMenuItem::undo(None),
+        &PredefinedMenuItem::cut(None),
+        &PredefinedMenuItem::copy(None),
+        &PredefinedMenuItem::paste(None),
+        &PredefinedMenuItem::select_all(None),
+        &PredefinedMenuItem::close_window(None),
+    ]);
+    let bar = Menu::new();
+    let _ = bar.append_items(&[&Submenu::new("Skein", true), &edit]);
+    bar.init_for_nsapp();
+    std::mem::forget(bar); // it belongs to the system from here on
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_headline_says_what_is_going_on() {
+        let state = |worker: Value| json!({"hubs": [{"name": "old", "active": false}, {"name": "skein.example", "active": true}], "worker": worker});
+        for (worker, text, look) in [
+            (Value::Null, "Off, skein.example", Look::Off),
+            (json!({"problem": null}), "Connected to skein.example", Look::Connected),
+            (json!({"problem": "refused"}), "skein.example no longer accepts this computer", Look::Attention),
+            (json!({"problem": "unreachable"}), "skein.example does not answer", Look::Attention),
+        ] {
+            let (said, looks) = summary(&state(worker));
+            assert!(said == text && looks == look, "{said}");
+        }
+        assert_eq!(summary(&json!({"hubs": []})).0, "Not signed in to a Hub");
+    }
+
+    #[test]
+    fn what_people_type_is_never_an_option() {
+        for ask in [
+            json!({"do": "login", "hub": "--runner-config=/x", "code": "--name"}),
+            json!({"do": "use", "hub": "--force"}),
+            json!({"do": "remove", "hub": "--help"}),
+            json!({"do": "edits", "project": "--off", "on": true}),
+        ] {
+            let args = command(&ask).unwrap();
+            let end = args.iter().position(|a| *a == "--").unwrap();
+            assert!(args[..end].iter().all(|a| !a.contains("help") && *a != "--off" && *a != "--force"), "{args:?}");
+        }
+        assert!(command(&json!({"do": "anything"})).is_none());
+    }
+}

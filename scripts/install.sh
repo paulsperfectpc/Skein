@@ -44,18 +44,24 @@ main() {
   fi
   [ -n "$want" ] && [ "${got%% *}" = "$want" ] || fail "checksum mismatch for $asset. Nothing was installed."
 
-  tar -xzf "$tmp/$asset" -C "$tmp" skein
+  tar -xzf "$tmp/$asset" -C "$tmp"
   mkdir -p "$dir"
   # Moving into place keeps a running skein alive, which overwriting would not.
-  mv "$tmp/skein" "$dir/skein.new"
-  chmod 755 "$dir/skein.new"
-  mv -f "$dir/skein.new" "$dir/skein"
+  for program in skein skein-tray; do
+    [ -f "$tmp/$program" ] || continue # releases before the icon
+    mv "$tmp/$program" "$dir/$program.new"
+    chmod 755 "$dir/$program.new"
+    mv -f "$dir/$program.new" "$dir/$program"
+  done
 
   echo "Installed $("$dir/skein" --version) to $dir/skein"
   case ":$PATH:" in
     *":$dir:"*) ;;
     *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;;
   esac
+  if [ "$os" = macos ] && [ -f "$dir/skein-tray" ]; then
+    echo "Show Skein in the menu bar: skein tray"
+  fi
   command -v nats-server >/dev/null ||
     echo "Optional: install nats-server for instant delivery. Without it, Skein uses HTTP."
   echo "Start a Hub with: skein up      Join one with: skein connect <hub-url> --invite <key>"

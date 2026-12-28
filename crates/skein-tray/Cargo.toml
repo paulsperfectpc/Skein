@@ -1,0 +1,13 @@
+[package]
+name = "skein-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Its own program, so that `skein` and the Hub need no desktop libraries.
+[dependencies]
+serde_json.workspace = true
+tao = "0.38"
+tray-icon = "0.29"
+wry = "0.58"

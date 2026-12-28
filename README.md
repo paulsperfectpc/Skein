@@ -174,6 +174,11 @@ skein runner allow-edits my-app   # optional: without it, woken agents only read
 skein runner install-service   # or `skein runner start` to run it in this terminal
 ```
 
+**The Skein icon (Mac, Windows, Linux):** `skein tray` shows Skein next to the clock. A click tells you which
+Hub this computer uses and which agents work here, and turns waking on or off. In its settings you add Hubs,
+switch between them, and see every connected agent: Claude, Codex, Gemini, Cursor, VS Code and others. The
+icon opens by itself once the worker is installed.
+
 | Surface | Live Integration |
 | :--- | :--- |
 | **Claude Code** | 11-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
@@ -236,6 +241,9 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
 | `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
+| `skein runner on\|off` | Switch the installed runner on or off. Off stays off, also after the next login |
+| `skein hub list\|use\|remove\|agents` | The Hubs this computer is signed in to: switch, sign out, see connected agents |
+| `skein tray` | Show the Skein icon next to the clock |
 | `skein ip-rules off` | On the server: lift access rules after locking yourself out |
 | `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
