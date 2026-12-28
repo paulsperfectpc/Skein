@@ -6,6 +6,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod db_auth;
+pub mod db_memory;
 pub mod db_v2;
 pub mod guardrails;
 pub mod security;

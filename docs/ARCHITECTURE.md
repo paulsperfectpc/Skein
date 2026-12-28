@@ -71,7 +71,7 @@ flowchart LR
 | Primitive | Name | Purpose & Guarantees |
 | :--- | :--- | :--- |
 | **Stream** (`Limits`, File, 30d) | `SKEIN_BOARD` | Ordered messages (`skein.<project>.<sprint>.msg.<recipient>`), system events (`...sys.<event>`), and signed outbound wake frames (`skein.<project>.wake.<target>`). |
-| **Stream** (`WorkQueue`, File) | `SKEIN_MEM_INGEST` | Exactly-once processing queue for raw `prompt`, `obs`, and `summarize` hook captures. |
+| **Stream** (`WorkQueue`, File) | `SKEIN_MEM_INGEST` | Announces `prompt`, `obs`, and `summarize` hooks. The queue that notes are written from is the table `memory_jobs` in SQLite, so it also works without NATS. |
 | **Stream** (`Limits`, File) | `SKEIN_AUDIT` | Append-only fingerprinted audit stream (`auth`, `device`, `guardrail`, `scratch`, `task`, `memory`, `skill`, `git`, `handshake`, `wake`, `runner`). |
 | **KV Bucket** (`history: 10`) | `TASKS` | Key `<project>.<sprint>.<task_id>`. Atomic CAS `revision` prevents double-claiming (`409 ERR:REVISION_CONFLICT`). |
 | **KV Bucket** (`max_age: 45s`) | `PRESENCE` | Key `<project>.<agent_id>`. 15s heartbeats expire automatically when an agent goes offline. |

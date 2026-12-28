@@ -775,7 +775,7 @@ async fn dispatch_hub_tool(
                 "search" => {
                     let q = args.get("query").and_then(|v| v.as_str());
                     let ty = args.get("type").and_then(|v| v.as_str());
-                    let results = state.db.search_memory_index(&project, q, ty, limit)?;
+                    let results = state.search_memory(&project, q, ty, limit).await?;
                     json!({"results": results})
                 }
                 "timeline" => {

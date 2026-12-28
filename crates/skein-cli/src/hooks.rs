@@ -178,6 +178,7 @@ pub async fn run_hook(
 
     let payload = json!({
         "session_id": session_id,
+        "event_id": uuid::Uuid::new_v4().to_string(),
         "agent_id": agent_id,
         "agent_name": display_name,
         "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
@@ -192,9 +193,6 @@ pub async fn run_hook(
         "files_modified": files_modified,
     });
 
-    // Drain any offline spooled events first (best effort)
-    let _ = flush_spool(client, &hub).await;
-
     let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
@@ -205,6 +203,9 @@ pub async fn run_hook(
         cfg: client.cfg.clone(),
         http: fast_http,
     };
+
+    // Send what is still waiting from before, but never let the agent wait long for it.
+    let _ = tokio::time::timeout(Duration::from_millis(1500), flush_spool(&fast_client, &hub)).await;
 
     match fast_client.post_json(&path, &payload).await {
         Ok(resp) => {
@@ -325,7 +326,12 @@ async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> {
         if let Ok(raw) = std::fs::read_to_string(&path) {
             if let Ok(val) = serde_json::from_str::<Value>(&raw) {
                 if let (Some(ep), Some(pl)) = (val["path"].as_str(), val.get("payload")) {
-                    if client.post_json(ep, pl).await.is_ok() {
+                    let mut pl = pl.clone();
+                    if pl["event_id"].is_null() {
+                        // Written by an older version. The file name is unique and stays the same.
+                        pl["event_id"] = json!(path.file_stem().map(|n| n.to_string_lossy()));
+                    }
+                    if client.post_json(ep, &pl).await.is_ok() {
                         let _ = std::fs::remove_file(&path);
                     } else {
                         break;

@@ -508,6 +508,9 @@ pub struct SessionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookEventPayload {
     pub session_id: String,
+    /// The same event keeps its id when it is sent again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
     #[serde(default)]
     pub agent_id: Option<String>,
     #[serde(default = "default_agent")]

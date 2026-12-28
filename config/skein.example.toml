@@ -36,7 +36,7 @@ model = "qwen3:4b"
 disable_thinking = true
 temperature = 0.1
 num_ctx = 8192
-# Optional semantic vector search via sqlite-vec
+# Search memory by meaning, not only by words. Needs Ollama with the embedding model below
 enable_vectors = false
 embedding_model = "nomic-embed-text"
 # Ignore noisy read-only tool spam during PostToolUse capture
@@ -45,6 +45,7 @@ ignore_tools = ["pwd", "ls"]
 ignore_globs = [".env", ".env.*", "*.pem", "*.key", "id_rsa*"]
 # Gated opt-in for interactive subscription OAuth bridges (off by default!)
 allow_oauth_bridge = false
+# For providers with an API key. After that the fixed rules write the notes until the next day (UTC), 0 = no limit
 daily_token_cap = 250000
 
 [security]

@@ -253,10 +253,27 @@ impl SkeinDb {
                 created_at_epoch INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS observation_embeddings (
+            -- Written by older versions and never read. observation_vectors is filled again from the notes.
+            DROP TABLE IF EXISTS observation_embeddings;
+            CREATE TABLE IF NOT EXISTS observation_vectors (
                 observation_id INTEGER PRIMARY KEY,
                 project TEXT NOT NULL,
-                vector_json TEXT NOT NULL
+                model TEXT NOT NULL,
+                vector BLOB NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_vectors_project ON observation_vectors(project, model);
+
+            CREATE TABLE IF NOT EXISTS memory_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS memory_events (
+                event_id TEXT PRIMARY KEY,
+                seen_at_epoch INTEGER NOT NULL
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS observations_fts USING fts5(
@@ -1537,21 +1554,6 @@ impl SkeinDb {
         })
     }
 
-    pub fn store_observation_embedding(
-        &self,
-        observation_id: i64,
-        project: &str,
-        vector: &[f32],
-    ) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
-        let j = serde_json::to_string(vector)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO observation_embeddings (observation_id, project, vector_json) VALUES (?1, ?2, ?3)",
-            params![observation_id, project, j],
-        )?;
-        Ok(())
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn upsert_session_summary(
         &self,
@@ -1687,23 +1689,10 @@ impl SkeinDb {
                     sql.push_str(" AND LOWER(o.type) = LOWER(?)");
                     vals.push(t.to_string().into());
                 }
-                sql.push_str(" ORDER BY o.created_at_epoch DESC LIMIT ?");
+                sql.push_str(" ORDER BY bm25(observations_fts), o.created_at_epoch DESC LIMIT ?");
                 vals.push(lim.into());
                 if let Ok(mut stmt) = conn.prepare(&sql) {
-                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
-                        let narrative: String = r.get(4)?;
-                        let facts: String = r.get(5)?;
-                        let title: String = r.get(2)?;
-                        Ok(MemorySearchItem {
-                            id: r.get(0)?,
-                            kind: "observation".to_string(),
-                            obs_type: r.get(1)?,
-                            title: title.clone(),
-                            agent_name: r.get(3)?,
-                            est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
-                            created_at_epoch: r.get(6)?,
-                        })
-                    }) {
+                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(vals), Self::row_to_search_item) {
                         items.extend(rows.filter_map(|r| r.ok()));
                     }
                 }
@@ -1715,20 +1704,7 @@ impl SkeinDb {
                      FROM observations WHERE project = ?1 AND (title LIKE ?2 OR narrative LIKE ?2 OR facts LIKE ?2)
                      ORDER BY created_at_epoch DESC LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![project, like, lim], |r| {
-                    let narrative: String = r.get(4)?;
-                    let facts: String = r.get(5)?;
-                    let title: String = r.get(2)?;
-                    Ok(MemorySearchItem {
-                        id: r.get(0)?,
-                        kind: "observation".to_string(),
-                        obs_type: r.get(1)?,
-                        title: title.clone(),
-                        agent_name: r.get(3)?,
-                        est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
-                        created_at_epoch: r.get(6)?,
-                    })
-                })?;
+                let rows = stmt.query_map(params![project, like, lim], Self::row_to_search_item)?;
                 items.extend(rows.filter_map(|r| r.ok()));
             }
         } else {
@@ -1744,20 +1720,7 @@ impl SkeinDb {
             sql.push_str(" ORDER BY created_at_epoch DESC LIMIT ?");
             vals.push(lim.into());
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(vals), |r| {
-                let narrative: String = r.get(4)?;
-                let facts: String = r.get(5)?;
-                let title: String = r.get(2)?;
-                Ok(MemorySearchItem {
-                    id: r.get(0)?,
-                    kind: "observation".to_string(),
-                    obs_type: r.get(1)?,
-                    title: title.clone(),
-                    agent_name: r.get(3)?,
-                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
-                    created_at_epoch: r.get(6)?,
-                })
-            })?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals), Self::row_to_search_item)?;
             items.extend(rows.filter_map(|r| r.ok()));
         }
 
@@ -2192,6 +2155,20 @@ impl SkeinDb {
             prompt_number: r.get(3)?,
             prompt_text: r.get(4)?,
             created_at_epoch: r.get(5)?,
+        })
+    }
+
+    /// Columns: id, type, title, agent_name, narrative, facts, created_at_epoch.
+    pub(crate) fn row_to_search_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemorySearchItem> {
+        let (title, narrative, facts): (String, String, String) = (r.get(2)?, r.get(4)?, r.get(5)?);
+        Ok(MemorySearchItem {
+            id: r.get(0)?,
+            kind: "observation".to_string(),
+            obs_type: r.get(1)?,
+            est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
+            title,
+            agent_name: r.get(3)?,
+            created_at_epoch: r.get(6)?,
         })
     }
 

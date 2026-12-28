@@ -993,7 +993,7 @@ skein doctor --project ${project}`;
                         <option key={m} value={m} />
                       ))}
                     </datalist>
-                    <Field label="Most tokens per day">
+                    <Field label="Most tokens per day with an API key, 0 for no limit">
                       <input
                         class="input"
                         type="number"
@@ -1076,6 +1076,7 @@ skein doctor --project ${project}`;
                     set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}
                   >
                     Also search memory by meaning, not only by words
+                    {memConfig.provider !== 'ollama' && ' (works with Ollama only)'}
                   </Check>
                   <Field label="Model for search by meaning">
                     <input

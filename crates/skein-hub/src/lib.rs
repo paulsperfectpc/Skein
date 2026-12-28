@@ -7,6 +7,7 @@ pub mod background;
 pub mod byom;
 pub(crate) mod guest;
 pub mod mcp_http;
+pub(crate) mod memory;
 pub mod nats_bus;
 pub mod nats_sidecar;
 pub mod phase3;
@@ -86,6 +87,7 @@ pub struct RunningHub {
     pub sidecar: Option<NatsSidecar>,
     pub server_task: tokio::task::JoinHandle<Result<()>>,
     pub background_task: BackgroundGuard,
+    pub memory_task: BackgroundGuard,
 }
 
 /// Spawns the Hub's lightweight 5-second maintenance loop:
@@ -355,6 +357,7 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     }
     let (addr, server_task) = spawn_http_server(state.clone(), &cfg.hub.http_addr).await?;
     let background_task = BackgroundGuard(spawn_hub_background_loop(state.clone()));
+    let memory_task = BackgroundGuard(tokio::spawn(memory::run_worker(state.clone())));
 
     Ok(RunningHub {
         addr,
@@ -362,5 +365,6 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
         sidecar,
         server_task,
         background_task,
+        memory_task,
     })
 }

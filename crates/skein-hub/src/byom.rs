@@ -51,6 +51,10 @@ pub struct ByomWorker {
     data_dir: PathBuf,
 }
 
+pub fn can_embed(cfg: &MemoryConfig) -> bool {
+    cfg.enable_vectors && cfg.provider == "ollama"
+}
+
 impl ByomWorker {
     pub fn new(data_dir: PathBuf) -> Self {
         let http = reqwest::Client::builder()
@@ -220,18 +224,24 @@ impl ByomWorker {
         (summary, processed, 0)
     }
 
-    /// Optional embedding vector via Ollama `/api/embeddings` (`nomic-embed-text`) when `enable_vectors=true`.
-    pub async fn embed_text(&self, cfg: &MemoryConfig, text: &str) -> Option<Vec<f32>> {
-        if !cfg.enable_vectors || cfg.provider != "ollama" {
+    /// The meaning of a text as numbers, from Ollama. `None` when search by meaning is off or nothing answers.
+    pub async fn embed_text(&self, cfg: &MemoryConfig, text: &str, is_query: bool) -> Option<Vec<f32>> {
+        if !can_embed(cfg) {
             return None;
         }
+        // nomic models are trained with these words in front.
+        let task = match (cfg.embedding_model.starts_with("nomic"), is_query) {
+            (true, true) => "search_query: ",
+            (true, false) => "search_document: ",
+            _ => "",
+        };
         let url = format!("{}/api/embeddings", cfg.base_url.trim_end_matches('/'));
         let resp = self
             .http
             .post(&url)
             .json(&json!({
                 "model": cfg.embedding_model,
-                "prompt": text.chars().take(2000).collect::<String>()
+                "prompt": format!("{task}{}", text.chars().take(2000).collect::<String>())
             }))
             .send()
             .await

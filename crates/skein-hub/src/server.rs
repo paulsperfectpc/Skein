@@ -71,6 +71,8 @@ pub struct HubState {
     pub(crate) master_key: [u8; 32],
     /// Writers of sealed data hold this for reading; changing a project key holds it for writing.
     pub(crate) dek_lock: RwLock<()>,
+    /// Tells the memory worker that a note waits.
+    pub(crate) memory_wake: tokio::sync::Notify,
     pub access_shield: crate::access_shield::AccessShieldState,
     pub auth: crate::auth_routes::AuthRuntimeState,
     pub runner_streams: crate::phase3::RunnerStreamRegistry,
@@ -121,6 +123,7 @@ impl HubState {
             admin_key,
             master_key,
             dek_lock: RwLock::new(()),
+            memory_wake: tokio::sync::Notify::new(),
             access_shield: crate::access_shield::AccessShieldState::new(access_policy),
             auth: crate::auth_routes::AuthRuntimeState::new(false, false),
             runner_streams: crate::phase3::RunnerStreamRegistry::default(),
@@ -2084,6 +2087,18 @@ async fn handle_memory_hook(
         items
     };
 
+    // The computer got no answer in time and sent the event again: it is stored already.
+    let repeated = payload.event_id.as_deref().is_some_and(|id| state.db.hook_event_seen(id).unwrap_or(false));
+    if repeated && !event.contains("start") {
+        let pending = drain_pending(&state, &project, &hook_agent_id);
+        return Ok(Json(json!({ "repeated": true, "pending_messages": pending })));
+    }
+    let seen = || {
+        if let Some(id) = &payload.event_id {
+            let _ = state.db.mark_hook_event(id);
+        }
+    };
+
     match event.to_ascii_lowercase().as_str() {
         "session_start" | "session-start" => {
             let clean_init = payload.prompt_text.as_deref().map(redact_sensitive);
@@ -2140,6 +2155,7 @@ async fn handle_memory_hook(
                 state.db.record_user_prompt(&payload.session_id, &project, &sealed)
             }
             .map_err(err_500)?;
+            seen();
             if let Some(nats) = &state.nats {
                 let _ = nats
                     .publish_mem_event(
@@ -2185,59 +2201,14 @@ async fn handle_memory_hook(
                     .await;
             }
 
-            let (extracted, byom_tokens, primary_tokens) =
-                state.byom.extract_observation(&mem_cfg, &payload).await;
-            let mut obs = {
-                let _no_rotation = state.dek_lock.read().unwrap();
-                let narrative = state.seal(&project, &extracted.narrative).map_err(err_500)?;
-                state.db.insert_observation(
-                    &payload.session_id,
-                    &project,
-                    &payload.agent_name,
-                    &extracted.r#type,
-                    &extracted.title,
-                    extracted.subtitle.as_deref(),
-                    &extracted.facts,
-                    &narrative,
-                    &extracted.concepts,
-                    &payload.files_read,
-                    &payload.files_modified,
-                    None,
-                    byom_tokens,
-                )
+            if !crate::memory::is_instant(&mem_cfg) {
+                state.queue_memory(&project, "note", &payload).map_err(err_500)?;
+                seen();
+                return Ok(Json(json!({ "queued": true })));
             }
-            .map_err(err_500)?;
-            obs.narrative = extracted.narrative;
-
-            if let Some(vec) = state
-                .byom
-                .embed_text(&mem_cfg, &format!("{} {}", obs.title, obs.narrative))
-                .await
-            {
-                let _ = state.db.store_observation_embedding(obs.id, &project, &vec);
-            }
-
-            // Credit Anti-49% BYOM Memory Offload counter!
-            let offloaded = byom_tokens.saturating_sub(primary_tokens);
-            let _ = state.db.record_savings(
-                &project,
-                Some(&payload.agent_name),
-                primary_tokens,
-                0,
-                0,
-                offloaded,
-                0,
-                0,
-                primary_tokens,
-                false,
-            );
-            state.sync_metrics_kv(&project).await;
-            state.emit_event("memory", &project, json!({"kind": "observation", "record": obs}));
-            Ok(Json(json!({
-                "observation": obs,
-                "byom_tokens": byom_tokens,
-                "primary_quota_tokens": primary_tokens
-            })))
+            let written = crate::memory::write_note(&state, &project, &payload, &mem_cfg).await.map_err(err_500)?;
+            seen();
+            Ok(Json(written))
         }
         "stop" | "session_end" | "session-end" => {
             let is_end = event.contains("end");
@@ -2251,12 +2222,6 @@ async fn handle_memory_hook(
                 &fp,
                 None,
             );
-            let prompts = state
-                .prompts(&project, Some(&payload.session_id), 100)
-                .unwrap_or_default();
-            let obs = state
-                .session_observations(&project, &payload.session_id)
-                .unwrap_or_default();
             if let Some(nats) = &state.nats {
                 let _ = nats
                     .publish_mem_event(
@@ -2267,65 +2232,24 @@ async fn handle_memory_hook(
                     )
                     .await;
             }
-            let (extracted, byom_tokens, primary_tokens) =
-                state.byom.synthesize_summary(&mem_cfg, &prompts, &obs).await;
-            let mut summary = {
-                let _no_rotation = state.dek_lock.read().unwrap();
-                let seal = |t: &str| state.seal(&project, t).map_err(err_500);
-                state.db.upsert_session_summary(
-                    &payload.session_id,
-                    &project,
-                    &seal(&extracted.request)?,
-                    &seal(&extracted.investigated)?,
-                    &seal(&extracted.learned)?,
-                    &seal(&extracted.completed)?,
-                    &seal(&extracted.next_steps)?,
-                )
-            }
-            .map_err(err_500)?;
-            state.open(&project, crate::vault::summary_texts(&mut summary));
             if is_end {
                 let _ = state.db.complete_session(&payload.session_id);
             }
-            let offloaded = byom_tokens.saturating_sub(primary_tokens);
-            let _ = state.db.record_savings(
-                &project,
-                Some(&payload.agent_name),
-                primary_tokens,
-                0,
-                0,
-                offloaded,
-                0,
-                0,
-                primary_tokens,
-                false,
-            );
-            state.sync_metrics_kv(&project).await;
-            state.emit_event("memory", &project, json!({"kind": "summary", "record": summary}));
-
-            // v2.0.0: continuously evolve project skills from verified session learnings (0 primary quota burn!)
-            let (evolved_skills, _, _) = crate::v2_routes::maybe_auto_evolve_skills(
-                &state,
-                &project,
-                Some(&summary),
-                &obs,
-                "Auto-evolved from session summary",
-            )
-            .await;
-
+            let mut answer = if crate::memory::is_instant(&mem_cfg) {
+                crate::memory::write_summary(&state, &project, &payload, &mem_cfg).await.map_err(err_500)?
+            } else {
+                state.queue_memory(&project, "summary", &payload).map_err(err_500)?;
+                json!({ "queued": true })
+            };
+            seen();
             let pending = if is_end {
                 Vec::new()
             } else {
                 drain_pending(&state, &project, &hook_agent_id)
             };
-            Ok(Json(json!({
-                "summary": summary,
-                "completed": is_end,
-                "byom_tokens": byom_tokens,
-                "primary_quota_tokens": primary_tokens,
-                "skills_evolved": evolved_skills.len(),
-                "pending_messages": pending
-            })))
+            answer["completed"] = json!(is_end);
+            answer["pending_messages"] = json!(pending);
+            Ok(Json(answer))
         }
         other => Err((
             StatusCode::BAD_REQUEST,
@@ -2385,13 +2309,8 @@ async fn search_memory(
     let path = format!("/api/v1/projects/{project}/memory/search");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let results = state
-        .db
-        .search_memory_index(
-            &project,
-            q.q.as_deref(),
-            q.obs_type.as_deref(),
-            q.limit.unwrap_or(20),
-        )
+        .search_memory(&project, q.q.as_deref(), q.obs_type.as_deref(), q.limit.unwrap_or(20))
+        .await
         .map_err(err_500)?;
     Ok(Json(json!({ "results": results })))
 }

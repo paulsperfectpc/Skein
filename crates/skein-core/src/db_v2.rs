@@ -3445,6 +3445,18 @@ fn reencrypt_project_db_rows_tx(
         }
     }
 
+    // 2b. memory_jobs.payload
+    let job_rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, payload FROM memory_jobs WHERE project = ?1 AND payload LIKE 'ENC:v1:%'")?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (id, sealed) in job_rows {
+        let (resealed, _) = reencrypt_field(&sealed, old_dek, new_dek)?;
+        tx.execute("UPDATE memory_jobs SET payload = ?1 WHERE id = ?2", params![resealed, id])?;
+        updated += 1;
+    }
+
     // 3. user_prompts.prompt_text
     let prompt_rows: Vec<(i64, String)> = {
         let mut stmt = tx.prepare(

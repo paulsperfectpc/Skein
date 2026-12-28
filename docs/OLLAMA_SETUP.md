@@ -2,7 +2,7 @@
 
 ### *100% `claude-mem`-grade memory fidelity. 0% primary coding-agent quota burn.*
 
-Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) asynchronously over NATS JetStream (`SKEIN_MEM_INGEST`). That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
+Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in the Hub's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
 
 ---
 
@@ -13,8 +13,8 @@ Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit
 | **8 GB VRAM *(Sweet Spot)*** | **`qwen3:4b`** *(or `qwen3.5:4b`)* | ~2.6–3.5 GB | Leaves ~4.5 GB headroom for 8k–16k KV cache; fast strict JSON schema extraction with `"think": false`. |
 | **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Excels at git diffs, stack traces, and API schemas; set `num_ctx = 8192` to avoid CPU offload. |
 | **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across multi-file refactors and long debugging sessions. |
-| **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Async NATS worker ensures 3–5s CPU inference never blocks the agent loop. |
-| **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Enables vector recall (`sqlite-vec`) alongside `qwen3:4b` comfortably inside 8 GB VRAM. |
+| **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait. |
+| **Optional Semantic Search** | **`nomic-embed-text`** | ~274 MB | Finds notes by meaning, not only by words. Fits next to `qwen3:4b` in 8 GB VRAM. |
 
 ---
 
@@ -28,7 +28,7 @@ ollama pull qwen3:4b
 # Optional: code-heavy alternative
 # ollama pull qwen2.5-coder:7b
 
-# Optional: semantic vector search
+# Optional: search by meaning. Then switch it on in Settings, Memory model, Advanced
 ollama pull nomic-embed-text
 ```
 

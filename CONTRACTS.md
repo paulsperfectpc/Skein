@@ -217,6 +217,9 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 - `GET|PATCH /api/v1/scratch/config`, `GET|POST /api/v1/projects/:p/scratch`, `GET|DELETE .../scratch/:handle`, `PATCH .../scratch/:handle/pin`
 - `GET|POST /api/v1/projects/:p/plans`, `GET .../plans/:id`, `GET .../plans/:id/toc`, `GET .../plans/:id/sections/:slug`
 - `POST /api/v1/projects/:p/memory/hooks/:event`, `GET .../memory/sessions|prompts|search|timeline|summaries`, `POST .../memory/fetch`, `GET|PATCH /api/v1/memory/config`
+  - `post_tool_use`, `stop` and `session_end` answer `{"queued": true}` when a model writes the notes. A background worker writes them in order. With `provider: "deterministic"` they answer with the finished note or summary.
+  - `event_id` *(optional)*: a computer that got no answer sends the event again with the same id. The Hub stores it once and answers `{"repeated": true}`.
+  - `search` finds words, and with `enable_vectors` also notes that mean the same.
 - `POST /api/v1/auth/enroll`, `GET /api/v1/admin/devices`, `POST /api/v1/admin/devices/:id/approve|revoke`, `GET /api/v1/admin/audit`
 
 ---
