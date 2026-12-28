@@ -320,7 +320,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     if (projRes.status === 'fulfilled') {
       const list = projRes.value.projects || [];
       setProjects(list);
-      if ((project === 'default' || !isHost()) && !list.some((p) => p.slug === project)) {
+      if (!list.some((p) => p.slug === project)) {
         const recent = ovRes.status === 'fulfilled' ? ovRes.value.recent_project?.slug : '';
         const first = list.find((p) => p.slug === recent) || list[0];
         if (first) {

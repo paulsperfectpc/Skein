@@ -253,18 +253,18 @@ async fn t40_rights_for_member_guest_agent_and_no_mcp_tool() {
     for (label, req_builder) in [
         (
             "member delete project",
-            http.delete(format!("{base}/api/v1/projects/alpha"))
+            http.delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
                 .header(COOKIE, &member_cookie)
                 .header(ORIGIN, &base),
         ),
         (
             "guest delete project",
-            http.delete(format!("{base}/api/v1/projects/alpha"))
+            http.delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
                 .header("X-Skein-Invite", &guest_tok),
         ),
         (
             "agent delete project",
-            http.delete(format!("{base}/api/v1/projects/alpha"))
+            http.delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
                 .header("X-Skein-Key", &agent_key)
                 .header("X-Device-FP", "fp-agent-t40"),
         ),
@@ -335,7 +335,7 @@ async fn t40_rights_for_member_guest_agent_and_no_mcp_tool() {
     assert_eq!(preview.status(), 200);
 
     let del = http
-        .delete(format!("{base}/api/v1/projects/alpha"))
+        .delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
         .header(COOKIE, &owner_cookie)
         .header(ORIGIN, &base)
         .json(&json!({ "confirm": "alpha Name" }))
@@ -361,7 +361,7 @@ async fn t40_rights_for_member_guest_agent_and_no_mcp_tool() {
 
     // Owner cannot delete the last remaining project ("default").
     let last = http
-        .delete(format!("{base}/api/v1/projects/default"))
+        .delete(format!("{base}/api/v1/projects/default")).json(&json!({"confirm": "default"}))
         .header(COOKIE, &owner_cookie)
         .header(ORIGIN, &base)
         .send()
@@ -438,7 +438,7 @@ async fn t40_running_agent_blocks_delete_and_routes_mcp_runner_hooks_cannot_revi
 
     // 1. Running agent MUST block deletion with 409 ERR:AGENT_RUNNING and clear sentence!
     let blocked = http
-        .delete(format!("{base}/api/v1/projects/alpha"))
+        .delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
         .send()
         .await
         .unwrap();
@@ -463,7 +463,7 @@ async fn t40_running_agent_blocks_delete_and_routes_mcp_runner_hooks_cannot_revi
         .unwrap();
 
     let del = http
-        .delete(format!("{base}/api/v1/projects/alpha"))
+        .delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"}))
         .send()
         .await
         .unwrap();
@@ -630,7 +630,7 @@ async fn t40_running_agent_blocks_delete_and_routes_mcp_runner_hooks_cannot_revi
         .await
         .unwrap();
     assert_eq!(
-        http.delete(format!("{base}/api/v1/projects/alpha")).send().await.unwrap().status(),
+        http.delete(format!("{base}/api/v1/projects/alpha")).json(&json!({"confirm": "alpha"})).send().await.unwrap().status(),
         200
     );
     assert!(hub.state.db.is_project_deleted("alpha").unwrap());
@@ -847,7 +847,7 @@ async fn t40_nats_purge_isolates_prefix_and_special_slugs_and_retries_after_nats
     assert!(audit_before > 0);
 
     // 1. Delete `game` -> purges `game` ONLY; `game-2` stays 100% intact across EVERY NATS stream & KV!
-    let del_game = http.delete(format!("{base}/api/v1/projects/game")).send().await.unwrap();
+    let del_game = http.delete(format!("{base}/api/v1/projects/game")).json(&json!({"confirm": "game"})).send().await.unwrap();
     assert_eq!(del_game.status(), 200);
     let del_game_json: Value = del_game.json().await.unwrap();
     assert_eq!(del_game_json["deleted"], true);
@@ -883,7 +883,7 @@ async fn t40_nats_purge_isolates_prefix_and_special_slugs_and_retries_after_nats
     assert!(audit_after >= audit_before, "SKEIN_AUDIT must stay append-only");
 
     // 2. Delete `my.app` while `my_app` still exists (colliding sanitized token `my_app`) -> `my_app` survives!
-    let del_dot = http.delete(format!("{base}/api/v1/projects/my.app")).send().await.unwrap();
+    let del_dot = http.delete(format!("{base}/api/v1/projects/my.app")).json(&json!({"confirm": "my.app"})).send().await.unwrap();
     assert_eq!(del_dot.status(), 200);
     assert!(nats.tasks_kv.get("my_app.s1.T1").await.unwrap().is_some(), "colliding live project my_app TASKS KV must survive");
     let mut keys = nats.tasks_kv.keys().await.unwrap();
@@ -898,7 +898,7 @@ async fn t40_nats_purge_isolates_prefix_and_special_slugs_and_retries_after_nats
     drop(hub.sidecar.take());
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    let del_down = http.delete(format!("{base}/api/v1/projects/game-2")).send().await.unwrap();
+    let del_down = http.delete(format!("{base}/api/v1/projects/game-2")).json(&json!({"confirm": "game-2"})).send().await.unwrap();
     assert_eq!(del_down.status(), 202, "unreachable NATS must return 202 pending cleanup, NOT 200 deleted");
     let down_json: Value = del_down.json().await.unwrap();
     assert_eq!(down_json["deleted"], false);
@@ -957,7 +957,7 @@ async fn t40_failed_file_removal_retries_on_next_start_leaving_no_orphans() {
     std::fs::remove_file(&blob_path).unwrap();
     std::fs::create_dir_all(blob_path.join("blocker")).unwrap();
 
-    let del = http.delete(format!("{base}/api/v1/projects/orphan")).send().await.unwrap();
+    let del = http.delete(format!("{base}/api/v1/projects/orphan")).json(&json!({"confirm": "orphan"})).send().await.unwrap();
     assert_eq!(del.status(), 202);
     let body: Value = del.json().await.unwrap();
     assert_eq!(body["deleted"], false);
@@ -974,6 +974,34 @@ async fn t40_failed_file_removal_retries_on_next_start_leaving_no_orphans() {
     let hub2 = start_hub(hub_cfg_no_nats(&dir, SecurityMode::Open)).await.unwrap();
     assert!(!blob_path.exists(), "startup retry must remove orphaned file");
     assert!(hub2.state.db.list_pending_deletes().unwrap().is_empty());
+
+    // The same again, but the owner makes the project anew and stores the same file before the retry: it stays.
+    let base = format!("http://{}", hub2.addr);
+    let create = || http.post(format!("{base}/api/v1/projects")).json(&json!({ "slug": "orphan" })).send();
+    let store = |p: &str| http.post(format!("{base}/api/v1/projects/{p}/scratch?filename=s.txt")).body("stubborn file").send();
+    create().await.unwrap();
+    assert_eq!(store("orphan").await.unwrap().status(), 201);
+    // Two projects with the same file have two files.
+    let other: Value = store("default").await.unwrap().json().await.unwrap();
+    assert_ne!(other["handle"], handle.as_str());
+    let no_name = http.delete(format!("{base}/api/v1/projects/orphan")).send().await.unwrap();
+    assert_eq!(no_name.status(), 400, "nothing is deleted without its name");
+    std::fs::remove_file(&blob_path).unwrap();
+    std::fs::create_dir_all(blob_path.join("blocker")).unwrap();
+    let del = http.delete(format!("{base}/api/v1/projects/orphan")).json(&json!({ "confirm": "orphan" })).send().await.unwrap();
+    assert_eq!(del.status(), 202);
+    std::fs::remove_dir_all(&blob_path).unwrap();
+    create().await.unwrap();
+    assert_eq!(store("orphan").await.unwrap().status(), 201);
+    hub2.state.run_pending_deletes().await;
+    assert!(blob_path.exists(), "a file that was stored again must survive the retry");
+    assert!(hub2.state.db.list_pending_deletes().unwrap().is_empty());
+    let left = http.get(format!("{base}/api/v1/projects/default/scratch/{}", other["handle"].as_str().unwrap().replace('#', "%23")));
+    assert_eq!(left.send().await.unwrap().text().await.unwrap(), "stubborn file");
+
+    let file = |h: &str| http.delete(format!("{base}/api/v1/projects/orphan/scratch/{}", h.replace('#', "%23"))).send();
+    assert_eq!(file(&handle).await.unwrap().status(), 204);
+    assert!(!blob_path.exists(), "deleting one file removes it from the disk");
 
     hub2.server_task.abort();
     drop(hub2);

@@ -299,7 +299,8 @@ impl HubState {
         pinned: bool,
     ) -> Result<ScratchObject> {
         let sha = packed.sha256;
-        let handle = format!("#o{}", &sha[..8]);
+        // The project is part of the name: the same file in two projects must stay two files.
+        let handle = format!("#o{}", &sha256_hex(format!("{project}\n{sha}").as_bytes())[..8]);
         let kind_norm = if kind == "overflow" { "overflow" } else { "file" };
         let now = Utc::now();
         // Working files (kind="file") NEVER expire and are NEVER evicted.
@@ -311,7 +312,7 @@ impl HubState {
         };
         // Handles are only 32 bits of the hash, so different content can be made to collide.
         let prev_existing = self.db.get_scratch_meta(&handle)?;
-        if prev_existing.as_ref().is_some_and(|prev| prev.sha256 != sha) {
+        if prev_existing.as_ref().is_some_and(|prev| prev.sha256 != sha || prev.project != project) {
             anyhow::bail!("ERR:SCRATCH_COLLISION: another file already uses handle {handle}");
         }
         let prev_stored = prev_existing.map(|p| p.stored_bytes).unwrap_or(0);
@@ -368,6 +369,12 @@ impl HubState {
                 return Err(e.into());
             }
             self.db.upsert_scratch_meta(&obj)?;
+            // A large file takes a while. The project can be gone by now.
+            if self.db.is_project_deleted(project)? {
+                self.db.delete_scratch_meta(&handle)?;
+                let _ = std::fs::remove_file(self.blob_path(&handle));
+                anyhow::bail!("ERR:PROJECT_DELETED: Project '{project}' was deleted.");
+            }
         }
         Ok(obj)
     }
@@ -417,6 +424,9 @@ impl HubState {
     /// into hosted builds). `NotFound` counts as already removed; any real I/O failure is returned
     /// so `pending_deletes` keeps the entry and retries on next startup.
     pub async fn remove_scratch_storage_checked(&self, obj: &ScratchObject) -> Result<()> {
+        if self.db.get_scratch_meta(&obj.handle)?.is_some() {
+            return Ok(()); // Somebody has stored it again since.
+        }
         let path = self.blob_path(&obj.handle);
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -1095,8 +1105,7 @@ async fn create_project(
 
 #[derive(Deserialize, Default)]
 struct DeleteProjectRequest {
-    #[serde(default)]
-    confirm: Option<String>,
+    confirm: String,
 }
 
 async fn delete_project_route(
@@ -1114,26 +1123,14 @@ async fn delete_project_route(
         &body,
     )?;
 
-    if !body.is_empty() {
-        let req: DeleteProjectRequest = serde_json::from_slice(&body)
-            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?;
-        if let Some(confirm) = req.confirm.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let existing = state
-                .db
-                .list_projects()
-                .map_err(err_500)?
-                .into_iter()
-                .find(|p| p.slug == project);
-            if let Some(p) = existing {
-                if confirm != p.name && confirm != p.slug {
-                    return Err(api_err(
-                        StatusCode::BAD_REQUEST,
-                        "ERR:CONFIRM_MISMATCH",
-                        format!("Type '{}' to confirm deleting this project.", p.name),
-                    ));
-                }
-            }
-        }
+    let confirm = serde_json::from_slice::<DeleteProjectRequest>(&body).unwrap_or_default().confirm;
+    let existing = state.db.list_projects().map_err(err_500)?.into_iter().find(|p| p.slug == project);
+    if let Some(p) = existing.filter(|p| confirm.trim() != p.name && confirm.trim() != p.slug) {
+        return Err(api_err(
+            StatusCode::BAD_REQUEST,
+            "ERR:CONFIRM_MISMATCH",
+            format!("Deleting cannot be undone. Send the name '{}' as \"confirm\".", p.name),
+        ));
     }
 
     let nats_url = state.config.read().unwrap().hub.nats_url.trim().to_string();
@@ -1225,18 +1222,12 @@ async fn delete_project_route(
     );
 
     if nats_pending || files_pending > 0 {
-        let mut reasons = Vec::new();
-        if nats_pending {
-            reasons.push("NATS could not be reached to purge its cached copies");
-        }
-        if files_pending > 0 {
-            reasons.push("some stored files could not be removed yet");
-        }
-        let warning = format!(
-            "Project '{}' was removed from the database, but {}. Skein kept the deleted-project marker and will finish cleanup automatically at the next Hub start.",
-            summary.name,
-            reasons.join(" and ")
-        );
+        let left = match (nats_pending, files_pending > 0) {
+            (true, true) => "copies of its messages and some of its files are",
+            (true, false) => "copies of its messages in the message service (NATS) are",
+            _ => "some of its files are",
+        };
+        let warning = format!("{} is deleted, but {left} still there. The Hub removes them when it starts the next time.", summary.name);
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -2311,8 +2302,8 @@ async fn delete_scratch(
         .get_scratch_meta_for_project(&project, &handle)
         .map_err(err_500)?
     {
-        state.remove_scratch_storage(&obj).await;
-        let _ = state.db.delete_scratch_meta_for_project(&project, &handle);
+        state.db.delete_scratch_meta_for_project(&project, &handle).map_err(err_500)?;
+        state.remove_scratch_storage(&obj).await; // Second: a file that still has its entry is not removed.
         state.sync_metrics_kv(&project).await;
     }
     Ok(StatusCode::NO_CONTENT)

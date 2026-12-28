@@ -233,6 +233,7 @@ pub(crate) async fn upload(
         .map_err(err_500)?
         .map_err(|e| match e.to_string() {
             m if m.contains("ERR:STORAGE_FULL") => api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:STORAGE_FULL", m),
+            m if m.contains("ERR:PROJECT_DELETED") => api_err(StatusCode::GONE, "ERR:PROJECT_DELETED", m),
             _ => err_500(e),
         })?
     };

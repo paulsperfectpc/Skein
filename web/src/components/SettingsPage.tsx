@@ -801,7 +801,7 @@ skein doctor --project ${project}`;
               <h2 class="card-title">Delete old messages</h2>
               <p class="card-subtitle">
                 Remove messages in this project older than the chosen age. Tasks, plans, notes and
-                files stay. Nothing is ever deleted by itself.
+                files stay.
               </p>
             </div>
             <div class="pill-row" role="group" aria-label="Message age">
@@ -880,9 +880,9 @@ skein doctor --project ${project}`;
                 <h2 class="card-title">Delete project</h2>
                 <p class="card-subtitle">
                   Deletes this project and all of its chats, tasks, plans, notes, skills, files and
-                  invite links. This cannot be undone. The project name (<code>{project}</code>) is
-                  kept so computers still sending hooks do not bring it back silently. You can still
-                  create a new project with that name yourself.
+                  invite links. This cannot be undone. The Hub remembers the name{' '}
+                  <code>{project}</code>, so that a computer that still sends notes does not bring the
+                  project back. You can create a new one with that name yourself.
                 </p>
               </div>
               {isLastProject ? (
