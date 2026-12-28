@@ -216,18 +216,9 @@ impl HubState {
         Ok(ENC_BLOB_HEAD)
     }
 
-    /// The key from before a rotation, still wrapped by the master key. It exists only until every
-    /// scratch file is re-sealed, so a crash halfway leaves the remaining files readable.
-    fn previous_dek_path(&self, project: &str) -> PathBuf {
-        self.data_dir.join("projects").join(project).join("dek.previous")
-    }
-
+    /// The key from before a rotation. It exists only until every scratch file is re-sealed.
     fn previous_dek(&self, project: &str) -> Result<Option<[u8; 32]>> {
-        match std::fs::read_to_string(self.previous_dek_path(project)) {
-            Ok(wrapped) => unwrap_dek(&self.master_key, &wrapped).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.db.previous_project_key(project).map(|wrapped| unwrap_dek(&self.master_key, &wrapped)).transpose()
     }
 
     /// Turns encryption on or off, or rotates the key. Blocking: rotation rewrites scratch files.
@@ -241,9 +232,7 @@ impl HubState {
         self.reseal_scratch(project).context("finishing the previous key rotation")?;
         if rotate {
             if let Some(key) = self.db.get_project_key(project)?.filter(|k| !k.wrapped_dek_b64.is_empty()) {
-                let path = self.previous_dek_path(project);
-                std::fs::create_dir_all(path.parent().expect("path has a parent"))?;
-                std::fs::write(&path, key.wrapped_dek_b64)?;
+                self.db.set_previous_project_key(project, Some(&key.wrapped_dek_b64))?;
             }
         }
         let out = self.db.configure_project_encryption(project, &self.master_key, enabled, rotate)?;
@@ -276,8 +265,7 @@ impl HubState {
             std::fs::write(&tmp, &data)?;
             std::fs::rename(&tmp, &path)?;
         }
-        std::fs::remove_file(self.previous_dek_path(project))?;
-        Ok(())
+        self.db.set_previous_project_key(project, None)
     }
 }
 

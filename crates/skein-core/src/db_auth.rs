@@ -18,6 +18,7 @@ const SESSION_IDLE_DAYS: i64 = 14;
 impl SkeinDb {
     pub fn init_phase2_schema(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
+        conn.execute_batch(crate::db_settings::TABLE)?;
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS users (

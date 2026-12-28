@@ -127,10 +127,11 @@ const LEFT_OUT: &[(&str, &str)] = &[
     ("memory_events", "which notes came in twice"),
     ("observation_vectors", "the Hub makes them again"),
     ("scratch_objects", "comes with the files"),
+    ("hub_settings", "has keys: what may move is in the manifest"),
     ("sqlite_sequence", "SQLite's own"),
 ];
 
-/// Settings that are not in the database. Access rules are left out on purpose: they are about the old
+/// What the file has from `hub_settings`. Access rules are left out on purpose: they are about the old
 /// network, and in a new one they could lock everybody out.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -663,6 +664,15 @@ impl Restore {
         ensure!(self.end.is_some(), "ERR:BACKUP_DAMAGED: This backup is not complete.");
         let _ = self.key("")?; // also when no row needed them
         ensure!(self.db.has_owner_user()?, "ERR:BACKUP_DAMAGED: Nobody in this backup owns the Hub.");
+        let settings = &self.manifest.as_ref().expect("comes first").settings;
+        self.db.ignore_settings_files()?;
+        self.db.update_saved_settings(|s| *s = settings.hub.clone())?;
+        if let Some(memory) = &settings.memory {
+            self.db.save_memory_config(memory)?;
+        }
+        if let Some(email) = &settings.email {
+            self.db.save_email_settings(email)?;
+        }
         let conn = self.db.conn.into_inner().unwrap();
         let now = chrono::Utc::now().to_rfc3339();
         if conn.execute("UPDATE users SET password_hash = ?1, disabled_at = NULL, updated_at = ?2 WHERE role = 'backup'", [backup_hash, &now])? == 0 {
@@ -890,8 +900,9 @@ mod tests {
         }
         for (table, why) in LEFT_OUT {
             let left = dump(&new, &NEW, table).len();
-            let expected = match *table { "project_keys" => 1, "scratch_objects" => 2, "sqlite_sequence" => continue, _ => 0 };
+            let expected = match *table { "project_keys" => 1, "scratch_objects" => 2, "sqlite_sequence" => continue, "hub_settings" => 2, _ => 0 };
             assert_eq!(left, expected, "{table}: {why}");
+            assert!(!dump(&new, &NEW, table).concat().contains("SECRET-hub_settings"), "{table}: {why}");
         }
         assert_ne!(old.get_project_dek_for_read("sealed", &OLD).unwrap(), new.get_project_dek_for_read("sealed", &NEW).unwrap());
         let users = dump(&new, &NEW, "users").join("\n");

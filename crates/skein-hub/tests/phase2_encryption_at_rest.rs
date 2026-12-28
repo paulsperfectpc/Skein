@@ -119,7 +119,8 @@ async fn phase2_wave3_full_disk_and_nats_encrypted_and_wrong_key_refuses_start()
                 .unwrap();
             assert!(sent.status().is_success(), "{path}");
         }
-        assert!(data_dir.join("projects/enc-proj/.github_token").exists());
+        let master_key = skein_core::crypto::load_or_create_master_key(&data_dir).unwrap();
+        assert_eq!(hub.state.db.github_token(&master_key, "enc-proj"), Some(format!("ghp_{canary}")));
 
         // Read back through API -> works seamlessly!
         let msgs: Value = http

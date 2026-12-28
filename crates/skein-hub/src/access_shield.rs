@@ -26,7 +26,6 @@ use std::sync::{Arc, RwLock};
 
 use skein_core::{
     auth::{ip_matches_any, is_local_or_tailscale_ip, normalize_ip, verify_rs256_jwt, CidrBlock, JwksDocument},
-    crypto,
     types::*,
 };
 
@@ -578,7 +577,7 @@ fn build_access_response(state: &HubState, caller: &CallerInfo, headers: &Header
     // The request came in under the old rules. After a change, the page wants to know the new view.
     let caller = resolve_caller_info(headers, caller.peer_ip, &policy);
     policy.cloudflare.api_token_configured =
-        crypto::has_cf_api_token(&state.data_dir, &state.master_key);
+        state.db.cloudflare_token(&state.master_key).is_some();
     let recently_blocked: Vec<BlockedIpEvent> = state
         .access_shield
         .recently_blocked
@@ -799,7 +798,7 @@ async fn patch_access_settings(
             next.cloudflare.zone_id = v.trim().to_string();
         }
         if let Some(tok) = cf.api_token {
-            crypto::save_cf_api_token(&state.data_dir, &state.master_key, &tok)
+            state.db.save_cloudflare_token(&state.master_key, &tok)
                 .map_err(err_500)?;
         }
         if let Some(sl) = cf.security_level {
@@ -848,7 +847,7 @@ async fn patch_access_settings(
         check_lockout(&state, &next, &caller, &headers).await?;
     }
 
-    crypto::save_access_policy(&state.data_dir, &next).map_err(err_500)?;
+    state.db.save_access_policy(&next).map_err(err_500)?;
     *state.access_shield.policy.write().unwrap() = next;
     let resp = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp.clone());
@@ -908,7 +907,7 @@ async fn unblock_ip(
         if req.add_to_allowlist && !ip_matches_any(norm, &policy.ip_allowlist) {
             policy.ip_allowlist.push(norm.to_string());
         }
-        crypto::save_access_policy(&state.data_dir, &policy).map_err(err_500)?;
+        state.db.save_access_policy(&policy).map_err(err_500)?;
     }
     let caller = caller.map(|c| c.0).unwrap_or_default();
     let resp = build_access_response(&state, &caller, &headers);
@@ -1000,7 +999,7 @@ async fn import_access_profile(
     if !req.force {
         check_lockout(&state, &imported, &caller, &headers).await?;
     }
-    crypto::save_access_policy(&state.data_dir, &imported).map_err(err_500)?;
+    state.db.save_access_policy(&imported).map_err(err_500)?;
     *state.access_shield.policy.write().unwrap() = imported;
     let resp = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp.clone());
@@ -1051,7 +1050,7 @@ async fn sync_cloudflare_security(
             "configure cloudflare.zone_id before syncing",
         ));
     }
-    let Some(token) = crypto::load_cf_api_token(&state.data_dir, &state.master_key) else {
+    let Some(token) = state.db.cloudflare_token(&state.master_key) else {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "ERR:API_KEY_REQUIRED",
@@ -1114,7 +1113,7 @@ async fn sync_cloudflare_security(
         policy.cloudflare.last_sync_at = Some(now);
         policy.cloudflare.last_sync_ok = Some(ok);
         policy.cloudflare.last_sync_message = msg.clone();
-        let _ = crypto::save_access_policy(&state.data_dir, &policy);
+        let _ = state.db.save_access_policy(&policy);
     }
 
     let caller = caller.map(|c| c.0).unwrap_or_default();
@@ -1160,7 +1159,7 @@ async fn import_cloudflare_security(
             "configure cloudflare.zone_id before importing",
         ));
     }
-    let Some(token) = crypto::load_cf_api_token(&state.data_dir, &state.master_key) else {
+    let Some(token) = state.db.cloudflare_token(&state.master_key) else {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "ERR:API_KEY_REQUIRED",
@@ -1246,7 +1245,7 @@ async fn import_cloudflare_security(
         policy.cloudflare.last_sync_ok = Some(true);
         policy.cloudflare.last_sync_message =
             format!("Imported {imported_count} Cloudflare zone security settings");
-        let _ = crypto::save_access_policy(&state.data_dir, &policy);
+        let _ = state.db.save_access_policy(&policy);
     }
 
     let caller = caller.map(|c| c.0).unwrap_or_default();
