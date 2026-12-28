@@ -174,8 +174,12 @@ impl SkeinDb {
 
     /// The key a project had before it was changed, wrapped by the main key. It is there until every file is
     /// sealed with the new one, so a Hub that stops halfway can go on.
-    pub fn previous_project_key(&self, project: &str) -> Option<String> {
-        self.setting(&format!("{PREVIOUS_KEY}{project}"))
+    pub fn previous_project_key(&self, project: &str) -> Result<Option<String>> {
+        // Not `setting`: an error must not look like "there is none", or the next change would overwrite it.
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT value FROM hub_settings WHERE name = ?1";
+        let value: Option<String> = conn.query_row(sql, [format!("{PREVIOUS_KEY}{project}")], |r| r.get(0)).optional()?;
+        Ok(value.map(|v| serde_json::from_str(&v)).transpose()?)
     }
 
     pub fn set_previous_project_key(&self, project: &str, wrapped: Option<&str>) -> Result<()> {
@@ -205,9 +209,16 @@ impl SkeinDb {
         }
         for project in std::fs::read_dir(data_dir.join("projects")).into_iter().flatten().flatten() {
             let name = project.file_name().to_string_lossy().into_owned();
-            if let Some(token) = text(&project.path().join(".github_token")).and_then(trimmed) {
-                // A very old Hub kept it readable.
-                let sealed = if token.starts_with(ENC_TEXT_PREFIX) { token } else { seal_text(master, &token)? };
+            let path = project.path().join(".github_token");
+            if let Some(token) = text(&path).and_then(trimmed) {
+                let sealed = if token.starts_with(ENC_TEXT_PREFIX) {
+                    token
+                } else {
+                    // A very old Hub kept it readable, and the file stays.
+                    let sealed = seal_text(master, &token)?;
+                    let _ = std::fs::write(&path, &sealed);
+                    sealed
+                };
                 found.push((format!("{GITHUB_TOKEN}{name}"), sealed.into()));
             }
             if let Some(key) = text(&project.path().join("dek.previous")) {
@@ -284,13 +295,17 @@ mod tests {
         assert_eq!(db.cloudflare_token(&MASTER).as_deref(), Some("cf-token"));
         assert_eq!(db.email_password(&MASTER).as_deref(), Some("mail-password"));
         assert_eq!(db.github_token(&MASTER, "ferry").as_deref(), Some("readable-token"));
-        assert_eq!(db.previous_project_key("ferry").as_deref(), Some("wrapped"));
+        assert_eq!(db.previous_project_key("ferry").unwrap().as_deref(), Some("wrapped"));
+        let file = std::fs::read_to_string(dir.join("projects/ferry/.github_token")).unwrap();
+        assert_eq!((file.contains("readable"), open_text(&MASTER, &file).unwrap().as_str()), (false, "readable-token"));
 
         // Removed means removed, although the file is still there.
         db.save_model_key(&MASTER, "openai", "").unwrap();
         db.set_previous_project_key("ferry", None).unwrap();
         db.read_settings_files(&dir, &MASTER).unwrap();
-        assert_eq!((db.model_key(&MASTER, "openai"), db.previous_project_key("ferry")), (None, None));
+        assert_eq!((db.model_key(&MASTER, "openai"), db.previous_project_key("ferry").unwrap()), (None, None));
+        db.conn.lock().unwrap().execute("DROP TABLE hub_settings", []).unwrap();
+        assert!(db.previous_project_key("ferry").is_err(), "an error is not the same as no key");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

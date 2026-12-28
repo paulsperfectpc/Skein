@@ -713,9 +713,12 @@ impl SkeinDb {
         let mut conn = self.conn.lock().unwrap();
         let path: PathBuf =
             conn.query_row("SELECT file FROM pragma_database_list WHERE name = 'main'", [], |r| r.get::<_, String>(0))?.into();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         let old = std::mem::replace(&mut *conn, Connection::open_in_memory()?);
-        old.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
-        old.close().map_err(|(_, e)| e)?;
+        if let Err((old, e)) = old.close() {
+            *conn = old;
+            return Err(e.into());
+        }
         // The log of the old database must never be read into the new one.
         for end in ["-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", path.display()));

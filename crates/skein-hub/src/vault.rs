@@ -218,7 +218,7 @@ impl HubState {
 
     /// The key from before a rotation. It exists only until every scratch file is re-sealed.
     fn previous_dek(&self, project: &str) -> Result<Option<[u8; 32]>> {
-        self.db.previous_project_key(project).map(|wrapped| unwrap_dek(&self.master_key, &wrapped)).transpose()
+        self.db.previous_project_key(project)?.map(|wrapped| unwrap_dek(&self.master_key, &wrapped)).transpose()
     }
 
     /// Turns encryption on or off, or rotates the key. Blocking: rotation rewrites scratch files.

@@ -431,7 +431,7 @@ async fn encryption_seals_at_rest_and_survives_rotation_restart_and_revoke() {
     let (st, rotated) = h.post(&format!("{p}/encryption"), None, json!({"enabled": true, "rotate": true})).await;
     assert_eq!(st, 200, "{rotated}");
     assert_ne!(rotated["key_fingerprint"], on["key_fingerprint"]);
-    assert!(h.hub.state.db.previous_project_key("enc").is_none());
+    assert!(h.hub.state.db.previous_project_key("enc").unwrap().is_none());
     let h = check(h, None).await;
     assert!(!disk_contains(&h.dir, secret));
 
@@ -450,7 +450,7 @@ async fn encryption_seals_at_rest_and_survives_rotation_restart_and_revoke() {
     h.hub.state.db.set_previous_project_key("enc", Some(&old_key)).unwrap();
     let h = check(h, None).await;
     h.post(&format!("{p}/encryption"), None, json!({"enabled": true, "rotate": true})).await;
-    assert!(h.hub.state.db.previous_project_key("enc").is_none());
+    assert!(h.hub.state.db.previous_project_key("enc").unwrap().is_none());
 
     let h = check(h, None).await;
     let dir = h.dir.clone();
