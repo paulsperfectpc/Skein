@@ -646,12 +646,14 @@ async fn import_requires_free_name_and_never_writes_into_existing_project() {
         .await;
     assert_eq!(ok1, StatusCode::CREATED);
     assert_eq!(b1["project"]["slug"], "garden-2");
+    assert!(b1["project"]["name"].as_str().unwrap().ends_with(" 2"), "two projects with one name: {b1}");
 
     let (ok2, b2) = owner
         .import_multipart("/api/v1/projects/import", bytes.clone(), None, None)
         .await;
     assert_eq!(ok2, StatusCode::CREATED);
     assert_eq!(b2["project"]["slug"], "garden-3");
+    assert!(b2["project"]["name"].as_str().unwrap().ends_with(" 3"), "two projects with one name: {b2}");
     assert_eq!(hub.state.db.export_project_messages("garden").unwrap().len(), 1);
 
     // 3. Invalid slug rejected with 400!

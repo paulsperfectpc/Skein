@@ -809,15 +809,10 @@ fn parse_and_validate_export(
 
     match env.schema.as_deref() {
         Some(PROJECT_EXPORT_SCHEMA) => {}
-        Some(other) => {
-            return Err(ProjectImportError::BadSchema(format!(
-                "unsupported schema '{other}' (expected '{PROJECT_EXPORT_SCHEMA}')"
-            )));
-        }
-        None => {
-            return Err(ProjectImportError::BadSchema(format!(
-                "missing schema field (expected '{PROJECT_EXPORT_SCHEMA}')"
-            )));
+        _ => {
+            return Err(ProjectImportError::BadSchema(
+                "This file is not a project export that this Hub can read.".into(),
+            ));
         }
     }
 
@@ -1503,13 +1498,25 @@ impl SkeinDb {
             .map_err(anyhow::Error::from)?;
 
         let new_slug = pick_free_slug(&tx, prep.explicit_slug.as_deref(), &prep.fallback_slug)?;
-        let display_name = prep
-            .explicit_name
-            .or_else(|| {
-                let n = prep.settings_name.trim();
-                (!n.is_empty()).then(|| n.to_string())
-            })
-            .unwrap_or_else(|| new_slug.clone());
+        let display_name = match (prep.explicit_name, prep.settings_name.trim()) {
+            (Some(name), _) => name,
+            (None, "") => new_slug.clone(),
+            // Two projects with one name cannot be told apart in the list.
+            (None, name) => {
+                let mut free = name.to_string();
+                for n in 2.. {
+                    let taken = tx
+                        .query_row("SELECT 1 FROM projects WHERE name = ?1", [&free], |_| Ok(()))
+                        .optional()
+                        .map_err(anyhow::Error::from)?;
+                    if taken.is_none() {
+                        break;
+                    }
+                    free = format!("{name} {n}");
+                }
+                free
+            }
+        };
 
         tx.execute(
             "INSERT INTO projects (slug, name, default_sprint, wire_tier, repo_fingerprint, created_at)
