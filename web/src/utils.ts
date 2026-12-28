@@ -467,9 +467,10 @@ export function waitText(seconds: number): string {
 /** Items of a pasted list: one per line, or separated by commas or spaces. */
 export const splitList = (text: string) => text.split(/[\s,;]+/).filter(Boolean);
 
-export function saveAsFile(name: string, text: string): void {
+export function saveAsFile(name: string, data: string | Blob): void {
   const link = document.createElement('a');
-  link.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+  const blob = typeof data === 'string' ? new Blob([data], { type: 'text/plain' }) : data;
+  link.href = URL.createObjectURL(blob);
   link.download = name;
   link.click();
   URL.revokeObjectURL(link.href);

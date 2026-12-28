@@ -963,3 +963,288 @@ async fn foreign_data_schema_and_sanitization_hardening() {
 
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+#[tokio::test]
+async fn hundred_kb_prompt_and_long_fields_round_trip_completely() {
+    let (hub1, owner1, tmp1) = spawn_test_hub("bigprompt1").await;
+    let (_hub2, owner2, tmp2) = spawn_test_hub("bigprompt2").await;
+
+    let db1 = &hub1.state.db;
+    let hub1_master_key = load_or_create_master_key(&tmp1).unwrap();
+    db1.ensure_project("biglog", Some("Big Log"), WireTier::T1, "")
+        .unwrap();
+    db1.configure_project_encryption("biglog", &hub1_master_key, true, false)
+        .unwrap();
+    let hub1_dek = db1
+        .get_project_dek_for_read("biglog", &hub1_master_key)
+        .unwrap()
+        .expect("hub1 dek");
+
+    // 120 KiB pasted log saved through the normal session + prompt + task + observation paths.
+    let big_log = "2026-12-28T09:00:00Z INFO worker step completed cleanly\n".repeat(2200);
+    assert!(big_log.len() > 100 * 1024, "test payload must exceed 100 KiB");
+
+    let sealed_log = skein_core::crypto::seal_text(&hub1_dek, &big_log).unwrap();
+    let sess = db1
+        .upsert_session_with_identity(
+            "cs-biglog",
+            "biglog",
+            "claude",
+            "Claude",
+            "claude-1",
+            "rig",
+            "fp",
+            Some(&sealed_log),
+        )
+        .unwrap();
+    db1.record_user_prompt(&sess.content_session_id, "biglog", &sealed_log)
+        .unwrap();
+    db1.insert_observation(
+        &sess.memory_session_id,
+        "biglog",
+        "Claude",
+        "discovery",
+        "Captured long trace",
+        None,
+        &["Long trace preserved".into()],
+        &sealed_log,
+        &[],
+        &[],
+        &[],
+        Some(1),
+        50,
+    )
+    .unwrap();
+    db1.upsert_task(
+        "biglog",
+        &UpsertTaskRequest {
+            id: "T99".into(),
+            sprint: "s1".into(),
+            owner: "claude".into(),
+            branch: String::new(),
+            title: "Investigate long trace".into(),
+            status: TaskStatus::Pending,
+            sha: String::new(),
+            note: big_log.clone(),
+            depends_on: vec![],
+            scratch_refs: vec![],
+            sort_order: 1,
+        },
+    )
+    .unwrap();
+
+    let (e1_s, export1) = owner1.get("/api/v1/projects/biglog/export").await;
+    assert_eq!(e1_s, StatusCode::OK);
+    let bytes = serde_json::to_vec(&export1).unwrap();
+
+    let (imp_s, imp_b) = owner2
+        .import_multipart("/api/v1/projects/import", bytes, None, None)
+        .await;
+    assert_eq!(imp_s, StatusCode::CREATED, "100+ KB prompt import failed: {imp_b}");
+
+    let (e2_s, export2) = owner2.get("/api/v1/projects/biglog/export").await;
+    assert_eq!(e2_s, StatusCode::OK);
+
+    assert_eq!(
+        export2["project"]["memory"]["sessions"][0]["initial_prompt"].as_str(),
+        Some(big_log.as_str())
+    );
+    assert_eq!(
+        export2["project"]["memory"]["prompts"][0]["prompt_text"].as_str(),
+        Some(big_log.as_str())
+    );
+    assert_eq!(
+        export2["project"]["memory"]["observations"][0]["narrative"].as_str(),
+        Some(big_log.as_str())
+    );
+    assert_eq!(
+        export2["project"]["tasks"][0]["note"].as_str(),
+        Some(big_log.as_str())
+    );
+    assert_eq!(
+        normalize_export_except_ids(&export1),
+        normalize_export_except_ids(&export2)
+    );
+
+    let _ = std::fs::remove_dir_all(tmp1);
+    let _ = std::fs::remove_dir_all(tmp2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn twenty_four_thousand_notes_export_and_import_completely() {
+    let (hub1, owner1, tmp1) = spawn_test_hub("bulk24k_1").await;
+    let (_hub2, owner2, tmp2) = spawn_test_hub("bulk24k_2").await;
+
+    const N: usize = 24_000;
+    let mut obs_json = String::with_capacity(N * 170);
+    obs_json.push_str(
+        r#"{"schema":"skein.export.v1","project":{"project":"bulk","settings":{"name":"Bulk 24k"},"memory":{"sessions":[{"content_session_id":"cs-b","memory_session_id":"ms-b","agent_runtime":"claude","agent_name":"Claude","started_at_epoch":1700000000,"status":"completed"}],"observations":["#,
+    );
+    for i in 0..N {
+        if i > 0 {
+            obs_json.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(
+            obs_json,
+            r#"{{"memory_session_id":"ms-b","agent_name":"Claude","type":"discovery","title":"Note {i}","facts":["fact {i}"],"narrative":"Narrative body for note {i}","created_at_epoch":{}}}"#,
+            1_700_000_000 + i as i64
+        );
+    }
+    obs_json.push_str("]}}}");
+
+    // Seed Hub 1 with all 24,000 notes in one transaction.
+    let hub1_master_key = load_or_create_master_key(&tmp1).unwrap();
+    let seeded = hub1
+        .state
+        .db
+        .import_project_bundle(
+            &hub1_master_key,
+            obs_json.as_bytes(),
+            &skein_core::project_import::ProjectImportOptions {
+                slug: Some("bulk".into()),
+                name: None,
+            },
+        )
+        .expect("seed 24k notes on hub1");
+    assert_eq!(seeded.counts.observations, N);
+
+    // 1. Export from Hub 1 over HTTP and verify NO notes were silently truncated!
+    let exp1_resp = owner1
+        .http
+        .get(format!("{}/api/v1/projects/bulk/export", owner1.base))
+        .header(owner1.header.0, &owner1.header.1)
+        .header("Origin", &owner1.base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp1_resp.status(), StatusCode::OK);
+    let exp1_bytes = exp1_resp.bytes().await.unwrap().to_vec();
+    let exp1_val: Value = serde_json::from_slice(&exp1_bytes).unwrap();
+    assert_eq!(
+        exp1_val["project"]["memory"]["observations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        N,
+        "export must contain all 24,000 observations with no LIMIT"
+    );
+
+    // 2. Import the full 24,000-note export into Hub 2 over HTTP.
+    let (imp_s, imp_b) = owner2
+        .import_multipart("/api/v1/projects/import", exp1_bytes, None, None)
+        .await;
+    assert_eq!(imp_s, StatusCode::CREATED, "24k import failed: {imp_b}");
+    assert_eq!(imp_b["counts"]["observations"], N);
+
+    // 3. Export from Hub 2 and verify all 24,000 observations survived intact.
+    let exp2_resp = owner2
+        .http
+        .get(format!("{}/api/v1/projects/bulk/export", owner2.base))
+        .header(owner2.header.0, &owner2.header.1)
+        .header("Origin", &owner2.base)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(exp2_resp.status(), StatusCode::OK);
+    let exp2_val: Value = exp2_resp.json().await.unwrap();
+    let obs2 = exp2_val["project"]["memory"]["observations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(obs2.len(), N);
+    assert_eq!(obs2[0]["title"], format!("Note {}", N - 1));
+    assert_eq!(obs2[0]["narrative"], format!("Narrative body for note {}", N - 1));
+    assert_eq!(obs2[N - 1]["title"], "Note 0");
+    assert_eq!(obs2[N - 1]["narrative"], "Narrative body for note 0");
+
+    let _ = std::fs::remove_dir_all(tmp1);
+    let _ = std::fs::remove_dir_all(tmp2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "release timing benchmark for 20,000 120-word notes"]
+async fn bench_twenty_thousand_120_word_notes_release() {
+    use std::time::Instant;
+
+    let (hub, _owner, tmp) = spawn_test_hub("bench20k").await;
+    let master_key = load_or_create_master_key(&tmp).unwrap();
+
+    const N: usize = 20_000;
+    // 120 words (~1.3 KiB/note -> ~28 MiB total JSON), matching the #146 review workload.
+    let words_120 = "architecture transaction encryption validation migration observation checkpoint replication telemetry serialization authentication synchronization "
+        .repeat(10);
+    let mut raw = String::with_capacity(N * 1600);
+    raw.push_str(
+        r#"{"schema":"skein.export.v1","project":{"project":"bench","settings":{"name":"Bench 20k"},"memory":{"sessions":[{"content_session_id":"cs-bench","memory_session_id":"ms-bench","agent_runtime":"claude","agent_name":"Claude","started_at_epoch":1700000000,"status":"completed"}],"observations":["#,
+    );
+    for i in 0..N {
+        if i > 0 {
+            raw.push(',');
+        }
+        use std::fmt::Write;
+        let _ = write!(
+            raw,
+            r#"{{"memory_session_id":"ms-bench","agent_name":"Claude","type":"discovery","title":"Observation {i}","facts":["fact alpha {i}","fact beta {i}"],"narrative":"{words_120}#{i}","concepts":["how-it-works"],"files_read":["src/lib.rs"],"files_modified":["src/mod.rs"],"created_at_epoch":{}}}"#,
+            1_700_000_000 + i as i64
+        );
+    }
+    raw.push_str("]}}}");
+    let raw_bytes = raw.into_bytes();
+    let mib = raw_bytes.len() as f64 / (1024.0 * 1024.0);
+
+    // 1. Measure phase breakdown directly (lock-free prepare vs SQLite lock commit).
+    let t_prep = Instant::now();
+    let prepared = skein_core::project_import::prepare_project_import(
+        &master_key,
+        &raw_bytes,
+        &skein_core::project_import::ProjectImportOptions {
+            slug: Some("bench-direct".into()),
+            name: None,
+        },
+    )
+    .expect("prepare 20k");
+    let prep_secs = t_prep.elapsed().as_secs_f64();
+
+    let t_commit = Instant::now();
+    let committed = hub.state.db.commit_prepared_import(prepared).expect("commit 20k");
+    let commit_secs = t_commit.elapsed().as_secs_f64();
+    assert_eq!(committed.counts.observations, N);
+
+    // 2. Measure end-to-end HTTP RAW JSON upload into a fresh slug on a fresh Hub.
+    let (_hub_raw, owner_raw, tmp_raw) = spawn_test_hub("bench20k_raw").await;
+    let t_raw = Instant::now();
+    let resp_raw = owner_raw
+        .http
+        .post(format!("{}/api/v1/projects/import?slug=bench-raw", owner_raw.base))
+        .header(owner_raw.header.0, &owner_raw.header.1)
+        .header("Origin", &owner_raw.base)
+        .header("Content-Type", "application/json")
+        .body(raw_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    let raw_status = resp_raw.status();
+    let raw_body: Value = resp_raw.json().await.unwrap();
+    let raw_secs = t_raw.elapsed().as_secs_f64();
+    assert_eq!(raw_status, StatusCode::CREATED, "bench raw import failed: {raw_body}");
+    assert_eq!(raw_body["counts"]["observations"], N);
+
+    // 3. Measure end-to-end HTTP MULTIPART upload into a fresh slug on a fresh Hub.
+    let (_hub_mp, owner_mp, tmp_mp) = spawn_test_hub("bench20k_mp").await;
+    let t_mp = Instant::now();
+    let (status, body) = owner_mp
+        .import_multipart("/api/v1/projects/import", raw_bytes, Some("bench-http"), None)
+        .await;
+    let http_secs = t_mp.elapsed().as_secs_f64();
+    assert_eq!(status, StatusCode::CREATED, "bench http import failed: {body}");
+    assert_eq!(body["counts"]["observations"], N);
+
+    eprintln!(
+        "BENCH 20,000 x 120-word notes ({mib:.2} MiB): prepare(no lock)={prep_secs:.3}s, db_commit(locked)={commit_secs:.3}s, total_direct={:.3}s, http_raw={raw_secs:.3}s, http_multipart={http_secs:.3}s",
+        prep_secs + commit_secs
+    );
+
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_dir_all(tmp_raw);
+    let _ = std::fs::remove_dir_all(tmp_mp);
+}

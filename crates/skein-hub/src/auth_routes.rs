@@ -2477,16 +2477,11 @@ async fn export_one_project(
     Path(project): Path<String>,
     headers: HeaderMap,
     guest: Option<Extension<crate::guest::Guest>>,
-) -> Result<Json<Value>, ApiErr> {
+) -> Result<Response, ApiErr> {
     let path = format!("/api/v1/projects/{project}/export");
     authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let scopes = guest.as_ref().map(|g| &g.0 .0.scopes);
-    let bundle = build_project_export(&state, &project, scopes).map_err(err_500)?;
-    Ok(Json(json!({
-        "schema": "skein.export.v1",
-        "exported_at": Utc::now().to_rfc3339(),
-        "project": bundle
-    })))
+    let scopes = guest.map(|g| g.0 .0.scopes.clone());
+    crate::project_import::export_one_project_response(state, project, scopes).await
 }
 
 /// `scopes` limits the export to what an invited person may read; `None` is the owner.

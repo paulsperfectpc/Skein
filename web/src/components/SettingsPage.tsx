@@ -218,6 +218,7 @@ export function SettingsPage({
   const [savingSettings, setSavingSettings] = useState(false);
   const [exportingProject, setExportingProject] = useState(false);
   const [importingProject, setImportingProject] = useState(false);
+  const [exportSizeWarning, setExportSizeWarning] = useState<string | null>(null);
 
   // Roster toggles
   const [selectedRuntimes, setSelectedRuntimes] = useState<AgentRuntime[]>(() =>
@@ -294,6 +295,10 @@ export function SettingsPage({
   const [savingMem, setSavingMem] = useState(false);
   const [testingMem, setTestingMem] = useState(false);
   const [memTestResult, setMemTestResult] = useState<MemoryTestResponse | null>(null);
+
+  useEffect(() => {
+    setExportSizeWarning(null);
+  }, [project]);
 
   useEffect(() => {
     setSelectedRuntimes([...new Set(projectAgents.filter((a) => a.configured && a.enabled).map((a) => a.runtime))]);
@@ -480,10 +485,18 @@ export function SettingsPage({
 
   async function exportCurrentProject() {
     setExportingProject(true);
+    setExportSizeWarning(null);
     try {
-      const data = await api.exportProject(project);
-      saveAsFile(`skein-${project}.json`, JSON.stringify(data, null, 2));
-      onNotify(`Exported ${settings.name || project}`, 'ok');
+      const { blob, exceedsImportLimit } = await api.exportProject(project);
+      saveAsFile(`skein-${project}.json`, blob);
+      if (exceedsImportLimit) {
+        const mib = (blob.size / (1024 * 1024)).toFixed(1);
+        const warning = `This export is ${mib} MiB (over the 100 MiB import limit), so it cannot be imported back in one piece.`;
+        setExportSizeWarning(warning);
+        onNotify(warning, 'info');
+      } else {
+        onNotify(`Exported ${settings.name || project}`, 'ok');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not export this project', 'error');
     } finally {
@@ -698,6 +711,7 @@ skein doctor --project ${project}`;
                 />
               </label>
             </div>
+            {exportSizeWarning && <p class="card-subtitle">{exportSizeWarning}</p>}
           </section>
         )}
 
