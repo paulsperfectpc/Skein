@@ -32,6 +32,7 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 
 ### Built-In Security Invariants
 1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Hub cannot override this policy or execute arbitrary shell commands.
+   Woken agents may **only read** until you allow changes for a project, see [below](#let-agents-change-files).
 2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` passes prompts directly as `argv` arguments to allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) — never through a shell interpreter.
 3. **Strict Trust Enrollment & 1-Click Revocation:** When Skein Hub runs with `SKEIN_SECURITY_MODE=strict`, runners enroll via `skein enroll`, wait for admin approval in **Settings → Security and audit**, and can be revoked immediately if a laptop is lost or retired.
 4. **Concurrency & Rate Guardrails:** `max_concurrent_wakes` and `wake_timeout_secs` in `runner.toml` prevent runaway wake storms or hung subprocesses.
@@ -63,9 +64,31 @@ allow_gui_notify = true
 [runner.projects.my-app]
 path = "/Users/alex/projects/my-app"
 allowed_agents = ["claude", "gemini", "codex"]
+can_edit = false   # woken agents may read here, not change files
 ```
 
 > **Windows Path Tip:** Use escaped backslashes or forward slashes in TOML, e.g. `path = "C:\\Users\\alex\\Projects\\my-app"` or `path = "C:/Users/alex/Projects/my-app"`.
+
+### Let agents change files
+
+A woken agent works while nobody is there to click "allow". So it can only read, until you decide otherwise **on the computer that has the files**:
+
+```sh
+skein runner allow-edits my-app         # agents you wake in my-app can change its files
+skein runner allow-edits my-app --off   # back to reading
+```
+
+This counts from the next message, without a restart. The Hub shows no switch for it on purpose: whoever gets into your Hub should not get into your files.
+
+| | Off (default) | On |
+| :--- | :--- | :--- |
+| Claude Code | No tools for changing files. Commands only if they read, or if you allowed them in Claude Code before | Changes files in the project folder. Other commands as you allowed them in Claude Code |
+| Antigravity `agy` | File changes and all commands are refused | As you set it up in `agy` |
+| Codex, OpenCode, Gemini CLI | Not started, because we have not tested that they stay with reading | As you set them up |
+
+- **Guests** can never make an agent change files on your computer, also when this is on.
+- An agent cannot turn it on for itself.
+- **Updating from an older version:** `agy`, Codex and OpenCode could change files before. Turn it on for the projects where you want that.
 
 ---
 

@@ -469,6 +469,9 @@ export function SettingsPage({
   const connect = `skein connect ${origin} --nats ${natsUrl}
 skein runner init --project ${setupProject} --path "$PWD"
 
+# Agents you wake can read this project, not change it. To allow changes, remove the # below
+# skein runner allow-edits ${setupProject}
+
 # Start now and at every login (remove with: skein runner uninstall-service)
 skein runner install-service`;
   const setup: Record<typeof system, { note: string; cmd: string }> = {

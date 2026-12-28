@@ -163,6 +163,7 @@ skein git sync --project my-app
 
 # 4. Optional: start outbound remote-wake runner (macOS, Windows 11/Server, Linux — zero SSH!)
 skein runner init --project my-app --path "$PWD"
+skein runner allow-edits my-app   # optional: without it, woken agents only read
 skein runner install-service   # or `skein runner start` to run it in this terminal
 ```
 
@@ -227,7 +228,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Hub |
 | `skein invite create\|list\|revoke` | Guest keys for one project, with permissions and an expiry |
 | `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
-| `skein runner init\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
+| `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
 | `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
