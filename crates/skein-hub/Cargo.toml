@@ -41,4 +41,5 @@ zstd.workspace = true
 [dev-dependencies]
 rand.workspace = true
 rsa.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true

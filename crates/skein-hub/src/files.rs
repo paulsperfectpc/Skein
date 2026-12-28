@@ -4,6 +4,7 @@
 //! memory once and in its packed form, and `Transfers` keeps several files from adding up.
 
 use std::{
+    future::Future,
     io::{Read, Write},
     sync::Arc,
     time::Duration,
@@ -18,14 +19,14 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use skein_core::{config::file_too_large, crypto::ENC_BLOB_HEAD, types::ScratchObject};
 use tokio::{
     sync::{mpsc, Semaphore, SemaphorePermit},
-    time::timeout,
+    time::{timeout, timeout_at, Instant},
 };
 
 use crate::guest::{api_err, guest_name, is_guest, ApiErr};
@@ -35,6 +36,8 @@ use crate::server::{authorize_at, err_500, guest_scratch_room, Body as Checked, 
 const WAIT: Duration = Duration::from_secs(60);
 /// How long the other side may do nothing while it holds one of the places.
 const STALLED: Duration = Duration::from_secs(60);
+/// The slowest pace for a whole file, in bytes a second. Otherwise one byte a minute keeps a place for good.
+const SLOWEST: u64 = 100_000;
 const PIECE: usize = 64 * 1024;
 
 /// Keeps the files that move at the same time from filling the memory. Large ones go one after the other.
@@ -62,6 +65,20 @@ impl Transfers {
         };
         place.map_err(|_| busy())?.map_err(err_500)
     }
+}
+
+/// When a file of this size has to be through.
+fn deadline(bytes: u64) -> Instant {
+    Instant::now() + STALLED + Duration::from_secs(bytes / SLOWEST)
+}
+
+/// Waits for the other side, but not longer than it may do nothing and not past the deadline.
+async fn in_time<T>(deadline: Instant, next: impl Future<Output = T>) -> Option<T> {
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    timeout_at(deadline.min(now + STALLED), next).await.ok()
 }
 
 fn busy() -> ApiErr {
@@ -128,6 +145,47 @@ pub(crate) struct UploadQuery {
     pin: Option<bool>,
 }
 
+/// Packs a file while it arrives.
+async fn receive<E: std::fmt::Display>(
+    mut pieces: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    expected: u64,
+    limit: u64,
+) -> Result<Packed, ApiErr> {
+    let deadline = deadline(expected);
+    let mut packer = Packer::new(expected as usize).map_err(err_500)?;
+    while let Some(piece) = in_time(deadline, pieces.next()).await.ok_or_else(|| {
+        let why = "The upload stopped halfway or was too slow. Try again.";
+        api_err(StatusCode::REQUEST_TIMEOUT, "ERR:UPLOAD_STALLED", why)
+    })? {
+        let piece = piece.map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:UPLOAD_BROKEN", e.to_string()))?;
+        if packer.raw_bytes + piece.len() as u64 > limit {
+            return Err(too_large(None, limit));
+        }
+        packer.add(&piece).map_err(err_500)?;
+    }
+    packer.finish().map_err(err_500)
+}
+
+/// Unpacks a file while it leaves. Stops when the reader is gone or too slow.
+async fn hand_out(mut file: impl Read, bytes: u64, tx: mpsc::Sender<std::io::Result<Bytes>>) {
+    let deadline = deadline(bytes);
+    loop {
+        let mut piece = vec![0; PIECE];
+        let piece = match file.read(&mut piece) {
+            Ok(0) => return,
+            Ok(n) => {
+                piece.truncate(n);
+                Ok(Bytes::from(piece))
+            }
+            Err(e) => Err(e),
+        };
+        let broken = piece.is_err();
+        if !matches!(in_time(deadline, tx.send(piece)).await, Some(Ok(()))) || broken {
+            return;
+        }
+    }
+}
+
 pub(crate) async fn upload(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
@@ -154,19 +212,7 @@ pub(crate) async fn upload(
 
     let expected = announced.unwrap_or(limit);
     let _place = state.transfers.place(expected).await?;
-    let mut packer = Packer::new(expected as usize).map_err(err_500)?;
-    let mut pieces = body.into_data_stream();
-    while let Some(piece) = timeout(STALLED, pieces.next())
-        .await
-        .map_err(|_| api_err(StatusCode::REQUEST_TIMEOUT, "ERR:UPLOAD_STALLED", "The upload stopped halfway. Try again."))?
-    {
-        let piece = piece.map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:UPLOAD_BROKEN", e.to_string()))?;
-        if packer.raw_bytes + piece.len() as u64 > limit {
-            return Err(too_large(None, limit));
-        }
-        packer.add(&piece).map_err(err_500)?;
-    }
-    let packed = packer.finish().map_err(err_500)?;
+    let packed = receive(body.into_data_stream(), expected, limit).await?;
 
     let ctx = check(Checked::Hashed(&packed.sha256))?;
     if packed.raw_bytes == 0 {
@@ -237,27 +283,12 @@ pub(crate) async fn download(
             Ok(place) => place,
             Err(e) => return drop(ready.send(Err(e))),
         };
-        let mut file = match open(&state, &stored).await {
+        let file = match open(&state, &stored).await {
             Ok(file) => file,
             Err(e) => return drop(ready.send(Err(err_500(e)))),
         };
-        if ready.send(Ok(())).is_err() {
-            return;
-        }
-        loop {
-            let mut piece = vec![0; PIECE];
-            let piece = match file.read(&mut piece) {
-                Ok(0) => return,
-                Ok(n) => {
-                    piece.truncate(n);
-                    Ok(Bytes::from(piece))
-                }
-                Err(e) => Err(e),
-            };
-            let broken = piece.is_err();
-            if tx.send_timeout(piece, STALLED).await.is_err() || broken {
-                return;
-            }
+        if ready.send(Ok(())).is_ok() {
+            hand_out(file, stored.raw_bytes, tx).await;
         }
     });
     opened.await.map_err(err_500)??;
@@ -273,4 +304,53 @@ pub(crate) async fn download(
         Body::from_stream(pieces),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+
+    /// The clock is paused, so it jumps ahead whenever everybody only waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_place_for_a_large_file_is_not_held_forever() {
+        const SIZE: u64 = 10_000_000; // may take 60 + 100 seconds
+        let every = |secs: u64, bytes: usize, count: usize| {
+            Box::pin(futures::stream::iter(0..count).then(move |_| async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                Ok::<_, Infallible>(Bytes::from(vec![7; bytes]))
+            }))
+        };
+
+        // One byte every 50 seconds is never quiet for long, and still too slow.
+        let began = Instant::now();
+        let (status, _) = receive(every(50, 1, 10_000), SIZE, SIZE).await.err().expect("too slow");
+        assert_eq!((status, began.elapsed().as_secs()), (StatusCode::REQUEST_TIMEOUT, 160));
+        // Slow but steady is fine, and so is a short break.
+        assert_eq!(receive(every(15, 1_000_000, 10), SIZE, SIZE).await.ok().unwrap().raw_bytes, SIZE);
+        let began = Instant::now();
+        assert!(receive(every(61, 1_000_000, 10), SIZE, SIZE).await.is_err());
+        assert_eq!(began.elapsed().as_secs(), 60);
+
+        // The same for somebody who reads one piece every 50 seconds.
+        let (tx, mut rx) = mpsc::channel(2);
+        let began = Instant::now();
+        let sender = tokio::spawn(async move {
+            hand_out(std::io::repeat(7).take(SIZE), SIZE, tx).await;
+            began.elapsed().as_secs()
+        });
+        while !sender.is_finished() {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            let _ = rx.try_recv();
+        }
+        assert_eq!(sender.await.unwrap(), 160);
+        // A reader who keeps going gets all of it.
+        let (tx, mut rx) = mpsc::channel(2);
+        tokio::spawn(hand_out(std::io::repeat(7).take(SIZE), SIZE, tx));
+        let mut got = 0;
+        while let Some(piece) = rx.recv().await {
+            got += piece.unwrap().len() as u64;
+        }
+        assert_eq!(got, SIZE);
+    }
 }
