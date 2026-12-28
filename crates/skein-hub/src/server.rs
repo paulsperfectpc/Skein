@@ -1149,6 +1149,32 @@ async fn delete_project_route(
             other => err_500(other),
         })?;
 
+    // One audit line under "global" with only the project's name/slug and zero content.
+    // Prior audit_events rows remain intact (append-only audit trail).
+    let audit_label = if summary.name != summary.slug {
+        format!("{} ({})", summary.name, summary.slug)
+    } else {
+        summary.slug.clone()
+    };
+    state
+        .audit(
+            &ctx,
+            &audit_label,
+            "http",
+            "https",
+            "project.delete",
+            "global",
+            summary.slug.as_bytes(),
+            0,
+        )
+        .await;
+
+    state.emit_event(
+        "project_deleted",
+        "global",
+        json!({ "project": summary.slug, "name": summary.name }),
+    );
+
     // Clear in-memory presence for the deleted project.
     {
         let mut map = state.presence.write().unwrap();
@@ -1182,44 +1208,21 @@ async fn delete_project_route(
     // `pending_deletes` so startup retries it with zero orphans.
     let mut files_deleted = 0usize;
     let mut files_pending = 0usize;
-    for obj in &summary.files {
-        match state.remove_scratch_storage_checked(obj).await {
-            Ok(()) => {
-                let _ = state.db.clear_pending_delete("scratch_blob", &obj.handle);
-                files_deleted += 1;
-            }
-            Err(e) => {
-                warn!("file removal failed for '{}' during project '{project}' delete: {e:#}", obj.handle);
-                files_pending += 1;
+    for some in summary.files.chunks(16) {
+        let results = futures::future::join_all(some.iter().map(|obj| state.remove_scratch_storage_checked(obj))).await;
+        for (obj, result) in some.iter().zip(results) {
+            match result {
+                Ok(()) => {
+                    let _ = state.db.clear_pending_delete("scratch_blob", &obj.handle);
+                    files_deleted += 1;
+                }
+                Err(e) => {
+                    warn!("file removal failed for '{}' during project '{project}' delete: {e:#}", obj.handle);
+                    files_pending += 1;
+                }
             }
         }
     }
-
-    // One audit line under "global" with only the project's name/slug and zero content.
-    // Prior audit_events rows remain intact (append-only audit trail).
-    let audit_label = if summary.name != summary.slug {
-        format!("{} ({})", summary.name, summary.slug)
-    } else {
-        summary.slug.clone()
-    };
-    state
-        .audit(
-            &ctx,
-            &audit_label,
-            "http",
-            "https",
-            "project.delete",
-            "global",
-            summary.slug.as_bytes(),
-            0,
-        )
-        .await;
-
-    state.emit_event(
-        "project_deleted",
-        "global",
-        json!({ "project": summary.slug, "name": summary.name }),
-    );
 
     if nats_pending || files_pending > 0 {
         let left = match (nats_pending, files_pending > 0) {
