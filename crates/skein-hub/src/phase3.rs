@@ -35,7 +35,6 @@ use std::{
 use tokio::sync::mpsc;
 
 use skein_core::{
-    crypto,
     guardrails::redact_sensitive,
     types::*,
 };
@@ -227,8 +226,8 @@ fn read_beat(raw: &str, said: Option<RunnerHeartbeatRequest>) -> Option<RunnerHe
 // =========================================================================
 
 fn load_effective_email_settings(state: &HubState) -> EmailSettings {
-    let mut cfg = crypto::load_email_settings(&state.data_dir);
-    cfg.password_set = crypto::has_email_password(&state.data_dir, &state.master_key);
+    let mut cfg = state.db.email_settings();
+    cfg.password_set = state.db.email_password(&state.master_key).is_some();
     cfg
 }
 
@@ -310,17 +309,17 @@ async fn put_email_settings(
     }
 
     if let Some(pw) = req.password {
-        crypto::save_email_password(&state.data_dir, &state.master_key, &pw).map_err(err_500)?;
+        state.db.save_email_password(&state.master_key, &pw).map_err(err_500)?;
     }
 
-    let prev = crypto::load_email_settings(&state.data_dir);
+    let prev = state.db.email_settings();
     let next = EmailSettings {
         enabled: req.enabled,
         host: req.host.trim().to_string(),
         port: req.port,
         security: sec,
         username: req.username.trim().to_string(),
-        password_set: crypto::has_email_password(&state.data_dir, &state.master_key),
+        password_set: state.db.email_password(&state.master_key).is_some(),
         from_address: req.from_address.trim().to_string(),
         from_name: if req.from_name.trim().is_empty() {
             "Skein".to_string()
@@ -329,7 +328,7 @@ async fn put_email_settings(
         },
         last_test: prev.last_test,
     };
-    crypto::save_email_settings(&state.data_dir, &next).map_err(err_500)?;
+    state.db.save_email_settings(&next).map_err(err_500)?;
     state
         .audit(&ctx, "hub", "http", "https", "email.update", "global", b"", 0)
         .await;
@@ -387,7 +386,7 @@ async fn test_email_settings(
         message: msg.clone(),
     };
     cfg.last_test = Some(last_test.clone());
-    let _ = crypto::save_email_settings(&state.data_dir, &cfg);
+    let _ = state.db.save_email_settings(&cfg);
     state
         .audit(&ctx, "hub", "http", "https", "email.test", "global", msg.as_bytes(), 0)
         .await;
@@ -487,7 +486,7 @@ async fn send_smtp_mail(
     }
 
     if !cfg.username.trim().is_empty() {
-        let pw = crypto::load_email_password(&state.data_dir, &state.master_key).unwrap_or_default();
+        let pw = state.db.email_password(&state.master_key).unwrap_or_default();
         builder = builder.credentials(Credentials::new(cfg.username.clone(), pw));
     }
 

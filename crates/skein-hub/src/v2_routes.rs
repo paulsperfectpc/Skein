@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use skein_core::{
-    config::{SavedSettings, SecurityMode},
+    config::SecurityMode,
     db::DbError,
     guardrails::{count_tokens, redact_sensitive},
     security::{generate_wake_key, sign_runner_command, sign_wake_frame},
@@ -1680,7 +1680,7 @@ async fn update_conversation_config(
         let mut cfg = state.config.write().unwrap();
         cfg.hub.conversation_idle_hours = clamped;
     }
-    let _ = SavedSettings::update(&state.data_dir, |s| s.conversation_idle_hours = Some(clamped));
+    let _ = state.db.update_saved_settings(|s| s.conversation_idle_hours = Some(clamped));
     let _ = state.db.recalculate_conversation_deadlines(clamped);
     let resp = ConversationConfigResponse {
         idle_hours: clamped,
@@ -2894,17 +2894,8 @@ async fn update_project_settings(
     let ctx = authorize(&state, &headers, &Method::PATCH, &path, &body_bytes, Some(&project), false)?;
 
     let token_ref_override = if let Some(tok) = &req.github_token {
-        if tok.trim().is_empty() {
-            let _ = std::fs::remove_file(github_token_path(&state, &project));
-            Some(None)
-        } else {
-            let p = github_token_path(&state, &project);
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            save_github_token(&state, &p, tok.trim()).map_err(err_500)?;
-            Some(Some("file:github.pat".to_string()))
-        }
+        state.db.save_github_token(&state.master_key, &project, tok).map_err(err_500)?;
+        Some((!tok.trim().is_empty()).then(|| "file:github.pat".to_string()))
     } else {
         None
     };
@@ -2924,26 +2915,9 @@ async fn update_project_settings(
     Ok(Json(updated))
 }
 
-fn github_token_path(state: &HubState, project: &str) -> std::path::PathBuf {
-    state.data_dir.join("projects").join(project).join(".github_token")
-}
-
-fn save_github_token(state: &HubState, path: &std::path::Path, token: &str) -> anyhow::Result<()> {
-    std::fs::write(path, skein_core::crypto::seal_text(&state.master_key, token)?)?;
-    skein_core::auth::enforce_owner_only_perms(path);
-    Ok(())
-}
-
 fn load_project_github_token(state: &HubState, project: &str) -> Option<String> {
-    let p = github_token_path(state, project);
-    if let Ok(raw) = std::fs::read_to_string(&p) {
-        let token = skein_core::crypto::open_text(&state.master_key, raw.trim()).unwrap_or_default();
-        if !token.is_empty() {
-            if token == raw.trim() {
-                let _ = save_github_token(state, &p, &token); // saved readable by an older Hub
-            }
-            return Some(token);
-        }
+    if let Some(token) = state.db.github_token(&state.master_key, project) {
+        return Some(token);
     }
     if let Ok(ref_str) = state.db.get_project_github_token_ref(project) {
         if let Some(env_name) = ref_str.strip_prefix("env:") {
@@ -3008,7 +2982,7 @@ async fn update_wire_config(
         }
         state.breaker.set_limits(&cfg.wire);
         let wire = cfg.wire.clone();
-        SavedSettings::update(&state.data_dir, |s| {
+        state.db.update_saved_settings(|s| {
             s.wire = Some(wire);
             s.conversation_idle_hours = updated_idle_hours.or(s.conversation_idle_hours);
         })
@@ -3057,7 +3031,8 @@ async fn test_memory_connection(
         mem_cfg.reasoning_effort = skein_core::config::normalize_reasoning_effort(&e);
     }
     let api_key = given(req.api_key);
-    crate::byom::check_base_url(&state.data_dir, &saved, &mem_cfg, api_key.as_deref())
+    let has_key = state.db.has_model_key(&state.master_key, &mem_cfg);
+    crate::byom::check_base_url(has_key, &saved, &mem_cfg, api_key.as_deref())
         .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
     let res = state.byom.test_connection(&mem_cfg, api_key.as_deref()).await;
     let mut out = serde_json::to_value(res).map_err(err_500)?;

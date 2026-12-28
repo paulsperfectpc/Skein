@@ -26,8 +26,6 @@ use serde_json::{json, Value};
 use skein_core::{
     auth::{generate_session_token, hash_password, recovery_key_last6, write_recovery_wrap},
     backup::{Manifest, Restore, Room, Sealer, Settings, Snapshot, Totals, DATA, MIN_PASSWORD_LEN},
-    config::SavedSettings,
-    crypto,
     security::{constant_time_eq, sha256_hex},
     types::{IdentityContext, ScratchObject},
 };
@@ -190,10 +188,10 @@ fn write_all(state: &Arc<HubState>, password: &str, mut send: impl FnMut(Vec<u8>
     let snapshot: Snapshot = state.db.snapshot(&state.master_key)?;
     let (mut sealer, header) = Sealer::new(password)?;
     send(header)?;
-    let email = crypto::load_email_settings(&state.data_dir);
+    let email = state.db.email_settings();
     let settings = Settings {
-        hub: SavedSettings::load(&state.data_dir),
-        memory: crypto::load_persisted_memory_config(&state.data_dir),
+        hub: state.db.saved_settings(),
+        memory: state.db.memory_config(),
         // Its password stays here. Without one it cannot send, except where none is needed.
         email: (!email.host.is_empty()).then_some(skein_core::types::EmailSettings {
             enabled: email.enabled && email.username.is_empty(),
@@ -411,14 +409,6 @@ async fn finish_now(state: Arc<HubState>, headers: HeaderMap, caller: CallerInfo
 fn put_in_place(state: &HubState, mut job: Job, backup_password: &str, recovery_key: &str) -> Result<(Manifest, Totals)> {
     let restore = job.restore.take().context("this restore is over")?;
     let (database, manifest, totals) = restore.finish(&hash_password(backup_password)?)?;
-    let settings = &manifest.settings;
-    SavedSettings::update(&state.data_dir, |s| *s = settings.hub.clone())?;
-    if let Some(memory) = &settings.memory {
-        crypto::save_persisted_memory_config(&state.data_dir, memory)?;
-    }
-    if let Some(email) = &settings.email {
-        crypto::save_email_settings(&state.data_dir, email)?;
-    }
     for file in std::fs::read_dir(&job.files)? {
         let file = file?;
         std::fs::rename(file.path(), state.scratch_dir.join(file.file_name()))?;

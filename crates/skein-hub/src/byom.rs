@@ -1,12 +1,12 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, warn};
 
 use skein_core::config::{byom_provider_presets, normalize_reasoning_effort, MemoryConfig};
-use skein_core::crypto::{has_byom_api_key, resolve_byom_api_key};
+use skein_core::db::SkeinDb;
 use skein_core::guardrails::{count_tokens, is_ignored_path, redact_sensitive};
 use skein_core::skills::clamp_skill_body;
 use skein_core::types::{
@@ -48,7 +48,8 @@ pub struct ExtractedSummary {
 
 pub struct ByomWorker {
     http: reqwest::Client,
-    data_dir: PathBuf,
+    db: Arc<SkeinDb>,
+    master_key: [u8; 32],
 }
 
 /// The model for search by meaning: the built-in one, or one from Ollama when that is switched on.
@@ -61,12 +62,12 @@ pub fn embedding_model(cfg: &MemoryConfig) -> &str {
 }
 
 impl ByomWorker {
-    pub fn new(data_dir: PathBuf) -> Self {
+    pub fn new(db: Arc<SkeinDb>, master_key: [u8; 32]) -> Self {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        Self { http, data_dir }
+        Self { http, db, master_key }
     }
 
     pub fn should_ignore_tool(cfg: &MemoryConfig, payload: &HookEventPayload) -> bool {
@@ -289,7 +290,7 @@ impl ByomWorker {
         let base = provider_base(cfg);
         let key = match api_key {
             Some(k) => Some(k.to_string()),
-            None => resolve_byom_api_key(&self.data_dir, cfg),
+            None => self.db.effective_model_key(&self.master_key, cfg),
         };
         if key.is_none() && requires_key(&prov) {
             bail!("No API key for {prov}. Paste one in Settings -> Memory & BYOM, or set its environment variable on the Hub.");
@@ -459,7 +460,7 @@ impl ByomWorker {
     ) -> Result<String> {
         let prov = cfg.provider.to_ascii_lowercase();
         let base = provider_base(cfg);
-        let key = resolve_byom_api_key(&self.data_dir, cfg);
+        let key = self.db.effective_model_key(&self.master_key, cfg);
         if key.is_none() && requires_key(&prov) {
             bail!("missing API key for {prov}");
         }
@@ -579,7 +580,7 @@ pub(crate) fn base_url_after_switch(next: &MemoryConfig) -> String {
 /// A saved key is only ever sent to the address it was saved for. Otherwise anyone who can edit
 /// the settings could point the Hub at their own server and collect the key.
 pub(crate) fn check_base_url(
-    data_dir: &Path,
+    has_key: bool,
     current: &MemoryConfig,
     next: &MemoryConfig,
     new_key: Option<&str>,
@@ -593,7 +594,7 @@ pub(crate) fn check_base_url(
     if same || new_key.is_some() || !requires_key(&prov) || url == preset_base_url(&prov) {
         return Ok(());
     }
-    if has_byom_api_key(data_dir, next) {
+    if has_key {
         return Err(format!("enter the {prov} API key again to use it with {url}"));
     }
     Ok(())
@@ -903,15 +904,12 @@ mod tests {
 
     #[test]
     fn a_saved_key_is_not_sent_to_a_new_address() {
-        let dir = std::env::temp_dir().join(format!("skein_byom_{}", uuid::Uuid::new_v4()));
-        skein_core::crypto::save_byom_api_key(&dir, "openai", "k").unwrap();
         let cfg = |url: &str| MemoryConfig { provider: "openai".into(), base_url: url.into(), ..Default::default() };
         let saved = cfg("https://api.openai.com/v1");
-        assert!(check_base_url(&dir, &saved, &cfg("https://evil.example/v1"), None).is_err());
-        assert!(check_base_url(&dir, &saved, &cfg("https://evil.example/v1"), Some("new")).is_ok());
-        assert!(check_base_url(&dir, &saved, &saved, None).is_ok());
-        assert!(check_base_url(&dir, &MemoryConfig::default(), &saved, None).is_ok());
-        assert!(check_base_url(&dir, &saved, &cfg("file:///etc/passwd"), Some("k")).is_err());
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(check_base_url(true, &saved, &cfg("https://evil.example/v1"), None).is_err());
+        assert!(check_base_url(true, &saved, &cfg("https://evil.example/v1"), Some("new")).is_ok());
+        assert!(check_base_url(true, &saved, &saved, None).is_ok());
+        assert!(check_base_url(true, &MemoryConfig::default(), &saved, None).is_ok());
+        assert!(check_base_url(true, &saved, &cfg("file:///etc/passwd"), Some("k")).is_err());
     }
 }

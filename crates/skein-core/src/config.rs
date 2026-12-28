@@ -654,8 +654,8 @@ pub fn jetstream_file_store_bytes() -> u64 {
     6 * 1024 * 1024 * 1024 // 6 GiB
 }
 
-/// What was changed on the Settings page, in `<data_dir>/hub_settings.json`. It counts more than the
-/// config file and the environment, so a restart keeps it.
+/// What was changed on the Settings page. It counts more than the config file and the environment, so a
+/// restart keeps it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedSettings {
@@ -667,22 +667,6 @@ pub struct SavedSettings {
     pub scratch_ttl_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireConfig>,
-}
-
-impl SavedSettings {
-    pub fn load(data_dir: &Path) -> Self {
-        let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).unwrap_or_default();
-        serde_json::from_str(&raw).unwrap_or_default()
-    }
-
-    /// Changes some of them and keeps the rest.
-    pub fn update(data_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
-        std::fs::create_dir_all(data_dir)?;
-        let mut saved = Self::load(data_dir);
-        change(&mut saved);
-        std::fs::write(data_dir.join("hub_settings.json"), serde_json::to_string_pretty(&saved)?)?;
-        Ok(())
-    }
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use skein_core::{
-    config::{format_bytes_human, parse_byte_size, SavedSettings, SecurityMode, SkeinConfig, WireTier},
+    config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
     crypto,
     db::{DbError, SkeinDb},
     guardrails::{
@@ -57,7 +57,7 @@ struct EmbeddedUi;
 
 pub struct HubState {
     pub config: RwLock<SkeinConfig>,
-    pub db: SkeinDb,
+    pub db: Arc<SkeinDb>,
     pub nats: Option<NatsBus>,
     pub breaker: CircuitBreaker,
     pub byom: ByomWorker,
@@ -93,11 +93,13 @@ impl HubState {
         let admin_key = load_or_create_admin_key(&data_dir)?;
         let (master_key, key_dir, key_outside_data) =
             crypto::load_or_create_master_key_with_location(&data_dir)?;
-        let access_policy = crypto::load_access_policy(&data_dir);
-        if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
+        db.read_settings_files(&data_dir, &master_key)?;
+        let db = Arc::new(db);
+        let access_policy = db.access_policy();
+        if let Some(saved) = db.memory_config() {
             cfg.memory = saved;
         }
-        let saved = SavedSettings::load(&data_dir);
+        let saved = db.saved_settings();
         if let Some(idle_h) = saved.conversation_idle_hours {
             cfg.hub.conversation_idle_hours = idle_h;
         } else if let Ok(env_h) = std::env::var("SKEIN_CONVERSATION_IDLE_HOURS") {
@@ -117,10 +119,10 @@ impl HubState {
 
         Ok(Arc::new(Self {
             config: RwLock::new(cfg),
-            db,
+            db: db.clone(),
             nats,
             breaker,
-            byom: ByomWorker::new(data_dir.clone()),
+            byom: ByomWorker::new(db, master_key),
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             transfers: Transfers::new(max_file_bytes),
@@ -1811,7 +1813,7 @@ async fn resize_scratch_config(
         *state.scratch_ttl_secs.write().unwrap() = ttl.max(60);
         state.config.write().unwrap().scratch.default_ttl_secs = ttl.max(60);
     }
-    SavedSettings::update(&state.data_dir, |s| {
+    state.db.update_saved_settings(|s| {
         s.scratch_max_bytes = new_max.or(s.scratch_max_bytes);
         s.scratch_ttl_secs = req.default_ttl_secs.map(|t| t.max(60)).or(s.scratch_ttl_secs);
     })
@@ -2373,7 +2375,7 @@ fn memory_config_json(state: &HubState) -> Value {
     let presets = skein_core::config::byom_provider_presets();
     let key_for = |provider: &str| {
         let cfg = skein_core::config::MemoryConfig { provider: provider.to_string(), ..cfg.clone() };
-        crypto::has_byom_api_key(&state.data_dir, &cfg)
+        state.db.has_model_key(&state.master_key, &cfg)
     };
     let keys: serde_json::Map<String, Value> = presets
         .as_object()
@@ -2449,15 +2451,13 @@ async fn update_memory_config(
     }
 
     let new_key = text("api_key");
-    crate::byom::check_base_url(&state.data_dir, &current, &next, new_key.as_deref())
+    let has_key = state.db.has_model_key(&state.master_key, &next);
+    crate::byom::check_base_url(has_key, &current, &next, new_key.as_deref())
         .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
-    match new_key.as_deref() {
-        Some("") => crypto::clear_byom_api_key(&state.data_dir, &next.provider),
-        Some(key) => crypto::save_byom_api_key(&state.data_dir, &next.provider, key),
-        None => Ok(()),
+    if let Some(key) = &new_key {
+        state.db.save_model_key(&state.master_key, &next.provider, key).map_err(err_500)?;
     }
-    .map_err(err_500)?;
-    crypto::save_persisted_memory_config(&state.data_dir, &next).map_err(err_500)?;
+    state.db.save_memory_config(&next).map_err(err_500)?;
     state.config.write().unwrap().memory = next;
 
     state.sync_metrics_kv("global").await;

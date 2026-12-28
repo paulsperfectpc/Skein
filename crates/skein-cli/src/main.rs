@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use skein_core::{
     config::{
-        active_hub, default_config_path, hub_dir, parse_byte_size, skein_home_dir, ClientConfig, SavedSettings,
-        SecurityMode, SkeinConfig, WireTier,
+        active_hub, default_config_path, hub_dir, parse_byte_size, skein_home_dir, ClientConfig, SecurityMode,
+        SkeinConfig, WireTier,
     },
     db::SkeinDb,
     security::{compute_device_fingerprint, generate_user_nkey},
@@ -746,11 +746,11 @@ async fn main() -> Result<()> {
             if no_nats {
                 cfg.hub.manage_local_nats = false;
             }
+            let mut scratch_now = None;
             if let Some(s) = scratch_max {
-                let bytes = parse_byte_size(&s)?;
+                let _ = parse_byte_size(&s)?;
                 cfg.scratch.max_size = s;
-                // Said just now, so it counts more than what was once chosen in Settings.
-                SavedSettings::update(&cfg.resolved_data_dir(), |s| s.scratch_max_bytes = Some(bytes))?;
+                scratch_now = Some(cfg.scratch.max_bytes_clamped());
             }
             if let Some(w) = web_dir {
                 cfg.hub.web_dir = Some(w);
@@ -762,6 +762,11 @@ async fn main() -> Result<()> {
                 cfg.security.mode = SecurityMode::Strict;
             }
             let hub = skein_hub::start_hub(cfg).await?;
+            if let Some(bytes) = scratch_now {
+                // Said just now, so it counts more than what was once chosen in Settings.
+                hub.state.db.update_saved_settings(|s| s.scratch_max_bytes = Some(bytes))?;
+                *hub.state.scratch_max_bytes.write().unwrap() = bytes;
+            }
             println!("Skein Hub live at http://{}", hub.addr);
             println!(
                 "  NATS: {} | Scratch Quota: {} | Security: {}",
@@ -1681,17 +1686,20 @@ async fn main() -> Result<()> {
             IpRulesCmd::Off { data_dir } => {
                 let cfg = SkeinConfig::load_or_default(None)?;
                 let dir = data_dir.unwrap_or_else(|| cfg.resolved_data_dir());
-                let mut policy = skein_core::crypto::load_access_policy(&dir);
+                let master_key = skein_core::crypto::load_or_create_master_key(&dir)?;
+                let db = SkeinDb::open_encrypted(&dir.join("skein.sqlite3"), &master_key)?;
+                db.read_settings_files(&dir, &master_key)?;
+                let mut policy = db.access_policy();
                 policy.access_mode = "external".to_string();
                 policy.ip_allowlist.clear();
                 policy.ip_blocklist.clear();
                 policy.geo_allow_countries.clear();
                 policy.geo_block_countries.clear();
                 policy.cloudflare.access_enabled = false;
-                skein_core::crypto::save_access_policy(&dir, &policy)?;
+                db.save_access_policy(&policy)?;
                 println!(
                     "Cleared IP/geo/WARP/paused rules in {}. Restart Skein Hub (or refresh Settings) for immediate access.",
-                    dir.join("access_policy.json").display()
+                    dir.display()
                 );
             }
         },
