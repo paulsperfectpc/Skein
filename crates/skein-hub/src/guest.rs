@@ -71,7 +71,9 @@ enum Rule {
 fn rule(method: &Method, route: &str) -> Rule {
     use Rule::*;
     match route {
-        "/" | "/{*path}" | "/healthz" | "/join" | "/join/{token}" => return Public,
+        "/" | "/{*path}" | "/healthz" | "/join" | "/join/{token}" | "/watch" | "/api/v1/watch/snapshot" => {
+            return Public
+        }
         "/connect" | "/mcp" | "/ws" | "/api/v1/handshake" | "/api/v1/guest/session" => return AnyGuest,
         _ => {}
     }
@@ -79,7 +81,7 @@ fn rule(method: &Method, route: &str) -> Rule {
         return HostOnly;
     };
     match (method.as_str(), tail) {
-        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents" | "inbox") => Scope(|s| s.can_read_board),
+        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents" | "inbox" | "overlaps") => Scope(|s| s.can_read_board),
         ("POST", "deliveries/{id}/ack") => Scope(|s| s.can_read_board),
         ("POST", "messages" | "send") => Scope(|s| s.can_post_board),
         ("GET", "events") | ("POST", "presence/heartbeat") => AnyGuest,
@@ -214,6 +216,10 @@ fn api_key<'a>(state: &HubState, headers: &'a HeaderMap) -> Option<&'a str> {
     headers.get(&name)?.to_str().ok().map(str::trim).filter(|k| !k.is_empty())
 }
 
+pub(crate) fn member_from_headers(state: &HubState, headers: &HeaderMap) -> Option<UserSummary> {
+    member(state, headers).map(|(u, _)| u)
+}
+
 fn member_invite(user: &UserSummary, project: &str) -> Option<InviteRecord> {
     let scopes = user.projects.iter().find(|p| p.slug == project)?.scopes.clone();
     Some(InviteRecord {
@@ -315,7 +321,10 @@ async fn admit_member(
             || (by_key
                 && matches!(
                     route,
-                    "/api/v1/handshake" | "/api/v1/runners/heartbeat" | "/api/v1/runners/conversations/status"
+                    "/api/v1/handshake"
+                        | "/api/v1/runners/heartbeat"
+                        | "/api/v1/runners/ws"
+                        | "/api/v1/runners/conversations/status"
                 ));
         return if open {
             next.run(Request::from_parts(parts, body)).await
@@ -619,6 +628,23 @@ pub(crate) async fn create_invite(
     let mut out = guest_links(&public_base(&headers, &state), &name, &token);
     out["invite"] = json!(invite);
     out["token"] = json!(token);
+    if let Some(email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let join_url = out["join_url"].as_str().unwrap_or("");
+        let inviter = if req.created_by.trim().is_empty() {
+            "Your teammate"
+        } else {
+            req.created_by.trim()
+        };
+        match crate::phase3::send_invite_email(&state, email, &name, inviter, join_url).await {
+            Ok(()) => {
+                out["email_sent"] = json!(true);
+            }
+            Err(e) => {
+                out["email_sent"] = json!(false);
+                out["email_error"] = json!(e);
+            }
+        }
+    }
     Ok((StatusCode::CREATED, Json(out)))
 }
 

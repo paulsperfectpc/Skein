@@ -104,6 +104,23 @@ async fn phase2_wave3_full_disk_and_nats_encrypted_and_wrong_key_refuses_start()
             .await
             .unwrap();
 
+        // Names, the audit log and keys to other services count as well.
+        for (method, path, body) in [
+            ("POST", "messages", json!({"sender": format!("Robin {canary}"), "sender_type": "human", "text": "hi"})),
+            ("PATCH", "settings", json!({"name": format!("Project {canary}"), "github_token": format!("ghp_{canary}")})),
+        ] {
+            let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+            let sent = http
+                .request(method, format!("{base}/api/v1/projects/enc-proj/{path}"))
+                .header("X-Skein-Key", &admin_key)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert!(sent.status().is_success(), "{path}");
+        }
+        assert!(data_dir.join("projects/enc-proj/.github_token").exists());
+
         // Read back through API -> works seamlessly!
         let msgs: Value = http
             .get(format!("{base}/api/v1/projects/enc-proj/messages"))

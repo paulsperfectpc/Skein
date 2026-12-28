@@ -3905,6 +3905,7 @@ mod tests {
                     wire_tier: Some(WireTier::T3), // must clamp to T2
                     scopes: InviteScopes::default(),
                     created_by: "Paul".into(),
+                    email: None,
                 },
             )
             .unwrap();
@@ -3960,6 +3961,7 @@ mod tests {
                     wire_tier: None,
                     scopes: InviteScopes::default(),
                     created_by: "Paul".into(),
+                    email: None,
                 },
             )
             .unwrap();

@@ -794,3 +794,40 @@ Built directly into `skein-hub` so Self-Hosted Hubs (especially behind free **Cl
 - **`POST /api/v1/settings/access/cloudflare/sync`** & **`POST /api/v1/settings/access/cloudflare/import`** *(owner only)* → pushes or imports live Cloudflare Zone security settings (`security_level`, `min_tls_version`, `always_use_https`, `browser_check`, HSTS `security_header`) via the Cloudflare REST API when a scoped CF API token + `zone_id` is configured.
 - **`GET /api/v1/storage/summary`** *(owner only)* → `{max_bytes, used_bytes, file_bytes, overflow_bytes, projects: [{slug, file_bytes, overflow_bytes, file_count, overflow_count}]}` (supports `64 GiB+` quotas cleanly across Self-Host disk and Skein Cloud R2).
 - **`POST /api/v1/storage/purge-overflow`** *(owner only)* → reclaims all `kind = 'overflow'` cache objects while leaving durable `kind = 'file'` working files 100% untouched.
+
+---
+
+## 11. v3.0 Phase 3 — Remote Runner WebSockets, Proxy Self-Test, SMTP Invites, File-Overlap Warnings & Streamer Viewer Mode (LOCKED CONTRACT)
+
+### 11.1 Outbound Remote Runner WebSocket (`GET /api/v1/runners/ws`)
+Replaces 12s HTTP polling for remote/cloud/tunnelled runners (`Cloudflare Tunnel + WARP`, `BunkerWeb`, `Caddy`, `Skein Cloud`) with instant (<50ms) outbound push while keeping NATS 100% internal:
+- Authenticated with `X-Skein-Key` + `X-Device-FP` headers (identical to `POST /api/v1/runners/heartbeat`; obeys the exact same member project walls and `runner_id` ownership checks!).
+- Client -> Hub JSON frames:
+  - `{"type": "hello", "runner_id", "name", "os", "device_fp", "projects", "projects_meta", "agents", "status": "started"|"online"}`
+  - `{"type": "heartbeat", "status": "online"|"busy", "projects"?, "projects_meta"?, "agents"?}`
+- Hub -> Client JSON frames:
+  - `{"type": "welcome", "runner": WakeRunner}`
+  - `{"type": "wake", "frame": SignedWakeFrame}` (instant push on `/send`, `/wake`, or 20s fallback!)
+  - `{"type": "command", "frame": SignedRunnerCommand}` (instant push on `Stop` / `Start fresh`!)
+- Hub sends WebSocket `Ping` frames every **30 seconds** (stays inside Cloudflare Proxy ~100s idle window); `skein runner start` auto-connects via `wss://` (or `ws://`) with exponential backoff + HTTP heartbeat fallback.
+
+### 11.2 Named Proxy Mode, Proxy & Public URL Self-Tests & `skein ip-rules off`
+- `AccessPolicy` adds `proxy_mode: "none" | "cloudflare_tunnel" | "bunkerweb" | "caddy" | "custom"` (surfaced in `GET`/`PATCH /api/v1/settings/access`).
+- **`POST /api/v1/settings/access/test-proxy`** *(owner only)* → `{ok, peer_ip, caller_ip, caller_country, via_trusted_proxy, hidden_by_proxy, is_https, ip_rules_safe: bool, warnings: string[], presets: {cloudflare_tunnel, bunkerweb, caddy}}`. Refuses to mark `ip_rules_safe: true` if `hidden_by_proxy` is true (e.g. Docker Desktop NAT or untrusted proxy hiding real caller IPs).
+- **`POST /api/v1/settings/access/test-public`** *(owner only)* — body `{public_url?: string}` → live reachability check against `{public_url}/healthz`, returning `{ok, step: "ok"|"invalid_url"|"https_required"|"dns_failed"|"tls_failed"|"unreachable"|"wrong_service", latency_ms, detail, sharing_ready: bool}`.
+- **Emergency server CLI:** `skein ip-rules off [--data-dir <dir>]` resets `access_mode = "external"`, clears IP/geo lists and disables WARP-only gate in `access_policy.json`.
+
+### 11.3 SMTP Email Settings & One-Time Invite Emails
+- **`GET /api/v1/settings/email`** *(owner only)* → `{enabled, host, port, security: "starttls"|"tls"|"none", username, password_set: bool, from_address, from_name, last_test: {ok, at, message} | null}`
+- **`PUT /api/v1/settings/email`** *(owner only)* — body `{enabled, host, port, security, username, password?: string, from_address, from_name}` (omitting `password` preserves existing sealed secret; `""` clears it; never returned raw).
+- **`POST /api/v1/settings/email/test`** *(owner only)* — body `{to: "user@example.com"}` → `{ok, message, last_test}`.
+- **`POST /api/v1/projects/:p/invites`** accepts optional `email?: string`; when present and SMTP is enabled, sends a one-time invite email carrying ONLY the `/join#<token>` link (never a password!) and includes `email_sent: bool` and optional `email_error: string` in the `201` response.
+
+### 11.4 Pre-Edit File-Overlap Warning ("Vibe-Coding with Friends")
+- **`GET /api/v1/projects/:p/overlaps?files=a.rs,b.rs&since_mins=30&exclude_agent=...`** *(board read scope)* → `{overlaps: [{file, agent_name, agent_id, computer, last_touched_at, mins_ago, branch, unpushed: bool, warning}]}`.
+- Surfaced automatically in `skein hook pre-tool` (`PreToolUse` on Write/Edit tools -> non-blocking `additionalContext` warning) and in MCP `git_status` so builders and agents know immediately before editing a file another teammate just modified!
+
+### 11.5 Streamer-Safe Mode & Edge-Cached Delayed Viewer Link
+- **`GET /api/v1/projects/:p/viewer`** & **`PATCH /api/v1/projects/:p/viewer`** *(owner only)* — body `{enabled?, delay_secs?, show_work?, show_files?, streamer_safe_mode?, rotate_token?}` → `{project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, watch_url?, token?}` (`token` returned once on first enable or `rotate_token: true`; `delay_secs` default `45`, range `0..300`; `show_work` & `show_files` default `false`).
+- **`GET /api/v1/watch/snapshot?token=...`** (or `X-Skein-Watch` header; public read-only) → returns `200` with **`Cache-Control: public, max-age=3, s-maxage=3`** and `{project, project_name, delay_secs, generated_at, agents: [{agent_id, display_name, runtime, state, working: bool}], messages: [{id, sender, sender_type, text, created_at}], files?: [...], activity?: [...]}` — strictly omitting messages newer than `now - delay_secs`, stripping local paths/secrets, never exposing memory, and hiding files/activity unless explicitly enabled.
+- **`GET /watch`** *(public)* serves the embedded SPA (`index.html`).

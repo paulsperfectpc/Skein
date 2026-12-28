@@ -92,6 +92,19 @@ impl SkeinDb {
                 user_id   TEXT NOT NULL,
                 PRIMARY KEY (invite_id, user_id)
             );
+
+            -- Phase 3: Streamer-Safe & Delayed Read-Only Viewer Mode per project
+            CREATE TABLE IF NOT EXISTS project_viewers (
+                project            TEXT PRIMARY KEY,
+                enabled            INTEGER NOT NULL DEFAULT 0,
+                delay_secs         INTEGER NOT NULL DEFAULT 45,
+                show_work          INTEGER NOT NULL DEFAULT 0,
+                show_files         INTEGER NOT NULL DEFAULT 0,
+                streamer_safe_mode INTEGER NOT NULL DEFAULT 0,
+                token_prefix       TEXT NOT NULL DEFAULT '',
+                token_hash         TEXT NOT NULL DEFAULT '',
+                updated_at         TEXT NOT NULL
+            );
             "#,
         )?;
         // Also track reported per-project `can_edit` metadata on wake_runners (read-only mirror of runner.toml)
@@ -1290,6 +1303,307 @@ impl SkeinDb {
             "files": files
         }))
     }
+
+    // ---------- Phase 3: Pre-Edit File-Overlap Detection ----------
+
+    /// Scans recent observations (`files_modified`) and recent `git_snapshots` for a project to warn
+    /// before an agent edits a file another teammate or agent recently touched (especially if unpushed).
+    pub fn find_file_overlaps(
+        &self,
+        project: &str,
+        target_files: &[String],
+        since_mins: u64,
+        exclude_agent: Option<&str>,
+    ) -> Result<Vec<FileOverlapWarning>> {
+        let now = Utc::now().timestamp();
+        let cutoff = now - (since_mins.clamp(1, 24 * 60) as i64) * 60;
+        let norm_targets: Vec<String> = target_files
+            .iter()
+            .map(|f| normalize_rel_path(f))
+            .filter(|f| !f.is_empty())
+            .collect();
+        let excl = exclude_agent
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+
+        // Map agent_name -> (branch, unpushed) from latest git snapshots
+        let git_ov = self.get_git_overview(project).ok();
+        let ws_map: std::collections::HashMap<String, (String, bool)> = git_ov
+            .map(|g| {
+                g.workstations
+                    .into_iter()
+                    .map(|w| {
+                        (
+                            w.agent_name.to_ascii_lowercase(),
+                            (w.current_branch, w.dirty_total > 0 || w.ahead > 0),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT o.agent_name, COALESCE(s.agent_id, ''), COALESCE(s.computer, ''),
+                    o.files_modified, o.created_at_epoch
+             FROM observations o
+             LEFT JOIN sessions s ON s.memory_session_id = o.memory_session_id
+             WHERE o.project = ?1
+               AND o.created_at_epoch >= ?2
+               AND o.files_modified != '[]'
+               AND o.files_modified != ''
+             ORDER BY o.created_at_epoch DESC
+             LIMIT 250",
+        )?;
+        let rows = stmt.query_map(params![project, cutoff], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+
+        let mut best: std::collections::BTreeMap<(String, String), FileOverlapWarning> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let (agent_name, agent_id, computer, files_json, ts) = row?;
+            let aid_eff = if agent_id.trim().is_empty() {
+                agent_name.clone()
+            } else {
+                agent_id.clone()
+            };
+            if !excl.is_empty()
+                && (aid_eff.eq_ignore_ascii_case(&excl) || agent_name.eq_ignore_ascii_case(&excl))
+            {
+                continue;
+            }
+            let files: Vec<String> = serde_json::from_str(&files_json).unwrap_or_default();
+            for raw_f in files {
+                let norm_f = normalize_rel_path(&raw_f);
+                if norm_f.is_empty() {
+                    continue;
+                }
+                if !norm_targets.is_empty()
+                    && !norm_targets
+                        .iter()
+                        .any(|t| paths_overlap(t, &norm_f))
+                {
+                    continue;
+                }
+                let mins_ago = ((now - ts).max(0) / 60) as u64;
+                let (branch, unpushed) = ws_map
+                    .get(&agent_name.to_ascii_lowercase())
+                    .or_else(|| ws_map.get(&aid_eff.to_ascii_lowercase()))
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), true));
+                let when = if mins_ago == 0 {
+                    "just now".to_string()
+                } else {
+                    format!("{mins_ago}m ago")
+                };
+                let push_note = if unpushed {
+                    if branch.is_empty() {
+                        " and hasn't pushed yet".to_string()
+                    } else {
+                        format!(" on `{branch}` (unpushed)")
+                    }
+                } else if !branch.is_empty() {
+                    format!(" on `{branch}`")
+                } else {
+                    String::new()
+                };
+                let who = if !computer.is_empty() {
+                    format!("{agent_name} ({computer})")
+                } else {
+                    agent_name.clone()
+                };
+                let warning = format!("{who} changed `{norm_f}` {when}{push_note}.");
+                let key = (norm_f.clone(), aid_eff.to_ascii_lowercase());
+                best.entry(key).or_insert(FileOverlapWarning {
+                    file: norm_f,
+                    agent_name: agent_name.clone(),
+                    agent_id: aid_eff.clone(),
+                    computer: computer.clone(),
+                    last_touched_at: chrono::DateTime::<Utc>::from_timestamp(ts, 0)
+                        .map(|d| d.to_rfc3339())
+                        .unwrap_or_default(),
+                    mins_ago,
+                    branch,
+                    unpushed,
+                    warning,
+                });
+            }
+        }
+        let mut out: Vec<FileOverlapWarning> = best.into_values().collect();
+        out.sort_by_key(|w| w.mins_ago);
+        Ok(out)
+    }
+
+    // ---------- Phase 3: Streamer-Safe & Delayed Read-Only Viewer Mode ----------
+
+    pub fn get_project_viewer(&self, project: &str) -> Result<ProjectViewerConfig> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at
+                 FROM project_viewers WHERE project = ?1",
+                params![project],
+                |r| {
+                    Ok(ProjectViewerConfig {
+                        project: r.get(0)?,
+                        enabled: r.get::<_, i64>(1)? != 0,
+                        delay_secs: r.get::<_, i64>(2)?.clamp(0, 300) as u64,
+                        show_work: r.get::<_, i64>(3)? != 0,
+                        show_files: r.get::<_, i64>(4)? != 0,
+                        streamer_safe_mode: r.get::<_, i64>(5)? != 0,
+                        token_prefix: r.get(6)?,
+                        watch_url: None,
+                        token: None,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or(ProjectViewerConfig {
+            project: project.to_string(),
+            enabled: false,
+            delay_secs: 45,
+            show_work: false,
+            show_files: false,
+            streamer_safe_mode: false,
+            token_prefix: String::new(),
+            watch_url: None,
+            token: None,
+            updated_at: String::new(),
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_project_viewer(
+        &self,
+        project: &str,
+        enabled: Option<bool>,
+        delay_secs: Option<u64>,
+        show_work: Option<bool>,
+        show_files: Option<bool>,
+        streamer_safe_mode: Option<bool>,
+        rotate_token: bool,
+    ) -> Result<ProjectViewerConfig> {
+        let prev = self.get_project_viewer(project)?;
+        let next_enabled = enabled.unwrap_or(prev.enabled);
+        let next_delay = delay_secs.unwrap_or(prev.delay_secs).min(300);
+        let next_work = show_work.unwrap_or(prev.show_work);
+        let next_files = show_files.unwrap_or(prev.show_files);
+        let next_safe = streamer_safe_mode.unwrap_or(prev.streamer_safe_mode);
+        let now = Utc::now().to_rfc3339();
+
+        let existing_hash: String = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT token_hash FROM project_viewers WHERE project = ?1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default()
+        };
+
+        let needs_new_tok = rotate_token || (next_enabled && existing_hash.is_empty());
+        let (raw_token, prefix, hash) = if needs_new_tok {
+            let (t, p, h) = crate::crypto::generate_watch_token();
+            (Some(t), p, h)
+        } else {
+            (None, prev.token_prefix, existing_hash)
+        };
+
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO project_viewers (project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, token_hash, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(project) DO UPDATE SET
+               enabled = excluded.enabled,
+               delay_secs = excluded.delay_secs,
+               show_work = excluded.show_work,
+               show_files = excluded.show_files,
+               streamer_safe_mode = excluded.streamer_safe_mode,
+               token_prefix = excluded.token_prefix,
+               token_hash = excluded.token_hash,
+               updated_at = excluded.updated_at",
+            params![
+                project,
+                if next_enabled { 1 } else { 0 },
+                next_delay as i64,
+                if next_work { 1 } else { 0 },
+                if next_files { 1 } else { 0 },
+                if next_safe { 1 } else { 0 },
+                prefix,
+                hash,
+                now
+            ],
+        )?;
+        Ok(ProjectViewerConfig {
+            project: project.to_string(),
+            enabled: next_enabled,
+            delay_secs: next_delay,
+            show_work: next_work,
+            show_files: next_files,
+            streamer_safe_mode: next_safe,
+            token_prefix: prefix,
+            watch_url: None,
+            token: raw_token,
+            updated_at: now,
+        })
+    }
+
+    pub fn authenticate_watch_token(&self, raw_token: &str) -> Result<Option<ProjectViewerConfig>> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let hash = sha256_hex(trimmed.as_bytes());
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at
+             FROM project_viewers
+             WHERE token_hash = ?1 AND enabled = 1",
+            params![hash],
+            |r| {
+                Ok(ProjectViewerConfig {
+                    project: r.get(0)?,
+                    enabled: r.get::<_, i64>(1)? != 0,
+                    delay_secs: r.get::<_, i64>(2)?.clamp(0, 300) as u64,
+                    show_work: r.get::<_, i64>(3)? != 0,
+                    show_files: r.get::<_, i64>(4)? != 0,
+                    streamer_safe_mode: r.get::<_, i64>(5)? != 0,
+                    token_prefix: r.get(6)?,
+                    watch_url: None,
+                    token: None,
+                    updated_at: r.get(7)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+}
+
+fn normalize_rel_path(raw: &str) -> String {
+    raw.trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string()
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let al = a.to_ascii_lowercase();
+    let bl = b.to_ascii_lowercase();
+    if al == bl {
+        return true;
+    }
+    // Match repo-relative suffix cleanly (e.g. `src/player.gd` vs `/Users/.../game/src/player.gd`)
+    al.ends_with(&format!("/{bl}")) || bl.ends_with(&format!("/{al}"))
 }
 
 fn runner_id_for(device_fp: &str) -> String {

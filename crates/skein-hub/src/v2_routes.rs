@@ -1381,13 +1381,14 @@ pub(crate) async fn dispatch_runner_command(
     else {
         return false;
     };
-    if let (Some(nats), Ok(Some(wake_key))) = (
-        &state.nats,
-        state.db.get_runner_wake_key(runner_id, &state.master_key),
-    ) {
+    if let Ok(Some(wake_key)) = state.db.get_runner_wake_key(runner_id, &state.master_key) {
         let now = chrono::Utc::now().timestamp();
         if let Ok(frame) = sign_runner_command(&wake_key, &cmd, runner_id, now) {
-            let _ = nats.publish_runner_command(&frame).await;
+            if let Some(nats) = &state.nats {
+                let _ = nats.publish_runner_command(&frame).await;
+            }
+            // Phase 3: instantaneous push to remote/Cloudflare/BunkerWeb runners over WebSocket!
+            state.runner_streams.push_command(runner_id, &frame);
         }
     }
     true
@@ -1869,17 +1870,21 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         &handoff_context,
     )?;
 
-    if let (Some(nats), Some(runner)) = (&state.nats, runner_opt) {
+    if let Some(runner) = runner_opt {
         match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
             Ok(Some(wake_key)) => {
                 let now = chrono::Utc::now().timestamp();
                 if let Ok(frame) = sign_wake_frame(&wake_key, &wake, &runner.runner_id, now) {
-                    let _ = nats.publish_wake_request(&frame).await;
+                    if let Some(nats) = &state.nats {
+                        let _ = nats.publish_wake_request(&frame).await;
+                    }
+                    // Phase 3: instant push to remote/Cloudflare/BunkerWeb runners over `/api/v1/runners/ws`!
+                    state.runner_streams.push_wake(&runner.runner_id, &frame);
                 }
             }
             Ok(None) => {
                 tracing::warn!(
-                    "skipping NATS wake publish for {}: runner '{}' has no enrolled wake key",
+                    "skipping wake push for {}: runner '{}' has no enrolled wake key",
                     wake.id,
                     runner.runner_id
                 );
@@ -2074,7 +2079,6 @@ async fn post_send(
 
     let wire_cfg = state.config.read().unwrap().wire.clone();
     let _ = state.db.ensure_project(&project, None, wire_cfg.default_tier, "");
-    state.scaffold_project_dir(&project);
     let tok = count_tokens(&cleaned);
 
     let (created, mut msg) = state
@@ -2903,7 +2907,7 @@ async fn update_project_settings(
             if let Some(parent) = p.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let _ = std::fs::write(&p, tok.trim());
+            save_github_token(&state, &p, tok.trim()).map_err(err_500)?;
             Some(Some("file:github.pat".to_string()))
         }
     } else {
@@ -2929,11 +2933,21 @@ fn github_token_path(state: &HubState, project: &str) -> std::path::PathBuf {
     state.data_dir.join("projects").join(project).join(".github_token")
 }
 
+fn save_github_token(state: &HubState, path: &std::path::Path, token: &str) -> anyhow::Result<()> {
+    std::fs::write(path, skein_core::crypto::seal_text(&state.master_key, token)?)?;
+    skein_core::auth::enforce_owner_only_perms(path);
+    Ok(())
+}
+
 fn load_project_github_token(state: &HubState, project: &str) -> Option<String> {
     let p = github_token_path(state, project);
-    if let Ok(raw) = std::fs::read_to_string(p) {
-        if !raw.trim().is_empty() {
-            return Some(raw.trim().to_string());
+    if let Ok(raw) = std::fs::read_to_string(&p) {
+        let token = skein_core::crypto::open_text(&state.master_key, raw.trim()).unwrap_or_default();
+        if !token.is_empty() {
+            if token == raw.trim() {
+                let _ = save_github_token(state, &p, &token); // saved readable by an older Hub
+            }
+            return Some(token);
         }
     }
     if let Ok(ref_str) = state.db.get_project_github_token_ref(project) {

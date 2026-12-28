@@ -647,7 +647,7 @@ async fn setup_finish(
     }
 
     // Wrap master_key with recovery_key KEK (envelope wrapping so future rotation never re-encrypts DB!)
-    write_recovery_wrap(&state.key_dir, &state.master_key, &recovery_key).map_err(err_500)?;
+    write_recovery_wrap(&state.data_dir, &state.master_key, &recovery_key).map_err(err_500)?;
 
     let owner_hash = hash_password(&req.password).map_err(err_500)?;
     let backup_hash = hash_password(&backup_pw).map_err(err_500)?;
@@ -2342,6 +2342,9 @@ async fn delete_computer(
 // Wave 3: Encryption Settings, Recovery Key Rotation, Export & 64 GB Storage
 // =========================================================================
 
+/// Files an older, unencrypted Hub leaves behind until the owner deletes them.
+const READABLE_LEFTOVERS: [&str; 2] = ["skein.sqlite3.plaintext.bak", "audit.jsonl"];
+
 async fn get_encryption_settings(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -2353,8 +2356,8 @@ async fn get_encryption_settings(
         "/api/v1/settings/encryption",
         b"",
     )?;
-    let recovery_key_at = read_recovery_wrap_meta(&state.key_dir).map(|m| m.created_at);
-    let plaintext_backup_present = state.data_dir.join("skein.sqlite3.plaintext.bak").exists();
+    let recovery_key_at = read_recovery_wrap_meta(&state.data_dir).map(|m| m.created_at);
+    let plaintext_backup_present = READABLE_LEFTOVERS.iter().any(|f| state.data_dir.join(f).exists());
     let move_progress = state.auth.move_progress.read().unwrap().clone();
     Ok(Json(json!({
         "key_outside_data": state.key_outside_data,
@@ -2398,7 +2401,7 @@ async fn rotate_recovery_key(
         }
     }
     let new_rk = generate_recovery_key();
-    let meta = write_recovery_wrap(&state.key_dir, &state.master_key, &new_rk).map_err(err_500)?;
+    let meta = write_recovery_wrap(&state.data_dir, &state.master_key, &new_rk).map_err(err_500)?;
     Ok(Json(json!({
         "recovery_key": new_rk,
         "recovery_key_at": meta.created_at
@@ -2429,9 +2432,10 @@ async fn remove_plaintext_backup(
             "pass confirm=true to remove the plaintext backup",
         ));
     }
-    let bak = state.data_dir.join("skein.sqlite3.plaintext.bak");
-    if bak.exists() {
-        std::fs::remove_file(&bak).map_err(err_500)?;
+    for path in READABLE_LEFTOVERS.map(|f| state.data_dir.join(f)) {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(err_500)?;
+        }
     }
     Ok(StatusCode::NO_CONTENT)
 }

@@ -8,6 +8,7 @@ pub(crate) mod guest;
 pub mod mcp_http;
 pub mod nats_bus;
 pub mod nats_sidecar;
+pub mod phase3;
 pub mod server;
 pub mod v2_routes;
 pub(crate) mod vault;

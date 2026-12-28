@@ -86,6 +86,8 @@ services:
       SKEIN_DATA_DIR: "/var/lib/skein"
       # Master key & recovery wrap stored outside the data volume (Phase 2 Wave 3)
       SKEIN_KEY_DIR: "/var/lib/skein-keys"
+      # Only if the key volume was lost: the recovery key from setup, for one start. Remove it afterwards.
+      SKEIN_RECOVERY_KEY: "${SKEIN_RECOVERY_KEY:-}"
       # Dedicated Scratch Workspace (completely independent of NATS JetStream file store!)
       SKEIN_SCRATCH_DIR: "/var/lib/skein/scratch"
       SKEIN_SCRATCH_MAX_SIZE: "${SKEIN_SCRATCH_MAX_SIZE:-2GiB}"

@@ -48,10 +48,11 @@ allow_oauth_bridge = false
 daily_token_cap = 250000
 
 [security]
-# "open" during initial local/LAN bring-up; switch to "strict" for Phase-5 enforcement
-mode = "open"
+# "strict": sign in or send a key (default). "open" lets anyone who can reach the Hub use it.
+mode = "strict"
 api_key_header = "X-Skein-Key"
 device_fp_header = "X-Device-FP"
 require_hmac = false
 hmac_window_secs = 60
-audit_jsonl = true
+# The audit log is in the encrypted database. true also writes it to audit.jsonl, readable by anyone with the disk.
+audit_jsonl = false

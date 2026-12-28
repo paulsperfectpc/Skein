@@ -271,6 +271,20 @@ enum Commands {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Emergency server-side IP rules recovery (`skein ip-rules off`)
+    IpRules {
+        #[command(subcommand)]
+        action: IpRulesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum IpRulesCmd {
+    /// Disable IP allow/block lists, geo rules, paused mode & WARP gate on this Hub
+    Off {
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1580,6 +1594,24 @@ async fn main() -> Result<()> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
+        Commands::IpRules { action } => match action {
+            IpRulesCmd::Off { data_dir } => {
+                let cfg = SkeinConfig::load_or_default(None)?;
+                let dir = data_dir.unwrap_or_else(|| cfg.resolved_data_dir());
+                let mut policy = skein_core::crypto::load_access_policy(&dir);
+                policy.access_mode = "external".to_string();
+                policy.ip_allowlist.clear();
+                policy.ip_blocklist.clear();
+                policy.geo_allow_countries.clear();
+                policy.geo_block_countries.clear();
+                policy.cloudflare.access_enabled = false;
+                skein_core::crypto::save_access_policy(&dir, &policy)?;
+                println!(
+                    "Cleared IP/geo/WARP/paused rules in {}. Restart Skein Hub (or refresh Settings) for immediate access.",
+                    dir.join("access_policy.json").display()
+                );
+            }
+        },
     }
 
     Ok(())

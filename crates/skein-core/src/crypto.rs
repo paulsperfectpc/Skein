@@ -17,35 +17,61 @@ use crate::security::sha256_hex;
 pub const ENC_TEXT_PREFIX: &str = "ENC:v1:";
 pub const ENC_BLOB_MAGIC: &[u8; 5] = b"SKNE1";
 
-/// Loads or generates the 32-byte Hub Master Key and reports `(key, key_dir, key_outside_data)`.
-/// Prefers `SKEIN_MASTER_KEY`, then `SKEIN_KEY_DIR/master.key`, then `<data_dir>/../.<name>-keys/master.key`
-/// (outside `<data_dir>` for fresh Hubs), while preserving legacy `<data_dir>/master.key` on upgraded Hubs.
+/// Finds the 32-byte Hub Master Key and reports `(key, key_dir, key_outside_data)`: `SKEIN_MASTER_KEY`,
+/// then `master.key` in the key directory. A new key is made only when nothing is encrypted yet.
 pub fn load_or_create_master_key_with_location(data_dir: &Path) -> Result<([u8; 32], PathBuf, bool)> {
-    if let Ok(raw) = std::env::var("SKEIN_MASTER_KEY") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let key = parse_key_32(trimmed).context("parsing SKEIN_MASTER_KEY")?;
-            let (key_dir, _) = crate::auth::resolve_key_location(data_dir);
-            return Ok((key, key_dir, true));
-        }
-    }
-
+    let env = |name: &str| std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     let (key_dir, outside) = crate::auth::resolve_key_location(data_dir);
-    std::fs::create_dir_all(&key_dir)?;
-    let path = key_dir.join("master.key");
-    if path.exists() {
-        set_owner_only_perms(&path);
-        let raw = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading master key {}", path.display()))?;
-        let key = parse_key_32(raw.trim()).context("parsing master.key")?;
-        return Ok((key, key_dir, outside));
+    if let Some(raw) = env("SKEIN_MASTER_KEY") {
+        return Ok((parse_key_32(&raw).context("parsing SKEIN_MASTER_KEY")?, key_dir, true));
     }
-
-    let key = generate_dek();
-    let hex_key = hex::encode(key);
-    std::fs::write(&path, &hex_key)?;
-    set_owner_only_perms(&path);
+    let key = load_or_create_key_file(data_dir, &key_dir, env("SKEIN_RECOVERY_KEY").as_deref())?;
     Ok((key, key_dir, outside))
+}
+
+fn load_or_create_key_file(data_dir: &Path, key_dir: &Path, recovery_key: Option<&str>) -> Result<[u8; 32]> {
+    std::fs::create_dir_all(key_dir)?;
+    let path = key_dir.join("master.key");
+    let read = |path: &Path| -> Result<[u8; 32]> {
+        set_owner_only_perms(path);
+        let raw = std::fs::read_to_string(path).with_context(|| format!("reading master key {}", path.display()))?;
+        parse_key_32(raw.trim()).with_context(|| format!("parsing {}", path.display()))
+    };
+    let write = |key: &[u8; 32]| -> Result<()> {
+        std::fs::write(&path, hex::encode(key))?;
+        set_owner_only_perms(&path);
+        std::fs::File::open(&path)?.sync_all()?;
+        if read(&path)? != *key {
+            bail!("the master key could not be written to {}", path.display());
+        }
+        Ok(())
+    };
+    if path.exists() {
+        return read(&path);
+    }
+    // Older Hubs kept the key next to the data it protects. It moves; it is never replaced.
+    let old = data_dir.join("master.key");
+    if old.exists() {
+        let key = read(&old)?;
+        write(&key)?;
+        std::fs::remove_file(&old)?;
+        return Ok(key);
+    }
+    let db = data_dir.join("skein.sqlite3");
+    let is_encrypted = std::fs::metadata(&db).is_ok_and(|m| m.len() > 0) && !crate::db::is_plaintext_sqlite_file(&db);
+    let key = match recovery_key {
+        _ if !is_encrypted => generate_dek(),
+        Some(rk) => crate::auth::unwrap_master_with_recovery(data_dir, rk)
+            .context("SKEIN_RECOVERY_KEY does not open the data of this Hub")?,
+        None => bail!(
+            "the data in {} is encrypted, but its key {} is missing. Put that file back, or start once with \
+             SKEIN_RECOVERY_KEY set to the recovery key you saved during setup",
+            data_dir.display(),
+            path.display()
+        ),
+    };
+    write(&key)?;
+    Ok(key)
 }
 
 /// Loads or generates the 32-byte Hub Master Key (`SKEIN_MASTER_KEY` env var or key directory).
@@ -409,9 +435,106 @@ pub fn load_access_policy(data_dir: &Path) -> crate::types::AccessPolicy {
     policy
 }
 
+// =========================================================================
+// Phase 3 SMTP Email Settings & Sealed Password Vault
+// =========================================================================
+
+fn email_config_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("email_config.json")
+}
+
+fn email_vault_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("email_vault.json")
+}
+
+pub fn save_email_settings(data_dir: &Path, cfg: &crate::types::EmailSettings) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = email_config_path(data_dir);
+    std::fs::write(&path, serde_json::to_string_pretty(cfg)?)?;
+    set_owner_only_perms(&path);
+    Ok(())
+}
+
+pub fn load_email_settings(data_dir: &Path) -> crate::types::EmailSettings {
+    std::fs::read_to_string(email_config_path(data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_email_password(data_dir: &Path, master: &[u8; 32], raw_password: &str) -> Result<()> {
+    std::fs::create_dir_all(data_dir)?;
+    let path = email_vault_path(data_dir);
+    if raw_password.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    let sealed = seal_text(master, raw_password)?;
+    let body = serde_json::json!({ "password_enc": sealed });
+    std::fs::write(&path, serde_json::to_string_pretty(&body)?)?;
+    set_owner_only_perms(&path);
+    Ok(())
+}
+
+pub fn load_email_password(data_dir: &Path, master: &[u8; 32]) -> Option<String> {
+    let raw = std::fs::read_to_string(email_vault_path(data_dir)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let enc = v.get("password_enc")?.as_str()?;
+    open_text(master, enc).ok().filter(|s| !s.is_empty())
+}
+
+pub fn has_email_password(data_dir: &Path, master: &[u8; 32]) -> bool {
+    load_email_password(data_dir, master).is_some()
+}
+
+/// Generates a project-scoped read-only Streamer Viewer token (`skn_watch_<32hex>`), prefix, and SHA-256 hash.
+pub fn generate_watch_token() -> (String, String, String) {
+    let mut raw = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    let hex_part = hex::encode(raw);
+    let token = format!("skn_watch_{hex_part}");
+    let prefix = format!("skn_watch_{}", &hex_part[..8]);
+    let hash = sha256_hex(token.as_bytes());
+    (token, prefix, hash)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_master_key_is_never_replaced_by_a_new_one() {
+        let root = std::env::temp_dir().join(format!("skein_keys_{}", uuid::Uuid::new_v4()));
+        let (data, keys) = (root.join("data"), root.join("keys"));
+        std::fs::create_dir_all(&data).unwrap();
+
+        // An older Hub: the key moves out of the data folder and stays the same.
+        let old = generate_dek();
+        std::fs::write(data.join("master.key"), hex::encode(old)).unwrap();
+        assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), old);
+        assert!(!data.join("master.key").exists());
+        assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), old);
+
+        // The key is lost: no new one, but the recovery key brings back the old one.
+        let recovery = crate::auth::generate_recovery_key();
+        crate::auth::write_recovery_wrap(&data, &old, &recovery).unwrap();
+        drop(crate::db::SkeinDb::open_encrypted(&data.join("skein.sqlite3"), &old).unwrap());
+        std::fs::remove_dir_all(&keys).unwrap();
+        assert!(load_or_create_key_file(&data, &keys, None)
+            .unwrap_err()
+            .to_string()
+            .contains("SKEIN_RECOVERY_KEY"));
+        assert!(load_or_create_key_file(
+            &data,
+            &keys,
+            Some("SKN-RK-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF")
+        )
+        .is_err());
+        assert!(!keys.join("master.key").exists());
+        assert_eq!(load_or_create_key_file(&data, &keys, Some(&recovery)).unwrap(), old);
+        assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), old);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn envelope_dek_wrap_and_seal_open_roundtrip() {

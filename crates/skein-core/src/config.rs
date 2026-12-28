@@ -273,7 +273,7 @@ impl Default for SecurityConfig {
             device_fp_header: "X-Device-FP".to_string(),
             require_hmac: false,
             hmac_window_secs: 60,
-            audit_jsonl: true,
+            audit_jsonl: false,
         }
     }
 }

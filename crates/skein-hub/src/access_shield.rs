@@ -494,6 +494,8 @@ pub fn access_router() -> Router<Arc<HubState>> {
             "/api/v1/settings/access/cloudflare/import",
             post(import_cloudflare_security),
         )
+        .route("/api/v1/settings/access/test-proxy", post(test_proxy_setup))
+        .route("/api/v1/settings/access/test-public", post(test_public_reachability))
 }
 
 fn validate_cidr_list(items: &[String]) -> Result<Vec<String>, ApiErr> {
@@ -549,6 +551,7 @@ fn build_access_response(state: &HubState, caller: &CallerInfo) -> Value {
     json!({
         "deployment_mode": if is_cloud_mode() { "cloud" } else { "self_host" },
         "access_mode": policy.access_mode,
+        "proxy_mode": policy.proxy_mode,
         "public_url": policy.public_url,
         "backup_local_only": policy.backup_local_only,
         "trusted_proxies": policy.trusted_proxies,
@@ -622,6 +625,8 @@ struct PatchAccessRequest {
     #[serde(default)]
     access_mode: Option<String>,
     #[serde(default)]
+    proxy_mode: Option<String>,
+    #[serde(default)]
     public_url: Option<String>,
     #[serde(default)]
     backup_local_only: Option<bool>,
@@ -694,6 +699,23 @@ async fn patch_access_settings(
             ));
         }
         next.access_mode = m;
+    }
+    if let Some(pm) = req.proxy_mode {
+        let p = pm.trim().to_ascii_lowercase();
+        if !matches!(
+            p.as_str(),
+            "none" | "cloudflare_tunnel" | "bunkerweb" | "caddy" | "custom"
+        ) {
+            return Err(api_err(
+                StatusCode::BAD_REQUEST,
+                "ERR:BAD_REQUEST",
+                "proxy_mode must be none, cloudflare_tunnel, bunkerweb, caddy, or custom",
+            ));
+        }
+        if p == "cloudflare_tunnel" {
+            next.cloudflare.tunnel_configured = true;
+        }
+        next.proxy_mode = p;
     }
     if let Some(u) = req.public_url {
         next.public_url = u.trim().trim_end_matches('/').to_string();
@@ -1209,6 +1231,206 @@ async fn import_cloudflare_security(
         "imported": imported_count,
         "access": resp_val
     })))
+}
+
+/// Phase 3 Proxy Self-Test (`POST /api/v1/settings/access/test-proxy`):
+/// Verifies real caller IP visibility, `X-Forwarded-Proto: https`, trusted proxy setup, and returns
+/// exact copy-paste presets for **Cloudflare Tunnel + WARP** (recommended), **BunkerWeb**, and **Caddy**.
+async fn test_proxy_setup(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    caller: Option<axum::Extension<CallerInfo>>,
+) -> Result<Json<Value>, ApiErr> {
+    authorize(
+        &state,
+        &headers,
+        &Method::POST,
+        "/api/v1/settings/access/test-proxy",
+        b"",
+        None,
+        true,
+    )?;
+    let policy = state.access_shield.policy.read().unwrap().clone();
+    let caller = caller.map(|c| c.0).unwrap_or_default();
+    let mut warnings: Vec<String> = Vec::new();
+    if caller.hidden_by_proxy && !caller.via_trusted_proxy {
+        warnings.push(format!(
+            "A proxy at {} sent forwarded headers, but it is not in trusted_proxies — add {}/32 so Skein sees real caller IPs.",
+            caller.peer_ip, caller.peer_ip
+        ));
+    } else if caller.hidden_by_proxy {
+        warnings.push(
+            "Your proxy is trusted, but did not forward a valid client IP header (X-Forwarded-For or CF-Connecting-IP); Docker Desktop NAT may be masking real client IPs."
+                .to_string(),
+        );
+    }
+    if !caller.is_https && !policy.public_url.trim().is_empty() {
+        warnings.push(
+            "HTTPS was not detected (missing X-Forwarded-Proto: https or https:// public_url). Friend sharing and OAuth require HTTPS."
+                .to_string(),
+        );
+    }
+    let ip_rules_safe = !caller.hidden_by_proxy;
+    let ok = ip_rules_safe && warnings.is_empty();
+
+    Ok(Json(json!({
+        "ok": ok,
+        "proxy_mode": policy.proxy_mode,
+        "peer_ip": caller.peer_ip.to_string(),
+        "caller_ip": caller.ip.to_string(),
+        "caller_country": caller.country,
+        "via_trusted_proxy": caller.via_trusted_proxy,
+        "hidden_by_proxy": caller.hidden_by_proxy,
+        "is_https": caller.is_https,
+        "ip_rules_safe": ip_rules_safe,
+        "warnings": warnings,
+        "presets": {
+            "cloudflare_tunnel": {
+                "recommended": true,
+                "summary": "Free up to 50 users, zero open router ports, automatic HTTPS & DDoS shield, optional Cloudflare WARP Zero Trust.",
+                "compose_command": "CLOUDFLARE_TUNNEL_TOKEN=<token> docker compose --profile cloudflare up -d",
+                "service_target": "http://skein-hub:8787",
+                "hub_settings": {
+                    "proxy_mode": "cloudflare_tunnel",
+                    "cloudflare": { "tunnel_configured": true }
+                }
+            },
+            "bunkerweb": {
+                "summary": "Keep your existing BunkerWeb proxy; disable WAF body inspection on Skein chat/MCP so code snippets never trigger false bans.",
+                "env": {
+                    "USE_REVERSE_PROXY": "yes",
+                    "REVERSE_PROXY_HOST": "http://skein-hub:8787",
+                    "REVERSE_PROXY_WS": "yes",
+                    "REVERSE_PROXY_HEADERS": "Host $host; X-Real-IP $remote_addr; X-Forwarded-For $proxy_add_x_forwarded_for; X-Forwarded-Proto $scheme",
+                    "MAX_CLIENT_SIZE": "100m",
+                    "PROXY_READ_TIMEOUT": "3600s",
+                    "USE_MODSECURITY": "no",
+                    "USE_BAD_BEHAVIOR": "no"
+                }
+            },
+            "caddy": {
+                "summary": "Automatic Let's Encrypt HTTPS when forwarding ports 80 and 443 directly.",
+                "caddyfile": "skein.example.com {\n  reverse_proxy skein-hub:8787\n}"
+            }
+        }
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct TestPublicRequest {
+    #[serde(default)]
+    public_url: Option<String>,
+}
+
+/// Phase 3 Public URL Self-Test (`POST /api/v1/settings/access/test-public`):
+/// Probes `{public_url}/healthz` and reports the exact step that failed (DNS, TLS, HTTP, or wrong service).
+async fn test_public_reachability(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiErr> {
+    authorize(
+        &state,
+        &headers,
+        &Method::POST,
+        "/api/v1/settings/access/test-public",
+        &body,
+        None,
+        true,
+    )?;
+    let req: TestPublicRequest = if body.is_empty() {
+        TestPublicRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?
+    };
+    let raw_url = req
+        .public_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| state.access_shield.policy.read().unwrap().public_url.clone());
+    let clean = raw_url.trim().trim_end_matches('/').to_string();
+
+    let Ok(parsed) = reqwest::Url::parse(&clean) else {
+        return Ok(Json(json!({
+            "ok": false,
+            "step": "invalid_url",
+            "latency_ms": 0,
+            "detail": "Enter a full URL such as https://hub.example.com",
+            "sharing_ready": false
+        })));
+    };
+    let is_local_test = matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1")
+    );
+    if parsed.scheme() != "https" && !is_local_test {
+        return Ok(Json(json!({
+            "ok": false,
+            "step": "https_required",
+            "latency_ms": 0,
+            "detail": "External sharing requires HTTPS (use Cloudflare Tunnel, BunkerWeb, or Caddy).",
+            "sharing_ready": false
+        })));
+    }
+
+    let probe_url = format!("{clean}/healthz");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()
+        .map_err(err_500)?;
+    let started = std::time::Instant::now();
+    match client.get(&probe_url).send().await {
+        Ok(resp) => {
+            let ms = started.elapsed().as_millis() as u64;
+            if !resp.status().is_success() {
+                return Ok(Json(json!({
+                    "ok": false,
+                    "step": "unreachable",
+                    "latency_ms": ms,
+                    "detail": format!("{probe_url} returned HTTP {}", resp.status().as_u16()),
+                    "sharing_ready": false
+                })));
+            }
+            let body_json: Value = resp.json().await.unwrap_or(Value::Null);
+            if body_json.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && body_json.get("version").is_some()
+            {
+                Ok(Json(json!({
+                    "ok": true,
+                    "step": "ok",
+                    "latency_ms": ms,
+                    "detail": format!("Skein Hub v{} is reachable at {clean}", body_json["version"].as_str().unwrap_or("")),
+                    "sharing_ready": true
+                })))
+            } else {
+                Ok(Json(json!({
+                    "ok": false,
+                    "step": "wrong_service",
+                    "latency_ms": ms,
+                    "detail": format!("{probe_url} responded, but did not look like a Skein Hub"),
+                    "sharing_ready": false
+                })))
+            }
+        }
+        Err(e) => {
+            let ms = started.elapsed().as_millis() as u64;
+            let lower = format!("{e:#}").to_ascii_lowercase();
+            let step = if lower.contains("dns") || lower.contains("lookup") || lower.contains("nodename") {
+                "dns_failed"
+            } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") || lower.contains("handshake") {
+                "tls_failed"
+            } else {
+                "unreachable"
+            };
+            Ok(Json(json!({
+                "ok": false,
+                "step": step,
+                "latency_ms": ms,
+                "detail": format!("Could not reach {probe_url}: {e}"),
+                "sharing_ready": false
+            })))
+        }
+    }
 }
 
 #[cfg(test)]

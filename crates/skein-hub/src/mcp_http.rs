@@ -949,7 +949,15 @@ async fn dispatch_hub_tool(
         }
         "git_status" => {
             let ov = state.db.get_git_overview(&project)?;
-            serde_json::to_value(ov)?
+            let mut v = serde_json::to_value(ov)?;
+            let overlaps = state
+                .db
+                .find_file_overlaps(&project, &[], 30, Some(default_agent))
+                .unwrap_or_default();
+            if !overlaps.is_empty() {
+                v["overlaps"] = json!(overlaps);
+            }
+            v
         }
         other => anyhow::bail!("unknown tool `{other}`"),
     };

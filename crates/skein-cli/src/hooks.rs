@@ -113,6 +113,66 @@ pub async fn run_hook(
     let (agent_id, display_name, canon_runtime, computer) =
         client.resolve_agent_identity(runtime_override, None);
 
+    // Phase 3 Pre-Edit File-Overlap Warning ("Vibe-Coding with Friends"):
+    // When fired on `pre-tool` / `PreToolUse` for a Write/Edit tool, warn non-blockingly if another
+    // teammate or agent edited the same file recently (and hasn't pushed yet!).
+    if event.to_ascii_lowercase().contains("pre") && !files_modified.is_empty() {
+        let fast_http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(500))
+            .build()
+            .unwrap_or_default();
+        let fast_check = SkeinClient {
+            cfg: client.cfg.clone(),
+            http: fast_http,
+        };
+        let mut url = format!(
+            "/api/v1/projects/{project}/overlaps?since_mins=30&exclude_agent={}",
+            agent_id.replace(' ', "%20")
+        );
+        let joined = files_modified
+            .iter()
+            .map(|f| f.replace(' ', "%20"))
+            .collect::<Vec<_>>()
+            .join(",");
+        url.push_str(&format!("&files={joined}"));
+        if let Ok(resp) = fast_check.get_json(&url).await {
+            if let Some(arr) = resp["overlaps"].as_array().filter(|a| !a.is_empty()) {
+                let lines: Vec<String> = arr
+                    .iter()
+                    .filter_map(|o| o.get("warning").and_then(|v| v.as_str()))
+                    .map(|s| format!("Overlap warning: {s}"))
+                    .collect();
+                if !lines.is_empty() {
+                    if is_antigravity {
+                        println!(
+                            "{}",
+                            json!({
+                                "hookSpecificOutput": {
+                                    "additionalContext": lines.join("\n")
+                                }
+                            })
+                        );
+                    } else {
+                        println!(
+                            "{}",
+                            json!({
+                                "hookSpecificOutput": {
+                                    "hookEventName": "PreToolUse",
+                                    "additionalContext": lines.join("\n")
+                                }
+                            })
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        if is_antigravity {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
+
     let payload = json!({
         "session_id": session_id,
         "agent_id": agent_id,

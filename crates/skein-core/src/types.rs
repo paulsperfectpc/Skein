@@ -1702,6 +1702,8 @@ pub struct CreateInviteRequest {
     pub scopes: InviteScopes,
     #[serde(default = "default_host_creator")]
     pub created_by: String,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 fn default_host_creator() -> String {
@@ -2053,6 +2055,7 @@ impl Default for CloudflareSecurityConfig {
 #[serde(default)]
 pub struct AccessPolicy {
     pub access_mode: String, // local_only | external | ip_allowlist | warp_only | paused
+    pub proxy_mode: String,  // none | cloudflare_tunnel | bunkerweb | caddy | custom
     pub public_url: String,
     pub backup_local_only: bool,
     pub trusted_proxies: Vec<String>,
@@ -2068,6 +2071,7 @@ impl Default for AccessPolicy {
     fn default() -> Self {
         Self {
             access_mode: "external".to_string(),
+            proxy_mode: "none".to_string(),
             public_url: String::new(),
             backup_local_only: true,
             trusted_proxies: vec!["127.0.0.1/32".to_string(), "::1/128".to_string()],
@@ -2106,4 +2110,69 @@ pub struct StorageSummary {
     pub file_bytes: u64,
     pub overflow_bytes: u64,
     pub projects: Vec<ProjectStorageSummary>,
+}
+
+// =========================================================================
+// v3.0 Phase 3 — Email Invites, Pre-Edit Overlaps & Streamer Viewer Mode
+// =========================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmailSettings {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub security: String, // starttls | tls | none
+    pub username: String,
+    #[serde(default)]
+    pub password_set: bool,
+    pub from_address: String,
+    pub from_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test: Option<AuthProviderTestResult>,
+}
+
+impl Default for EmailSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 587,
+            security: "starttls".to_string(),
+            username: String::new(),
+            password_set: false,
+            from_address: String::new(),
+            from_name: "Skein".to_string(),
+            last_test: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileOverlapWarning {
+    pub file: String,
+    pub agent_name: String,
+    pub agent_id: String,
+    pub computer: String,
+    pub last_touched_at: String,
+    pub mins_ago: u64,
+    pub branch: String,
+    pub unpushed: bool,
+    pub warning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectViewerConfig {
+    pub project: String,
+    pub enabled: bool,
+    pub delay_secs: u64,
+    pub show_work: bool,
+    pub show_files: bool,
+    pub streamer_safe_mode: bool,
+    pub token_prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    pub updated_at: String,
 }

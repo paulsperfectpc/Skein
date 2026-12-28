@@ -155,44 +155,40 @@ pub fn enforce_owner_only_perms(path: &Path) {
 #[cfg(not(unix))]
 pub fn enforce_owner_only_perms(_path: &Path) {}
 
-/// Resolves the directory where `master.key` and `recovery.wrap` should live.
-/// Prefers `SKEIN_KEY_DIR` if set, otherwise `<data_dir>/../.skein-keys` (strictly outside `<data_dir>`),
-/// unless a legacy `<data_dir>/master.key` already exists and no external key exists yet.
+/// The directory for `master.key`, and whether it is outside the data it protects: `SKEIN_KEY_DIR`, or
+/// `.<name>-keys` next to the data directory. Falls back to the data directory where the key would
+/// otherwise be lost.
 pub fn resolve_key_location(data_dir: &Path) -> (PathBuf, bool) {
-    if let Ok(explicit) = std::env::var("SKEIN_KEY_DIR") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            let outside = !p.starts_with(data_dir);
-            return (p, outside);
-        }
+    let name = data_dir.file_name().and_then(|n| n.to_str()).unwrap_or("hub");
+    let wanted = match std::env::var("SKEIN_KEY_DIR").ok().filter(|d| !d.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir.trim()),
+        None => data_dir.with_file_name(format!(".{name}-keys")),
+    };
+    if std::fs::create_dir_all(&wanted).is_err() || is_lost_with_container(&wanted) {
+        return (data_dir.to_path_buf(), false);
     }
-    let legacy = data_dir.join("master.key");
-    if let Some(parent) = data_dir.parent() {
-        let dir_name = data_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("hub");
-        let external_dir = parent.join(format!(".{dir_name}-keys"));
-        if external_dir.join("master.key").exists() {
-            return (external_dir, true);
-        }
-        if !legacy.exists() {
-            // Fresh Hub: try storing master.key outside data_dir!
-            if std::fs::create_dir_all(&external_dir).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = std::fs::set_permissions(
-                        &external_dir,
-                        std::fs::Permissions::from_mode(0o700),
-                    );
-                }
-                return (external_dir, true);
-            }
-        }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&wanted, std::fs::Permissions::from_mode(0o700));
     }
-    (data_dir.to_path_buf(), false)
+    let outside = !wanted.starts_with(data_dir);
+    (wanted, outside)
+}
+
+/// In a container, a directory without its own volume is gone with the next update, and the key with it.
+#[cfg(unix)]
+fn is_lost_with_container(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
+    (Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists())
+        && !dir.join("master.key").exists()
+        && device(dir) == device(Path::new("/"))
+}
+
+#[cfg(not(unix))]
+fn is_lost_with_container(_dir: &Path) -> bool {
+    false
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,12 +210,13 @@ fn derive_kek_from_recovery(recovery_key: &str, salt: &[u8]) -> Result<[u8; 32]>
 
 /// Wraps the Hub's 32-byte `master_key` using a KEK derived from `recovery_key` (never replacing `master_key`!).
 /// Rotating the recovery key simply overwrites `recovery.wrap` without re-encrypting the DB or files.
+/// It lives with the data, not with the key: it is needed exactly when the key directory is lost.
 pub fn write_recovery_wrap(
-    key_dir: &Path,
+    data_dir: &Path,
     master_key: &[u8; 32],
     recovery_key: &str,
 ) -> Result<WrappedMasterKeyFile> {
-    std::fs::create_dir_all(key_dir)?;
+    std::fs::create_dir_all(data_dir)?;
     let mut salt = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut salt);
     let kek = derive_kek_from_recovery(recovery_key, &salt)?;
@@ -230,15 +227,15 @@ pub fn write_recovery_wrap(
         wrapped_master_b64: wrapped,
         created_at: chrono::Utc::now().to_rfc3339(),
     };
-    let path = key_dir.join("recovery.wrap");
+    let path = data_dir.join("recovery.wrap");
     std::fs::write(&path, serde_json::to_string_pretty(&file)?)?;
     enforce_owner_only_perms(&path);
     Ok(file)
 }
 
 /// Recovers the 32-byte `master_key` from `recovery.wrap` given the owner's `recovery_key`.
-pub fn unwrap_master_with_recovery(key_dir: &Path, recovery_key: &str) -> Result<[u8; 32]> {
-    let path = key_dir.join("recovery.wrap");
+pub fn unwrap_master_with_recovery(data_dir: &Path, recovery_key: &str) -> Result<[u8; 32]> {
+    let path = data_dir.join("recovery.wrap");
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("reading {}", path.display()))?;
     let file: WrappedMasterKeyFile = serde_json::from_str(&raw)?;
@@ -247,8 +244,8 @@ pub fn unwrap_master_with_recovery(key_dir: &Path, recovery_key: &str) -> Result
     unwrap_dek(&kek, &file.wrapped_master_b64)
 }
 
-pub fn read_recovery_wrap_meta(key_dir: &Path) -> Option<WrappedMasterKeyFile> {
-    let raw = std::fs::read_to_string(key_dir.join("recovery.wrap")).ok()?;
+pub fn read_recovery_wrap_meta(data_dir: &Path) -> Option<WrappedMasterKeyFile> {
+    let raw = std::fs::read_to_string(data_dir.join("recovery.wrap")).ok()?;
     serde_json::from_str(&raw).ok()
 }
 

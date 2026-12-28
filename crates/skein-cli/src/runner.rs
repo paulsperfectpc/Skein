@@ -2150,7 +2150,33 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         }
     };
 
-    let transport = if nats_subs.is_some() { "nats" } else { "http" }.to_string();
+    let mut transport = if nats_subs.is_some() { "nats" } else { "http" }.to_string();
+
+    // Phase 3: When NATS isn't available locally (remote / Cloudflare Tunnel+WARP / BunkerWeb / Skein Cloud),
+    // open a persistent outbound WebSocket (`/api/v1/runners/ws`) for instant <50ms wake & stop delivery!
+    let ws_connected_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if nats_subs.is_none() && !once {
+        transport = "wss".to_string();
+        let rt_ws = rt.clone();
+        let key_ws = wake_key.clone();
+        let client_ws = client.clone();
+        let all_projects_ws = all_projects.clone();
+        let all_agents_ws = all_agents.clone();
+        let fp_ws = compute_device_fingerprint();
+        let flag_ws = ws_connected_flag.clone();
+        tokio::spawn(async move {
+            run_outbound_runner_ws(
+                rt_ws,
+                key_ws,
+                client_ws,
+                all_projects_ws,
+                all_agents_ws,
+                fp_ws,
+                flag_ws,
+            )
+            .await;
+        });
+    }
 
     // Background Rule 2 warm-session idle reaper (closes warm processes after warm_idle_secs
     // ONLY when running_tasks is empty — stays alive while dev servers or background tasks run!).
@@ -2501,6 +2527,158 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
                 }
             }
         }
+    }
+}
+
+/// Phase 3 outbound WebSocket loop (`/api/v1/runners/ws`) for remote, Cloudflare Tunnel/WARP,
+/// BunkerWeb, Caddy, and Skein Cloud runners — instant <50ms wake & stop delivery with ZERO public NATS ports!
+async fn run_outbound_runner_ws(
+    rt: Arc<RunnerRuntime>,
+    wake_key: Arc<Option<String>>,
+    client: Arc<SkeinClient>,
+    all_projects: Vec<String>,
+    all_agents: Vec<String>,
+    device_fp: String,
+    connected_flag: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use futures::SinkExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TMsg};
+
+    let ws_base = client
+        .cfg
+        .hub_url
+        .trim()
+        .trim_end_matches('/')
+        .replacen("https://", "wss://", 1)
+        .replacen("http://", "ws://", 1);
+    let ws_url = format!("{ws_base}/api/v1/runners/ws");
+    let mut backoff_secs = 1u64;
+    let mut first_hello = true;
+
+    loop {
+        let mut req = match ws_url.as_str().into_client_request() {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        if let Some(ref k) = client.cfg.api_key {
+            if let Ok(hv) = k.trim().parse() {
+                req.headers_mut().insert("x-skein-key", hv);
+            }
+        }
+        if let Ok(hv) = device_fp.parse() {
+            req.headers_mut().insert("x-device-fp", hv);
+        }
+
+        match tokio_tungstenite::connect_async(req).await {
+            Ok((ws_stream, _)) => {
+                backoff_secs = 1;
+                connected_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                println!(
+                    "[runner] Connected outbound via WebSocket ({ws_url}) — instant wake push active (0 inbound ports!)"
+                );
+                let (mut write, mut read) = ws_stream.split();
+                let live_meta: Vec<skein_core::types::ComputerProjectInfo> =
+                    load_runner_config(&rt.config_path)
+                        .map(|c| {
+                            c.projects
+                                .into_iter()
+                                .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
+                                    slug,
+                                    can_edit: p.can_edit,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                let hello = json!({
+                    "type": "hello",
+                    "runner_id": rt.cfg.runner_id,
+                    "name": rt.cfg.name,
+                    "os": std::env::consts::OS,
+                    "device_fp": device_fp,
+                    "projects": all_projects,
+                    "projects_meta": live_meta,
+                    "agents": all_agents,
+                    "status": if first_hello { "started" } else { "online" }
+                });
+                if write.send(TMsg::Text(hello.to_string().into())).await.is_err() {
+                    connected_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                first_hello = false;
+
+                let mut hb_tick = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(25),
+                    Duration::from_secs(25),
+                );
+                loop {
+                    tokio::select! {
+                        _ = hb_tick.tick() => {
+                            let live_meta: Vec<skein_core::types::ComputerProjectInfo> =
+                                load_runner_config(&rt.config_path)
+                                    .map(|c| {
+                                        c.projects
+                                            .into_iter()
+                                            .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
+                                                slug,
+                                                can_edit: p.can_edit,
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                            let hb = json!({
+                                "type": "heartbeat",
+                                "runner_id": rt.cfg.runner_id,
+                                "projects_meta": live_meta,
+                                "status": "online"
+                            });
+                            if write.send(TMsg::Text(hb.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        msg = read.next() => {
+                            match msg {
+                                Some(Ok(TMsg::Text(txt))) => {
+                                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&txt) {
+                                        match val.get("type").and_then(|v| v.as_str()) {
+                                            Some("wake") => {
+                                                let bytes = serde_json::to_vec(&val["frame"]).unwrap_or_default();
+                                                match verify_incoming_wake_bytes(&rt.cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
+                                                    Ok(frame) => {
+                                                        tokio::spawn(handle_wake_once(rt.clone(), frame));
+                                                    }
+                                                    Err(reason) => eprintln!("[runner] REJECTED WS wake frame: {reason}"),
+                                                }
+                                            }
+                                            Some("command") => {
+                                                let bytes = serde_json::to_vec(&val["frame"]).unwrap_or_default();
+                                                match verify_incoming_command_bytes(&rt.cfg, wake_key.as_deref(), &bytes, Utc::now().timestamp()) {
+                                                    Ok(frame) => {
+                                                        handle_runner_command(rt.clone(), frame).await;
+                                                    }
+                                                    Err(reason) => eprintln!("[runner] REJECTED WS command frame: {reason}"),
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Some(Ok(TMsg::Ping(p))) => {
+                                    let _ = write.send(TMsg::Pong(p)).await;
+                                }
+                                Some(Ok(TMsg::Close(_))) | Some(Err(_)) | None => break,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                connected_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => {
+                connected_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(30);
     }
 }
 

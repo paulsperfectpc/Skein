@@ -73,6 +73,7 @@ pub struct HubState {
     pub(crate) dek_lock: RwLock<()>,
     pub access_shield: crate::access_shield::AccessShieldState,
     pub auth: crate::auth_routes::AuthRuntimeState,
+    pub runner_streams: crate::phase3::RunnerStreamRegistry,
     pub events_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -122,6 +123,7 @@ impl HubState {
             dek_lock: RwLock::new(()),
             access_shield: crate::access_shield::AccessShieldState::new(access_policy),
             auth: crate::auth_routes::AuthRuntimeState::new(false, false),
+            runner_streams: crate::phase3::RunnerStreamRegistry::default(),
             events_tx,
         }))
     }
@@ -132,22 +134,6 @@ impl HubState {
             project: project.to_string(),
             data,
         });
-    }
-
-    pub fn scaffold_project_dir(&self, slug: &str) {
-        let pdir = self.data_dir.join("projects").join(slug);
-        if std::fs::create_dir_all(&pdir).is_ok() {
-            let ptoml = pdir.join("project.toml");
-            if !ptoml.exists() {
-                let _ = std::fs::write(
-                    ptoml,
-                    format!(
-                        "slug = \"{slug}\"\ndefault_sprint = \"s1\"\nwire_tier = \"T1\"\ncreated_at = \"{}\"\n",
-                        Utc::now().to_rfc3339()
-                    ),
-                );
-            }
-        }
     }
 
     pub async fn sync_metrics_kv(&self, project: &str) {
@@ -518,6 +504,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .merge(crate::auth_routes::auth_router())
         // Core-Unified Access Shield & Cloudflare Security API Controls (Self-Host + Skein Cloud)
         .merge(crate::access_shield::access_router())
+        // v3.0 Phase 3 (Remote Runner WebSocket, SMTP Email Invites, File-Overlap Warnings, Streamer Viewer)
+        .merge(crate::phase3::phase3_router())
         // Embedded / static Web UI
         .route("/", get(serve_ui_index))
         .route("/{*path}", get(serve_ui_asset))
@@ -841,7 +829,6 @@ async fn create_project(
             req.repo_fingerprint.as_deref().unwrap_or(""),
         )
         .map_err(err_500)?;
-    state.scaffold_project_dir(&proj.slug);
 
     // v2.0.0: save optional project settings, register chosen agents & auto-bootstrap starter skills!
     let _ = state.db.update_project_settings(
@@ -1089,7 +1076,6 @@ async fn post_message(
 
     let wire_cfg = state.config.read().unwrap().wire.clone();
     let _ = state.db.ensure_project(&project, None, wire_cfg.default_tier, "");
-    state.scaffold_project_dir(&project);
 
     let effective_tier = cap_tier(&ctx, req.tier.unwrap_or(wire_cfg.default_tier));
     let raw_tok = count_tokens(&req.text);
@@ -2054,7 +2040,6 @@ async fn handle_memory_hook(
     let mem_cfg = state.config.read().unwrap().memory.clone();
     let default_tier = state.config.read().unwrap().wire.default_tier;
     let _ = state.db.ensure_project(&project, None, default_tier, "");
-    state.scaffold_project_dir(&project);
 
     let fp = if payload.device_fp.is_empty() {
         ctx.device_fp.clone()
