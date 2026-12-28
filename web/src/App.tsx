@@ -43,6 +43,7 @@ import type {
   WakeRequest,
   WorkStep,
   WsEnvelope,
+  UserSummary,
 } from './types';
 import { copyText, displayHandle, store, stored } from './utils';
 
@@ -84,7 +85,7 @@ async function loadMessages(project: string, sprint: string): Promise<Message[]>
   }
 }
 
-export function App() {
+export function App({ user }: { user?: UserSummary }) {
   const [theme, setTheme] = useState<'dark' | 'light'>(
     () =>
       stored(
@@ -92,7 +93,8 @@ export function App() {
         window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
       ) as 'dark' | 'light'
   );
-  const [userName, setUserName] = useState(() => stored('skein_name', 'User') || 'User');
+  const [typedName, setTypedName] = useState(() => stored('skein_name', 'User') || 'User');
+  const userName = user?.name || typedName;
 
   // On a phone the sidebar covers the page, so it starts closed there.
   const isPhone = () => window.matchMedia('(max-width: 900px)').matches;
@@ -708,8 +710,9 @@ export function App() {
             projectName={projectName}
             transport={transport}
             userName={userName}
+            user={user}
             onRename={(name) => {
-              setUserName(name || 'User');
+              setTypedName(name || 'User');
               store('skein_name', name || 'User');
             }}
             onSelectView={selectView}

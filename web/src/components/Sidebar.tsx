@@ -1,7 +1,7 @@
 import { useRef, useState } from 'preact/hooks';
-import type { LiveTransportState } from '../api';
+import { api, forgetKey, type LiveTransportState } from '../api';
 import { guest } from '../guest';
-import type { ActiveView, HubInfo, OverviewProjectSummary } from '../types';
+import type { ActiveView, HubInfo, OverviewProjectSummary, UserSummary } from '../types';
 import { Icon, useDismiss } from './ui';
 
 const RECENT = 8;
@@ -16,6 +16,8 @@ interface SidebarProps {
   projectName: string;
   transport: LiveTransportState;
   userName: string;
+  /** Missing on a Hub without accounts. */
+  user?: UserSummary;
   onRename: (name: string) => void;
   onSelectView: (v: ActiveView) => void;
   onSelectProject: (slug: string) => void;
@@ -26,10 +28,22 @@ interface SidebarProps {
 }
 
 export function Sidebar(props: SidebarProps) {
-  const { view, info, projects, project, transport, userName } = props;
+  const { view, info, projects, project, transport, userName, user } = props;
   const [menuOpen, setMenuOpen] = useState(false);
   const menu = useRef<HTMLDivElement>(null);
   useDismiss(menu, menuOpen, () => setMenuOpen(false));
+
+  const [signOutFailed, setSignOutFailed] = useState(false);
+  async function signOut() {
+    try {
+      await api.signOut();
+      forgetKey();
+      // A fresh page, so nothing of this account stays in memory.
+      window.location.assign('/');
+    } catch {
+      setSignOutFailed(true);
+    }
+  }
 
   const recent = projects.slice(0, RECENT);
   const current = projects.find((p) => p.slug === project);
@@ -112,7 +126,7 @@ export function Sidebar(props: SidebarProps) {
         </button>
         {menuOpen && (
           <div class="menu menu-up" role="group" aria-label="Account">
-            {!guest() && (
+            {!guest() && !user && (
               <div class="field menu-field">
                 <label for="user-name">Your name in the chat</label>
                 <input
@@ -142,6 +156,12 @@ export function Sidebar(props: SidebarProps) {
               <Icon name={props.theme === 'dark' ? 'sun' : 'moon'} />
               <span class="menu-label">{props.theme === 'dark' ? 'Light mode' : 'Dark mode'}</span>
             </button>
+            {user && (
+              <button type="button" class="menu-item" onClick={signOut}>
+                <Icon name="leave" />
+                <span class="menu-label">{signOutFailed ? 'Could not sign out, try again' : 'Sign out'}</span>
+              </button>
+            )}
             {info && <p class="menu-note">Skein {info.version}</p>}
           </div>
         )}

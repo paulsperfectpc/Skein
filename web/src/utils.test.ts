@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { renderMarkdownSafe } from './utils.ts';
+import { keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
 
 const html = (md: string) => renderMarkdownSafe(md).replace(/\n/g, '');
 
@@ -33,4 +33,16 @@ test('nothing an agent writes becomes markup', () => {
 
 test('a link to a file on the agent\'s computer shows its name only', () => {
   assert.match(renderMarkdownSafe('Made [a.txt](file:///Users/x/a.txt#L4).'), /Made <code>a\.txt<\/code>\./);
+});
+
+test('codes and keys are accepted however people type them', () => {
+  assert.equal(tidyCode(' k7qp 2m9x4r8n\n'), 'K7QP-2M9X-4R8N');
+  assert.equal(tidyCode('KOIL'), 'K011');
+  assert.equal(tidyCode(''), '');
+  assert.equal(keyEnd('SKN-RK-AB12-CD3'), 'B12CD3');
+  assert.equal(keyEnd('b12-cd3 '), 'B12CD3');
+  assert.equal(waitText(20), 'a minute');
+  assert.equal(waitText(61), '2 minutes');
+  assert.equal(waitText(3600), 'an hour');
+  assert.equal(waitText(7201), '3 hours');
 });

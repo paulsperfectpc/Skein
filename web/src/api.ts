@@ -43,6 +43,8 @@ import type {
   WireConfig,
   WireTier,
   WsEnvelope,
+  SetupSecrets,
+  UserSummary,
 } from './types';
 import { getInvite, isGuestPage } from './guest';
 import { normalizeHandle } from './utils';
@@ -90,6 +92,9 @@ export function setStoredAuth(apiKey: string, deviceFp: string): void {
   }
 }
 
+/** An account replaces the key this browser may have kept. Both at once would make signing out useless. */
+export const forgetKey = () => setStoredAuth('', getStoredAuth().deviceFp);
+
 function buildHeaders(extra?: Record<string, string>): HeadersInit {
   const headers: Record<string, string> = { ...(extra || {}) };
   if (isGuestPage) {
@@ -102,13 +107,16 @@ function buildHeaders(extra?: Record<string, string>): HeadersInit {
   return headers;
 }
 
+/** The sign-in page calls these itself and shows their errors. */
+const SIGN_IN_PATHS = /^\/api\/v1\/(auth|setup|info|me)\b/;
+
 /** Sends the caller's key, and tells the page when the Hub does not accept it. */
 async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(path, {
     ...init,
     headers: buildHeaders(init?.headers as Record<string, string>),
   });
-  if (!isGuestPage && res.status === 401) window.dispatchEvent(new Event('skein-key-needed'));
+  if (!isGuestPage && res.status === 401 && !SIGN_IN_PATHS.test(path)) window.dispatchEvent(new Event('skein-signed-out'));
   if (isGuestPage && res.status === 401) {
     const body = await res.clone().json().catch(() => ({}));
     window.dispatchEvent(
@@ -159,10 +167,22 @@ async function requestText(path: string): Promise<string> {
 
 const enc = encodeURIComponent;
 
+const post = <T>(path: string, body: unknown) => requestJson<T>(path, { method: 'POST', body: JSON.stringify(body) });
+
 export const api = {
   // 5.1 System & Info
   health: () => requestJson<HealthResponse>('/healthz'),
   info: () => requestJson<HubInfo>('/api/v1/info'),
+
+  // Setup and sign-in. The Hub keeps the session in a cookie this page cannot read.
+  setupClaim: (code: string) => post<{ ok: boolean }>('/api/v1/setup/claim', { code }),
+  setupSecrets: () => post<SetupSecrets>('/api/v1/setup/secrets', {}),
+  setupFinish: (body: { recovery_key_end: string; name: string; password: string }) =>
+    post<{ user: UserSummary }>('/api/v1/setup/finish', body),
+  signIn: (name: string, password: string) => post<{ user: UserSummary }>('/api/v1/auth/password', { name, password }),
+  signInBackup: (password: string) => post<{ user: UserSummary }>('/api/v1/auth/backup', { password }),
+  signOut: () => post<void>('/api/v1/auth/sign-out', {}),
+  me: () => requestJson<{ user: UserSummary }>('/api/v1/me'),
 
   // 5.2 Projects & Sprints
   listProjects: () => requestJson<{ projects: Project[] }>('/api/v1/projects'),

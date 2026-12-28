@@ -54,6 +54,29 @@ export interface HubInfo {
   scratch_used_bytes: number;
   byom_provider: string;
   byom_model: string;
+  /** Missing on a Hub from before accounts. Signed out, only this and the version are sent. */
+  auth?: AuthInfo;
+}
+
+export interface AuthInfo {
+  state: 'setup' | 'signed_out' | 'signed_in';
+  /** Signing in with name and password is allowed. */
+  password: boolean;
+  public_hub: boolean;
+  providers: { id: string; name: string; mode: 'oauth' | 'device' }[];
+}
+
+export interface UserSummary {
+  id: string;
+  name: string;
+  role: 'owner' | 'member' | 'backup';
+  identities: { provider: string; label: string }[];
+  has_password: boolean;
+}
+
+export interface SetupSecrets {
+  backup_password: string;
+  recovery_key: string;
 }
 
 export interface Project {

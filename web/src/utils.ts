@@ -440,3 +440,18 @@ export function store(key: string, value: string): void {
     // Ignore storage quota errors
   }
 }
+
+/** A code as the Hub prints it (K7QP-2M9X-4R8N), however it was typed. Its alphabet has no O, I or L. */
+export function tidyCode(typed: string): string {
+  const plain = typed.toUpperCase().replace(/[^0-9A-Z]/g, '').replace(/O/g, '0').replace(/[IL]/g, '1');
+  return plain.match(/.{1,4}/g)?.join('-') || '';
+}
+
+/** The last 6 characters of a key, without hyphens. */
+export const keyEnd = (key: string) => key.replace(/[^0-9a-z]/gi, '').slice(-6).toUpperCase();
+
+export function waitText(seconds: number): string {
+  if (seconds < 60) return 'a minute';
+  const minutes = Math.ceil(seconds / 60);
+  return minutes < 60 ? `${minutes} minutes` : minutes < 120 ? 'an hour' : `${Math.ceil(minutes / 60)} hours`;
+}

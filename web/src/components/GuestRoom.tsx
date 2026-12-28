@@ -4,6 +4,7 @@ import { ApiError, api } from '../api';
 import { expiresIn, findInvite, getInvite, setGuest, setInvite } from '../guest';
 import type { GuestSession } from '../types';
 import { copyText } from '../utils';
+import { GatePage } from './Gate';
 import { Dialog, DialogHeader } from './ui';
 
 /** Everything under /join: asks for a key if there is none, then opens the one shared project. */
@@ -55,7 +56,7 @@ export function GuestRoom() {
   if (session) return <App />;
 
   return (
-    <main class="guest-gate">
+    <GatePage>
       <form
         class="card"
         onSubmit={(e) => {
@@ -87,7 +88,7 @@ export function GuestRoom() {
           {busy ? 'Joining…' : 'Join'}
         </button>
       </form>
-    </main>
+    </GatePage>
   );
 }
 

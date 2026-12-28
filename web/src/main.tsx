@@ -1,7 +1,7 @@
 import { render } from 'preact';
 import { App } from './App';
+import { Gate } from './components/Gate';
 import { GuestRoom } from './components/GuestRoom';
-import { KeyGate } from './components/KeyGate';
 import { isGuestPage } from './guest';
 import './styles.css';
 
@@ -11,9 +11,7 @@ if (root) {
     isGuestPage ? (
       <GuestRoom />
     ) : (
-      <KeyGate>
-        <App />
-      </KeyGate>
+      <Gate>{(user) => <App user={user} />}</Gate>
     ),
     root
   );
