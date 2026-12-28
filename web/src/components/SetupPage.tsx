@@ -3,6 +3,7 @@ import { ApiError, api } from '../api';
 import type { SetupSecrets, UserSummary } from '../types';
 import { keyEnd, saveAsFile, tidyCode } from '../utils';
 import { GatePage, PasswordField, signInError } from './Gate';
+import { RestoreForm } from './RestoreForm';
 import { Secret } from './ui';
 
 /** Set while this tab may go on without the code. The keys themselves are never stored. */
@@ -14,6 +15,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
   const [code, setCode] = useState('');
   const [keys, setKeys] = useState<SetupSecrets | null>(null);
   const [replaced, setReplaced] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [end, setEnd] = useState('');
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
@@ -83,6 +85,28 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
   }
 
   const ready = step === 1 ? code.trim() : step === 2 ? end.trim() : name.trim() && password.length >= 12;
+
+  const expired = () => {
+    sessionStorage.removeItem(CLAIMED);
+    setRestoring(false);
+    setStep(1);
+    setError('The setup has expired, so the Hub asks for the code again.');
+  };
+
+  if (restoring)
+    return (
+      <GatePage part="restore">
+        <RestoreForm
+          recoveryKeyEnd={keyEnd(end)}
+          onBack={() => setRestoring(false)}
+          onExpired={expired}
+          onDone={(user) => {
+            sessionStorage.removeItem(CLAIMED);
+            onDone(user);
+          }}
+        />
+      </GatePage>
+    );
 
   return (
     <GatePage part={step}>
@@ -189,9 +213,14 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
           {busy ? 'One moment…' : step === 3 ? 'Finish setup' : 'Continue'}
         </button>
         {step === 3 && (
-          <button type="button" class="btn btn-sm btn-ghost" onClick={() => setStep(2)}>
-            Back to the two keys
-          </button>
+          <>
+            <button type="button" class="btn" disabled={busy} onClick={() => setRestoring(true)}>
+              Restore from a backup instead
+            </button>
+            <button type="button" class="btn btn-sm btn-ghost" onClick={() => setStep(2)}>
+              Back to the two keys
+            </button>
+          </>
         )}
       </form>
     </GatePage>

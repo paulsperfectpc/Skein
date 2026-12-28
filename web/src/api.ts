@@ -1,4 +1,5 @@
 import type {
+  BackupContents,
   AccessChange,
   AccessSettings,
   AgentRuntime,
@@ -195,6 +196,18 @@ export const api = {
   setupSecrets: () => post<SetupSecrets>('/api/v1/setup/secrets', {}),
   setupFinish: (body: { recovery_key_end: string; name: string; password: string }) =>
     post<{ user: UserSummary }>('/api/v1/setup/finish', body),
+  // A new Hub from a full backup. The file goes up in pieces, and a piece may be sent twice.
+  restoreBegin: (body: { recovery_key_end: string; password: string }) =>
+    post<{ piece_bytes: number }>('/api/v1/setup/restore', body),
+  restorePiece: (number: number, part: Blob) =>
+    requestJson<{ next: number; complete: boolean; contents: BackupContents | null }>(`/api/v1/setup/restore/${number}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: part,
+    }),
+  restoreFinish: () =>
+    post<{ user: UserSummary; contents: BackupContents; missing_files: string[] }>('/api/v1/setup/restore/finish', {}),
+  createBackup: (password: string) => post<{ url: string; contents: BackupContents }>('/api/v1/backup', { password }),
   signIn: (name: string, password: string) => post<{ user: UserSummary }>('/api/v1/auth/password', { name, password }),
   signInBackup: (password: string) => post<{ user: UserSummary }>('/api/v1/auth/backup', { password }),
   signOut: () => post<void>('/api/v1/auth/sign-out', {}),

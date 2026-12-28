@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import type { EncryptionStatus, UserSummary } from '../types';
-import { formatTimeAgo, saveAsFile } from '../utils';
+import type { BackupContents, EncryptionStatus, UserSummary } from '../types';
+import { backupContents, formatTimeAgo, saveAsFile } from '../utils';
 import { PasswordField, signInError } from './Gate';
 import { ConfirmButton, Secret } from './ui';
 
@@ -132,6 +132,8 @@ export function EncryptionPanel({ user, onImportedProject, onNotify }: Encryptio
         )}
       </section>
 
+      <FullBackup />
+
       <section class="card stack">
         <div>
           <h2 class="card-title">Take your data with you</h2>
@@ -175,5 +177,65 @@ export function EncryptionPanel({ user, onImportedProject, onNotify }: Encryptio
         </div>
       </section>
     </>
+  );
+}
+
+/** Everything in one sealed file, to move to a new Hub or to keep. */
+function FullBackup() {
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [made, setMade] = useState<BackupContents | null>(null);
+
+  async function create(e: Event) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    setMade(null);
+    try {
+      const { url, contents } = await api.createBackup(password);
+      // The browser saves it by itself, so the file can be larger than the memory of this tab.
+      Object.assign(document.createElement('a'), { href: url, download: '' }).click();
+      setPassword('');
+      setMade(contents);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'That did not work. Try again.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section class="card">
+      <form class="stack" onSubmit={create}>
+        <div>
+          <h2 class="card-title">Full backup</h2>
+          <p class="card-subtitle">
+            One encrypted file with all people, projects, chats, memories, files and settings. You can restore it when
+            you set up a new, empty Hub.
+          </p>
+          <p class="card-subtitle">
+            Keys are not in it. On the new Hub you connect your computers again, send new guest links, and enter the
+            secrets for sign-in, the AI model and mail again.
+          </p>
+        </div>
+        <PasswordField id="backup-file-password" label="Password for this file" value={password} onInput={setPassword} fresh />
+        <p class="quiet">Keep the password safe. Without it nobody can open the file, and nobody can reset it.</p>
+        {error && (
+          <div class="warning-banner" role="alert">
+            {error}
+          </div>
+        )}
+        {made && (
+          <p role="status">
+            The download has started: {backupContents(made)}.
+            {made.waiting_notes > 0 && ` ${made.waiting_notes} notes are still waiting for the AI model and stay on this Hub.`}
+          </p>
+        )}
+        <button type="submit" class="btn btn-primary form-save" disabled={busy || password.length < 12}>
+          {busy ? 'One moment…' : 'Create backup'}
+        </button>
+      </form>
+    </section>
   );
 }

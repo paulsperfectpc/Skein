@@ -35,7 +35,7 @@ use crate::server::{authorize_at, err_500, guest_scratch_room, Body as Checked, 
 /// How long a file waits for the ones before it. Cloudflare gives up on an answer after 100 seconds.
 const WAIT: Duration = Duration::from_secs(60);
 /// How long the other side may do nothing while it holds one of the places.
-const STALLED: Duration = Duration::from_secs(60);
+pub(crate) const STALLED: Duration = Duration::from_secs(60);
 /// The slowest pace for a whole file, in bytes a second. Otherwise one byte a minute keeps a place for good.
 const SLOWEST: u64 = 100_000;
 const PIECE: usize = 64 * 1024;
@@ -55,7 +55,7 @@ impl Transfers {
         Self { max_file, large: Semaphore::new(1), small: Semaphore::new(SHARES as usize) }
     }
 
-    async fn place(&self, bytes: u64) -> Result<SemaphorePermit<'_>, ApiErr> {
+    pub(crate) async fn place(&self, bytes: u64) -> Result<SemaphorePermit<'_>, ApiErr> {
         let small = self.max_file / 4;
         let place = if bytes > small {
             timeout(WAIT, self.large.acquire()).await

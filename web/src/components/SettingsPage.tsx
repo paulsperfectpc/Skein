@@ -128,7 +128,7 @@ const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; 
     { id: 'people', label: 'People' },
     { id: 'sign-in', label: 'Sign-in' },
     { id: 'access', label: 'Access from outside' },
-    { id: 'encryption', label: 'Encryption' },
+    { id: 'encryption', label: 'Backup and keys' },
     { id: 'computers', label: 'Computers' },
     { id: 'memory', label: 'Memory model' },
     { id: 'storage', label: 'Storage' },

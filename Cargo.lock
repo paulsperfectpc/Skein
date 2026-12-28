@@ -4306,6 +4306,7 @@ dependencies = [
  "tiktoken-rs",
  "toml 0.8.23",
  "uuid",
+ "zstd",
 ]
 
 [[package]]

@@ -6,6 +6,7 @@ pub mod auth_routes;
 pub mod background;
 pub mod byom;
 pub mod files;
+pub mod full_backup;
 pub(crate) mod guest;
 pub mod mcp_http;
 pub(crate) mod meaning;

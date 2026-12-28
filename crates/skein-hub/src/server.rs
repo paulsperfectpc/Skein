@@ -46,6 +46,7 @@ use skein_core::{
 
 use crate::byom::{format_session_start_context, ByomWorker};
 use crate::files::{self, Packed, Transfers};
+use crate::full_backup::FullBackups;
 use crate::guest::{self, api_err, cap_tier, guest_name, is_guest, ApiErr, Relay};
 use crate::nats_bus::NatsBus;
 
@@ -63,6 +64,7 @@ pub struct HubState {
     pub presence: RwLock<HashMap<(String, String), PresenceEntry>>,
     pub scratch_max_bytes: RwLock<u64>,
     pub(crate) transfers: Transfers,
+    pub(crate) full_backup: FullBackups,
     pub scratch_ttl_secs: RwLock<u64>,
     pub data_dir: PathBuf,
     pub key_dir: PathBuf,
@@ -122,6 +124,7 @@ impl HubState {
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             transfers: Transfers::new(max_file_bytes),
+            full_backup: FullBackups::new(&data_dir, &scratch_dir),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
             data_dir,
             key_dir,
@@ -554,6 +557,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .merge(crate::auth_routes::auth_router())
         .merge(crate::project_import::router())
         .merge(crate::background::background_router())
+        .merge(crate::full_backup::full_backup_router())
         // Core-Unified Access Shield & Cloudflare Security API Controls (Self-Host + Skein Cloud)
         .merge(crate::access_shield::access_router())
         // v3.0 Phase 3 (Remote Runner WebSocket, SMTP Email Invites, File-Overlap Warnings, Streamer Viewer)
