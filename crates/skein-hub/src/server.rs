@@ -1093,13 +1093,13 @@ async fn post_message(
 
     let effective_tier = cap_tier(&ctx, req.tier.unwrap_or(wire_cfg.default_tier));
     let raw_tok = count_tokens(&req.text);
-    let mut breaker_key = req.sender.clone();
-    if is_guest(&ctx) {
-        // A guest cannot claim to be the human host, or dodge the breaker by changing names.
-        req.sender = guest_name(&ctx, &req.sender);
-        req.sender_type = "guest".to_string();
-        breaker_key = ctx.user_id.clone();
-    }
+    // A guest cannot claim to be the human host, or dodge the breaker by changing names.
+    let breaker_key = if is_guest(&ctx) { ctx.user_id.clone() } else { req.sender.clone() };
+    let (sender, sender_type, person) =
+        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &req.sender, &req.sender_type);
+    req.sender = sender;
+    req.sender_type = sender_type;
+    req.sender_agent_id = person.or(req.sender_agent_id.filter(|id| !id.starts_with("user:") && !id.starts_with("guest:")));
 
     // Circuit breaker for agent traffic
     if req.sender_type != "human" {
@@ -1373,19 +1373,16 @@ async fn sse_events(
 ) -> std::result::Result<Sse<impl Stream<Item = std::result::Result<SseEvent, Infallible>>>, ApiErr> {
     let path = format!("/api/v1/projects/{project}/events");
     authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let guest_token = guest::header_token(&headers).map(str::to_string);
     let mut rx = state.events_tx.subscribe();
     let stream = async_stream::stream! {
         yield Ok(SseEvent::default().event("connected").data(json!({"project": project}).to_string()));
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    if let Some(token) = &guest_token {
-                        match guest::relay(&state, token, &project, &ev) {
-                            Relay::Send => {}
-                            Relay::Skip => continue,
-                            Relay::Close => break,
-                        }
+                    match guest::relay(&state, &headers, Some(&project), &ev) {
+                        Relay::Send => {}
+                        Relay::Skip => continue,
+                        Relay::Close => break,
                     }
                     if ev.project == project || ev.project == "global" {
                         let data = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".to_string());
@@ -2836,10 +2833,9 @@ async fn ws_handler(
     let headers = ws_auth_headers(headers, &sec);
     let project = guest.map(|g| g.0 .0.project.clone()).or(q.project);
     let ctx = authorize(&state, &headers, &Method::GET, "/ws", b"", project.as_deref(), false)?;
-    let guest_token = guest::header_token(&headers).map(str::to_string);
     Ok(ws
         .protocols([WS_PROTOCOL])
-        .on_upgrade(move |socket| handle_ws(socket, state, project, ctx, guest_token)))
+        .on_upgrade(move |socket| handle_ws(socket, state, project, ctx, headers)))
 }
 
 async fn handle_ws(
@@ -2847,7 +2843,7 @@ async fn handle_ws(
     state: Arc<HubState>,
     project_filter: Option<String>,
     ctx: IdentityContext,
-    guest_token: Option<String>,
+    headers: HeaderMap,
 ) {
     let mut rx = state.events_tx.subscribe();
     let mut recheck = tokio::time::interval(Duration::from_secs(20));
@@ -2855,8 +2851,8 @@ async fn handle_ws(
     let mut cf_keepalive = tokio::time::interval(Duration::from_secs(30));
     cf_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Send initial metrics snapshot immediately so IDE widgets / dashboard render in <5ms
-    if let (None, Ok(m)) = (&guest_token, global_metrics(&state)) {
-        if ctx.is_admin {
+    if ctx.is_admin {
+        if let Ok(m) = global_metrics(&state) {
             let init = WsEvent {
                 event_type: "metrics".to_string(),
                 project: "global".to_string(),
@@ -2877,12 +2873,10 @@ async fn handle_ws(
             res = rx.recv() => {
                 match res {
                     Ok(ev) => {
-                        if let Some(token) = &guest_token {
-                            match guest::relay(&state, token, project_filter.as_deref().unwrap_or_default(), &ev) {
-                                Relay::Send => {}
-                                Relay::Skip => continue,
-                                Relay::Close => break,
-                            }
+                        match guest::relay(&state, &headers, project_filter.as_deref(), &ev) {
+                            Relay::Send => {}
+                            Relay::Skip => continue,
+                            Relay::Close => break,
                         }
                         if ev.project != "global"
                             && (project_filter.as_ref().is_some_and(|p| ev.project != *p)
@@ -2900,9 +2894,9 @@ async fn handle_ws(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            // Drops an expired guest even when nothing is happening in the project.
-            _ = recheck.tick(), if guest_token.is_some() => {
-                if guest::authenticate(&state, guest_token.as_deref().unwrap_or_default(), false).is_err() {
+            // Drops an expired sign-in or invite even when nothing is happening in the project.
+            _ = recheck.tick() => {
+                if guest::is_gone(&state, &headers) {
                     break;
                 }
             }

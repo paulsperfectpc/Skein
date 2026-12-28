@@ -658,7 +658,7 @@ async fn setup_finish(
             if e.to_string().contains("ERR:ALREADY_SET_UP") {
                 api_err(StatusCode::CONFLICT, "ERR:ALREADY_SET_UP", "already set up")
             } else {
-                err_500(e)
+                name_err(e)
             }
         })?;
 
@@ -861,6 +861,27 @@ async fn issue_session_response(
     Ok(resp)
 }
 
+/// Every live connection looks up its rights on each event, so any event closes the ended ones.
+fn sessions_ended(state: &HubState) {
+    state.emit_event("sessions_updated", "global", json!({}));
+}
+
+/// `409 ERR:NAME_TAKEN` for a name someone else has, `500` for the rest.
+fn name_err(e: anyhow::Error) -> ApiErr {
+    if e.to_string().contains("ERR:NAME_TAKEN") {
+        return api_err(StatusCode::CONFLICT, "ERR:NAME_TAKEN", "that name is already in use on this Hub");
+    }
+    err_500(e)
+}
+
+/// Adds the invite's project to an account and remembers which invite it was.
+fn join_project(state: &HubState, inv: &skein_core::types::InviteRecord, user_id: &str) -> anyhow::Result<()> {
+    state.db.upsert_project_member(&inv.project, user_id, &inv.scopes, &inv.created_by)?;
+    state.db.record_invite_use(&inv.id, user_id)?;
+    state.emit_event("people_updated", "global", json!({}));
+    Ok(())
+}
+
 async fn auth_sign_out(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -868,6 +889,7 @@ async fn auth_sign_out(
 ) -> Result<Response, ApiErr> {
     if let Some((_user, sid)) = authenticate_session_cookie(&state, &headers, &Method::POST, false)? {
         let _ = state.db.revoke_web_session(&sid);
+        sessions_ended(&state);
     }
     let caller = caller.map(|c| c.0).unwrap_or_default();
     let https = is_https_req(&headers, Some(&caller), &state);
@@ -913,7 +935,7 @@ async fn patch_me(
     let updated = state
         .db
         .update_user_name(&user.id, name)
-        .map_err(err_500)?
+        .map_err(name_err)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "user not found"))?;
     Ok(Json(json!({ "user": updated })))
 }
@@ -1006,6 +1028,7 @@ async fn revoke_one_my_session(
     if !removed {
         return Err(api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "session not found"));
     }
+    sessions_ended(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1018,6 +1041,7 @@ async fn revoke_other_my_sessions(
         .db
         .revoke_other_user_sessions(&user.id, &sid)
         .map_err(err_500)?;
+    sessions_ended(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1442,7 +1466,7 @@ async fn oauth_callback(
                 } else {
                     inv.label.clone()
                 };
-                let Ok(created) = state.db.create_member_user(&display, "") else {
+                let Ok(created) = state.db.create_member_user_with_free_name(&display) else {
                     return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
                 };
                 if state
@@ -1456,10 +1480,9 @@ async fn oauth_callback(
             }
             Err(_) => return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response(),
         };
-        let _ = state
-            .db
-            .upsert_project_member(&inv.project, &user_rec.id, &inv.scopes, &inv.created_by);
-        state.emit_event("people_updated", "global", json!({}));
+        if join_project(&state, &inv, &user_rec.id).is_err() {
+            return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
+        }
         return complete_oauth_redirect(&state, &headers, &caller, &user_rec.id, &flow.return_to)
             .await;
     }
@@ -1901,7 +1924,7 @@ async fn github_device_poll(
             let rec = match state.db.find_user_by_identity("github", &subject).map_err(err_500)? {
                 Some(u) => u,
                 None => {
-                    let created = state.db.create_member_user(&label, "").map_err(err_500)?;
+                    let created = state.db.create_member_user_with_free_name(&label).map_err(err_500)?;
                     state
                         .db
                         .link_user_identity(&created.id, "github", &subject, &label)
@@ -1909,10 +1932,7 @@ async fn github_device_poll(
                     created
                 }
             };
-            state
-                .db
-                .upsert_project_member(&inv.project, &rec.id, &inv.scopes, &inv.created_by)
-                .map_err(err_500)?;
+            join_project(&state, &inv, &rec.id).map_err(err_500)?;
             let user = state.db.get_user_summary(&rec.id).map_err(err_500)?.unwrap();
             return issue_session_response(&state, &headers, &caller, &user, "auth.github_device_invite").await;
         }
@@ -1996,7 +2016,10 @@ async fn delete_person(
 #[derive(Deserialize)]
 struct AcceptInvitePasswordRequest {
     token: String,
+    // Not needed when someone who already has an account adds a project.
+    #[serde(default)]
     name: String,
+    #[serde(default)]
     password: String,
 }
 
@@ -2014,6 +2037,20 @@ async fn accept_invite_password(
         )
             .into_response());
     }
+    let open_invite = |count_use: bool| {
+        crate::guest::authenticate(&state, &req.token, count_use).inspect_err(|_| {
+            let _ = state.access_shield.record_auth_failure(caller.ip);
+        })
+    };
+    if let Some((user, _)) = authenticate_session_cookie(&state, &headers, &Method::POST, false)? {
+        // The owner can open every project already, so their invite stays unused.
+        let inv = open_invite(user.role == "member")?;
+        if user.role == "member" {
+            join_project(&state, &inv, &user.id).map_err(err_500)?;
+        }
+        let user = state.db.get_user_summary(&user.id).map_err(err_500)?;
+        return Ok(Json(json!({ "user": user, "project": inv.project })).into_response());
+    }
     let name = req.name.trim();
     if name.is_empty() || name.chars().count() > 64 {
         return Err(api_err(
@@ -2030,20 +2067,15 @@ async fn accept_invite_password(
         ));
     }
 
-    let inv = match crate::guest::authenticate(&state, &req.token, true) {
-        Ok(i) => i,
-        Err(e) => {
-            let _ = state.access_shield.record_auth_failure(caller.ip);
-            return Err(e);
-        }
-    };
+    // Before the invite counts as used, so a taken name does not cost a one-time link.
+    open_invite(false)?;
+    if !state.db.is_name_free(name).map_err(err_500)? {
+        return Err(name_err(anyhow::anyhow!("ERR:NAME_TAKEN")));
+    }
+    let inv = open_invite(true)?;
     let pw_hash = hash_password(&req.password).map_err(err_500)?;
-    let rec = state.db.create_member_user(name, &pw_hash).map_err(err_500)?;
-    state
-        .db
-        .upsert_project_member(&inv.project, &rec.id, &inv.scopes, &inv.created_by)
-        .map_err(err_500)?;
-    state.emit_event("people_updated", "global", json!({}));
+    let rec = state.db.create_member_user(name, &pw_hash).map_err(name_err)?;
+    join_project(&state, &inv, &rec.id).map_err(err_500)?;
 
     let user = state.db.get_user_summary(&rec.id).map_err(err_500)?.unwrap();
     let device = device_label_from_headers(&headers);
@@ -2118,20 +2150,23 @@ async fn accept_invite_oauth(
 // Wave 2: Computers (`POST /api/v1/computers/code` + `skein login`)
 // =========================================================================
 
+/// Members manage their own computers; everything else on these routes is for the owner.
+fn signed_in_member(state: &HubState, headers: &HeaderMap, method: &Method) -> Result<Option<UserSummary>, ApiErr> {
+    Ok(authenticate_session_cookie(state, headers, method, false)?
+        .map(|(user, _)| user)
+        .filter(|u| u.role == "member"))
+}
+
 async fn create_computer_code(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Value>), ApiErr> {
-    let (_ctx, maybe_user) = require_owner_session_or_admin(
-        &state,
-        &headers,
-        &Method::POST,
-        "/api/v1/computers/code",
-        b"",
-    )?;
-    let owner_id = maybe_user
-        .map(|u| u.id)
-        .unwrap_or_else(|| "admin".to_string());
+    let owner_id = match signed_in_member(&state, &headers, &Method::POST)? {
+        Some(member) => member.id,
+        None => require_owner_session_or_admin(&state, &headers, &Method::POST, "/api/v1/computers/code", b"")?
+            .1
+            .map_or_else(|| "admin".to_string(), |u| u.id),
+    };
     let (code, ttl) = state
         .db
         .create_computer_code(&owner_id, COMPUTER_CODE_TTL_SECS)
@@ -2203,13 +2238,16 @@ async fn connect_computer(
         }
     };
 
-    let owner_name = state
-        .db
-        .get_user_summary(&owner_user_id)
-        .ok()
-        .flatten()
-        .map(|u| u.name)
-        .unwrap_or_else(|| "Owner".to_string());
+    let owner = state.db.get_user_summary(&owner_user_id).ok().flatten();
+    let is_member = owner.as_ref().is_some_and(|u| u.role == "member");
+    if is_member && state.db.is_fingerprint_taken(&req.device_fp, &owner_user_id).map_err(err_500)? {
+        return Err(api_err(
+            StatusCode::CONFLICT,
+            "ERR:COMPUTER_TAKEN",
+            "this computer is already connected by someone else; they have to remove it first",
+        ));
+    }
+    let owner_name = owner.map_or_else(|| "Owner".to_string(), |u| u.name);
     let (computer_id, runner_id, api_key, wake_key) = state
         .db
         .connect_computer(
@@ -2228,7 +2266,8 @@ async fn connect_computer(
     let (nats_url, nats_token) = {
         let cfg = state.config.read().unwrap();
         // Only hand out NATS connection details to local/LAN/Tailscale callers (NATS is never public!).
-        if is_local_or_tailscale_ip(caller.ip) && state.nats.is_some() {
+        // Nor to a member's computer: NATS knows no projects, its token opens every message.
+        if is_local_or_tailscale_ip(caller.ip) && state.nats.is_some() && !is_member {
             (Some(cfg.hub.nats_url.clone()), cfg.hub.nats_token.clone())
         } else {
             (None, None)
@@ -2267,8 +2306,11 @@ async fn list_computers(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
-    require_owner_session_or_admin(&state, &headers, &Method::GET, "/api/v1/computers", b"")?;
-    let computers = state.db.list_computers().map_err(err_500)?;
+    let member = signed_in_member(&state, &headers, &Method::GET)?;
+    if member.is_none() {
+        require_owner_session_or_admin(&state, &headers, &Method::GET, "/api/v1/computers", b"")?;
+    }
+    let computers = state.db.list_computers(member.as_ref().map(|u| u.id.as_str())).map_err(err_500)?;
     Ok(Json(json!({ "computers": computers })))
 }
 
@@ -2278,10 +2320,19 @@ async fn delete_computer(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiErr> {
     let path = format!("/api/v1/computers/{id}");
-    require_owner_session_or_admin(&state, &headers, &Method::DELETE, &path, b"")?;
+    let not_found = || api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "computer not found");
+    match signed_in_member(&state, &headers, &Method::DELETE)? {
+        Some(member) if state.db.computer_owner(&id).map_err(err_500)?.as_deref() != Some(member.id.as_str()) => {
+            return Err(not_found());
+        }
+        Some(_) => {}
+        None => {
+            require_owner_session_or_admin(&state, &headers, &Method::DELETE, &path, b"")?;
+        }
+    }
     let revoked = state.db.revoke_computer(&id).map_err(err_500)?;
     if !revoked {
-        return Err(api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "computer not found"));
+        return Err(not_found());
     }
     state.emit_event("computer_updated", "global", json!({ "removed": id }));
     Ok(StatusCode::NO_CONTENT)
@@ -2390,35 +2441,22 @@ async fn export_all_user_data(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     let maybe_session = authenticate_session_cookie(&state, &headers, &Method::GET, false)?;
-    let (allowed_slugs, can_read_memory_map): (Vec<String>, HashMap<String, bool>) =
-        if let Some((user, _)) = maybe_session {
-            if user.role == "owner" || user.role == "backup" {
-                let slugs = state.db.list_project_slugs().map_err(err_500)?;
-                let map = slugs.iter().map(|s| (s.clone(), true)).collect();
-                (slugs, map)
-            } else {
-                let mems = state
-                    .db
-                    .list_user_project_memberships(&user.id)
-                    .map_err(err_500)?;
-                let slugs = mems.iter().map(|m| m.slug.clone()).collect();
-                let map = mems
-                    .into_iter()
-                    .map(|m| (m.slug, m.scopes.can_read_memory))
-                    .collect();
-                (slugs, map)
+    let projects: Vec<(String, Option<InviteScopes>)> = match maybe_session {
+        Some((user, _)) if user.role == "member" => {
+            user.projects.into_iter().map(|m| (m.slug, Some(m.scopes))).collect()
+        }
+        session => {
+            if session.is_none() {
+                authorize(&state, &headers, &Method::GET, "/api/v1/export", b"", None, true)?;
             }
-        } else {
-            authorize(&state, &headers, &Method::GET, "/api/v1/export", b"", None, true)?;
             let slugs = state.db.list_project_slugs().map_err(err_500)?;
-            let map = slugs.iter().map(|s| (s.clone(), true)).collect();
-            (slugs, map)
-        };
+            slugs.into_iter().map(|s| (s, None)).collect()
+        }
+    };
 
     let mut exported_projects = Vec::new();
-    for slug in allowed_slugs {
-        let include_mem = can_read_memory_map.get(&slug).copied().unwrap_or(false);
-        if let Ok(bundle) = build_project_export(&state, &slug, include_mem) {
+    for (slug, scopes) in projects {
+        if let Ok(bundle) = build_project_export(&state, &slug, scopes.as_ref()) {
             exported_projects.push(bundle);
         }
     }
@@ -2433,32 +2471,12 @@ async fn export_one_project(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<Extension<crate::guest::Guest>>,
 ) -> Result<Json<Value>, ApiErr> {
     let path = format!("/api/v1/projects/{project}/export");
-    let include_mem = if let Some((user, _)) =
-        authenticate_session_cookie(&state, &headers, &Method::GET, false)?
-    {
-        if user.role == "owner" || user.role == "backup" {
-            true
-        } else {
-            let Some(scopes) = state
-                .db
-                .get_project_member_scopes(&project, &user.id)
-                .map_err(err_500)?
-            else {
-                return Err(api_err(
-                    StatusCode::FORBIDDEN,
-                    "ERR:PROJECT_FORBIDDEN",
-                    "no access to this project",
-                ));
-            };
-            scopes.can_read_memory
-        }
-    } else {
-        authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-        true
-    };
-    let bundle = build_project_export(&state, &project, include_mem).map_err(err_500)?;
+    authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let scopes = guest.as_ref().map(|g| &g.0 .0.scopes);
+    let bundle = build_project_export(&state, &project, scopes).map_err(err_500)?;
     Ok(Json(json!({
         "schema": "skein.export.v1",
         "exported_at": Utc::now().to_rfc3339(),
@@ -2466,11 +2484,25 @@ async fn export_one_project(
     })))
 }
 
-fn build_project_export(state: &HubState, project: &str, include_memory: bool) -> anyhow::Result<Value> {
+/// `scopes` limits the export to what an invited person may read; `None` is the owner.
+fn build_project_export(state: &HubState, project: &str, scopes: Option<&InviteScopes>) -> anyhow::Result<Value> {
+    let may = |allowed: fn(&InviteScopes) -> bool| scopes.is_none_or(allowed);
     let mut meta = state.db.export_project_metadata(project)?;
-    let messages = state.messages_filtered(project, None, 0, None, Some("all"), None, 2000)?;
-    meta["messages"] = json!(messages);
-    if include_memory {
+    for (part, allowed) in [
+        ("settings", may(|_| false)),
+        ("tasks", may(|s| s.can_read_board || s.can_claim_tasks)),
+        ("plans", may(|s| s.can_read_plans)),
+        ("skills", may(|s| s.can_view_skills)),
+        ("files", may(|s| s.can_use_scratch)),
+    ] {
+        if !allowed {
+            meta.as_object_mut().map(|m| m.remove(part));
+        }
+    }
+    if may(|s| s.can_read_board) {
+        meta["messages"] = json!(state.messages_filtered(project, None, 0, None, Some("all"), None, 2000)?);
+    }
+    if may(|s| s.can_read_memory) {
         meta["memory"] = json!({
             "sessions": state.sessions(project, 500)?,
             "prompts": state.prompts(project, None, 1000)?,

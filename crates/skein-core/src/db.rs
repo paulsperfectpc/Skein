@@ -530,6 +530,7 @@ impl SkeinDb {
         )
     }
 
+    /// `sender_agent_id` says who really sent it: an agent id, or `user:<id>` / `guest:<id>` for a person.
     #[allow(clippy::too_many_arguments)]
     pub fn insert_message_v3(
         &self,
@@ -619,6 +620,15 @@ impl SkeinDb {
         Ok(())
     }
 
+    /// `user:<id>` or `guest:<id>` of the person who wrote a message.
+    pub fn message_person(&self, message_id: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let said: Option<String> = conn
+            .query_row("SELECT sender_agent_id FROM messages WHERE id = ?1", params![message_id], |r| r.get(0))
+            .optional()?;
+        Ok(said.filter(|s| s.starts_with("user:") || s.starts_with("guest:")))
+    }
+
     pub fn get_message_audience(&self, project: &str, message_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().unwrap();
         conn.query_row(
@@ -666,12 +676,15 @@ impl SkeinDb {
         let said: String = r.get(4)?;
         let tier_s: String = r.get(10)?;
         let att_s: String = r.get(13)?;
+        let user_id = said.strip_prefix("user:").map(str::to_string);
+        let is_person = user_id.is_some() || said.starts_with("guest:");
         Ok(Message {
             id: r.get(0)?,
             project: r.get(1)?,
             sprint: r.get(2)?,
             sender: r.get(3)?,
-            sender_agent_id: if said.is_empty() { None } else { Some(said) },
+            sender_agent_id: (!said.is_empty() && !is_person).then_some(said),
+            user_id,
             sender_type: r.get(5)?,
             recipient: r.get(6)?,
             kind: r.get(7)?,
@@ -2541,21 +2554,24 @@ impl SkeinDb {
             )
             .optional()?;
 
+        drop(conn);
         if let Some((id, name, runtime, stored_fp, key_prefix, stored_key, projects, max_tier, allow_t3)) = found {
             if let Some(provided_fp) = device_fp.filter(|s| !s.is_empty()) {
                 if !stored_fp.is_empty() && stored_fp != provided_fp {
                     return Ok(None);
                 }
             }
+            // A member's computer opens what its person may open, whatever its own row says.
+            let member = self.member_by_api_key(api_key)?;
             let ctx = IdentityContext {
                 user_id: name,
                 device_id: Some(id),
                 device_fp: stored_fp,
                 key_fp: key_prefix,
                 agent_runtime: runtime,
-                allowed_projects: projects,
+                allow_t3: allow_t3 && member.is_none(),
+                allowed_projects: member.map_or(projects, |u| u.projects.into_iter().map(|p| p.slug).collect()),
                 max_tier,
-                allow_t3,
                 is_admin: false,
             };
             return Ok(Some((ctx, stored_key)));

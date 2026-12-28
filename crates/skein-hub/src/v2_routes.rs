@@ -189,9 +189,12 @@ async fn post_handshake(
     guest: Option<Extension<Guest>>,
     Json(mut req): Json<HandshakeRequest>,
 ) -> std::result::Result<Json<HandshakeResponse>, (StatusCode, Json<Value>)> {
-    let guest = guest.map(|g| g.0 .0);
+    let mut guest = guest.map(|g| g.0 .0);
     if req.project.trim().is_empty() {
         req.project = guest.as_ref().map_or("default", |g| g.project.as_str()).to_string();
+    }
+    if guest.is_none() {
+        guest = guest::member_guest(&state, &headers, &req.project)?.map(|g| g.0);
     }
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let sec_mode = state.config.read().unwrap().security.mode;
@@ -431,7 +434,7 @@ pub(crate) fn build_project_roster(state: &HubState, project: &str) -> Vec<Proje
 
 pub(crate) fn owner_key_from_guest(guest: Option<&Extension<Guest>>) -> String {
     match guest {
-        Some(Extension(Guest(inv))) => format!("guest:{}", inv.id),
+        Some(Extension(Guest(inv))) => guest::owner_key(inv),
         None => "host".to_string(),
     }
 }
@@ -1279,7 +1282,7 @@ async fn provision_runner_wake_key(
 async fn post_runner_heartbeat(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
-    Json(req): Json<RunnerHeartbeatRequest>,
+    Json(mut req): Json<RunnerHeartbeatRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(
@@ -1303,6 +1306,15 @@ async fn post_runner_heartbeat(
                 "code": "ERR:FORBIDDEN"
             })),
         ));
+    }
+    if let Some(user) = guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)? {
+        req.device_fp = ctx.device_fp.clone();
+        let mine = |slug: &str| user.projects.iter().any(|p| p.slug == slug);
+        if req.projects.iter().any(|p| p == "*") {
+            req.projects = user.projects.iter().map(|p| p.slug.clone()).collect();
+        }
+        req.projects.retain(|p| mine(p));
+        req.projects_meta.retain(|p| mine(&p.slug));
     }
     let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
     if !req.projects_meta.is_empty() {
@@ -1603,7 +1615,7 @@ async fn post_runner_conversation_status(
     Json(req): Json<RunnerConversationStatusRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let _ctx = authorize(
+    let ctx = authorize(
         &state,
         &headers,
         &Method::POST,
@@ -1612,6 +1624,8 @@ async fn post_runner_conversation_status(
         None,
         false,
     )?;
+    guest::member_guest(&state, &headers, &req.project)?;
+    guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)?;
     let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
     let updated = state
         .db
@@ -1953,26 +1967,19 @@ async fn post_send(
     let can_wake = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_wake_runners);
     let allow_memory = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_read_memory);
     let owner_key = owner_key_from_guest(guest.as_ref());
-    // For guests, the Hub authoritatively sets sender to the invite's label (guests cannot spoof or choose sender).
-    let sender = if let Some(Extension(Guest(inv))) = &guest {
-        inv.label.clone()
-    } else {
-        let raw_sender = req
-            .sender
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("User");
-        guest_name(&ctx, raw_sender)
+    let said = |v: &Option<String>, default: &str| {
+        v.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default).to_string()
     };
-    let sender_type = if is_guest(&ctx) {
-        "guest".to_string()
-    } else {
-        req.sender_type
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "human".to_string())
-    };
+    let (mut sender, sender_type, person) = guest::author(
+        &state,
+        &ctx,
+        guest.as_ref().map(|g| &*g.0 .0),
+        &said(&req.sender, "User"),
+        &said(&req.sender_type, "human"),
+    );
+    if let (Some(Extension(Guest(inv))), "guest") = (&guest, sender_type.as_str()) {
+        sender = inv.label.clone(); // this route shows a guest's plain name
+    }
 
     let roster = build_project_roster_for_owner(&state, &project, &owner_key);
     let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
@@ -2076,7 +2083,7 @@ async fn post_send(
                 &project,
                 &req.sprint,
                 &sender,
-                None,
+                person.as_deref(),
                 &sender_type,
                 &recipient_label,
                 "question",
@@ -2323,7 +2330,9 @@ async fn create_wake(
             Json(json!({"error": "wake prompt cannot be empty", "code": "ERR:BAD_WAKE"})),
         ));
     }
-    req.requested_by = guest_name(&ctx, &req.requested_by);
+    let (requested_by, sender_type, person) =
+        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &req.requested_by, "human");
+    req.requested_by = requested_by;
     if let Some(Extension(Guest(inv))) = &guest {
         req.post_to_board &= inv.scopes.can_post_board;
     }
@@ -2339,15 +2348,14 @@ async fn create_wake(
         let clean = redact_sensitive(&req.prompt);
         let tok = count_tokens(&clean);
         let wire_tier = state.config.read().unwrap().wire.default_tier;
-        let sender_type = if is_guest(&ctx) { "guest" } else { "human" };
         let stored = state
             .store_message(&project, &clean, |text| {
                 state.db.insert_message_v3(
                     &project,
                     &req.sprint,
                     &req.requested_by,
-                    None,
-                    sender_type,
+                    person.as_deref(),
+                    &sender_type,
                     &req.target_agent,
                     "question",
                     "WAKE",
@@ -2529,6 +2537,20 @@ async fn list_wakes(
     Ok(Json(json!({ "wakes": wakes })))
 }
 
+/// A wake sent to one computer must not be answered by another person's.
+fn check_wake_is_for(
+    state: &HubState,
+    project: &str,
+    id: &str,
+    runner_id: &str,
+) -> std::result::Result<(), (StatusCode, Json<Value>)> {
+    let wake = state.db.get_wake_request(project, id).map_err(err_500)?;
+    if wake.is_some_and(|w| !w.runner_id.is_empty() && w.runner_id != runner_id) {
+        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this wake was sent to another computer"));
+    }
+    Ok(())
+}
+
 async fn update_wake_status(
     State(state): State<Arc<HubState>>,
     Path((project, id)): Path<(String, String)>,
@@ -2538,6 +2560,9 @@ async fn update_wake_status(
     let path = format!("/api/v1/projects/{project}/wakes/{id}/status");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    if guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)?.is_some() {
+        check_wake_is_for(&state, &project, &id, &req.runner_id)?;
+    }
     if req.status.eq_ignore_ascii_case("running") {
         let claimed = state
             .db
@@ -2723,7 +2748,7 @@ async fn post_wake_activity(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/wakes/{id}/activity");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let _ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body_bytes, Some(&project), false)?;
     let Some(wake) = state.db.get_wake_request(&project, &id).map_err(err_500)? else {
         return Err(api_err(
             StatusCode::NOT_FOUND,
@@ -2731,6 +2756,7 @@ async fn post_wake_activity(
             format!("wake '{id}' not found"),
         ));
     };
+    guest::check_own_runner(&state, &headers, &ctx, &wake.runner_id)?;
     if req.steps.is_empty() {
         return Ok(Json(json!({ "ok": true, "count": 0 })));
     }
@@ -2826,8 +2852,7 @@ async fn get_wake_activity(
         ));
     };
     if let Some(Extension(Guest(inv))) = &guest {
-        let expected_owner = format!("guest:{}", inv.id);
-        if wake.owner_key != expected_owner {
+        if wake.owner_key != guest::owner_key(inv) {
             return Err(api_err(
                 StatusCode::FORBIDDEN,
                 "ERR:FORBIDDEN",

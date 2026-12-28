@@ -85,6 +85,13 @@ impl SkeinDb {
                 used_at       TEXT,
                 created_at    TEXT NOT NULL
             );
+
+            -- Whoever joined still knows the token, so removing a person must also end their invite.
+            CREATE TABLE IF NOT EXISTS invite_uses (
+                invite_id TEXT NOT NULL,
+                user_id   TEXT NOT NULL,
+                PRIMARY KEY (invite_id, user_id)
+            );
             "#,
         )?;
         // Also track reported per-project `can_edit` metadata on wake_runners (read-only mirror of runner.toml)
@@ -135,6 +142,7 @@ impl SkeinDb {
         if existing > 0 {
             bail!("ERR:ALREADY_SET_UP");
         }
+        ensure_name_free(&tx, owner_name, "")?;
         let now = Utc::now().to_rfc3339();
         let owner_id = format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let backup_id = format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
@@ -155,6 +163,7 @@ impl SkeinDb {
             role: "owner".to_string(),
             identities: Vec::new(),
             has_password: !owner_password_hash.is_empty(),
+            projects: Vec::new(),
         })
     }
 
@@ -166,6 +175,7 @@ impl SkeinDb {
         let now = Utc::now().to_rfc3339();
         let id = format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
         let conn = self.conn.lock().unwrap();
+        ensure_name_free(&conn, name, &id)?;
         conn.execute(
             "INSERT INTO users (id, name, role, password_hash, created_at, updated_at)
              VALUES (?1, ?2, 'member', ?3, ?4, ?4)",
@@ -180,6 +190,22 @@ impl SkeinDb {
             created_at: now.clone(),
             updated_at: now,
         })
+    }
+
+    /// For sign-in with a provider, where nobody is there to pick another name: "Robin", "Robin 2", …
+    pub fn create_member_user_with_free_name(&self, name: &str) -> Result<UserRecord> {
+        let mut n = 1;
+        loop {
+            let candidate = if n == 1 { name.trim().to_string() } else { format!("{} {n}", name.trim()) };
+            match self.create_member_user(&candidate, "") {
+                Err(e) if n < 1000 && e.to_string().contains("ERR:NAME_TAKEN") => n += 1,
+                other => return other,
+            }
+        }
+    }
+
+    pub fn is_name_free(&self, name: &str) -> Result<bool> {
+        Ok(ensure_name_free(&self.conn.lock().unwrap(), name, "").is_ok())
     }
 
     pub fn find_user_by_name_ci(&self, name: &str) -> Result<Option<UserRecord>> {
@@ -257,7 +283,9 @@ impl SkeinDb {
             return Ok(None);
         };
         let identities = self.list_user_identities(user_id)?;
+        let projects = if rec.role == "member" { self.list_user_project_memberships(user_id)? } else { Vec::new() };
         Ok(Some(UserSummary {
+            projects,
             id: rec.id,
             name: rec.name,
             role: rec.role,
@@ -270,6 +298,7 @@ impl SkeinDb {
         let now = Utc::now().to_rfc3339();
         {
             let conn = self.conn.lock().unwrap();
+            ensure_name_free(&conn, name, user_id)?;
             let n = conn.execute(
                 "UPDATE users SET name = ?2, updated_at = ?3 WHERE id = ?1 AND disabled_at IS NULL",
                 params![user_id, name.trim(), now],
@@ -314,6 +343,17 @@ impl SkeinDb {
         )?;
         tx.execute("DELETE FROM project_members WHERE user_id = ?1", params![user_id])?;
         tx.execute("DELETE FROM identities WHERE user_id = ?1", params![user_id])?;
+        revoke_left_over_invites(&tx, user_id, &now)?;
+        tx.execute(
+            "UPDATE wake_runners SET wake_key_enc = '', status = 'offline'
+             WHERE device_fp != '' AND device_fp IN (SELECT device_fp FROM devices WHERE owner_user_id = ?1)",
+            params![user_id],
+        )?;
+        tx.execute(
+            "UPDATE devices SET status = 'revoked', updated_at = ?2 WHERE owner_user_id = ?1",
+            params![user_id, now],
+        )?;
+        tx.execute("DELETE FROM computer_codes WHERE owner_user_id = ?1", params![user_id])?;
         tx.execute(
             "UPDATE users SET disabled_at = ?2, updated_at = ?2 WHERE id = ?1",
             params![user_id, now],
@@ -601,6 +641,47 @@ impl SkeinDb {
         Ok(())
     }
 
+    pub fn record_invite_use(&self, invite_id: &str, user_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO invite_uses (invite_id, user_id) VALUES (?1, ?2)",
+            params![invite_id, user_id],
+        )?;
+        Ok(())
+    }
+
+    /// The person behind a computer's key, if that person is a `member`.
+    pub fn member_by_api_key(&self, api_key: &str) -> Result<Option<UserSummary>> {
+        let id: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT u.id FROM devices d JOIN users u ON u.id = d.owner_user_id
+                 WHERE d.api_key_hash = ?1 AND d.status = 'approved' AND u.role = 'member'",
+                params![sha256_hex(api_key.as_bytes())],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map_or(Ok(None), |id| self.get_user_summary(&id))
+    }
+
+    pub fn is_api_key_approved(&self, api_key: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM devices WHERE api_key_hash = ?1 AND status = 'approved')",
+            params![sha256_hex(api_key.as_bytes())],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether this computer registered this worker, so one computer cannot act for another.
+    pub fn runner_belongs_to(&self, runner_id: &str, device_fp: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM wake_runners WHERE runner_id = ?1 AND device_fp = ?2 AND device_fp != '')",
+            params![runner_id, device_fp],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn get_project_member_scopes(
         &self,
         project: &str,
@@ -668,6 +749,7 @@ impl SkeinDb {
                     params![m.slug, user_id, sj, updated_by, now],
                 )?;
             }
+            revoke_left_over_invites(&tx, user_id, &now)?;
             tx.commit()?;
         }
         let people = self.list_people()?;
@@ -924,7 +1006,7 @@ impl SkeinDb {
         } else {
             device_fp.trim().to_string()
         };
-        let runner_id = format!("runner-{}", &fp[..fp.len().min(10)]);
+        let runner_id = runner_id_for(&fp);
         let now = Utc::now().to_rfc3339();
         let proj_slugs: Vec<String> = projects_meta.iter().map(|p| p.slug.clone()).collect();
         let proj_json = serde_json::to_string(&proj_slugs)?;
@@ -987,7 +1069,8 @@ impl SkeinDb {
         Ok((dev_id, runner_id, api_key, wake_key))
     }
 
-    pub fn list_computers(&self) -> Result<Vec<ComputerInfo>> {
+    /// Everyone's computers, or only those of one person.
+    pub fn list_computers(&self, owner_user_id: Option<&str>) -> Result<Vec<ComputerInfo>> {
         let now = Utc::now();
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1001,10 +1084,10 @@ impl SkeinDb {
              FROM devices d
              LEFT JOIN wake_runners r ON r.device_fp = d.device_fp AND d.device_fp != ''
              LEFT JOIN users u ON u.id = d.owner_user_id
-             WHERE d.status = 'approved'
+             WHERE d.status = 'approved' AND (?1 IS NULL OR d.owner_user_id = ?1)
              ORDER BY d.created_at DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![owner_user_id], |r| {
             let last_hb: Option<String> = r.get(5)?;
             let online = last_hb.as_deref().is_some_and(|ts| {
                 chrono::DateTime::parse_from_rfc3339(ts)
@@ -1044,6 +1127,33 @@ impl SkeinDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn computer_owner(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT owner_user_id FROM devices WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The computer names its own fingerprint, so a member could send the owner's and take over
+    /// that worker with everything it is sent. True when it already belongs to someone else.
+    pub fn is_fingerprint_taken(&self, device_fp: &str, owner_user_id: &str) -> Result<bool> {
+        let fp = device_fp.trim();
+        let runner_id = runner_id_for(fp);
+        Ok(!fp.is_empty()
+            && self.conn.lock().unwrap().query_row(
+                "SELECT EXISTS(SELECT 1 FROM devices
+                               WHERE device_fp = ?1 AND status = 'approved' AND owner_user_id != ?3)
+                     OR EXISTS(SELECT 1 FROM wake_runners r
+                               WHERE (r.device_fp = ?1 OR r.runner_id = ?2) AND r.wake_key_enc != ''
+                                 AND NOT EXISTS(SELECT 1 FROM devices d
+                                                WHERE d.device_fp = r.device_fp AND d.owner_user_id = ?3))",
+                params![fp, runner_id, owner_user_id],
+                |r| r.get(0),
+            )?)
     }
 
     pub fn update_runner_projects_meta(
@@ -1182,6 +1292,36 @@ impl SkeinDb {
     }
 }
 
+fn runner_id_for(device_fp: &str) -> String {
+    format!("runner-{}", device_fp.chars().take(10).collect::<String>())
+}
+
+/// Two people with the same name could write in each other's name, so names are unique ignoring case.
+fn ensure_name_free(conn: &rusqlite::Connection, name: &str, own_id: &str) -> Result<()> {
+    let wanted = name.trim().to_lowercase();
+    let mut stmt = conn.prepare("SELECT name FROM users WHERE disabled_at IS NULL AND id != ?1")?;
+    let taken = stmt
+        .query_map(params![own_id], |r| r.get::<_, String>(0))?
+        .filter_map(|r| r.ok())
+        .any(|n| n.trim().to_lowercase() == wanted);
+    if taken || wanted == "backup" {
+        bail!("ERR:NAME_TAKEN: that name is already in use on this Hub");
+    }
+    Ok(())
+}
+
+/// Ends every invite this person joined with, except for projects they are still in.
+fn revoke_left_over_invites(conn: &rusqlite::Connection, user_id: &str, now: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE project_invites SET revoked_at = ?2
+         WHERE revoked_at IS NULL
+           AND id IN (SELECT invite_id FROM invite_uses WHERE user_id = ?1)
+           AND project NOT IN (SELECT project FROM project_members WHERE user_id = ?1)",
+        params![user_id, now],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1252,11 +1392,11 @@ mod tests {
         assert!(api_key.starts_with("skn_"));
         assert!(wake_key.starts_with("skn_wk_"));
         assert!(runner_id.starts_with("runner-"));
-        let comps = db.list_computers().unwrap();
+        let comps = db.list_computers(None).unwrap();
         assert_eq!(comps.len(), 1);
         assert_eq!(comps[0].name, "MacBook Pro");
         assert!(!comps[0].projects[0].can_edit);
         assert!(db.revoke_computer(&dev_id).unwrap());
-        assert!(db.list_computers().unwrap().is_empty());
+        assert!(db.list_computers(None).unwrap().is_empty());
     }
 }

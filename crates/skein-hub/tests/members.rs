@@ -1,0 +1,189 @@
+//! People with an account: what they may open, who their messages are from, what their own computer
+//! may do, and that removing them ends all of it.
+
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{json, Value};
+use skein_core::{
+    auth::hash_password,
+    config::{SecurityMode, SkeinConfig},
+};
+use skein_hub::start_hub;
+
+struct Caller {
+    http: Client,
+    base: String,
+    header: (&'static str, String),
+}
+
+impl Caller {
+    async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        let mut req = self
+            .http
+            .request(Method::from_bytes(method.as_bytes()).unwrap(), format!("{}{path}", self.base))
+            .header(self.header.0, &self.header.1)
+            .header("Origin", &self.base);
+        if !body.is_null() {
+            req = req.json(&body);
+        }
+        let resp = req.send().await.unwrap();
+        (resp.status(), resp.json().await.unwrap_or(Value::Null))
+    }
+    async fn get(&self, path: &str) -> (StatusCode, Value) {
+        self.call("GET", path, Value::Null).await
+    }
+}
+
+#[tokio::test]
+async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
+    let tmp = std::env::temp_dir().join(format!("skein_members_{}", uuid::Uuid::new_v4()));
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.security.mode = SecurityMode::Strict;
+    cfg.memory.provider = "deterministic".to_string();
+    let hub = start_hub(cfg).await.expect("start hub");
+    let db = &hub.state.db;
+    let base = format!("http://{}", hub.addr);
+    let as_caller = |header, value: String| Caller { http: Client::new(), base: base.clone(), header: (header, value) };
+
+    let pw = hash_password("owner-test-password").unwrap();
+    assert!(db.create_owner_and_backup_users("backup", &pw, &pw).is_err(), "Backup is reserved");
+    let alex = db.create_owner_and_backup_users("Alex", &pw, &pw).unwrap();
+    let (_, token) = db.create_web_session(&alex.id, "test", "127.0.0.1").unwrap();
+    let owner = as_caller("Cookie", format!("skein_session={token}"));
+    for slug in ["garden", "secret"] {
+        assert!(owner.call("POST", "/api/v1/projects", json!({"slug": slug, "name": slug})).await.0.is_success());
+    }
+    let scopes = json!({"can_read_board": true, "can_post_board": true, "can_claim_tasks": true, "can_use_scratch": true,
+        "can_view_skills": true, "can_view_git": true, "can_read_plans": false, "can_read_memory": false, "can_wake_runners": true});
+    let invite = |project: &'static str| {
+        let (owner, scopes) = (&owner, scopes.clone());
+        async move {
+            let body = json!({"label": "Robin", "max_uses": 1, "scopes": scopes});
+            let (_, r) = owner.call("POST", &format!("/api/v1/projects/{project}/invites"), body).await;
+            r["token"].as_str().unwrap().to_string()
+        }
+    };
+
+    // Joining: a taken name does not use up the one-time link.
+    let link = invite("garden").await;
+    let nobody = as_caller("X-Test", "1".to_string());
+    for taken in ["alex", " ALEX ", "Backup"] {
+        let body = json!({"token": link, "name": taken, "password": "friend-test-password"});
+        let (status, r) = nobody.call("POST", "/api/v1/invites/accept", body).await;
+        assert_eq!((status, r["code"].as_str()), (StatusCode::CONFLICT, Some("ERR:NAME_TAKEN")), "{taken}");
+    }
+    let body = json!({"token": link, "name": "Robin", "password": "friend-test-password"});
+    let (status, joined) = nobody.call("POST", "/api/v1/invites/accept", body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(joined["user"]["projects"][0]["slug"], "garden");
+    let robin_id = joined["user"]["id"].as_str().unwrap().to_string();
+    let (_, token) = db.create_web_session(&robin_id, "test", "127.0.0.1").unwrap();
+    let robin = as_caller("Cookie", format!("skein_session={token}"));
+    assert_eq!(robin.call("PATCH", "/api/v1/me", json!({"name": "ALEX"})).await.0, StatusCode::CONFLICT);
+
+    // Their computer: not the owner's, no direct line to the message broker.
+    let owner_code = owner.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+    let owners = json!({"code": owner_code["code"], "name": "Studio", "device_fp": "aaaaaaaaaa11", "projects": [{"slug": "secret", "can_edit": false}]});
+    let (_, studio) = nobody.call("POST", "/api/v1/computers/connect", owners).await;
+    for stolen in ["aaaaaaaaaa11", "aaaaaaaaaa99"] {
+        let code = robin.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+        let body = json!({"code": code["code"], "name": "Studio", "device_fp": stolen});
+        assert_eq!(nobody.call("POST", "/api/v1/computers/connect", body).await.0, StatusCode::CONFLICT, "{stolen}");
+    }
+    let code = robin.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+    let body = json!({"code": code["code"], "name": "Laptop", "device_fp": "bbbbbbbbbb22"});
+    let (status, laptop) = nobody.call("POST", "/api/v1/computers/connect", body).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(laptop["nats_token"].is_null());
+    let (_, list) = robin.get("/api/v1/computers").await;
+    assert_eq!(list["computers"].as_array().unwrap().len(), 1, "only their own");
+    let studio_path = format!("/api/v1/computers/{}", studio["computer_id"].as_str().unwrap());
+    assert_eq!(robin.call("DELETE", &studio_path, Value::Null).await.0, StatusCode::NOT_FOUND);
+    let key = as_caller("X-Skein-Key", laptop["api_key"].as_str().unwrap().to_string());
+
+    // The same walls for the browser and for the computer's key.
+    for (who, caller) in [("browser", &robin), ("computer", &key)] {
+        assert!(caller.get("/api/v1/projects/garden/messages?sprint=s1").await.0.is_success(), "{who}");
+        let (_, projects) = caller.get("/api/v1/projects").await;
+        assert_eq!(projects["projects"].as_array().unwrap().len(), 1, "{who}");
+        for (method, path, body) in [
+            ("GET", "/api/v1/projects/secret/messages?sprint=s1", Value::Null),
+            ("GET", "/api/v1/projects/Garden/messages?sprint=s1", Value::Null),
+            ("GET", "/api/v1/projects/garden/plans?sprint=s1", Value::Null),
+            ("GET", "/api/v1/projects/garden/memory/search?q=x", Value::Null),
+            ("GET", "/api/v1/projects/garden/invites", Value::Null),
+            ("GET", "/api/v1/projects/garden/settings", Value::Null),
+            ("GET", "/api/v1/memory/config", Value::Null),
+            ("PATCH", "/api/v1/memory/config", json!({"provider": "deterministic"})),
+            ("GET", "/api/v1/people", Value::Null),
+            ("GET", "/api/v1/settings/access", Value::Null),
+            ("POST", "/api/v1/projects", json!({"slug": "garden", "name": "Mine now"})),
+            ("POST", "/api/v1/projects/secret/send", json!({"sprint": "s1", "targets": [], "text": "x"})),
+            ("POST", "/api/v1/handshake", json!({"project": "secret", "agent_name": "x", "runtime": "claude"})),
+            ("POST", "/mcp?project=secret", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})),
+        ] {
+            let (status, r) = caller.call(method, path, body).await;
+            assert!([StatusCode::FORBIDDEN, StatusCode::UNAUTHORIZED].contains(&status), "{who} {method} {path}: {status} {r}");
+        }
+        let (status, export) = caller.get("/api/v1/projects/garden/export").await;
+        assert_eq!(status, StatusCode::OK, "{who}");
+        assert!(export.to_string().contains("messages"), "{who}");
+        for part in ["plans", "memory", "settings"] {
+            assert!(!export.to_string().contains(&format!("\"{part}\":")), "{who}: {part} is not theirs to export");
+        }
+    }
+
+    // Nobody writes in someone else's name.
+    let post = json!({"sprint": "s1", "targets": [], "text": "hi", "sender": "Alex", "sender_type": "human"});
+    let (_, sent) = owner.call("POST", "/api/v1/projects/garden/send", post.clone()).await;
+    assert_eq!((&sent["message"]["sender"], &sent["message"]["user_id"]), (&json!("Alex"), &json!(alex.id)));
+    for caller in [&robin, &key] {
+        for path in ["send", "messages"] {
+            let mut body = post.clone();
+            body["sender_agent_id"] = json!(format!("user:{}", alex.id));
+            let (_, r) = caller.call("POST", &format!("/api/v1/projects/garden/{path}"), body).await;
+            let m = &r["message"];
+            assert_eq!((&m["sender"], &m["sender_type"], &m["user_id"]), (&json!("Robin"), &json!("guest"), &json!(robin_id)));
+        }
+    }
+
+    // Their computer reports only for itself and only for their projects.
+    let mut beat = json!({"runner_id": laptop["runner_id"], "name": "Laptop", "os": "linux", "device_fp": "bbbbbbbbbb22",
+        "projects": ["*"], "agents": ["claude"], "transport": "http", "status": "online"});
+    let (status, r) = key.call("POST", "/api/v1/runners/heartbeat", beat.clone()).await;
+    assert_eq!((status, &r["runner"]["projects"]), (StatusCode::OK, &json!(["garden"])));
+    beat["projects"] = json!(["secret"]);
+    assert_eq!(key.call("POST", "/api/v1/runners/heartbeat", beat.clone()).await.1["runner"]["projects"], json!([]));
+    beat["runner_id"] = studio["runner_id"].clone();
+    beat["device_fp"] = json!("");
+    assert_eq!(key.call("POST", "/api/v1/runners/heartbeat", beat.clone()).await.0, StatusCode::FORBIDDEN);
+
+    // A wake runs under their own account, never as the host.
+    beat["runner_id"] = laptop["runner_id"].clone();
+    beat["projects"] = json!(["garden"]);
+    key.call("POST", "/api/v1/runners/heartbeat", beat).await;
+    let wake = json!({"sprint": "s1", "target_agent": "claude", "prompt": "hello", "requested_by": "Alex"});
+    let (status, r) = robin.call("POST", "/api/v1/projects/garden/wake", wake).await;
+    assert!(status.is_success(), "{r}");
+    let wake = db.list_wake_requests("garden", 1).unwrap().remove(0);
+    assert_eq!((wake.owner_key, wake.requested_by), (format!("user:{robin_id}"), "Robin".to_string()));
+
+    // A second invite adds its project; removing the person ends browser, link and computer.
+    let second = invite("secret").await;
+    let (status, r) = robin.call("POST", "/api/v1/invites/accept", json!({"token": second})).await;
+    assert_eq!((status, &r["project"]), (StatusCode::OK, &json!("secret")));
+    assert!(robin.get("/api/v1/projects/secret/messages?sprint=s1").await.0.is_success());
+    let garden_only = json!({"projects": [{"slug": "garden", "scopes": scopes}]});
+    assert!(owner.call("PATCH", &format!("/api/v1/people/{robin_id}"), garden_only).await.0.is_success());
+    let link_guest = |t: &String| as_caller("X-Skein-Invite", t.clone());
+    assert_eq!(link_guest(&second).get("/api/v1/projects/secret/messages").await.0, StatusCode::UNAUTHORIZED);
+    assert!(link_guest(&link).get("/api/v1/projects/garden/messages").await.0.is_success());
+
+    assert_eq!(owner.call("DELETE", &format!("/api/v1/people/{robin_id}"), Value::Null).await.0, StatusCode::NO_CONTENT);
+    for (who, caller) in [("browser", robin), ("computer", key), ("link", link_guest(&link))] {
+        assert_eq!(caller.get("/api/v1/projects/garden/messages").await.0, StatusCode::UNAUTHORIZED, "{who}");
+    }
+    let _ = std::fs::remove_dir_all(tmp);
+}

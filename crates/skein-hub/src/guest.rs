@@ -16,8 +16,13 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-use skein_core::{config::WireTier, types::*};
+use skein_core::{
+    config::{SecurityMode, WireTier},
+    security::constant_time_eq,
+    types::*,
+};
 
+use crate::auth_routes::read_session_cookie;
 use crate::server::{authorize, err_500, serve_ui_path, HubState};
 use crate::v2_routes::hub_base_from_headers;
 
@@ -27,7 +32,8 @@ const MAX_LABEL_CHARS: usize = 64;
 
 pub(crate) type ApiErr = (StatusCode, Json<Value>);
 
-/// The authenticated invite, attached to a guest's request by `authorize_with_scope`.
+/// The authenticated invite, attached to a guest's request by `authorize_with_scope`. A `member`
+/// gets one too, built from their account, so every limit written for guests also holds for them.
 #[derive(Clone)]
 pub(crate) struct Guest(pub Arc<InviteRecord>);
 
@@ -176,15 +182,172 @@ pub(crate) fn authorize_guest(
     Ok(identity(&inv))
 }
 
-pub(crate) fn is_guest(ctx: &IdentityContext) -> bool {
+fn is_link_guest(ctx: &IdentityContext) -> bool {
     ctx.user_id.starts_with("guest:") && ctx.key_fp.starts_with("skn_inv_")
+}
+
+/// An invited person, with or without an account.
+pub(crate) fn is_guest(ctx: &IdentityContext) -> bool {
+    is_link_guest(ctx) || (ctx.user_id.starts_with("user:") && !ctx.is_admin)
+}
+
+/// Whose conversation and wakes these are: `guest:<invite id>` or `user:<account id>`.
+pub(crate) fn owner_key(inv: &InviteRecord) -> String {
+    let kind = if inv.id.starts_with("usr_") { "user" } else { "guest" };
+    format!("{kind}:{}", inv.id)
+}
+
+/// The signed-in `member` behind a request, and whether it came from their computer instead of
+/// their browser. Same order as `authorize`: a session counts before a key.
+fn member(state: &HubState, headers: &HeaderMap) -> Option<(UserSummary, bool)> {
+    if let Some(raw) = read_session_cookie(headers) {
+        if let Ok(Some((user, _))) = state.db.authenticate_web_session(&raw) {
+            return (user.role == "member").then_some((user, false));
+        }
+    }
+    let user = state.db.member_by_api_key(api_key(state, headers)?).ok().flatten()?;
+    Some((user, true))
+}
+
+fn api_key<'a>(state: &HubState, headers: &'a HeaderMap) -> Option<&'a str> {
+    let name = state.config.read().unwrap().security.api_key_header.clone();
+    headers.get(&name)?.to_str().ok().map(str::trim).filter(|k| !k.is_empty())
+}
+
+fn member_invite(user: &UserSummary, project: &str) -> Option<InviteRecord> {
+    let scopes = user.projects.iter().find(|p| p.slug == project)?.scopes.clone();
+    Some(InviteRecord {
+        id: user.id.clone(),
+        project: project.to_string(),
+        label: user.name.clone(),
+        token_prefix: String::new(),
+        scopes,
+        wire_tier: WireTier::T3,
+        max_uses: 0,
+        use_count: 0,
+        expires_at: None,
+        revoked_at: None,
+        last_used_at: None,
+        status: "active".to_string(),
+        created_by: String::new(),
+        created_at: String::new(),
+    })
+}
+
+/// For routes that name the project in the body, where the gate cannot see it.
+/// `Ok(None)` means the caller is not a member.
+pub(crate) fn member_guest(state: &HubState, headers: &HeaderMap, project: &str) -> Result<Option<Guest>, ApiErr> {
+    match member(state, headers) {
+        Some((user, _)) => member_invite(&user, project)
+            .map(|inv| Some(Guest(Arc::new(inv))))
+            .ok_or_else(project_forbidden),
+        None => Ok(None),
+    }
+}
+
+/// A member's computer may only report as the worker it registered itself.
+pub(crate) fn check_own_runner(
+    state: &HubState,
+    headers: &HeaderMap,
+    ctx: &IdentityContext,
+    runner_id: &str,
+) -> Result<Option<UserSummary>, ApiErr> {
+    let Some((user, _)) = member(state, headers) else {
+        return Ok(None);
+    };
+    if !state.db.runner_belongs_to(runner_id, &ctx.device_fp).map_err(err_500)? {
+        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this worker belongs to another computer"));
+    }
+    Ok(Some(user))
+}
+
+/// Who a post is from as far as the Hub knows: name, type, and `user:<id>` for a person with an
+/// account. What the client says about itself only counts for the owner's own agents and tools.
+pub(crate) fn author(
+    state: &HubState,
+    ctx: &IdentityContext,
+    guest: Option<&InviteRecord>,
+    name: &str,
+    kind: &str,
+) -> (String, String, Option<String>) {
+    if let Some(id) = ctx.user_id.strip_prefix("user:") {
+        let name = state.db.get_user_record(id).ok().flatten().map_or_else(|| "User".to_string(), |u| u.name);
+        let kind = if ctx.is_admin { "human" } else { "guest" };
+        return (name, kind.to_string(), Some(ctx.user_id.clone()));
+    }
+    match guest {
+        Some(inv) if is_link_guest(ctx) => (guest_name(ctx, name), "guest".to_string(), Some(owner_key(inv))),
+        // A member's computer: its agents are agents, everything else is the member.
+        Some(_) if kind == "agent" => (name.to_string(), kind.to_string(), None),
+        Some(inv) => (inv.label.clone(), "guest".to_string(), Some(owner_key(inv))),
+        None => (name.to_string(), kind.to_string(), None),
+    }
+}
+
+/// The guest jail for people with an account: the listed routes, their projects, their rights.
+async fn admit_member(
+    user: UserSummary,
+    by_key: bool,
+    rule: Rule,
+    route: &str,
+    req: Request,
+    next: Next,
+) -> Response {
+    let owner_only = || api_err(StatusCode::FORBIDDEN, "ERR:OWNER_REQUIRED", "only the owner of this Hub can do that");
+    let (mut parts, body) = req.into_parts();
+    let path_project = RawPathParams::from_request_parts(&mut parts, &())
+        .await
+        .ok()
+        .and_then(|p| p.iter().find(|(k, _)| *k == "project").map(|(_, v)| v.to_string()));
+    let method = parts.method.as_str();
+    let Some(project) = path_project.or_else(|| {
+        // These two name their project in the query instead.
+        (by_key && matches!(route, "/mcp" | "/connect")).then(|| query_param(&parts.uri, "project").unwrap_or_default())
+    }) else {
+        let open = matches!(
+            (method, route),
+            ("GET", "/ws" | "/api/v1/info" | "/api/v1/projects" | "/api/v1/export" | "/api/v1/computers")
+                | ("POST", "/api/v1/computers/code" | "/api/v1/invites/accept")
+                | ("DELETE", "/api/v1/computers/{id}")
+        ) || route == "/api/v1/me"
+            || route.starts_with("/api/v1/me/")
+            || route.starts_with("/api/v1/auth/")
+            || (by_key
+                && matches!(
+                    route,
+                    "/api/v1/handshake" | "/api/v1/runners/heartbeat" | "/api/v1/runners/conversations/status"
+                ));
+        return if open {
+            next.run(Request::from_parts(parts, body)).await
+        } else {
+            owner_only().into_response()
+        };
+    };
+    let Some(inv) = member_invite(&user, &project) else {
+        return project_forbidden().into_response();
+    };
+    let worker_route = by_key
+        && method == "POST"
+        && route.strip_prefix("/api/v1/projects/{project}/").is_some_and(|tail| match tail {
+            "wakes/{id}/status" | "wakes/{id}/activity" => true,
+            "memory/hooks/{event}" => inv.scopes.can_read_memory,
+            _ => false,
+        });
+    let export = method == "GET" && route == "/api/v1/projects/{project}/export";
+    match rule {
+        Rule::HostOnly if !worker_route && !export => return owner_only().into_response(),
+        Rule::Scope(allowed) if !allowed(&inv.scopes) => return scope_denied("this action").into_response(),
+        _ => {}
+    }
+    parts.extensions.insert(Guest(Arc::new(inv)));
+    next.run(Request::from_parts(parts, body)).await
 }
 
 /// Marks a name a guest chose, so a guest cannot post as the host or as one of the host's agents.
 /// Applied to lookups as well, so replies addressed to the marked name still reach the guest.
 pub(crate) fn guest_name(ctx: &IdentityContext, name: &str) -> String {
     let mark = format!(" ({})", ctx.user_id);
-    if !is_guest(ctx) || name.ends_with(&mark) {
+    if !is_link_guest(ctx) || name.ends_with(&mark) {
         return name.to_string();
     }
     format!("{name}{mark}")
@@ -216,72 +379,8 @@ pub(crate) async fn authorize_with_scope(
         None => match query_invite(req.uri()) {
             Some(t) => t,
             None => {
-                // Also enforce per-project `InviteScopes` for signed-in `member` browser sessions
-                // (never putting tokens in query strings!).
-                if let Ok(Some((user, _))) = crate::auth_routes::authenticate_session_cookie(
-                    &state,
-                    req.headers(),
-                    req.method(),
-                    route == "/ws",
-                ) {
-                    if user.role == "member" {
-                        let member_allowed_global = matches!(
-                            route.as_str(),
-                            "/api/v1/info"
-                                | "/api/v1/projects"
-                                | "/api/v1/auth/sign-out"
-                                | "/api/v1/export"
-                                | "/ws"
-                        ) || route.starts_with("/api/v1/me")
-                            || route.starts_with("/api/v1/auth/");
-                        if !member_allowed_global {
-                            let (mut parts, body) = req.into_parts();
-                            let path_project = RawPathParams::from_request_parts(&mut parts, &())
-                                .await
-                                .ok()
-                                .and_then(|p| {
-                                    p.iter()
-                                        .find(|(k, _)| *k == "project")
-                                        .map(|(_, v)| v.to_string())
-                                });
-                            if let Some(proj) = path_project {
-                                let scopes = state
-                                    .db
-                                    .get_project_member_scopes(&proj, &user.id)
-                                    .ok()
-                                    .flatten();
-                                let Some(scopes) = scopes else {
-                                    return project_forbidden().into_response();
-                                };
-                                let tail = route
-                                    .strip_prefix("/api/v1/projects/{project}/")
-                                    .unwrap_or("");
-                                if tail != "export" {
-                                    match rule {
-                                        Rule::HostOnly => {
-                                            return api_err(
-                                                StatusCode::FORBIDDEN,
-                                                "ERR:OWNER_REQUIRED",
-                                                "owner permission required",
-                                            )
-                                            .into_response();
-                                        }
-                                        Rule::Scope(allowed) if !allowed(&scopes) => {
-                                            return scope_denied("this action").into_response();
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                return next.run(Request::from_parts(parts, body)).await;
-                            }
-                            return api_err(
-                                StatusCode::FORBIDDEN,
-                                "ERR:OWNER_REQUIRED",
-                                "owner permission required",
-                            )
-                            .into_response();
-                        }
-                    }
+                if let Some((user, by_key)) = member(&state, req.headers()) {
+                    return admit_member(user, by_key, rule, &route, req, next).await;
                 }
                 return next.run(req).await;
             }
@@ -348,14 +447,57 @@ pub(crate) enum Relay {
     Close,
 }
 
-/// Decides whether one live event may go to a guest. Re-checks the key each time, so a revoked
-/// or expired guest gets nothing more on a connection that is already open.
-pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) -> Relay {
-    if ev.project != project {
-        return Relay::Skip;
+/// What a live connection may see right now.
+enum Listener {
+    Everything,
+    Only(Vec<InviteRecord>),
+    Gone,
+}
+
+fn listener(state: &HubState, headers: &HeaderMap) -> Listener {
+    let projects_of = |user: &UserSummary| {
+        Listener::Only(user.projects.iter().filter_map(|p| member_invite(user, &p.slug)).collect())
+    };
+    if let Some(token) = header_token(headers) {
+        return authenticate(state, token, false).map_or(Listener::Gone, |inv| Listener::Only(vec![inv]));
     }
-    let Ok(inv) = authenticate(state, token, false) else {
-        return Relay::Close;
+    if let Some((user, _)) = member(state, headers) {
+        return projects_of(&user);
+    }
+    if let Some(raw) = read_session_cookie(headers) {
+        if matches!(state.db.authenticate_web_session(&raw), Ok(Some(_))) {
+            return Listener::Everything;
+        }
+    }
+    let open = state.config.read().unwrap().security.mode == SecurityMode::Open && !state.db.has_owner_user().unwrap_or(true);
+    let key_ok = api_key(state, headers).is_some_and(|k| {
+        constant_time_eq(k.as_bytes(), state.admin_key.as_bytes()) || state.db.is_api_key_approved(k).unwrap_or(false)
+    });
+    if open || key_ok {
+        Listener::Everything
+    } else {
+        Listener::Gone
+    }
+}
+
+/// Whether an open connection has lost its sign-in, invite or key.
+pub(crate) fn is_gone(state: &HubState, headers: &HeaderMap) -> bool {
+    matches!(listener(state, headers), Listener::Gone)
+}
+
+/// Decides whether one live event may go out. Looks the caller up each time, so signing out, removing
+/// a person or revoking a key also ends what is already open.
+pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>, ev: &WsEvent) -> Relay {
+    let invites = match listener(state, headers) {
+        Listener::Gone => return Relay::Close,
+        Listener::Everything => return Relay::Send,
+        Listener::Only(invites) => invites,
+    };
+    let Some(inv) = invites
+        .iter()
+        .find(|i| i.project == ev.project && project.is_none_or(|p| p == i.project))
+    else {
+        return Relay::Skip;
     };
     let s = &inv.scopes;
     let allowed = match ev.event_type.as_str() {
@@ -367,12 +509,7 @@ pub(crate) fn relay(state: &HubState, token: &str, project: &str, ev: &WsEvent) 
         "git_updated" => s.can_view_git,
         "wake_updated" | "runner_updated" => s.can_wake_runners,
         "agent_activity" => {
-            s.can_wake_runners
-                && ev
-                    .data
-                    .get("owner_key")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|o| o == format!("guest:{}", inv.id))
+            s.can_wake_runners && ev.data.get("owner_key").and_then(|v| v.as_str()) == Some(owner_key(inv).as_str())
         }
         _ => false,
     };

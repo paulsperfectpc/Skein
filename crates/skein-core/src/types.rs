@@ -69,6 +69,9 @@ pub struct Message {
     pub sender: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_agent_id: Option<String>,
+    /// The account of the person who wrote it. Set by the Hub from the sign-in, never by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     pub sender_type: String, // agent | human | guest | system
     pub recipient: String,
     pub kind: String,        // question | reply | handoff | system
@@ -1856,6 +1859,9 @@ pub struct UserSummary {
     #[serde(default)]
     pub identities: Vec<UserIdentitySummary>,
     pub has_password: bool,
+    /// What a `member` may open. Empty for the owner, who may open everything.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<PersonProjectMembership>,
 }
 
 #[derive(Debug, Clone)]

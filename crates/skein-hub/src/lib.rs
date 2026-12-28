@@ -170,7 +170,12 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 let (resume_mode, owner_key, allow_mem) = if dlv.sender_type.eq_ignore_ascii_case("guest") {
                     (
                         crate::v2_routes::WakeResumeMode::Fresh,
-                        format!("guest:{}", dlv.sender),
+                        state
+                            .db
+                            .message_person(dlv.message_id)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| format!("guest:{}", dlv.sender)),
                         false,
                     )
                 } else {
