@@ -280,6 +280,12 @@ async fn the_owner_cannot_lock_themselves_out() {
     let profile = json!({"policy": {"access_mode": "local_only"}});
     assert_eq!(call("POST", "/api/v1/settings/access/import", profile).await.0, 400);
 
+    // The answer to a change already describes the caller under the new rules.
+    let r = call("PATCH", access, json!({"trusted_proxies": [], "force": true})).await.1;
+    assert_eq!((&r["caller_ip"], &r["unknown_proxy"]), (&json!("127.0.0.1"), &json!("127.0.0.1")));
+    let r = call("PATCH", access, json!({"trusted_proxies": ["127.0.0.1"]})).await.1;
+    assert_eq!((&r["caller_ip"], &r["unknown_proxy"]), (&json!("203.0.113.9"), &Value::Null));
+
     // From outside only over HTTPS, and a link to share only with an address that has it.
     let plain = Client::new().get(format!("{base}/api/v1/info")).header("X-Forwarded-For", "203.0.113.9");
     let r = plain.send().await.unwrap();

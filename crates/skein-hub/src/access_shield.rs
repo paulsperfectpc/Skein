@@ -297,8 +297,10 @@ pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &Access
     };
     let is_local = !hidden_by_proxy && is_local_or_tailscale_ip(ip);
     // The Hub itself speaks plain HTTP. Whoever lies about this only exposes their own password.
-    let says_https = text("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
-    let public_https = policy.public_url.trim().to_ascii_lowercase().starts_with("https://");
+    let came_by_https = match text("x-forwarded-proto") {
+        Some(proto) => proto.eq_ignore_ascii_case("https"),
+        None => forwarded && policy.public_url.trim().to_ascii_lowercase().starts_with("https://"),
+    };
     let is_https = (via_trusted_proxy && text("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https")))
         || policy.public_url.trim().to_ascii_lowercase().starts_with("https://");
 
@@ -311,7 +313,7 @@ pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &Access
         is_https,
         is_local,
         hidden_by_proxy,
-        readable_on_the_way: !is_local && !says_https && !(forwarded && public_https),
+        readable_on_the_way: !is_local && !came_by_https,
     }
 }
 
@@ -567,8 +569,10 @@ fn validate_country_list(items: &[String]) -> Result<Vec<String>, ApiErr> {
     Ok(out)
 }
 
-fn build_access_response(state: &HubState, caller: &CallerInfo) -> Value {
+fn build_access_response(state: &HubState, caller: &CallerInfo, headers: &HeaderMap) -> Value {
     let mut policy = state.access_shield.policy.read().unwrap().clone();
+    // The request came in under the old rules. After a change, the page wants to know the new view.
+    let caller = resolve_caller_info(headers, caller.peer_ip, &policy);
     policy.cloudflare.api_token_configured =
         crypto::has_cf_api_token(&state.data_dir, &state.master_key);
     let recently_blocked: Vec<BlockedIpEvent> = state
@@ -615,7 +619,7 @@ async fn get_access_settings(
         true,
     )?;
     let caller = caller.map(|c| c.0).unwrap_or_default();
-    Ok(Json(build_access_response(&state, &caller)))
+    Ok(Json(build_access_response(&state, &caller, &headers)))
 }
 
 #[derive(Deserialize)]
@@ -842,7 +846,7 @@ async fn patch_access_settings(
 
     crypto::save_access_policy(&state.data_dir, &next).map_err(err_500)?;
     *state.access_shield.policy.write().unwrap() = next;
-    let resp = build_access_response(&state, &caller);
+    let resp = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp.clone());
     state
         .audit(
@@ -903,7 +907,7 @@ async fn unblock_ip(
         crypto::save_access_policy(&state.data_dir, &policy).map_err(err_500)?;
     }
     let caller = caller.map(|c| c.0).unwrap_or_default();
-    let resp = build_access_response(&state, &caller);
+    let resp = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp.clone());
     state
         .audit(
@@ -994,7 +998,7 @@ async fn import_access_profile(
     }
     crypto::save_access_policy(&state.data_dir, &imported).map_err(err_500)?;
     *state.access_shield.policy.write().unwrap() = imported;
-    let resp = build_access_response(&state, &caller);
+    let resp = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp.clone());
     state
         .audit(
@@ -1125,7 +1129,7 @@ async fn sync_cloudflare_security(
     Ok(Json(json!({
         "ok": ok,
         "message": msg,
-        "access": build_access_response(&state, &caller)
+        "access": build_access_response(&state, &caller, &headers)
     })))
 }
 
@@ -1242,7 +1246,7 @@ async fn import_cloudflare_security(
     }
 
     let caller = caller.map(|c| c.0).unwrap_or_default();
-    let resp_val = build_access_response(&state, &caller);
+    let resp_val = build_access_response(&state, &caller, &headers);
     state.emit_event("access_updated", "global", resp_val.clone());
     state
         .audit(
@@ -1444,7 +1448,9 @@ async fn test_public_reachability(
         }
         Err(e) => {
             let ms = started.elapsed().as_millis() as u64;
-            let lower = format!("{e:#}").to_ascii_lowercase();
+            // reqwest itself only says "error sending request". The cause is further down.
+            let e = format!("{:#}", anyhow::Error::from(e));
+            let lower = e.to_ascii_lowercase();
             let step = if lower.contains("dns") || lower.contains("lookup") || lower.contains("nodename") {
                 "dns_failed"
             } else if lower.contains("tls") || lower.contains("certificate") || lower.contains("ssl") || lower.contains("handshake") {
