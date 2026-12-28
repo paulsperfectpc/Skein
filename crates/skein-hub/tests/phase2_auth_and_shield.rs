@@ -200,7 +200,7 @@ async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
     let evil_origin = http
         .patch(format!("{base}/api/v1/me"))
         .header(COOKIE, &owner_cookie)
-        .header(ORIGIN, "https://attacker.skein.cloud")
+        .header(ORIGIN, "https://attacker.skein.example.com")
         .json(&json!({"name": "Hacked"}))
         .send()
         .await
@@ -593,7 +593,7 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
         .header("X-Skein-Key", &admin_key)
         .json(&json!({
             "access_mode": "ip_allowlist",
-            "public_url": "https://squad.skein.cloud",
+            "public_url": "https://squad.skein.example.com",
             "ip_allowlist": ["203.0.113.10/32"],
             "geo_block_countries": ["KP"],
             "cloudflare": {
@@ -749,7 +749,7 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
                 "cloudflare": {
                     "access_enabled": true,
                     "team_domain": "skein-team.cloudflareaccess.com",
-                    "aud": "aud-skein-cloud-99",
+                    "aud": "aud-example-99",
                     "require_warp": true
                 }
             }))
@@ -775,7 +775,7 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
     let hdr = B64URL.encode(r#"{"alg":"RS256","kid":"cf-warp-1"}"#);
     let pay = B64URL.encode(
         json!({
-            "aud": ["aud-skein-cloud-99"],
+            "aud": ["aud-example-99"],
             "iss": "https://skein-team.cloudflareaccess.com",
             "sub": "cf-user-1",
             "exp": now + 300

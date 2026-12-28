@@ -582,7 +582,7 @@ mod tests {
                 "aud": ["aud-tag-123"],
                 "iss": "https://myteam.cloudflareaccess.com",
                 "sub": "user-uuid-1",
-                "email": "paul@skein.chat",
+                "email": "paul@example.com",
                 "exp": now + 300
             })
             .to_string(),
@@ -602,7 +602,7 @@ mod tests {
             now,
         )
         .unwrap();
-        assert_eq!(claims["email"], "paul@skein.chat");
+        assert_eq!(claims["email"], "paul@example.com");
 
         // Wrong audience or expired must fail
         assert!(verify_rs256_jwt(&jwt, &jwks, Some("wrong-aud"), None, now).is_err());

@@ -247,7 +247,7 @@ async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
             "security": "none",
             "username": "",
             "password": "smtp-secret-password",
-            "from_address": "noreply@skein.chat",
+            "from_address": "noreply@example.com",
             "from_name": "Skein Hub"
         }))
         .send()
@@ -263,7 +263,7 @@ async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
     let test_email: Value = http
         .post(format!("{base}/api/v1/settings/email/test"))
         .header("X-Skein-Key", &admin_key)
-        .json(&json!({"to": "owner@skein.chat"}))
+        .json(&json!({"to": "owner@example.com"}))
         .send()
         .await
         .unwrap()

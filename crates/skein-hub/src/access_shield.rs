@@ -172,12 +172,6 @@ impl AccessShieldState {
 
     pub fn is_public_hub(&self) -> bool {
         let policy = self.policy.read().unwrap();
-        if std::env::var("SKEIN_CLOUD_MODE")
-            .ok()
-            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
-        {
-            return true;
-        }
         let pub_url = policy.public_url.trim().to_ascii_lowercase();
         if pub_url.is_empty() {
             return false;
@@ -235,12 +229,6 @@ fn normalize_team_domain(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn is_cloud_mode() -> bool {
-    std::env::var("SKEIN_CLOUD_MODE")
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
 /// "Only admins" is on and this is not an admin's browser. Keys do not count, agents carry them too.
 pub(crate) fn shut_out(state: &HubState, policy: &AccessPolicy, headers: &HeaderMap) -> bool {
     policy.access_mode == "paused"
@@ -282,14 +270,13 @@ fn forwarded_for(headers: &HeaderMap, trusted: &[String]) -> Option<IpAddr> {
     seen
 }
 
-/// Works out who is calling, using proxy headers only from `trusted_proxies` (or in cloud mode), and
+/// Works out who is calling, using proxy headers only from `trusted_proxies`, and
 /// Cloudflare's headers only where Cloudflare is in front. Any other proxy passes them on unchecked.
 pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &AccessPolicy) -> CallerInfo {
     let peer_ip = normalize_ip(peer_ip);
-    let via_trusted_proxy = is_cloud_mode() || ip_matches_any(peer_ip, &policy.trusted_proxies);
+    let via_trusted_proxy = ip_matches_any(peer_ip, &policy.trusted_proxies);
     let behind_cloudflare = via_trusted_proxy
-        && (is_cloud_mode()
-            || policy.cloudflare.tunnel_configured
+        && (policy.cloudflare.tunnel_configured
             || policy.cloudflare.access_enabled
             || policy.access_mode == "warp_only");
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
@@ -411,11 +398,8 @@ async fn refusal(
             };
             return no("local_only", "ERR:IP_BLOCKED", msg);
         }
-        // The home network stays allowed so nobody locks themselves out; in the cloud there is none.
-        "ip_allowlist"
-            if (is_cloud_mode() || !caller.is_local)
-                && !ip_matches_any(caller.ip, &policy.ip_allowlist) =>
-        {
+        // The home network stays allowed so nobody locks themselves out.
+        "ip_allowlist" if !caller.is_local && !ip_matches_any(caller.ip, &policy.ip_allowlist) => {
             return no("ip_not_allowed", "ERR:IP_BLOCKED", "your IP address is not on this Hub's allowlist".to_string());
         }
         _ => {}
@@ -604,7 +588,7 @@ fn build_access_response(state: &HubState, caller: &CallerInfo, headers: &Header
         .cloned()
         .collect();
     json!({
-        "deployment_mode": if is_cloud_mode() { "cloud" } else { "self_host" },
+        "deployment_mode": "self_host",
         "access_mode": policy.access_mode,
         "proxy_mode": policy.proxy_mode,
         "public_url": policy.public_url,
