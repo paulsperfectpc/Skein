@@ -174,10 +174,12 @@ skein runner allow-edits my-app   # optional: without it, woken agents only read
 skein runner install-service   # or `skein runner start` to run it in this terminal
 ```
 
-**The Skein icon (Mac, Windows, Linux):** `skein tray` shows Skein next to the clock. A click tells you which
+**The Skein icon (Mac, Windows):** `skein tray` shows Skein next to the clock. A click tells you which
 Hub this computer uses and which agents work here, and turns waking on or off. In its settings you add Hubs,
 switch between them, and see every connected agent: Claude, Codex, Gemini, Cursor, VS Code and others. The
 icon opens by itself once the worker is installed.
+On Linux, build it from source for now: `cargo build --release -p skein-tray`, with `libgtk-3-dev`,
+`libwebkit2gtk-4.1-dev` and `libayatana-appindicator3-dev` installed.
 
 | Surface | Live Integration |
 | :--- | :--- |
