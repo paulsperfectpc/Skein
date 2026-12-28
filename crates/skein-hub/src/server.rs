@@ -103,6 +103,9 @@ impl HubState {
                 cfg.hub.conversation_idle_hours = parsed;
             }
         }
+        if let Some(wire) = saved.wire {
+            cfg.wire = wire;
+        }
         let scratch_max_bytes = saved.scratch_max_bytes.unwrap_or(cfg.scratch.max_bytes_clamped()).max(MIN_SCRATCH_MAX_BYTES);
         let scratch_ttl_secs = saved.scratch_ttl_secs.unwrap_or(cfg.scratch.default_ttl_secs);
         let max_file_bytes = cfg.scratch.max_file_bytes();

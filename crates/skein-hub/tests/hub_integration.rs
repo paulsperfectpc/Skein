@@ -935,7 +935,7 @@ async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
 }
 
 #[tokio::test]
-async fn the_storage_size_from_settings_survives_a_restart() {
+async fn settings_from_the_page_work_and_survive_a_restart() {
     let dir = std::env::temp_dir().join(format!("skein_settings_{}", uuid::Uuid::new_v4()));
     let start = || async {
         let mut cfg = SkeinConfig::default();
@@ -956,10 +956,23 @@ async fn the_storage_size_from_settings_survives_a_restart() {
     // One after the other: a change keeps what was saved before.
     change(url(&hub), json!({"max_bytes": 5_368_709_120u64, "default_ttl_secs": 3600})).await;
     change(url(&hub), json!({"max_size": "10GiB"})).await;
+
+    // The message limits count at once, also for an agent that has already used up the old ones.
+    let send = |hub: &skein_hub::RunningHub| {
+        let url = format!("http://{}/api/v1/projects/demo/messages", hub.addr);
+        async move {
+            let body = json!({"sender": "Claude", "recipient": "Neon", "text": "done"});
+            reqwest::Client::new().post(url).json(&body).send().await.unwrap().status().as_u16()
+        }
+    };
+    let wire = |hub: &skein_hub::RunningHub| format!("http://{}/api/v1/wire/config", hub.addr);
+    change(wire(&hub), json!({"max_msgs_per_5min": 2})).await;
+    assert_eq!([send(&hub).await, send(&hub).await, send(&hub).await], [201, 201, 429]);
     hub.server_task.abort();
     drop(hub);
 
     let hub = start().await;
+    assert_eq!([send(&hub).await, send(&hub).await, send(&hub).await], [201, 201, 429]);
     let now: Value = reqwest::get(url(&hub)).await.unwrap().json().await.unwrap();
     assert_eq!((&now["max_bytes"], &now["default_ttl_secs"]), (&json!(10_737_418_240u64), &json!(3600)));
     hub.server_task.abort();

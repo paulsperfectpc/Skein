@@ -1,6 +1,6 @@
 use regex::Regex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{WireConfig, WireTier};
@@ -225,10 +225,25 @@ pub fn build_spill_stub(prefix: &str, handle: &str, bytes: usize, tier: WireTier
 /// Per-agent sliding-window rate & token circuit breaker to halt runaway agent chatter loops.
 #[derive(Debug)]
 pub struct CircuitBreaker {
+    limits: RwLock<Limits>,
+    state: Mutex<HashMap<String, AgentWindow>>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
     max_msgs_5min: u32,
     max_tokens_hour: u64,
     cooldown: Duration,
-    state: Mutex<HashMap<String, AgentWindow>>,
+}
+
+impl From<&WireConfig> for Limits {
+    fn from(cfg: &WireConfig) -> Self {
+        Self {
+            max_msgs_5min: cfg.max_msgs_per_5min.max(1),
+            max_tokens_hour: cfg.max_tokens_per_hour.max(50),
+            cooldown: Duration::from_secs(cfg.cooldown_secs.max(5)),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -240,17 +255,18 @@ struct AgentWindow {
 
 impl CircuitBreaker {
     pub fn from_config(cfg: &WireConfig) -> Self {
-        Self {
-            max_msgs_5min: cfg.max_msgs_per_5min.max(1),
-            max_tokens_hour: cfg.max_tokens_per_hour.max(50),
-            cooldown: Duration::from_secs(cfg.cooldown_secs.max(5)),
-            state: Mutex::new(HashMap::new()),
-        }
+        Self { limits: RwLock::new(cfg.into()), state: Mutex::new(HashMap::new()) }
+    }
+
+    /// New limits count from the next message on.
+    pub fn set_limits(&self, cfg: &WireConfig) {
+        *self.limits.write().unwrap() = cfg.into();
     }
 
     /// Checks and records an agent message; returns `Err(cooldown_secs_remaining)` if tripped.
     pub fn check_and_record(&self, agent_id: &str, tokens: u64) -> Result<(), u64> {
         let now = Instant::now();
+        let limits = *self.limits.read().unwrap();
         let mut map = self.state.lock().unwrap();
         let entry = map.entry(agent_id.to_ascii_lowercase()).or_default();
 
@@ -280,11 +296,11 @@ impl CircuitBreaker {
         }
 
         let hourly_tokens: u64 = entry.token_events.iter().map(|(_, t)| *t).sum();
-        if entry.msg_times.len() as u32 >= self.max_msgs_5min
-            || hourly_tokens.saturating_add(tokens) > self.max_tokens_hour
+        if entry.msg_times.len() as u32 >= limits.max_msgs_5min
+            || hourly_tokens.saturating_add(tokens) > limits.max_tokens_hour
         {
-            entry.open_until = Some(now + self.cooldown);
-            return Err(self.cooldown.as_secs());
+            entry.open_until = Some(now + limits.cooldown);
+            return Err(limits.cooldown.as_secs());
         }
 
         entry.msg_times.push_back(now);

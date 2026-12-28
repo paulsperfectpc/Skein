@@ -665,6 +665,8 @@ pub struct SavedSettings {
     pub scratch_max_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scratch_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireConfig>,
 }
 
 impl SavedSettings {
