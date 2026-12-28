@@ -103,12 +103,13 @@ flowchart LR
 - `skein git sync` (and automatic silent hooks, `<25 ms`) reads local git refs, branch ahead/behind counts, recent commit DAG, dirty working tree stats, and optional `gh pr list`, scrubs all embedded credentials from remote URLs, and posts a ~2 KB `GitSnapshot` to `POST /api/v1/projects/:p/git/snapshot`.
 - `GET /api/v1/projects/:p/git` merges snapshots across all workstations into a read-only `GitOverview` rendered as an **interactive SVG Branch Metro-Map**, plain-English repo health bar, active branch cards, and Open PR cards (with optional GitHub REST API PR/CI refresh via `POST /git/refresh`).
 
-### 3.5 Guests & Per-Project Encryption (`v2.1.0`)
+### 3.5 People, Guests & Encryption
 - A guest key (`skn_inv_...`) belongs to one project and carries `InviteScopes`. SQLite holds only its SHA-256. It is sent as `X-Skein-Invite` or `?invite=`.
 - **The jail is deny-by-default and applies in `open` mode too.** A middleware looks up the matched route in one table (`crates/skein-hub/src/guest.rs`); a route that is not listed is closed to guests, so a new route starts closed. Handlers check the project a second time. A present but wrong key is refused, never treated as "no key".
 - Messages of guests carry the label of their invite as the sender, set by the Hub, with `sender_type = "guest"`. Their agents are capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
-- With encryption on, each project has its own random AES-256-GCM key, which is stored wrapped by the Hub's master key. Message text, prompts, summaries and scratch files are sealed. Observation titles and facts, tasks, plans, skills, file names and wake prompts are not, because search and lists read them. Guests never receive a key, so revoking one cannot lock the host out.
-- The master key comes from `SKEIN_MASTER_KEY`, or from `master.key` in the Hub's data folder. **Keep it apart from your backups:** a copy of the whole data folder holds both the lock and the key. Without the master key, encrypted projects cannot be read by anyone, so do keep a copy somewhere safe.
+- People with an account go through the same jail: for each of their projects the Hub treats them like a guest with the rights they have now. Rights are looked up for every request, every live event and every waiting agent job, so removing a person takes effect at once.
+- **Encryption on disk is always on.** SQLCipher encrypts the whole database, AES-256-GCM the shared files and stored keys, and JetStream encrypts messages on their way to agents. Nobody but the Hub receives a key, so revoking a guest cannot lock the owner out.
+- The master key comes from `SKEIN_MASTER_KEY`, or from the key folder (`SKEIN_KEY_DIR`, in Docker the volume `skein_keys`). It lies apart from the data, so a copy of the data alone is unreadable. The recovery key from the setup opens the data when the master key is lost: start the Hub once with `SKEIN_RECOVERY_KEY`.
 - Encryption does not protect against someone who controls the running Hub.
 
 ---
@@ -130,4 +131,4 @@ Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly 
 ## 5. Security & Privacy Invariants
 
 - **Day-1 Hygiene:** `<private>...</private>` blocks stripped locally; compiled Rust `SecretScrubber` masks API keys/tokens; git remote URLs always stripped of embedded credentials; stored GitHub PATs are never returned via API.
-- **Phase-5 Strict Trust Mode (`SKEIN_SECURITY_MODE=strict`):** TLS 1.3 + Ed25519 NKeys/JWTs, pending device/runner enrollment queue, `X-Skein-Key` + `X-Device-FP` (+ optional HMAC-SHA256 replay window), and append-only fingerprinted `SKEIN_AUDIT` trail.
+- **Strict by default:** every request needs a session, a computer's key or a guest key. Visitors from outside need HTTPS, failed sign-ins block an address, and the append-only `SKEIN_AUDIT` trail records what happened. `open` mode only remains for old local installs.

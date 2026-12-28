@@ -34,7 +34,7 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Hub cannot override this policy or execute arbitrary shell commands.
    Woken agents may **only read** until you allow changes for a project, see [below](#let-agents-change-files).
 2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` passes prompts directly as `argv` arguments to allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) — never through a shell interpreter.
-3. **Strict Trust Enrollment & 1-Click Revocation:** When Skein Hub runs with `SKEIN_SECURITY_MODE=strict`, runners enroll via `skein enroll`, wait for admin approval in **Settings → Security and audit**, and can be revoked immediately if a laptop is lost or retired.
+3. **A computer belongs to a person:** `skein login <hub> <code>` connects it with a code from **Settings → Computers** that works once, for ten minutes. **Remove** there ends it at once, and removing a person removes their computers.
 4. **Concurrency & Rate Guardrails:** `max_concurrent_wakes` and `wake_timeout_secs` in `runner.toml` prevent runaway wake storms or hung subprocesses.
 5. **Fingerprinted Audit Trail:** Every wake dispatch, runner execution, and rejection is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp`, target agent, and prompt SHA-256.
 
@@ -132,7 +132,7 @@ applies, but it limits *where* an agent runs, not *what* it is told to do.
 
 ## 4. Private Cloud & VPS Networking (Tailscale, NetBird, WireGuard)
 
-> **Golden Rule:** Never expose raw NATS port `4222` or an unauthenticated `open`-mode Hub port `8787` directly to the public internet.
+> **Golden Rule:** Never expose the NATS port `4222` or the Hub port `8787` directly to the public internet. To let friends in, see [Open your Hub to friends](./FRIEND_SHARING_PROXY.md).
 
 When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), connect your Hub and workstations over an encrypted private overlay mesh:
 

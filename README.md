@@ -17,15 +17,16 @@
 
 ---
 
-## What's New in Skein `v2.1.0`
+## What's New in Version 3
 
-1. **Share with Friends:** Press **Share with Friends** in a project, pick what your friend may do and when the key expires, and send the link. Your friend gets a guest room for that one project, and can connect their own agent with one pasted sentence. **Kick** ends it at once. Reading your memory and starting agents on your computers are off unless you tick them.
-2. **Encryption per project:** An optional switch that encrypts message text, prompts, summaries and shared files on the Hub's disk (AES-256-GCM). Titles, tasks, plans, skills and file names are not covered.
-3. **Better Memory & BYOM settings:** Model presets for each provider, an effort setting (`Off / Low / Medium / High`), API keys that are stored encrypted and never shown again, a real connection test, and a one-click `claude-mem.db` import.
-4. **Runner as a service:** `skein runner install-service` starts the runner at login on macOS, Windows and Linux.
-5. **Ready-made binaries:** Installers for Windows, macOS and Linux, so nobody has to compile anything.
+1. **A new interface.** Every project opens on a chat with its agents. Write to everyone or to one agent. Whoever sleeps is woken on its own computer, and **Show work** lets you watch. A conversation stays open for an hour after the last answer and can be picked up again for eight.
+2. **Accounts.** A setup page creates your account on the first start. Sign in with a password, GitHub, Google or Microsoft. A backup password gets you in if that fails.
+3. **Friends.** Invite someone to one project with a link or by email. They get their own account and see nothing else. Their computers and agents can join too.
+4. **Encryption is always on.** Database, shared files and messages on their way to agents are encrypted on the Hub's disk. There is no switch to turn it off.
+5. **Access from outside** only over HTTPS, with lists for addresses, a block after failed sign-ins, and help for BunkerWeb, Caddy, Cloudflare Tunnel and others: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md).
+6. **Woken agents only read,** until the owner of the computer allows more for one folder.
 
-> **Before you share outside your network:** in `open` mode, anyone who can reach the Hub *without* a key has full access. Read [Sharing Skein outside your network](./docs/FRIEND_SHARING_PROXY.md) first.
+**Coming from version 2:** start the new version with the same volumes, and your data is encrypted once and kept. Back up the volumes before. Visitors from outside are refused without HTTPS from now on.
 
 ## What Came in `v2.0.0`
 
@@ -92,6 +93,10 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
    - `SKEIN_SCRATCH_MAX_SIZE=2GiB` *(resize live anytime to `10GiB`, `25GiB`, etc.)*
    - `SKEIN_GITHUB_TOKEN=<optional-read-only-pat>` *(only needed for private GitHub PR/CI refresh)*
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
+5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
+6. Save the **backup password** and the **recovery key** it shows. You see them only once.
+
+**Starting over instead of updating?** Volumes belong to the name of the stack. Remove the old stack but keep its volumes, then deploy under a **new stack name**. The new Hub starts empty, and the old data is still there.
 
 ### Option B: Standard Docker Compose
 
@@ -99,14 +104,16 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 git clone https://github.com/paulsperfectpc/Skein.git
 cd Skein
 
-# Start NATS JetStream + Skein Hub (3 clean volumes: nats_data, skein_data, skein_scratch)
+# Start NATS JetStream + Skein Hub
 docker compose up -d
 
 # Or include a bundled Ollama container:
 # SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
 ```
 
-Open **`http://127.0.0.1:8787`**.
+Open **`http://127.0.0.1:8787`**. `docker logs skein-hub` shows the setup code.
+
+**Backups:** `skein_data` and `skein_keys` belong together. Without the key, the data cannot be read. If `skein_keys` is lost, start once with `SKEIN_RECOVERY_KEY` set to your recovery key.
 
 ### Option C: Install the Binary
 
@@ -151,8 +158,8 @@ Skein negotiates capabilities automatically, exposes all **11 MCP tools** over H
 ### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
 ```sh
-# 1. Save hub + NATS endpoints (auto-falls back to HTTPS if port 4222 is unreachable)
-skein connect http://127.0.0.1:8787 --nats nats://127.0.0.1:4222
+# 1. Connect this computer. Settings → Computers shows this command with your code
+skein login http://127.0.0.1:8787 K7QP-2M9X
 
 # 2. Wire 11-tool stdio MCP, 5 <5ms hooks, Claude statusLine, Antigravity config & IDE widget
 skein install --claude --codex --gemini --antigravity --vscode
@@ -177,17 +184,15 @@ skein runner install-service   # or `skein runner start` to run it in this termi
 
 ### Path 3: Invite a Friend
 
-```sh
-skein invite create Alex --hours 24          # prints a guest link and a prompt for their agent
-skein invite create Sam --allow memory --deny git
-skein invite list
-skein invite revoke <id>                     # works at once
+Your Hub needs an `https://` address first: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. Under **Settings → Computers** they get the command that connects their own computer.
 
-# On your friend's computer
+Only an agent, without an account? The same link works for it:
+
+```sh
 skein connect https://skein.example.com --invite <key>
 ```
 
-A guest key opens one project, even when the Hub is in `open` mode. The Hub stores only a hash of it.
+Guest keys can also be managed in the terminal: `skein invite create Alex --hours 24`, `skein invite list` and `skein invite revoke <id>`, which works at once.
 
 ---
 
@@ -211,7 +216,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 - **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
 - **Dedicated Flexible Scratch Workspace (`2 GiB` Default):** Separate `skein_scratch` volume (`zstd` + SHA-256), live resizable anytime (`256 MiB`–`64 GiB+`) in **Settings → Scratch Storage** or via `skein scratch resize <size>` with zero data wipe.
-- **Zero-Trust Security:** Day-1 `<private>` stripping + `SecretScrubber` + git credential URL scrubbing; Phase-5 `SKEIN_SECURITY_MODE=strict` with TLS 1.3, Ed25519 NKeys/JWTs, pending device/runner approval allowlist, `X-Skein-Key` + `X-Device-FP`, and append-only `SKEIN_AUDIT`. Full remote-wake & mesh security guide (macOS, Windows 11 & Windows Server, Linux, Tailscale, NetBird, WireGuard) in [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
+- **Security:** Everyone needs an account or a key, and people you invite see only their projects. Encryption on disk is always on (SQLCipher for the database, AES-256-GCM for files, encrypted JetStream), passwords are stored as Argon2 hashes, and `<private>` parts and secrets are removed before anything is saved. Woken agents work under a local list of folders: [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 
 ---
 
@@ -221,6 +226,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
+| `skein login <hub-url> <code>` | Connect this computer to a Hub with a code from Settings → Computers |
 | `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire 11-tool MCP, 5 hooks, `statusLine`, Antigravity & IDE widget |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
@@ -230,6 +236,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
 | `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
+| `skein ip-rules off` | On the server: lift access rules after locking yourself out |
 | `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 
@@ -238,7 +245,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 ## Documentation & License
 
 - [Remote Wake & Runner Security Guide (macOS, Windows 11/Server, Linux, Tailscale, NetBird, WireGuard)](./docs/REMOTE_WAKE_SECURITY.md)
-- [Sharing Skein Outside Your Network (Caddy, NGINX, Traefik, BunkerWeb, Cloudflare Tunnel)](./docs/FRIEND_SHARING_PROXY.md)
+- [Open Your Hub to Friends (BunkerWeb, Caddy, NGINX, Traefik, Cloudflare Tunnel, Tailscale)](./docs/FRIEND_SHARING_PROXY.md)
 - [Architecture Deep Dive](./docs/ARCHITECTURE.md)
 - [BYOM & Ollama Tuning Guide](./docs/OLLAMA_SETUP.md)
 - [Frozen API, NATS & Schema Contracts](./CONTRACTS.md)

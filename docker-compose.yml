@@ -99,7 +99,7 @@ services:
       SKEIN_SECURITY_MODE: "${SKEIN_SECURITY_MODE:-strict}"
       # Optional public address used in guest links, e.g. https://skein.example.com (see docs/FRIEND_SHARING_PROXY.md)
       SKEIN_PUBLIC_URL: "${SKEIN_PUBLIC_URL:-}"
-      # Optional 32-byte hex/base64 master key for per-project AES-256-GCM encryption & BYOM API key vault (auto-generated in /var/lib/skein/master.key if omitted)
+      # Optional 32-byte hex/base64 master key for per-project AES-256-GCM encryption & BYOM API key vault (auto-generated in /var/lib/skein-keys if omitted)
       SKEIN_MASTER_KEY: "${SKEIN_MASTER_KEY:-}"
       # BYOM Memory Worker (0 primary coding-agent quota burn; adjustable live from Settings -> Memory & BYOM!)
       SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"

@@ -193,7 +193,14 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             <h2 class="card-title">Your own domain and proxy</h2>
             <p class="card-subtitle">
               Friends can only join over HTTPS. A reverse proxy such as BunkerWeb or Caddy, or a Cloudflare Tunnel,
-              provides that and passes visitors on to this Hub at port 8787.
+              provides that and passes visitors on to this Hub at port 8787.{' '}
+              <a
+                href="https://github.com/paulsperfectpc/Skein/blob/main/docs/FRIEND_SHARING_PROXY.md"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Settings for each proxy
+              </a>
             </p>
           </div>
           <div class="field">

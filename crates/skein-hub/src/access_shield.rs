@@ -1335,11 +1335,16 @@ async fn test_proxy_setup(
                     "USE_REVERSE_PROXY": "yes",
                     "REVERSE_PROXY_HOST": "http://skein-hub:8787",
                     "REVERSE_PROXY_WS": "yes",
-                    "REVERSE_PROXY_HEADERS": "Host $host; X-Real-IP $remote_addr; X-Forwarded-For $proxy_add_x_forwarded_for; X-Forwarded-Proto $scheme",
+                    "REVERSE_PROXY_BUFFERING": "no",
+                    "REVERSE_PROXY_READ_TIMEOUT": "3600s",
+                    "REVERSE_PROXY_SEND_TIMEOUT": "3600s",
+                    "REVERSE_PROXY_INTERCEPT_ERRORS": "no",
+                    "ALLOWED_METHODS": "GET|POST|HEAD|PUT|PATCH|DELETE",
                     "MAX_CLIENT_SIZE": "100m",
-                    "PROXY_READ_TIMEOUT": "3600s",
-                    "USE_MODSECURITY": "no",
-                    "USE_BAD_BEHAVIOR": "no"
+                    "LIMIT_REQ_RATE": "30r/s",
+                    "LIMIT_CONN_MAX_HTTP1": "50",
+                    "BAD_BEHAVIOR_STATUS_CODES": "405 444",
+                    "USE_MODSECURITY": "no"
                 }
             },
             "caddy": {
