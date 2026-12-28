@@ -20,8 +20,12 @@ use skein_core::{
     types::*,
 };
 
+use crate::files;
 use crate::guest::{self, cap_tier, guest_name, is_guest, Guest};
 use crate::server::{authorize, classify_audience, guest_scratch_room, HubState, MAX_CHAT_CHARS};
+
+/// How much of a file an agent gets as text.
+const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
 
 #[derive(Deserialize)]
 pub struct McpQuery {
@@ -424,7 +428,7 @@ pub fn tool_definitions() -> Value {
 
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_hub_tool(
-    state: &HubState,
+    state: &Arc<HubState>,
     ctx: &IdentityContext,
     guest: Option<&InviteRecord>,
     default_project: &str,
@@ -536,7 +540,7 @@ async fn dispatch_hub_tool(
                         ..
                     } => {
                         if is_guest(ctx) {
-                            guest_scratch_room(state, full_body.len())
+                            guest_scratch_room(state, full_body.len() as u64)
                                 .map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
                         }
                         let obj = state
@@ -733,7 +737,7 @@ async fn dispatch_hub_tool(
                     let task_id = args.get("task_id").and_then(|v| v.as_str()).map(str::to_string);
                     let mut pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
                     if is_guest(ctx) {
-                        guest_scratch_room(state, content.len()).map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
+                        guest_scratch_room(state, content.len() as u64).map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
                         pin = false;
                     }
                     let obj = state
@@ -758,9 +762,19 @@ async fn dispatch_hub_tool(
                         .db
                         .get_scratch_meta_for_project(&project, handle)?
                         .ok_or_else(|| anyhow::anyhow!("scratch handle `{handle}` not found"))?;
-                    let raw = state.load_scratch_blob(&obj).await?;
-                    let text = String::from_utf8_lossy(&raw).to_string();
-                    json!({"handle": obj.handle, "filename": obj.filename, "content": text})
+                    let start = files::start_of(state, &obj, TOOL_READ_MAX).await?;
+                    let mut out = json!({
+                        "handle": obj.handle,
+                        "filename": obj.filename,
+                        "content": String::from_utf8_lossy(&start)
+                    });
+                    if obj.raw_bytes > start.len() as u64 {
+                        out["note"] = json!(format!(
+                            "This is only the start of {} bytes. The whole file: skein scratch get {} -o <path>",
+                            obj.raw_bytes, obj.handle
+                        ));
+                    }
+                    out
                 }
                 other => anyhow::bail!("unknown scratch action `{other}`"),
             }

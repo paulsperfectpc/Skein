@@ -322,7 +322,7 @@ export const api = {
       body: JSON.stringify(body),
     }),
   listScratch: (project: string) =>
-    requestJson<{ objects: ScratchObject[]; used_bytes: number; max_bytes: number }>(
+    requestJson<{ objects: ScratchObject[]; used_bytes: number; max_bytes: number; max_file_bytes?: number }>(
       `/api/v1/projects/${enc(project)}/scratch`
     ),
   uploadScratch: async (
@@ -367,7 +367,10 @@ export const api = {
     const res = await hubFetch(
       `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`
     );
-    if (!res.ok) throw new ApiError(res.status, `Could not download ${handle}`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new ApiError(res.status, body.error || `Could not download ${handle}`);
+    }
     const name = res.headers.get('Content-Disposition')?.match(/filename="(.*)"/)?.[1];
     const url = URL.createObjectURL(await res.blob());
     const link = Object.assign(document.createElement('a'), { href: url, download: name || handle });
@@ -379,12 +382,21 @@ export const api = {
       `/api/v1/projects/${enc(project)}/scratch/${enc(normalizeHandle(handle))}`
     );
     if (!res.ok) throw new ApiError(res.status, `Could not read ${handle}`);
-    const buf = await res.arrayBuffer();
-    const slice = buf.slice(0, 65536);
-    const text = new TextDecoder('utf-8', { fatal: false }).decode(slice);
-    return buf.byteLength > 65536
-      ? `${text}\n\n... [truncated preview — download for full ${buf.byteLength} bytes]`
-      : text;
+    // Only the start is shown, so the rest of a large file is not fetched.
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder('utf-8', { fatal: false });
+    let text = '';
+    let read = 0;
+    while (read < 65536) {
+      const { done, value } = await reader.read();
+      if (done) return text + decoder.decode();
+      const piece = value.subarray(0, 65536 - read);
+      text += decoder.decode(piece, { stream: true });
+      read += value.byteLength;
+    }
+    void reader.cancel();
+    const size = Number(res.headers.get('Content-Length')) || read;
+    return size > 65536 ? `${text}\n\n... [truncated preview — download for full ${size} bytes]` : text;
   },
   /** The caller must release the returned address with URL.revokeObjectURL. */
   scratchImageUrl: async (project: string, handle: string, filename: string): Promise<string> => {

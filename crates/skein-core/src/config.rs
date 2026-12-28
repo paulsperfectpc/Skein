@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::{DEFAULT_SCRATCH_MAX_BYTES, MIN_SCRATCH_MAX_BYTES};
+use crate::{DEFAULT_MAX_FILE_BYTES, DEFAULT_SCRATCH_MAX_BYTES, MIN_MAX_FILE_BYTES, MIN_SCRATCH_MAX_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -174,6 +174,8 @@ impl Default for WireConfig {
 pub struct ScratchConfig {
     pub dir: Option<String>,
     pub max_size: String,
+    /// The largest single file. The Hub needs about this much memory while such a file moves.
+    pub max_file_size: String,
     pub default_ttl_secs: u64,
     pub compression: String,
 }
@@ -183,6 +185,7 @@ impl Default for ScratchConfig {
         Self {
             dir: None,
             max_size: "2GiB".to_string(),
+            max_file_size: "100MB".to_string(),
             default_ttl_secs: 259_200, // 72h
             compression: "zstd".to_string(),
         }
@@ -204,6 +207,10 @@ impl ScratchConfig {
         parse_byte_size(&self.max_size)
             .unwrap_or(DEFAULT_SCRATCH_MAX_BYTES)
             .max(MIN_SCRATCH_MAX_BYTES)
+    }
+
+    pub fn max_file_bytes(&self) -> u64 {
+        parse_byte_size(&self.max_file_size).unwrap_or(DEFAULT_MAX_FILE_BYTES).max(MIN_MAX_FILE_BYTES)
     }
 }
 
@@ -376,6 +383,9 @@ impl SkeinConfig {
         }
         if let Ok(v) = std::env::var("SKEIN_SCRATCH_MAX_SIZE") {
             self.scratch.max_size = v;
+        }
+        if let Ok(v) = std::env::var("SKEIN_SCRATCH_MAX_FILE_SIZE") {
+            self.scratch.max_file_size = v;
         }
         if let Ok(v) = std::env::var("SKEIN_SCRATCH_TTL_SECS") {
             if let Ok(secs) = v.parse() {
@@ -569,6 +579,19 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+/// What people read when a file is too large. The Hub, the command line and the page all say the same.
+pub fn file_too_large(bytes: Option<u64>, limit: u64) -> String {
+    let mb = |tenths: u64| match tenths % 10 {
+        0 => format!("{} MB", tenths / 10),
+        t => format!("{}.{t} MB", tenths / 10),
+    };
+    let limit = mb(limit / 100_000);
+    match bytes {
+        Some(b) => format!("This file is {}. This Hub takes files up to {limit}.", mb(b.div_ceil(100_000))),
+        None => format!("This file is too large. This Hub takes files up to {limit}."),
+    }
+}
+
 pub fn normalize_reasoning_effort(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "low" => "low".to_string(),
@@ -631,30 +654,35 @@ pub fn jetstream_file_store_bytes() -> u64 {
     6 * 1024 * 1024 * 1024 // 6 GiB
 }
 
+/// What was changed on the Settings page, in `<data_dir>/hub_settings.json`. It counts more than the
+/// config file and the environment, so a restart keeps it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedHubSettings {
-    #[serde(default)]
-    conversation_idle_hours: Option<u32>,
+#[serde(default)]
+pub struct SavedSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_idle_hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_ttl_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wire: Option<WireConfig>,
 }
 
-/// Loads persisted `conversation_idle_hours` from `<data_dir>/hub_settings.json` (if present).
-pub fn load_persisted_conversation_idle_hours(data_dir: &Path) -> Option<u32> {
-    let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).ok()?;
-    let parsed: PersistedHubSettings = serde_json::from_str(&raw).ok()?;
-    parsed.conversation_idle_hours
-}
+impl SavedSettings {
+    pub fn load(data_dir: &Path) -> Self {
+        let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
 
-/// Persists `conversation_idle_hours` to `<data_dir>/hub_settings.json` so restarts preserve it.
-pub fn save_persisted_conversation_idle_hours(data_dir: &Path, hours: u32) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join("hub_settings.json");
-    let mut cur: PersistedHubSettings = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    cur.conversation_idle_hours = Some(hours);
-    std::fs::write(&path, serde_json::to_string_pretty(&cur)?)?;
-    Ok(())
+    /// Changes some of them and keeps the rest.
+    pub fn update(data_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let mut saved = Self::load(data_dir);
+        change(&mut saved);
+        std::fs::write(data_dir.join("hub_settings.json"), serde_json::to_string_pretty(&saved)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -668,6 +696,13 @@ mod tests {
         assert_eq!(parse_byte_size("25GB").unwrap(), 25_000_000_000);
         assert_eq!(parse_byte_size("1.5GiB").unwrap(), 1_610_612_736);
         assert!(parse_byte_size("invalid").is_err());
+    }
+
+    #[test]
+    fn too_large_names_both_sizes() {
+        assert_eq!(file_too_large(Some(130_000_000), 100_000_000), "This file is 130 MB. This Hub takes files up to 100 MB.");
+        assert_eq!(file_too_large(Some(100_000_001), 100_000_000), "This file is 100.1 MB. This Hub takes files up to 100 MB.");
+        assert_eq!(file_too_large(None, 2_500_000), "This file is too large. This Hub takes files up to 2.5 MB.");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use skein_core::{
-    config::SecurityMode,
+    config::{SavedSettings, SecurityMode},
     db::DbError,
     guardrails::{count_tokens, redact_sensitive},
     security::{generate_wake_key, sign_runner_command, sign_wake_frame},
@@ -1680,7 +1680,7 @@ async fn update_conversation_config(
         let mut cfg = state.config.write().unwrap();
         cfg.hub.conversation_idle_hours = clamped;
     }
-    let _ = skein_core::config::save_persisted_conversation_idle_hours(&state.data_dir, clamped);
+    let _ = SavedSettings::update(&state.data_dir, |s| s.conversation_idle_hours = Some(clamped));
     let _ = state.db.recalculate_conversation_deadlines(clamped);
     let resp = ConversationConfigResponse {
         idle_hours: clamped,
@@ -3006,6 +3006,13 @@ async fn update_wire_config(
             cfg.hub.conversation_idle_hours = clamped;
             updated_idle_hours = Some(clamped);
         }
+        state.breaker.set_limits(&cfg.wire);
+        let wire = cfg.wire.clone();
+        SavedSettings::update(&state.data_dir, |s| {
+            s.wire = Some(wire);
+            s.conversation_idle_hours = updated_idle_hours.or(s.conversation_idle_hours);
+        })
+        .map_err(err_500)?;
         WireConfigResponse {
             default_tier: cfg.wire.default_tier,
             auto_spill: cfg.wire.auto_spill,
@@ -3016,7 +3023,6 @@ async fn update_wire_config(
         }
     };
     if let Some(h) = updated_idle_hours {
-        let _ = skein_core::config::save_persisted_conversation_idle_hours(&state.data_dir, h);
         let _ = state.db.recalculate_conversation_deadlines(h);
     }
     state.emit_event("settings_updated", "global", serde_json::to_value(&resp).unwrap_or(json!({})));

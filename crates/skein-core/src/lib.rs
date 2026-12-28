@@ -17,3 +17,6 @@ pub const APP_NAME: &str = "skein";
 pub const TAGLINE: &str = "Interwoven agent context.";
 pub const DEFAULT_SCRATCH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 pub const MIN_SCRATCH_MAX_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
+/// What one shared file may have. Cloudflare lets no more through, and many Hubs are behind it.
+pub const DEFAULT_MAX_FILE_BYTES: u64 = 100_000_000;
+pub const MIN_MAX_FILE_BYTES: u64 = 1_000_000;

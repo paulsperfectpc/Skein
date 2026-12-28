@@ -6,15 +6,29 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 
-use skein_core::config::ClientConfig;
+use skein_core::config::{file_too_large, ClientConfig};
 use skein_core::crypto::ENC_TEXT_PREFIX;
 use skein_core::security::{compute_device_fingerprint, sign_hmac_request};
 use skein_core::skills::{
     build_agent_id, canonical_runtime, default_display_name, local_computer_slug, parse_agent_id,
 };
+use skein_core::MIN_MAX_FILE_BYTES;
 
 /// Firewalls such as Cloudflare or BunkerWeb turn away callers without a name.
 pub const USER_AGENT: &str = concat!("skein/", env!("CARGO_PKG_VERSION"));
+
+/// Other requests give up after 20 seconds, which is too short for a large file.
+const FILE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+/// What the Hub says when it does not take a file or give it out.
+async fn refused(resp: reqwest::Response) -> anyhow::Error {
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or_default();
+    match body["error"].as_str() {
+        Some(why) => anyhow!("{why}"),
+        None => anyhow!("HTTP {status}"),
+    }
+}
 
 pub struct SkeinClient {
     pub cfg: ClientConfig,
@@ -156,12 +170,18 @@ impl SkeinClient {
     }
 
     pub async fn get_json(&self, path: &str) -> Result<Value> {
+        self.get_query(path, &[]).await
+    }
+
+    /// Like `get_json`, for words that people typed. They can have a `#` or `&` in them.
+    pub async fn get_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let base = self.cfg.hub_url.trim_end_matches('/');
         let clean_path = path.split('?').next().unwrap_or(path);
         let headers = self.auth_headers("GET", clean_path, b"");
         let resp = self
             .http
             .get(format!("{base}{path}"))
+            .query(query)
             .headers(headers)
             .send()
             .await
@@ -242,35 +262,39 @@ impl SkeinClient {
         pin: bool,
         ttl_secs: Option<u64>,
     ) -> Result<Value> {
+        // The Hub refuses it too, but only the page and this client can say so before a long upload.
+        let size = std::fs::metadata(file_path).with_context(|| format!("reading {}", file_path.display()))?.len();
+        if size > MIN_MAX_FILE_BYTES {
+            let limit = self.get_json("/api/v1/info").await.ok().and_then(|i| i["scratch_max_file_bytes"].as_u64());
+            if let Some(limit) = limit.filter(|l| size > *l) {
+                bail!("{}", file_too_large(Some(size), limit));
+            }
+        }
         let data = std::fs::read(file_path)
             .with_context(|| format!("reading {}", file_path.display()))?;
         let fname = file_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("artifact.bin");
-        let mut qs = format!("filename={fname}&uploader={}&pin={pin}", self.cfg.agent_name);
-        if let Some(tid) = task_id {
-            qs.push_str(&format!("&task_id={tid}"));
-        }
-        if let Some(ttl) = ttl_secs {
-            qs.push_str(&format!("&ttl_secs={ttl}"));
-        }
+        let mut query = vec![("filename", fname.to_string()), ("uploader", self.cfg.agent_name.clone()), ("pin", pin.to_string())];
+        query.extend(task_id.map(|t| ("task_id", t.to_string())));
+        query.extend(ttl_secs.map(|t| ("ttl_secs", t.to_string())));
         let clean_path = format!("/api/v1/projects/{project}/scratch");
         let headers = self.auth_headers("POST", &clean_path, &data);
         let base = self.cfg.hub_url.trim_end_matches('/');
         let resp = self
             .http
-            .post(format!("{base}{clean_path}?{qs}"))
+            .post(format!("{base}{clean_path}"))
+            .query(&query)
             .headers(headers)
+            .timeout(FILE_TIMEOUT)
             .body(data)
             .send()
             .await?;
-        let status = resp.status();
-        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
-        if !status.is_success() {
-            bail!("HTTP {status}: {val}");
+        if !resp.status().is_success() {
+            return Err(refused(resp).await);
         }
-        Ok(val)
+        Ok(resp.json().await.unwrap_or_else(|_| json!({})))
     }
 
     pub async fn download_scratch(&self, project: &str, handle: &str) -> Result<Vec<u8>> {
@@ -282,10 +306,11 @@ impl SkeinClient {
             .http
             .get(format!("{base}{path}"))
             .headers(headers)
+            .timeout(FILE_TIMEOUT)
             .send()
             .await?;
         if !resp.status().is_success() {
-            bail!("HTTP {}", resp.status());
+            return Err(refused(resp).await);
         }
         Ok(resp.bytes().await?.to_vec())
     }

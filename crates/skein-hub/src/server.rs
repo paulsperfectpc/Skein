@@ -30,7 +30,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use skein_core::{
-    config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
+    config::{format_bytes_human, parse_byte_size, SavedSettings, SecurityMode, SkeinConfig, WireTier},
     crypto,
     db::{DbError, SkeinDb},
     guardrails::{
@@ -38,13 +38,14 @@ use skein_core::{
         GuardrailOutcome,
     },
     security::{
-        build_nats_acl_json, generate_api_key, generate_wake_key, sha256_hex, verify_hmac_request,
+        build_nats_acl_json, generate_api_key, generate_wake_key, sha256_hex, verify_hmac_signature, verify_hmac_time,
     },
     types::*,
     APP_NAME, MIN_SCRATCH_MAX_BYTES, TAGLINE,
 };
 
 use crate::byom::{format_session_start_context, ByomWorker};
+use crate::files::{self, Packed, Transfers};
 use crate::guest::{self, api_err, cap_tier, guest_name, is_guest, ApiErr, Relay};
 use crate::nats_bus::NatsBus;
 
@@ -61,6 +62,7 @@ pub struct HubState {
     pub byom: ByomWorker,
     pub presence: RwLock<HashMap<(String, String), PresenceEntry>>,
     pub scratch_max_bytes: RwLock<u64>,
+    pub(crate) transfers: Transfers,
     pub scratch_ttl_secs: RwLock<u64>,
     pub data_dir: PathBuf,
     pub key_dir: PathBuf,
@@ -93,15 +95,20 @@ impl HubState {
         if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
             cfg.memory = saved;
         }
-        if let Some(idle_h) = skein_core::config::load_persisted_conversation_idle_hours(&data_dir) {
+        let saved = SavedSettings::load(&data_dir);
+        if let Some(idle_h) = saved.conversation_idle_hours {
             cfg.hub.conversation_idle_hours = idle_h;
         } else if let Ok(env_h) = std::env::var("SKEIN_CONVERSATION_IDLE_HOURS") {
             if let Ok(parsed) = env_h.trim().parse::<u32>() {
                 cfg.hub.conversation_idle_hours = parsed;
             }
         }
-        let scratch_max_bytes = cfg.scratch.max_bytes_clamped();
-        let scratch_ttl_secs = cfg.scratch.default_ttl_secs;
+        if let Some(wire) = saved.wire {
+            cfg.wire = wire;
+        }
+        let scratch_max_bytes = saved.scratch_max_bytes.unwrap_or(cfg.scratch.max_bytes_clamped()).max(MIN_SCRATCH_MAX_BYTES);
+        let scratch_ttl_secs = saved.scratch_ttl_secs.unwrap_or(cfg.scratch.default_ttl_secs);
+        let max_file_bytes = cfg.scratch.max_file_bytes();
         let breaker = CircuitBreaker::from_config(&cfg.wire);
         let web_dir = cfg.hub.web_dir.as_ref().map(PathBuf::from);
         let (events_tx, _) = broadcast::channel(512);
@@ -114,6 +121,7 @@ impl HubState {
             byom: ByomWorker::new(data_dir.clone()),
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
+            transfers: Transfers::new(max_file_bytes),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
             data_dir,
             key_dir,
@@ -188,6 +196,22 @@ impl HubState {
         tokens: u64,
     ) {
         let hash = sha256_hex(payload_bytes);
+        self.audit_hash(ctx, agent_name, source_ip, transport, action, project, &hash, payload_bytes.len() as u64, tokens).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn audit_hash(
+        &self,
+        ctx: &IdentityContext,
+        agent_name: &str,
+        source_ip: &str,
+        transport: &str,
+        action: &str,
+        project: &str,
+        hash: &str,
+        payload_len: u64,
+        tokens: u64,
+    ) {
         if let Ok(ev) = self.db.insert_audit_event(
             &ctx.user_id,
             agent_name,
@@ -198,8 +222,8 @@ impl HubState {
             transport,
             action,
             project,
-            &hash,
-            payload_bytes.len() as u64,
+            hash,
+            payload_len,
             tokens,
         ) {
             if self.config.read().unwrap().security.audit_jsonl {
@@ -251,9 +275,26 @@ impl HubState {
         ttl_secs: Option<u64>,
         pinned: bool,
     ) -> Result<ScratchObject> {
-        let sha = sha256_hex(raw);
+        let obj = self.keep(project, filename, Packed::of(raw)?, task_id, uploader, kind, ttl_secs, pinned)?;
+        self.announce(&obj).await;
+        Ok(obj)
+    }
+
+    /// Seals a packed file and writes it to the disk. Takes a moment for a large one.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn keep(
+        &self,
+        project: &str,
+        filename: &str,
+        mut packed: Packed,
+        task_id: Option<String>,
+        uploader: &str,
+        kind: &str,
+        ttl_secs: Option<u64>,
+        pinned: bool,
+    ) -> Result<ScratchObject> {
+        let sha = packed.sha256;
         let handle = format!("#o{}", &sha[..8]);
-        let compressed = zstd::encode_all(raw, 3)?;
         let kind_norm = if kind == "overflow" { "overflow" } else { "file" };
         let now = Utc::now();
         // Working files (kind="file") NEVER expire and are NEVER evicted.
@@ -274,7 +315,7 @@ impl HubState {
             project: project.to_string(),
             filename: filename.to_string(),
             sha256: sha,
-            raw_bytes: raw.len() as u64,
+            raw_bytes: packed.raw_bytes,
             stored_bytes: 0,
             task_id,
             uploader: uploader.to_string(),
@@ -290,8 +331,8 @@ impl HubState {
         // (zero double-storage in JetStream; NATS broadcasts instant handle notifications!)
         {
             let _no_rotation = self.dek_lock.read().unwrap();
-            let stored = self.seal_blob(project, compressed)?;
-            obj.stored_bytes = stored.len() as u64;
+            self.seal_blob(project, &mut packed.buf)?;
+            obj.stored_bytes = packed.buf.len() as u64;
             if kind_norm == "file" {
                 let (used_now, _) = self.db.scratch_usage()?;
                 let projected = used_now.saturating_sub(prev_stored).saturating_add(obj.stored_bytes);
@@ -314,13 +355,25 @@ impl HubState {
                     }
                 }
             }
-            std::fs::write(self.blob_path(&obj.handle), stored)?;
+            // The same file can be there already, and a full disk must not damage it.
+            let path = self.blob_path(&obj.handle);
+            let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+            if let Err(e) = std::fs::write(&tmp, &packed.buf).and_then(|()| std::fs::rename(&tmp, &path)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
             self.db.upsert_scratch_meta(&obj)?;
         }
+        Ok(obj)
+    }
+
+    /// Everything after a file is stored: makes room for it and tells the others.
+    pub(crate) async fn announce(&self, obj: &ScratchObject) {
+        let project = obj.project.as_str();
+        let max_bytes = *self.scratch_max_bytes.read().unwrap();
 
         // Enforce quota cap via LRU eviction strictly on `kind = 'overflow'` blobs (never working files!).
-        let evicted = self.db.evict_scratch_to_fit(max_bytes)?;
-        for ev in evicted {
+        for ev in self.db.evict_scratch_to_fit(max_bytes).unwrap_or_default() {
             self.remove_scratch_storage(&ev).await;
         }
 
@@ -343,18 +396,12 @@ impl HubState {
         }
 
         // Credit scratch offload tokens (raw bytes / ~4 chars per token)
-        let saved_tok = (raw.len() as u64 / 4).max(10);
+        let saved_tok = (obj.raw_bytes / 4).max(10);
         let _ = self
             .db
-            .record_savings(project, Some(uploader), 12, 0, 0, 0, saved_tok, 0, 0, false);
+            .record_savings(project, Some(&obj.uploader), 12, 0, 0, 0, saved_tok, 0, 0, false);
         self.sync_metrics_kv(project).await;
-        self.emit_event("scratch", project, serde_json::to_value(&obj).unwrap_or(json!({})));
-        Ok(obj)
-    }
-
-    pub async fn load_scratch_blob(&self, obj: &ScratchObject) -> Result<Vec<u8>> {
-        let compressed = self.open_blob(&obj.project, std::fs::read(self.blob_path(&obj.handle))?)?;
-        Ok(zstd::decode_all(compressed.as_slice())?)
+        self.emit_event("scratch", project, serde_json::to_value(obj).unwrap_or(json!({})));
     }
 
     pub async fn remove_scratch_storage(&self, obj: &ScratchObject) {
@@ -420,11 +467,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route(
             "/api/v1/projects/{project}/scratch",
-            get(list_scratch).post(upload_scratch),
+            get(list_scratch).post(files::upload),
         )
         .route(
             "/api/v1/projects/{project}/scratch/{handle}",
-            get(download_scratch).delete(delete_scratch),
+            get(files::download).delete(delete_scratch),
         )
         .route(
             "/api/v1/projects/{project}/scratch/{handle}/pin",
@@ -536,6 +583,31 @@ pub(crate) fn authorize(
     project: Option<&str>,
     require_admin: bool,
 ) -> std::result::Result<IdentityContext, (StatusCode, Json<Value>)> {
+    authorize_at(state, headers, method, path, Body::Read(body), project, require_admin, Utc::now().timestamp())
+}
+
+/// What is known about the body of a request that is being checked.
+#[derive(Clone, Copy)]
+pub(crate) enum Body<'a> {
+    Read(&'a [u8]),
+    /// It went by in pieces, and this is its SHA-256.
+    Hashed(&'a str),
+    /// Checks everything but the signature, which covers the body. Check again with the hash afterwards.
+    NotYet,
+}
+
+/// `now` is when the request came in. A large body can take longer than a signature is valid.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_at(
+    state: &HubState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    body: Body<'_>,
+    project: Option<&str>,
+    require_admin: bool,
+    now: i64,
+) -> std::result::Result<IdentityContext, (StatusCode, Json<Value>)> {
     // 1. An invite key is a guest key in every security mode, including open.
     if let Some(token) = headers.get(guest::INVITE_HEADER) {
         return guest::authorize_guest(state, token, project, require_admin);
@@ -621,7 +693,7 @@ pub(crate) fn authorize(
     // Check Hub Admin key first
     if skein_core::security::constant_time_eq(key.as_bytes(), state.admin_key.as_bytes()) {
         if sec.require_hmac {
-            verify_hmac_headers(&sec, key, headers, method, path, body)?;
+            verify_hmac_headers(&sec, key, headers, method, path, body, now)?;
         }
         return Ok(IdentityContext {
             user_id: "admin".to_string(),
@@ -646,7 +718,7 @@ pub(crate) fn authorize(
     match state.db.authenticate_api_key(key, provided_fp) {
         Ok(Some((ctx, stored_key))) => {
             if sec.require_hmac {
-                verify_hmac_headers(&sec, &stored_key, headers, method, path, body)?;
+                verify_hmac_headers(&sec, &stored_key, headers, method, path, body, now)?;
             }
             if let Some(p) = project {
                 if !ctx.can_access_project(p) {
@@ -674,7 +746,8 @@ fn verify_hmac_headers(
     headers: &HeaderMap,
     method: &Method,
     path: &str,
-    body: &[u8],
+    body: Body<'_>,
+    now: i64,
 ) -> std::result::Result<(), (StatusCode, Json<Value>)> {
     let ts: i64 = headers
         .get("X-Skein-Ts")
@@ -695,16 +768,20 @@ fn verify_hmac_headers(
                 Json(json!({"error": "missing X-Skein-Sig header", "code": "ERR:HMAC_REQUIRED"})),
             )
         })?;
-    verify_hmac_request(
-        api_key,
-        ts,
-        Utc::now().timestamp(),
-        sec.hmac_window_secs,
-        method.as_str(),
-        path,
-        body,
-        sig,
-    )
+    let known;
+    let hash = match body {
+        Body::Read(bytes) => {
+            known = sha256_hex(bytes);
+            Some(known.as_str())
+        }
+        Body::Hashed(hash) => Some(hash),
+        Body::NotYet => None,
+    };
+    verify_hmac_time(ts, now, sec.hmac_window_secs)
+        .and_then(|()| match hash {
+            Some(hash) => verify_hmac_signature(api_key, ts, method.as_str(), path, hash, sig),
+            None => Ok(()),
+        })
     .map_err(|e| {
         (
             StatusCode::UNAUTHORIZED,
@@ -784,6 +861,7 @@ async fn get_info(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Jso
         wire_tier: cfg.wire.default_tier,
         auto_spill: cfg.wire.auto_spill,
         scratch_max_bytes: max_bytes,
+        scratch_max_file_bytes: state.transfers.max_file,
         scratch_used_bytes: used_bytes,
         byom_provider: cfg.memory.provider,
         byom_model: cfg.memory.model,
@@ -1169,7 +1247,7 @@ async fn post_message(
                 raw_tokens,
             } => {
                 if is_guest(&ctx) {
-                    guest_scratch_room(&state, full_body.len()).map_err(|m| {
+                    guest_scratch_room(&state, full_body.len() as u64).map_err(|m| {
                         api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
                     })?;
                 }
@@ -1728,6 +1806,11 @@ async fn resize_scratch_config(
         *state.scratch_ttl_secs.write().unwrap() = ttl.max(60);
         state.config.write().unwrap().scratch.default_ttl_secs = ttl.max(60);
     }
+    SavedSettings::update(&state.data_dir, |s| {
+        s.scratch_max_bytes = new_max.or(s.scratch_max_bytes);
+        s.scratch_ttl_secs = req.default_ttl_secs.map(|t| t.max(60)).or(s.scratch_ttl_secs);
+    })
+    .map_err(err_500)?;
 
     state.sync_metrics_kv("global").await;
     state
@@ -1762,107 +1845,17 @@ async fn list_scratch(
     Ok(Json(json!({
         "objects": objects,
         "used_bytes": used_bytes,
-        "max_bytes": max_bytes
+        "max_bytes": max_bytes,
+        "max_file_bytes": state.transfers.max_file
     })))
 }
 
-#[derive(Deserialize)]
-struct ScratchUploadQuery {
-    filename: Option<String>,
-    task_id: Option<String>,
-    uploader: Option<String>,
-    ttl_secs: Option<u64>,
-    pin: Option<bool>,
-}
-
-async fn upload_scratch(
-    State(state): State<Arc<HubState>>,
-    Path(project): Path<String>,
-    headers: HeaderMap,
-    Query(q): Query<ScratchUploadQuery>,
-    body: Bytes,
-) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
-    let path = format!("/api/v1/projects/{project}/scratch");
-    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), false)?;
-    if body.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "empty scratch payload", "code": "ERR:EMPTY_BODY"})),
-        ));
-    }
-    let filename = q.filename.unwrap_or_else(|| "artifact.bin".to_string());
-    let uploader = guest_name(&ctx, &q.uploader.unwrap_or_else(|| ctx.user_id.clone()));
-    let (ttl_secs, pin) = if is_guest(&ctx) {
-        guest_scratch_room(&state, body.len()).map_err(|m| {
-            api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:SCRATCH_FULL", m)
-        })?;
-        (None, false)
-    } else {
-        (q.ttl_secs, q.pin.unwrap_or(false))
-    };
-    let obj = state
-        .store_scratch_blob(&project, &filename, &body, q.task_id, &uploader, ttl_secs, pin)
-        .await
-        .map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("ERR:STORAGE_FULL") {
-                api_err(StatusCode::INSUFFICIENT_STORAGE, "ERR:STORAGE_FULL", msg)
-            } else {
-                err_500(e)
-            }
-        })?;
-    state
-        .audit(&ctx, &uploader, "http", "nats", "scratch.put", &project, &body, 0)
-        .await;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({ "object": obj, "handle": obj.handle })),
-    ))
-}
-
-/// The scratch pool is shared by all projects and evicts the oldest files when full. A guest upload
-/// is refused instead, so a guest can never push out the host's files.
-pub(crate) fn guest_scratch_room(state: &HubState, bytes: usize) -> std::result::Result<(), String> {
+pub(crate) fn guest_scratch_room(state: &HubState, bytes: u64) -> std::result::Result<(), String> {
     let (used, _) = state.db.scratch_usage().map_err(|e| e.to_string())?;
-    if used + bytes as u64 > *state.scratch_max_bytes.read().unwrap() {
+    if used.saturating_add(bytes) > *state.scratch_max_bytes.read().unwrap() {
         return Err("the host's scratch pool is full".to_string());
     }
     Ok(())
-}
-
-async fn download_scratch(
-    State(state): State<Arc<HubState>>,
-    Path((project, handle)): Path<(String, String)>,
-    headers: HeaderMap,
-) -> std::result::Result<Response, (StatusCode, Json<Value>)> {
-    let path = format!("/api/v1/projects/{project}/scratch/{handle}");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let obj = state
-        .db
-        .get_scratch_meta_for_project(&project, &handle)
-        .map_err(err_500)?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": format!("scratch handle {handle} not found"), "code": "ERR:NOT_FOUND"})),
-            )
-        })?;
-    let raw = state.load_scratch_blob(&obj).await.map_err(err_500)?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{}\"", obj.filename.replace('"', "")),
-            ),
-            (
-                header::HeaderName::from_static("x-skein-sha256"),
-                obj.sha256,
-            ),
-        ],
-        raw,
-    )
-        .into_response())
 }
 
 #[derive(serde::Serialize, Deserialize)]

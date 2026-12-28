@@ -3,13 +3,14 @@ import { api } from '../api';
 import { agentName } from '../chat';
 import { isHost } from '../guest';
 import type { ScratchObject } from '../types';
-import { copyText, displayHandle, formatBytes, formatTimeAgo } from '../utils';
+import { copyText, displayHandle, fileLimit, formatBytes, formatTimeAgo } from '../utils';
 import { ConfirmButton, Dialog, DialogHeader, Icon } from './ui';
 
 export function FilesPage({
   project,
   objects,
   loaded,
+  maxFile,
   onUpload,
   onRefresh,
   onOpenFile,
@@ -18,6 +19,7 @@ export function FilesPage({
   project: string;
   objects: ScratchObject[];
   loaded: boolean;
+  maxFile?: number;
   onUpload: (files: File[]) => Promise<string[]>;
   onRefresh: () => Promise<void>;
   onOpenFile: (handle: string) => void;
@@ -68,7 +70,10 @@ export function FilesPage({
       }}
     >
       <div class="page-header">
-        <p class="page-subtitle">Files that you and the agents share in this project.</p>
+        <p class="page-subtitle">
+          Files that you and the agents share in this project.
+          {maxFile ? ` One file can have up to ${fileLimit(maxFile)}.` : ''}
+        </p>
         <div class="pill-row">
           <button type="button" class="btn" onClick={() => setNote(true)}>
             New note

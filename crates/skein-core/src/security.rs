@@ -289,11 +289,38 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Signs an HTTPS request using HMAC-SHA256 over `"{ts}.{method}.{path}.{sha256(body)}"`.
 pub fn sign_hmac_request(api_key: &str, ts: i64, method: &str, path: &str, body: &[u8]) -> Result<String> {
-    let body_hash = sha256_hex(body);
-    let msg = format!("{ts}.{}.{path}.{body_hash}", method.to_ascii_uppercase());
+    sign_hmac_request_hash(api_key, ts, method, path, &sha256_hex(body))
+}
+
+fn sign_hmac_request_hash(api_key: &str, ts: i64, method: &str, path: &str, body_sha256: &str) -> Result<String> {
+    let msg = format!("{ts}.{}.{path}.{body_sha256}", method.to_ascii_uppercase());
     let mut mac = HmacSha256::new_from_slice(api_key.as_bytes())?;
     mac.update(msg.as_bytes());
     Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Whether a signed request is from about now. This can be checked before its body has arrived.
+pub fn verify_hmac_time(ts: i64, now_epoch: i64, window_secs: u64) -> Result<()> {
+    let skew = (now_epoch - ts).unsigned_abs();
+    if skew > window_secs {
+        bail!("HMAC timestamp outside replay window ({skew}s > {window_secs}s)");
+    }
+    Ok(())
+}
+
+pub fn verify_hmac_signature(
+    api_key: &str,
+    ts: i64,
+    method: &str,
+    path: &str,
+    body_sha256: &str,
+    provided_sig: &str,
+) -> Result<()> {
+    let expected = sign_hmac_request_hash(api_key, ts, method, path, body_sha256)?;
+    if !constant_time_eq(expected.as_bytes(), provided_sig.trim().as_bytes()) {
+        bail!("HMAC signature mismatch");
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -307,15 +334,8 @@ pub fn verify_hmac_request(
     body: &[u8],
     provided_sig: &str,
 ) -> Result<()> {
-    let skew = (now_epoch - ts).unsigned_abs();
-    if skew > window_secs {
-        bail!("HMAC timestamp outside replay window ({skew}s > {window_secs}s)");
-    }
-    let expected = sign_hmac_request(api_key, ts, method, path, body)?;
-    if !constant_time_eq(expected.as_bytes(), provided_sig.trim().as_bytes()) {
-        bail!("HMAC signature mismatch");
-    }
-    Ok(())
+    verify_hmac_time(ts, now_epoch, window_secs)?;
+    verify_hmac_signature(api_key, ts, method, path, &sha256_hex(body), provided_sig)
 }
 
 /// Builds a NATS subject ACL permission summary for an approved device (used for JWT/NKey scoping).

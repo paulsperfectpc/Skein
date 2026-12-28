@@ -15,6 +15,7 @@ pub struct HubInfo {
     pub wire_tier: WireTier,
     pub auto_spill: bool,
     pub scratch_max_bytes: u64,
+    pub scratch_max_file_bytes: u64,
     pub scratch_used_bytes: u64,
     pub byom_provider: String,
     pub byom_model: String,
