@@ -1,0 +1,2 @@
+# Git on Windows would change the line ends, and the numbers belong to exact lines.
+crates/skein-hub/assets/potion-base-8M/* -text
