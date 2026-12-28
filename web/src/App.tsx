@@ -423,7 +423,7 @@ export function App() {
             // Home says so in the chat already.
             const home = new URL(window.location.href).searchParams.get('view') === 'home';
             if ((wake.status === 'rejected' || wake.status === 'failed') && !home) {
-              notify(`${agentName(wake.target_agent)} could not start. ${wake.result_note}`, 'error');
+              notify(`${agentName(wake.target_agent)} did not answer. ${wake.result_note}`, 'error');
             }
           } else {
             void refreshWakes();

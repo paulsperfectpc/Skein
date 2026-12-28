@@ -171,7 +171,7 @@ export function wakeLines(
     if (w.status === 'failed' || w.status === 'rejected') {
       if (updated < lastChat) return [];
       if (w.result_note === 'Stopped by user') return [];
-      return line('failed', `${name} could not start${w.result_note ? `: ${w.result_note}` : ''}`);
+      return line('failed', `${name} did not answer${w.result_note ? `: ${w.result_note}` : ''}`);
     }
     if (recent && w.status === 'running') return line('working');
     if (recent && (w.status === 'dispatched' || (w.status === 'queued' && w.runner_id))) {
