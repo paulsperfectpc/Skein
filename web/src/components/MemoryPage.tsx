@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import { guest } from '../guest';
+import { isHost } from '../guest';
 import type {
   MemorySearchResult,
   MemorySession,
@@ -163,7 +163,7 @@ export function MemoryPage({
         <button type="button" class="btn btn-ghost btn-sm" onClick={() => void loadAll()}>
           Refresh
         </button>
-        <button type="button" class="btn btn-ghost btn-sm" hidden={!!guest()} onClick={onGoSettingsMemory}>
+        <button type="button" class="btn btn-ghost btn-sm" hidden={!isHost()} onClick={onGoSettingsMemory}>
           Choose the memory model
         </button>
       </div>

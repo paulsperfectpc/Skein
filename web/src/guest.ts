@@ -1,4 +1,4 @@
-import type { ActiveView, GuestSession, InviteScopes } from './types';
+import type { ActiveView, GuestSession, InviteScopes, UserSummary } from './types';
 
 const STORAGE = 'skein_invite';
 
@@ -13,10 +13,22 @@ export const setGuest = (session: GuestSession | null) => {
   current = session;
 };
 
-/** The Hub enforces scopes; this only decides what is worth showing. */
-export const can = (scope: keyof InviteScopes) => !current || current.scopes[scope];
+/** Somebody who was invited and has an account. What they may do depends on the open project. */
+let member: { scopes?: InviteScopes } | null = null;
+export const setMember = (user: UserSummary | undefined, project: string) => {
+  member = user?.role === 'member' ? { scopes: user.projects?.find((p) => p.slug === project)?.scopes } : null;
+};
 
-/** Views the current user may open. For the host that is all of them. */
+/** The owner of the Hub, or anyone on a Hub without accounts. */
+export const isHost = () => !current && !member;
+
+/** The Hub enforces scopes; this only decides what is worth showing. */
+export const can = (scope: keyof InviteScopes) => {
+  const scopes = current ? current.scopes : member?.scopes;
+  return isHost() || !!scopes?.[scope];
+};
+
+/** Views the current user may open. For the host that is all of them. Members find their account under "global". */
 export function allowedViews(): ActiveView[] {
   const views: Array<[ActiveView, boolean]> = [
     ['home', true],
@@ -25,7 +37,7 @@ export function allowedViews(): ActiveView[] {
     ['memory', can('can_read_memory')],
     ['skills', can('can_view_skills')],
     ['plans', can('can_read_plans')],
-    ['settings', !guest()],
+    ['settings', isHost()],
     ['projects', !guest()],
     ['global', !guest()],
   ];

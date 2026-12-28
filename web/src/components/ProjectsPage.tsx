@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { runtimeOf } from '../chat';
+import { isHost } from '../guest';
 import type { OverviewProjectSummary } from '../types';
 import { formatTimeAgo } from '../utils';
 import { Strand } from './ui';
@@ -28,12 +29,14 @@ export function ProjectsPage({
           value={query}
           onInput={(e) => setQuery((e.target as HTMLInputElement).value)}
         />
-        <button type="button" class="btn btn-primary" onClick={onNew}>
-          New project
-        </button>
+        {isHost() && (
+          <button type="button" class="btn btn-primary" onClick={onNew}>
+            New project
+          </button>
+        )}
       </div>
       {!list.length && (
-        <div class="empty-state">{q ? `No project is called "${query}".` : 'No projects yet. Create the first one.'}</div>
+        <div class="empty-state">{q ? `No project is called "${query}".` : isHost() ? 'No projects yet. Create the first one.' : 'Nobody has shared a project with you yet.'}</div>
       )}
       <ul class="rows">
         {list.map((p) => (

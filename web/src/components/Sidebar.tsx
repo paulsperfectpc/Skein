@@ -1,6 +1,6 @@
 import { useRef, useState } from 'preact/hooks';
 import { api, forgetKey, type LiveTransportState } from '../api';
-import { guest } from '../guest';
+import { guest, isHost } from '../guest';
 import type { ActiveView, HubInfo, OverviewProjectSummary, UserSummary } from '../types';
 import { Icon, useDismiss } from './ui';
 
@@ -66,7 +66,7 @@ export function Sidebar(props: SidebarProps) {
         </button>
       </div>
 
-      {!guest() && (
+      {isHost() && (
         <button type="button" class="nav-item" onClick={props.onOpenNewProject}>
           <Icon name="plus" />
           New project

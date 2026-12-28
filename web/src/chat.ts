@@ -1,4 +1,4 @@
-import type { Conversation, Message, ProjectAgent, WakeRequest, WakeRunner, WorkStep } from './types';
+import type { Conversation, Message, ProjectAgent, UserSummary, WakeRequest, WakeRunner, WorkStep } from './types';
 import { displayHandle, extractScratchHandles, runtimeMeta } from './utils.ts';
 
 /** What happens to a message sent to this agent: read now, wakes it, or waits for its next start. */
@@ -78,6 +78,10 @@ function cleanText(m: Message): string {
   if (m.spilled_handle) text = text.replace(/body:#?o\w+.*$/s, '');
   return text.replace(/\n+Files:(\s+#o[a-f0-9]+)+\s*$/i, '').trim();
 }
+
+/** Messages from before accounts belong to the owner of the Hub, who was the only person then. */
+export const isMine = (m: Message, user?: UserSummary) =>
+  m.sender_type === 'human' && (!user || (m.user_id ? m.user_id === user.id : user.role !== 'member'));
 
 /**
  * Splits the board into the conversation (people, and agents talking to people or to everyone)

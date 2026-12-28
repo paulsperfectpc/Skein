@@ -2,6 +2,7 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
 import { type Agent, agentName, isOnline, runtimeOf } from '../chat';
+import { isHost } from '../guest';
 import type {
   AgentRuntime,
   HubInfo,
@@ -14,6 +15,7 @@ import type {
   ReasoningEffort,
   ScratchConfig,
   SettingsSection,
+  UserSummary,
   WakeRunner,
   WireConfig,
   WireTier,
@@ -28,8 +30,12 @@ import {
   formatTtl,
   runtimeMeta,
 } from '../utils';
+import { AccountPanel } from './AccountPanel';
+import { ComputersPanel } from './ComputersPanel';
+import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
+import { SignInSettings } from './SignInSettings';
 import { Strand } from './ui';
 
 interface SettingsPageProps {
@@ -39,6 +45,10 @@ interface SettingsPageProps {
   projects: OverviewProjectSummary[];
   info: HubInfo | null;
   section: SettingsSection;
+  /** Missing on a Hub without accounts. */
+  user?: UserSummary;
+  onUserChanged?: (user: UserSummary) => void;
+  onInvite: (project: string) => void;
   agents: Agent[];
   projectAgents: ProjectAgent[];
   scratchConfig: ScratchConfig | null;
@@ -109,6 +119,9 @@ const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; 
     { id: 'activity', label: 'Activity log' },
   ],
   global: [
+    { id: 'account', label: 'My account' },
+    { id: 'people', label: 'People' },
+    { id: 'sign-in', label: 'Sign-in' },
     { id: 'computers', label: 'Computers' },
     { id: 'memory', label: 'Memory model' },
     { id: 'storage', label: 'Storage' },
@@ -117,6 +130,9 @@ const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; 
     { id: 'usage', label: 'Usage' },
   ],
 };
+
+const NEEDS_ACCOUNTS: SettingsSection[] = ['account', 'people', 'sign-in'];
+const FOR_MEMBERS: SettingsSection[] = ['account', 'computers'];
 
 const TIERS: Array<{ id: WireTier; label: string }> = [
   { id: 'T0', label: 'Very short, 80 characters' },
@@ -151,7 +167,10 @@ export function SettingsPage({
   project,
   projects,
   info,
-  section,
+  section: wanted,
+  user,
+  onUserChanged,
+  onInvite,
   agents,
   projectAgents,
   scratchConfig,
@@ -165,6 +184,11 @@ export function SettingsPage({
   onOpenConnect,
   onNotify,
 }: SettingsPageProps) {
+  const sections = SECTIONS[scope].filter(
+    (s) => (user || !NEEDS_ACCOUNTS.includes(s.id)) && (isHost() || FOR_MEMBERS.includes(s.id))
+  );
+  const section = sections.some((s) => s.id === wanted) ? wanted : sections[0].id;
+
   // Project Settings
   const [settings, setSettings] = useState<ProjectSettings>({
     project,
@@ -206,10 +230,10 @@ export function SettingsPage({
     setComputers([...new Map(lists.flat().map((r) => [r.runner_id, r])).values()]);
   }
   const [idleHours, setIdleHours] = useState<number | null>(null);
-  const showComputers = scope === 'global' && section === 'computers';
+  const showComputers = section === 'computers' && isHost();
   useEffect(() => {
     if (showComputers) {
-      void loadComputers();
+      if (!user) void loadComputers();
       api.getConversationConfig().then((c) => setIdleHours(c.conversation_idle_hours), () => {});
     }
   }, [showComputers, projects.length]);
@@ -272,6 +296,7 @@ export function SettingsPage({
   }, [currentMax, currentTtl]);
 
   useEffect(() => {
+    if (!isHost()) return;
     Promise.allSettled([
       api.getProjectSettings(project),
       api.getWireConfig(),
@@ -513,7 +538,7 @@ skein doctor --project ${project}`;
   return (
     <div class="page-wrap settings">
       <nav class="settings-nav" aria-label="Settings">
-        {SECTIONS[scope].map((s) => (
+        {sections.map((s) => (
           <button
             key={s.id}
             type="button"
@@ -791,9 +816,18 @@ skein doctor --project ${project}`;
 
         {section === 'activity' && activity}
 
+        {section === 'account' && user && info?.auth && (
+          <AccountPanel user={user} auth={info.auth} onUserChanged={onUserChanged!} onNotify={onNotify} />
+        )}
+        {section === 'people' && (
+          <PeoplePanel projects={projects} project={project} tick={inviteTick} onInvite={onInvite} onNotify={onNotify} />
+        )}
+        {section === 'sign-in' && <SignInSettings onNotify={onNotify} />}
+
         {section === 'computers' && (
           <>
-            <section class="card">
+            {user && <ComputersPanel tick={inviteTick} showOwner={isHost()} onNotify={onNotify} />}
+            {!user && <section class="card">
               <div class="card-header">
                 <div>
                   <h2 class="card-title">Computers</h2>
@@ -830,7 +864,7 @@ skein doctor --project ${project}`;
                   </li>
                 ))}
               </ul>
-            </section>
+            </section>}
 
             {idleHours !== null && (
               <section class="card stack">
@@ -856,7 +890,7 @@ skein doctor --project ${project}`;
               </section>
             )}
 
-            <section class="card stack">
+            {!user && <section class="card stack">
               <h2 class="card-title">Connect a computer</h2>
               <div class="form-grid">
                 <Field label="System">
@@ -896,7 +930,7 @@ skein doctor --project ${project}`;
               >
                 Copy commands
               </button>
-            </section>
+            </section>}
           </>
         )}
 

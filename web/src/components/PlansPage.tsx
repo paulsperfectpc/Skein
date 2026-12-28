@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import { guest } from '../guest';
+import { isHost } from '../guest';
 import type { PlanMeta, PlanSection, PlanSectionContent } from '../types';
 import { formatTimeAgo, renderMarkdownSafe } from '../utils';
 
@@ -166,7 +166,7 @@ export function PlansPage({
         }}
       >
         <p class="page-subtitle">Agents open only the sections they need, so long plans are fine.</p>
-        {!guest() && (
+        {isHost() && (
           <div class="pill-row">
             <button type="button" class="btn" onClick={() => setShowEditor((s) => !s)}>
               {showEditor ? 'Close' : 'Write a plan'}

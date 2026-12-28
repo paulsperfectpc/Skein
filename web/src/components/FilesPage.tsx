@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { api } from '../api';
 import { agentName } from '../chat';
-import { guest } from '../guest';
+import { isHost } from '../guest';
 import type { ScratchObject } from '../types';
 import { copyText, displayHandle, formatBytes, formatTimeAgo } from '../utils';
 import { ConfirmButton, Dialog, DialogHeader, Icon } from './ui';
@@ -122,7 +122,7 @@ export function FilesPage({
                 >
                   Copy reference
                 </button>
-                {!guest() && (
+                {isHost() && (
                   <ConfirmButton
                     label="Delete"
                     ask="Delete for good?"

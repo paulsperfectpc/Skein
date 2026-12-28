@@ -2,9 +2,9 @@ import { useEffect, useState } from 'preact/hooks';
 import { App } from '../App';
 import { ApiError, api } from '../api';
 import { expiresIn, findInvite, getInvite, setGuest, setInvite } from '../guest';
-import type { GuestSession } from '../types';
+import type { AuthInfo, GuestSession } from '../types';
 import { copyText } from '../utils';
-import { GatePage } from './Gate';
+import { GatePage, PasswordField, SignInPage, signInError } from './Gate';
 import { Dialog, DialogHeader } from './ui';
 
 /** Everything under /join: asks for a key if there is none, then opens the one shared project. */
@@ -13,6 +13,7 @@ export function GuestRoom() {
   const [key, setKey] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(true);
+  const [invited, setInvited] = useState<{ token: string; auth: AuthInfo } | null>(null);
 
   function leave(message: string) {
     setInvite('');
@@ -40,12 +41,20 @@ export function GuestRoom() {
     }
   }
 
+  /** A new invite makes an account, if this Hub has them. */
+  async function open(token: string) {
+    const auth = await api.info().then((i) => i.auth, () => undefined);
+    if (!auth) return join(token);
+    setInvited({ token, auth });
+  }
+
   useEffect(() => {
-    const fromUrl = findInvite(window.location.pathname);
+    const fromUrl = findInvite(window.location.pathname + window.location.hash);
     // The key must not stay in the address bar, the history or a screenshot.
     window.history.replaceState({}, '', `/join${window.location.search}`);
     const token = fromUrl || getInvite();
-    if (token) void join(token);
+    if (fromUrl) void open(fromUrl);
+    else if (token) void join(token);
     else setBusy(false);
 
     const onEnded = (e: Event) => leave((e as CustomEvent<string>).detail);
@@ -54,6 +63,7 @@ export function GuestRoom() {
   }, []);
 
   if (session) return <App />;
+  if (invited) return <JoinPage token={invited.token} auth={invited.auth} />;
 
   return (
     <GatePage>
@@ -62,7 +72,7 @@ export function GuestRoom() {
         onSubmit={(e) => {
           e.preventDefault();
           const token = findInvite(key);
-          if (token) void join(token);
+          if (token) void open(token);
           else setError('That does not look like a guest key. It starts with skn_inv_.');
         }}
       >
@@ -87,6 +97,104 @@ export function GuestRoom() {
         <button type="submit" class="btn btn-primary" disabled={busy || !key.trim()}>
           {busy ? 'Joining…' : 'Join'}
         </button>
+      </form>
+    </GatePage>
+  );
+}
+
+/** An invite is accepted by making an account, or with the account someone already has here. */
+function JoinPage({ token, auth: first }: { token: string; auth: AuthInfo }) {
+  const [auth, setAuth] = useState(first);
+  const [signingIn, setSigningIn] = useState(false);
+  const [name, setName] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const known = auth.state === 'signed_in';
+
+  async function act(run: () => Promise<string>) {
+    setBusy(true);
+    setError('');
+    try {
+      window.location.assign(await run());
+    } catch (err) {
+      setError(signInError(err));
+      setBusy(false);
+    }
+  }
+
+  if (signingIn && !known) {
+    // Other ways than a password lead away from this page and would lose the invite.
+    return <SignInPage auth={{ ...auth, providers: [] }} onDone={() => setAuth({ ...auth, state: 'signed_in' })} />;
+  }
+
+  return (
+    <GatePage part={known ? 'known' : 'new'}>
+      <form
+        class="card"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void act(async () => {
+            const { project } = await api.acceptInvite(known ? { token } : { token, name: name.trim(), password });
+            return `/?project=${encodeURIComponent(project)}`;
+          });
+        }}
+      >
+        <div>
+          <h1 class="card-title">You are invited to a project</h1>
+          <p class="card-subtitle">
+            {known
+              ? 'It will be added to your account.'
+              : 'Create an account to join. You use it to come back later, the link works only for joining.'}
+          </p>
+        </div>
+        {!known && (
+          <>
+            {auth.providers
+              .filter((p) => p.mode === 'oauth')
+              .map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  class="btn"
+                  disabled={busy}
+                  onClick={() => void act(async () => (await api.acceptInviteWith(token, p.id)).url)}
+                >
+                  Join with {p.name}
+                </button>
+              ))}
+            <div class="field">
+              <label for="join-name">Name</label>
+              <input
+                id="join-name"
+                class="input"
+                autocomplete="username"
+                maxLength={40}
+                autofocus
+                value={name}
+                onInput={(e) => setName((e.target as HTMLInputElement).value)}
+              />
+            </div>
+            <PasswordField id="join-password" label="Password" value={password} onInput={setPassword} fresh />
+          </>
+        )}
+        {error && (
+          <div class="warning-banner" role="alert">
+            {error}
+          </div>
+        )}
+        <button
+          type="submit"
+          class="btn btn-primary"
+          disabled={busy || (!known && (!name.trim() || password.length < 12))}
+        >
+          {busy ? 'Joining…' : 'Join'}
+        </button>
+        {!known && (
+          <button type="button" class="btn btn-sm btn-ghost" onClick={() => setSigningIn(true)}>
+            I already have an account here
+          </button>
+        )}
       </form>
     </GatePage>
   );

@@ -419,8 +419,12 @@ main {
   border-bottom: 1px solid var(--border);
 }
 
-.glance-gap {
-  flex: 1;
+.glance-end {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-left: auto;
 }
 
 .glance-item {
@@ -1829,6 +1833,38 @@ label.icon-btn:focus-within {
   outline: none;
 }
 
+.inset {
+  padding: 4px 4px 16px;
+}
+
+.form-end {
+  justify-content: flex-end;
+}
+
+.provider summary {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.provider[open] summary {
+  margin-bottom: 14px;
+}
+
+.steps {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.device-code {
+  font-size: 22px;
+  letter-spacing: 0.08em;
+}
+
 /* The one page where the threads are the view, so nothing hides them. */
 .guest-gate .weave {
   -webkit-mask-image: none;
@@ -1958,8 +1994,8 @@ label.icon-btn:focus-within {
   .glance-item {
     flex-shrink: 0;
   }
-  .glance-gap {
-    display: none;
+  .glance-end {
+    flex-shrink: 0;
   }
   .chat {
     padding: 10px 14px;

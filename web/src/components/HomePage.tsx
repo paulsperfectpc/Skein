@@ -160,32 +160,33 @@ export function HomePage(props: HomePageProps) {
           <Icon name="plus" size={16} />
           {guest() ? 'Connect my agent' : 'Connect an agent'}
         </button>
-        <span class="glance-gap" />
-        {can('can_view_git') && branch && (
-          <button type="button" class="glance-item" onClick={props.onGoGit}>
-            <Icon name="branch" size={16} />
-            <span class="clip">{branch}</span>
-            {dirty > 0 && (
-              <span class="quiet">
-                {dirty} uncommitted {dirty === 1 ? 'file' : 'files'}
-              </span>
-            )}
+        <div class="glance-end">
+          {can('can_view_git') && branch && (
+            <button type="button" class="glance-item" onClick={props.onGoGit}>
+              <Icon name="branch" size={16} />
+              <span class="clip">{branch}</span>
+              {dirty > 0 && (
+                <span class="quiet">
+                  {dirty} uncommitted {dirty === 1 ? 'file' : 'files'}
+                </span>
+              )}
+            </button>
+          )}
+          {(can('can_read_board') || can('can_claim_tasks')) && (
+            <button type="button" class="glance-item" onClick={() => setTasksOpen(true)}>
+              {tasks.length ? `${done} of ${tasks.length} tasks done` : 'Tasks'}
+            </button>
+          )}
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Search messages"
+            aria-expanded={search !== null}
+            onClick={() => setSearch(search === null ? '' : null)}
+          >
+            <Icon name="search" />
           </button>
-        )}
-        {(can('can_read_board') || can('can_claim_tasks')) && (
-          <button type="button" class="glance-item" onClick={() => setTasksOpen(true)}>
-            {tasks.length ? `${done} of ${tasks.length} tasks done` : 'Tasks'}
-          </button>
-        )}
-        <button
-          type="button"
-          class="icon-btn"
-          aria-label="Search messages"
-          aria-expanded={search !== null}
-          onClick={() => setSearch(search === null ? '' : null)}
-        >
-          <Icon name="search" />
-        </button>
+        </div>
       </div>
 
       {search !== null && (

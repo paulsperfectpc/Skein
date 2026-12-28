@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
-import { guest } from '../guest';
+import { isHost } from '../guest';
 import type { ProjectSkill, SkillBundle, SkillRevision } from '../types';
 import {
   AGENT_CATALOG,
@@ -275,7 +275,7 @@ export function SkillsStudioPage({
           <button type="button" class="btn btn-ghost" onClick={() => void handlePreviewBundle()} disabled={busyAction}>
             See what agents get
           </button>
-          {!guest() && (
+          {isHost() && (
             <>
               <button type="button" class="btn btn-ghost" onClick={() => void handleBootstrap()} disabled={busyAction}>
                 Add starter skills
@@ -359,7 +359,7 @@ export function SkillsStudioPage({
                 </details>
               </div>
               <div class="row-actions">
-                {sk.status === 'proposed' && !guest() && (
+                {sk.status === 'proposed' && isHost() && (
                   <button type="button" class="btn btn-sm btn-primary" onClick={() => void handleApproveProposed(sk)}>
                     Approve
                   </button>
@@ -367,7 +367,7 @@ export function SkillsStudioPage({
                 <button type="button" class="btn btn-sm btn-ghost" onClick={() => void openHistory(sk)}>
                   Versions
                 </button>
-                {!guest() && (
+                {isHost() && (
                   <>
                     <button type="button" class="btn btn-sm btn-ghost" onClick={() => void handleTogglePin(sk)}>
                       {sk.pinned ? 'Unpin' : 'Pin'}
@@ -486,7 +486,7 @@ export function SkillsStudioPage({
                       <button
                         type="button"
                         class="btn btn-sm btn-primary"
-                        hidden={!!guest()}
+                        hidden={!isHost()}
                         disabled={selectedRev.version === historySkill.version}
                         onClick={() => void handleRevert(historySkill, selectedRev.version)}
                       >

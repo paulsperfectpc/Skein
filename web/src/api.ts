@@ -1,9 +1,11 @@
 import type {
   AgentRuntime,
   AuditEvent,
+  Computer,
   CreateProjectPayload,
   CreatedInvite,
   DeviceRecord,
+  DeviceSignIn,
   GitOverview,
   GuestSession,
   HealthResponse,
@@ -19,10 +21,12 @@ import type {
   MetricsSnapshot,
   Observation,
   OverviewResponse,
+  Person,
   PlanMeta,
   PlanSection,
   PlanSectionContent,
   Project,
+  ProjectAccess,
   ProjectAgent,
   ProjectEncryption,
   ProjectHandshakesResponse,
@@ -30,21 +34,23 @@ import type {
   ProjectSkill,
   ScratchConfig,
   ScratchObject,
+  SendPayload,
+  SendResponse,
   SessionSummary,
+  SetupSecrets,
+  SignInProvider,
   SkillBundle,
   SkillRevision,
   Task,
   UserPrompt,
+  UserSummary,
   WakeRequest,
-  SendPayload,
-  SendResponse,
   WakeRunner,
-  WorkStep,
+  WebSession,
   WireConfig,
   WireTier,
+  WorkStep,
   WsEnvelope,
-  SetupSecrets,
-  UserSummary,
 } from './types';
 import { getInvite, isGuestPage } from './guest';
 import { normalizeHandle } from './utils';
@@ -108,7 +114,7 @@ function buildHeaders(extra?: Record<string, string>): HeadersInit {
 }
 
 /** The sign-in page calls these itself and shows their errors. */
-const SIGN_IN_PATHS = /^\/api\/v1\/(auth|setup|info|me)\b/;
+const SIGN_IN_PATHS = /^\/api\/v1\/(auth|setup|info|me|invites\/accept)(\/|$)/;
 
 /** Sends the caller's key, and tells the page when the Hub does not accept it. */
 async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -116,8 +122,9 @@ async function hubFetch(path: string, init?: RequestInit): Promise<Response> {
     ...init,
     headers: buildHeaders(init?.headers as Record<string, string>),
   });
-  if (!isGuestPage && res.status === 401 && !SIGN_IN_PATHS.test(path)) window.dispatchEvent(new Event('skein-signed-out'));
-  if (isGuestPage && res.status === 401) {
+  if (res.status !== 401 || SIGN_IN_PATHS.test(path)) return res;
+  if (!isGuestPage) window.dispatchEvent(new Event('skein-signed-out'));
+  else {
     const body = await res.clone().json().catch(() => ({}));
     window.dispatchEvent(
       new CustomEvent('skein-guest-ended', { detail: body.error || 'This guest key no longer works.' })
@@ -167,7 +174,9 @@ async function requestText(path: string): Promise<string> {
 
 const enc = encodeURIComponent;
 
-const post = <T>(path: string, body: unknown) => requestJson<T>(path, { method: 'POST', body: JSON.stringify(body) });
+const send = <T>(method: string, path: string, body?: unknown) =>
+  requestJson<T>(path, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+const post = <T>(path: string, body: unknown) => send<T>('POST', path, body);
 
 export const api = {
   // 5.1 System & Info
@@ -183,6 +192,38 @@ export const api = {
   signInBackup: (password: string) => post<{ user: UserSummary }>('/api/v1/auth/backup', { password }),
   signOut: () => post<void>('/api/v1/auth/sign-out', {}),
   me: () => requestJson<{ user: UserSummary }>('/api/v1/me'),
+  startDeviceSignIn: () => post<DeviceSignIn>('/api/v1/auth/github/device', {}),
+  pollDeviceSignIn: (flow: string) =>
+    post<{ user?: UserSummary; status?: string }>(`/api/v1/auth/github/device/${enc(flow)}`, {}),
+
+  // My account
+  renameMe: (name: string) => send<{ user: UserSummary }>('PATCH', '/api/v1/me', { name }),
+  changePassword: (body: { current?: string; new: string }) => post<void>('/api/v1/me/password', body),
+  unlinkProvider: (provider: string) => send<void>('DELETE', `/api/v1/me/identities/${enc(provider)}`),
+  listMySessions: () => requestJson<{ sessions: WebSession[] }>('/api/v1/me/sessions'),
+  /** Without an id: every session but this one. */
+  endSession: (id?: string) => send<void>('DELETE', `/api/v1/me/sessions${id ? `/${enc(id)}` : ''}`),
+
+  // Accounts of this Hub, owner only
+  getSignInSettings: () =>
+    requestJson<{ public_url: string; providers: SignInProvider[] }>('/api/v1/settings/sign-in'),
+  saveProvider: (id: string, body: { enabled: boolean; client_id: string; secret?: string; tenant?: string }) =>
+    send<{ provider: SignInProvider }>('PUT', `/api/v1/settings/sign-in/${enc(id)}`, body),
+  testProvider: (id: string) => post<{ url: string }>(`/api/v1/settings/sign-in/${enc(id)}/test`, {}),
+  listPeople: () => requestJson<{ people: Person[]; invites: Invite[] }>('/api/v1/people'),
+  updatePerson: (id: string, projects: ProjectAccess[]) =>
+    send<{ person: Person }>('PATCH', `/api/v1/people/${enc(id)}`, { projects }),
+  removePerson: (id: string) => send<void>('DELETE', `/api/v1/people/${enc(id)}`),
+  acceptInvite: (body: { token: string; name?: string; password?: string }) =>
+    post<{ user: UserSummary; project: string }>('/api/v1/invites/accept', body),
+  acceptInviteWith: (token: string, provider: string) =>
+    post<{ url: string }>('/api/v1/invites/accept/oauth', { token, provider }),
+
+  // Computers
+  listComputers: () => requestJson<{ computers: Computer[] }>('/api/v1/computers'),
+  createComputerCode: () =>
+    post<{ code: string; expires_in: number; command: string }>('/api/v1/computers/code', {}),
+  removeComputer: (id: string) => send<void>('DELETE', `/api/v1/computers/${enc(id)}`),
 
   // 5.2 Projects & Sprints
   listProjects: () => requestJson<{ projects: Project[] }>('/api/v1/projects'),

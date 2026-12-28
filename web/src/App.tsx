@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ApiError, LiveStreamClient, type LiveTransportState, api } from './api';
-import { type Agent, agentName, mergeSteps, splitMessages, toAgents } from './chat';
+import { type Agent, agentName, isMine, mergeSteps, splitMessages, toAgents } from './chat';
 import { ActivityLog } from './components/ActivityLog';
 import { ConnectAgentModal } from './components/ConnectAgentModal';
 import { FilesPage } from './components/FilesPage';
@@ -18,7 +18,7 @@ import { SkillsStudioPage } from './components/SkillsStudioPage';
 import { UsagePanel } from './components/UsagePanel';
 import { Weave } from './components/Weave';
 import { Dialog, DialogHeader, Icon } from './components/ui';
-import { allowedViews, can, guest } from './guest';
+import { allowedViews, can, guest, isHost, setMember } from './guest';
 import type {
   ActiveView,
   CreateProjectPayload,
@@ -85,7 +85,14 @@ async function loadMessages(project: string, sprint: string): Promise<Message[]>
   }
 }
 
-export function App({ user }: { user?: UserSummary }) {
+/** The Hub sends people back to /settings/<section>, for example after testing a sign-in. */
+const settingsPath = window.location.pathname.match(/^\/settings\/([\w-]+)$/)?.[1] as GlobalSection | undefined;
+
+export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged?: (user: UserSummary) => void }) {
+  const [project, setProject] = useState<string>(
+    () => guest()?.project || getInitialParam('project', 'default')
+  );
+  setMember(user, project);
   const [theme, setTheme] = useState<'dark' | 'light'>(
     () =>
       stored(
@@ -104,20 +111,17 @@ export function App({ user }: { user?: UserSummary }) {
 
   const [view, setView] = useState<ActiveView>(() => {
     const views = allowedViews();
-    const v = getInitialParam('view', views[0]);
+    const v = settingsPath ? 'global' : getInitialParam('view', views[0]);
     // Links from before v3 say "overview" and "workspace".
     return views.includes(v as ActiveView) ? (v as ActiveView) : views[0];
   });
   const [projectSection, setProjectSection] = useState<ProjectSection>('general');
-  const [globalSection, setGlobalSection] = useState<GlobalSection>('computers');
+  const [globalSection, setGlobalSection] = useState<GlobalSection>(settingsPath || 'computers');
 
   const [info, setInfo] = useState<HubInfo | null>(null);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
 
   const [projects, setProjects] = useState<Project[]>([]);
-  const [project, setProject] = useState<string>(
-    () => guest()?.project || getInitialParam('project', 'default')
-  );
   const [sprint, setSprint] = useState<string>(() =>
     getInitialParam('sprint', guest()?.default_sprint || 's1')
   );
@@ -194,6 +198,8 @@ export function App({ user }: { user?: UserSummary }) {
   useEffect(() => {
     try {
       const url = new URL(window.location.href);
+      if (settingsPath) url.pathname = '/';
+      url.searchParams.delete('tested');
       url.searchParams.set('project', project);
       url.searchParams.set('sprint', sprint);
       url.searchParams.set('view', view);
@@ -204,7 +210,7 @@ export function App({ user }: { user?: UserSummary }) {
   }, [project, sprint, view]);
 
   const refreshOverview = useCallback(async () => {
-    if (guest()) return;
+    if (!isHost()) return;
     const data = await api.getOverview().catch(() => null);
     if (data) setOverview(data);
   }, []);
@@ -253,7 +259,7 @@ export function App({ user }: { user?: UserSummary }) {
 
   const refreshScratch = useCallback(async () => {
     const [cfgRes, listRes, metRes] = await Promise.allSettled([
-      when(!guest(), api.getScratchConfig),
+      when(isHost(), api.getScratchConfig),
       when(can('can_use_scratch'), () => api.listScratch(project)),
       when(can('can_read_board'), () => api.getMetrics(project)),
     ]);
@@ -294,14 +300,14 @@ export function App({ user }: { user?: UserSummary }) {
       when(can('can_read_board'), () => loadMessages(project, sprint)),
       when(can('can_read_board'), () => api.getMetrics(project)),
       when(can('can_read_plans'), () => api.listPlans(project, sprint)),
-      when(!guest(), api.getScratchConfig),
+      when(isHost(), api.getScratchConfig),
       when(can('can_use_scratch'), () => api.listScratch(project)),
       when(can('can_read_board'), () => api.listProjectAgents(project)),
       when(can('can_view_skills'), () => api.listSkills(project)),
       when(can('can_view_git'), () => api.getGitOverview(project)),
-      when(!guest(), () => api.listHandshakes(project)),
+      when(isHost(), () => api.listHandshakes(project)),
       when(can('can_wake_runners'), () => api.listWakes(project, 30)),
-      when(!guest(), api.getOverview),
+      when(isHost(), api.getOverview),
     ]);
     if (current.current !== `${project}/${sprint}`) return;
     setLoaded(true);
@@ -310,7 +316,7 @@ export function App({ user }: { user?: UserSummary }) {
     if (projRes.status === 'fulfilled') {
       const list = projRes.value.projects || [];
       setProjects(list);
-      if (project === 'default' && !list.some((p) => p.slug === project)) {
+      if ((project === 'default' || !isHost()) && !list.some((p) => p.slug === project)) {
         const recent = ovRes.status === 'fulfilled' ? ovRes.value.recent_project?.slug : '';
         const first = list.find((p) => p.slug === recent) || list[0];
         if (first) {
@@ -451,6 +457,9 @@ export function App({ user }: { user?: UserSummary }) {
           void loadWorkspace();
           break;
         }
+        case 'people_updated':
+        case 'computer_connected':
+        case 'computer_updated':
         case 'invite_updated': {
           setInviteTick((n) => n + 1);
           break;
@@ -589,10 +598,10 @@ export function App({ user }: { user?: UserSummary }) {
         (m) =>
           guest()
             ? m.sender_type === 'guest' && m.sender.replace(/ \([^)]*\)$/, '') === guest()!.label
-            : m.sender_type === 'human',
+            : isMine(m, user),
         agents
       ),
-    [messages, agents]
+    [messages, agents, user?.id]
   );
 
   /** False means nothing was sent. */
@@ -757,7 +766,7 @@ export function App({ user }: { user?: UserSummary }) {
                   </button>
                 ))}
               </nav>
-              {!guest() && (
+              {isHost() && (
                 <div class="topbar-actions">
                   <button type="button" class="btn btn-ghost" onClick={() => setShowShareModal(true)}>
                     <Icon name="share" size={17} />
@@ -874,6 +883,12 @@ export function App({ user }: { user?: UserSummary }) {
             <SettingsPage
               key={`${view}-${project}`}
               scope={view === 'global' ? 'global' : 'project'}
+              user={user}
+              onUserChanged={onUserChanged}
+              onInvite={(slug) => {
+                selectProject(slug);
+                setShowShareModal(true);
+              }}
               project={project}
               projects={summaries}
               info={info}

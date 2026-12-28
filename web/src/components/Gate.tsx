@@ -3,13 +3,18 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, api, forgetKey, getStoredAuth, setStoredAuth } from '../api';
 import type { AuthInfo, UserSummary } from '../types';
 import { waitText } from '../utils';
+import { DeviceSignIn } from './DeviceSignIn';
 import { SetupPage } from './SetupPage';
 import { Weave } from './Weave';
 
 type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | null;
 
 /** Decides what this browser sees: setup on a new Hub, sign-in, or the app. */
-export function Gate({ children }: { children: (user?: UserSummary) => ComponentChildren }) {
+export function Gate({
+  children,
+}: {
+  children: (user: UserSummary | undefined, setUser: (user: UserSummary) => void) => ComponentChildren;
+}) {
   const [showing, setShowing] = useState<Showing>(null);
 
   async function look(refused: boolean) {
@@ -43,7 +48,7 @@ export function Gate({ children }: { children: (user?: UserSummary) => Component
 
   if (!showing) return null;
   if (showing === 'key') return <KeyPage />;
-  if ('app' in showing) return <>{children(showing.user)}</>;
+  if ('app' in showing) return <>{children(showing.user, (user) => setShowing({ app: true, user }))}</>;
   return showing.auth.state === 'setup' ? (
     <SetupPage onDone={enter} onTaken={() => look(false)} />
   ) : (
@@ -68,6 +73,7 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   'ERR:BACKUP_LOCAL_ONLY': 'The backup password only works from the network of the Hub, or over Tailscale.',
   'ERR:NOT_INVITED': 'This account has no access to this Hub. Ask its owner for an invite.',
   'ERR:CODE_INVALID': 'This code is not right. Copy the newest one from the log.',
+  'ERR:CODE_EXPIRED': 'This is no longer valid. Ask for a new one.',
   'ERR:ORIGIN_MISMATCH':
     'The Hub expects a different address than the one in your browser. Behind a proxy, set SKEIN_PUBLIC_URL to the address you open.',
 };
@@ -132,8 +138,9 @@ function errorFromAddress(): string {
   return SIGN_IN_ERRORS[code] || 'Signing in did not work. Try again.';
 }
 
-function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: UserSummary) => void }) {
+export function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: UserSummary) => void }) {
   const [backup, setBackup] = useState(false);
+  const [withCode, setWithCode] = useState(false);
   const [name, setName] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState(errorFromAddress);
@@ -153,9 +160,20 @@ function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: UserSumma
   }
 
   const returnTo = encodeURIComponent(window.location.pathname + window.location.search);
-  // shortcut: signing in with a code from GitHub (mode "device") is not here yet, add it with the accounts page.
-  const providers = auth.providers.filter((p) => p.mode === 'oauth');
   const form = backup || auth.password;
+
+  if (withCode) {
+    return (
+      <GatePage part="code">
+        <section class="card stack">
+          <h1 class="card-title" tabIndex={-1} autofocus>
+            Sign in with GitHub
+          </h1>
+          <DeviceSignIn onDone={onDone} onCancel={() => setWithCode(false)} />
+        </section>
+      </GatePage>
+    );
+  }
 
   return (
     <GatePage part={backup ? 'backup' : 'own'}>
@@ -169,11 +187,17 @@ function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: UserSumma
           )}
         </div>
         {!backup &&
-          providers.map((p) => (
-            <a key={p.id} class="btn" href={`/api/v1/auth/${p.id}/start?return_to=${returnTo}`}>
-              Continue with {p.name}
-            </a>
-          ))}
+          auth.providers.map((p) =>
+            p.mode === 'device' ? (
+              <button key={p.id} type="button" class="btn" onClick={() => setWithCode(true)}>
+                Continue with {p.name}
+              </button>
+            ) : (
+              <a key={p.id} class="btn" href={`/api/v1/auth/${p.id}/start?return_to=${returnTo}`}>
+                Continue with {p.name}
+              </a>
+            )
+          )}
         {!backup && auth.password && (
           <div class="field">
             <label for="sign-in-name">Name</label>

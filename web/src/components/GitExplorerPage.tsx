@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { api } from '../api';
-import { guest } from '../guest';
+import { isHost } from '../guest';
 import { agentName } from '../chat';
 import type { GitBranch, GitCommit, GitOverview } from '../types';
 import { copyText, formatTimeAgo, runtimeMeta } from '../utils';
@@ -209,7 +209,7 @@ export function GitExplorerPage({
               , checked {formatTimeAgo(git.updated_at)}
             </p>
           </div>
-          {!guest() && (
+          {isHost() && (
             <div class="pill-row">
               <button type="button" class="btn" onClick={() => void handleRefreshPrs()} disabled={refreshing}>
                 {refreshing ? 'Checking…' : 'Check GitHub'}
@@ -231,7 +231,7 @@ export function GitExplorerPage({
             when a connected agent starts there. To do it now, run this in the repo folder:
           </p>
           <pre class="prompt-box">{`skein git sync --project ${project}`}</pre>
-          {!guest() && (
+          {isHost() && (
             <div class="pill-row" style="justify-content:center">
               <button type="button" class="btn btn-primary" onClick={() => void copySyncCmd()}>
                 Copy command

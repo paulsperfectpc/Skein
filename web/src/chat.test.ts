@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentName, mergeSteps, splitMessages, stepText, toAgents, wakeLines } from './chat.ts';
-import type { Message, ProjectAgent, WakeRequest } from './types';
+import { agentName, isMine, mergeSteps, splitMessages, stepText, toAgents, wakeLines } from './chat.ts';
+import type { Message, ProjectAgent, UserSummary, WakeRequest } from './types';
 
 let id = 0;
 const msg = (m: Partial<Message>): Message => ({
@@ -154,4 +154,13 @@ test('steps are said in plain words, and a step that moves on replaces itself', 
   assert.equal(say(step(1, 'mcp__skein__board_sync', '')), 'Used skein board_sync');
   assert.equal(say(step(1, 'TodoWrite', '')), 'Used TodoWrite');
   assert.equal(say({ n: 1, kind: 'thinking', text: '', done: true }), 'Thinking');
+});
+
+test('with accounts, only your own messages are yours', () => {
+  const m = (user_id?: string, sender_type = 'human') => ({ user_id, sender_type }) as Message;
+  const owner = { id: 'usr_1', role: 'owner' } as UserSummary;
+  const friend = { id: 'usr_2', role: 'member' } as UserSummary;
+  assert.deepEqual([m('usr_1'), m('usr_2'), m(), m('usr_1', 'agent')].map((x) => isMine(x, owner)), [true, false, true, false]);
+  assert.deepEqual([m('usr_1'), m('usr_2'), m()].map((x) => isMine(x, friend)), [false, true, false]);
+  assert.equal(isMine(m()), true);
 });

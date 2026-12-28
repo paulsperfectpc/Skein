@@ -11,7 +11,7 @@ if (root) {
     isGuestPage ? (
       <GuestRoom />
     ) : (
-      <Gate>{(user) => <App user={user} />}</Gate>
+      <Gate>{(user, setUser) => <App user={user} onUserChanged={setUser} />}</Gate>
     ),
     root
   );

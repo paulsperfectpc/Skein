@@ -37,6 +37,48 @@ const ADDRESS_STORAGE = 'skein_public_url';
 const isPrivateHost = (url: string) =>
   /^https?:\/\/(localhost|127\.|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(url);
 
+/** What somebody may do in one project. */
+export function ScopeFields({
+  legend,
+  scopes,
+  onChange,
+  onRemove,
+}: {
+  legend: string;
+  scopes: InviteScopes;
+  onChange: (scopes: InviteScopes) => void;
+  onRemove?: () => void;
+}) {
+  return (
+    <>
+      <fieldset class="scope-grid">
+        <legend>{legend}</legend>
+        {SCOPES.map((s) => (
+          <label key={s.id}>
+            <input
+              type="checkbox"
+              checked={scopes[s.id]}
+              onChange={(e) => onChange({ ...scopes, [s.id]: (e.target as HTMLInputElement).checked })}
+            />
+            {s.label}
+          </label>
+        ))}
+      </fieldset>
+      {scopes.can_wake_runners && (
+        <div class="warning-banner" role="alert">
+          <strong>They will be able to run AI agents on your computers.</strong> The agents work with your logins and
+          can read the folders allowed for this project, but never change files for a guest.
+        </div>
+      )}
+      {onRemove && (
+        <button type="button" class="btn btn-sm" style="align-self:flex-start" onClick={onRemove}>
+          Remove from this project
+        </button>
+      )}
+    </>
+  );
+}
+
 export function SharePanel({ project, securityMode, inviteTick, onNotify }: SharePanelProps) {
   const [address, setAddress] = useState(() => {
     try {
@@ -206,26 +248,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
             />
           </div>
         </div>
-        <fieldset class="scope-grid">
-          <legend>They can</legend>
-          {SCOPES.map((s) => (
-            <label key={s.id}>
-              <input
-                type="checkbox"
-                checked={scopes[s.id]}
-                onChange={(e) => setScopes({ ...scopes, [s.id]: (e.target as HTMLInputElement).checked })}
-              />
-              {s.label}
-            </label>
-          ))}
-        </fieldset>
-        {scopes.can_wake_runners && (
-          <div class="warning-banner" role="alert">
-            <strong>This friend will be able to run AI agents on your computers.</strong> Their
-            instructions run with your files and your logins, in every folder your runners allow for
-            this project. Only turn this on for someone you would hand your keyboard to.
-          </div>
-        )}
+        <ScopeFields legend="They can" scopes={scopes} onChange={setScopes} />
         <button type="submit" class="btn btn-primary" disabled={busy} style="align-self:flex-start">
           Create link
         </button>

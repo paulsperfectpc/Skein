@@ -31,7 +31,16 @@ export type ActiveView =
   | 'global';
 
 export type ProjectSection = 'general' | 'agents' | 'sharing' | 'git' | 'skills' | 'activity';
-export type GlobalSection = 'computers' | 'memory' | 'storage' | 'limits' | 'security' | 'usage';
+export type GlobalSection =
+  | 'account'
+  | 'people'
+  | 'sign-in'
+  | 'computers'
+  | 'memory'
+  | 'storage'
+  | 'limits'
+  | 'security'
+  | 'usage';
 export type SettingsSection = ProjectSection | GlobalSection;
 
 export interface HealthResponse {
@@ -72,6 +81,63 @@ export interface UserSummary {
   role: 'owner' | 'member' | 'backup';
   identities: { provider: string; label: string }[];
   has_password: boolean;
+  /** What a member may do, by project. Not sent for the owner, who may do everything. */
+  projects?: ProjectAccess[];
+}
+
+export interface ProjectAccess {
+  slug: string;
+  scopes: InviteScopes;
+}
+
+export interface WebSession {
+  id: string;
+  current: boolean;
+  device: string;
+  address: string;
+  created_at: string;
+  last_seen_at: string;
+}
+
+export interface SignInProvider {
+  id: 'github' | 'google' | 'microsoft';
+  name: string;
+  enabled: boolean;
+  mode: 'oauth' | 'device';
+  client_id: string;
+  tenant: string;
+  secret_set: boolean;
+  return_url: string;
+  needs_https: boolean;
+  last_test: { ok: boolean; at: string; message: string } | null;
+}
+
+export interface Person {
+  id: string;
+  name: string;
+  role: UserSummary['role'];
+  projects: ProjectAccess[];
+  last_seen_at: string | null;
+}
+
+export interface Computer {
+  id: string;
+  runner_id: string;
+  name: string;
+  os: string;
+  owner: string;
+  online: boolean;
+  last_seen_at: string;
+  agents: string[];
+  projects: { slug: string; can_edit: boolean }[];
+}
+
+export interface DeviceSignIn {
+  flow_id: string;
+  user_code: string;
+  verification_uri: string;
+  expires_in: number;
+  interval: number;
 }
 
 export interface SetupSecrets {
@@ -107,6 +173,8 @@ export interface Message {
   sprint?: string;
   sender: string;
   sender_agent_id?: string;
+  /** The account that wrote it. Missing on messages from before accounts. */
+  user_id?: string;
   sender_type?: 'agent' | 'human' | 'guest' | 'system' | string;
   recipient: string;
   kind?: string;
