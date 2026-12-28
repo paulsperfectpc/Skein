@@ -69,6 +69,7 @@ export function GatePage({ part, children }: { part?: string | number; children:
 }
 
 const SIGN_IN_ERRORS: Record<string, string> = {
+  'ERR:LOCKOUT_GUARD': 'Not saved. Read the warning below the rules.',
   'ERR:INVALID_CREDENTIALS': 'Name or password is wrong.',
   'ERR:BACKUP_LOCAL_ONLY': 'The backup password only works from the network of the Hub, or over Tailscale.',
   'ERR:NOT_INVITED': 'This account has no access to this Hub. Ask its owner for an invite.',

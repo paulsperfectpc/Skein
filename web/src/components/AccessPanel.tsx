@@ -273,7 +273,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             <div class="warning-banner stack" role="alert">
               <span>
                 Not saved: this would shut you out, because you are at <span class="mono">{saved.caller_ip}</span>. If you
-                go on, only a browser on the computer that runs the Hub can undo it.
+                go on, only the computer that runs the Hub can undo it, with <code>skein ip-rules off</code> and a restart.
               </span>
               <div>
                 <button
