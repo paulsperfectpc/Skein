@@ -1486,9 +1486,10 @@ async fn main() -> Result<()> {
                     let proj = client.resolve_project(project.as_deref());
                     let t = obs_type.unwrap_or_default();
                     let res = client
-                        .get_json(&format!(
-                            "/api/v1/projects/{proj}/memory/search?q={query}&type={t}&limit={limit}"
-                        ))
+                        .get_query(
+                            &format!("/api/v1/projects/{proj}/memory/search"),
+                            &[("q", &query), ("type", &t), ("limit", &limit.to_string())],
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }

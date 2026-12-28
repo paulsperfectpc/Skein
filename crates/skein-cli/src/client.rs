@@ -170,12 +170,18 @@ impl SkeinClient {
     }
 
     pub async fn get_json(&self, path: &str) -> Result<Value> {
+        self.get_query(path, &[]).await
+    }
+
+    /// Like `get_json`, for words that people typed. They can have a `#` or `&` in them.
+    pub async fn get_query(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
         let base = self.cfg.hub_url.trim_end_matches('/');
         let clean_path = path.split('?').next().unwrap_or(path);
         let headers = self.auth_headers("GET", clean_path, b"");
         let resp = self
             .http
             .get(format!("{base}{path}"))
+            .query(query)
             .headers(headers)
             .send()
             .await
@@ -270,19 +276,16 @@ impl SkeinClient {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("artifact.bin");
-        let mut qs = format!("filename={fname}&uploader={}&pin={pin}", self.cfg.agent_name);
-        if let Some(tid) = task_id {
-            qs.push_str(&format!("&task_id={tid}"));
-        }
-        if let Some(ttl) = ttl_secs {
-            qs.push_str(&format!("&ttl_secs={ttl}"));
-        }
+        let mut query = vec![("filename", fname.to_string()), ("uploader", self.cfg.agent_name.clone()), ("pin", pin.to_string())];
+        query.extend(task_id.map(|t| ("task_id", t.to_string())));
+        query.extend(ttl_secs.map(|t| ("ttl_secs", t.to_string())));
         let clean_path = format!("/api/v1/projects/{project}/scratch");
         let headers = self.auth_headers("POST", &clean_path, &data);
         let base = self.cfg.hub_url.trim_end_matches('/');
         let resp = self
             .http
-            .post(format!("{base}{clean_path}?{qs}"))
+            .post(format!("{base}{clean_path}"))
+            .query(&query)
             .headers(headers)
             .timeout(FILE_TIMEOUT)
             .body(data)

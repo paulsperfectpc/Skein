@@ -553,9 +553,10 @@ async fn dispatch_tool(
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     let t = args.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     client
-                        .get_json(&format!(
-                            "/api/v1/projects/{project}/memory/search?q={q}&type={t}&limit={lim}"
-                        ))
+                        .get_query(
+                            &format!("/api/v1/projects/{project}/memory/search"),
+                            &[("q", q), ("type", t), ("limit", &lim.to_string())],
+                        )
                         .await?
                 }
                 "timeline" => {
