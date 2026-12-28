@@ -14,7 +14,7 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Extension, Json, Router,
+    Json, Router,
 };
 use chrono::Utc;
 use lettre::{
@@ -37,73 +37,53 @@ use tokio::sync::mpsc;
 use skein_core::{
     crypto,
     guardrails::redact_sensitive,
-    security::{sign_runner_command, sign_wake_frame},
     types::*,
 };
 
-use crate::guest::{self, api_err, ApiErr, Guest};
+use crate::guest::{self, api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
-use crate::v2_routes::{build_project_roster_for_owner, hub_base_from_headers};
+use crate::v2_routes::{accept_heartbeat, build_project_roster_for_owner, hub_base_from_headers};
 
 // =========================================================================
 // 1. Live Remote Runner WebSocket Registry (`GET /api/v1/runners/ws`)
 // =========================================================================
 
-/// Maps `runner_id -> outbound text channel` for runners connected over `/api/v1/runners/ws`.
+/// A message for a runner, and the project whose text is in it.
+type Outbound = (Option<String>, String);
+
+/// The open connection of each runner. A runner that reconnects replaces its old one.
 #[derive(Default)]
 pub struct RunnerStreamRegistry {
-    peers: RwLock<HashMap<String, mpsc::UnboundedSender<String>>>,
+    peers: RwLock<HashMap<String, mpsc::UnboundedSender<Outbound>>>,
 }
 
 impl RunnerStreamRegistry {
-    pub fn register(&self, runner_id: &str, tx: mpsc::UnboundedSender<String>) {
-        self.peers
-            .write()
-            .unwrap()
-            .insert(runner_id.to_string(), tx);
+    fn register(&self, runner_id: &str, tx: mpsc::UnboundedSender<Outbound>) {
+        self.peers.write().unwrap().insert(runner_id.to_string(), tx);
     }
 
-    pub fn unregister(&self, runner_id: &str) {
-        self.peers.write().unwrap().remove(runner_id);
-    }
-
-    /// Pushes a signed wake frame instantaneously to a WebSocket-connected runner.
-    pub fn push_wake(&self, runner_id: &str, frame: &SignedWakeFrame) -> bool {
-        let payload = match serde_json::to_string(&json!({
-            "type": "wake",
-            "frame": frame
-        })) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        self.send_raw(runner_id, payload)
-    }
-
-    /// Pushes a signed Hub -> Runner control command (`stop` / `close_warm`) instantaneously.
-    pub fn push_command(&self, runner_id: &str, frame: &SignedRunnerCommand) -> bool {
-        let payload = match serde_json::to_string(&json!({
-            "type": "command",
-            "frame": frame
-        })) {
-            Ok(s) => s,
-            Err(_) => return false,
-        };
-        self.send_raw(runner_id, payload)
-    }
-
-    fn send_raw(&self, runner_id: &str, payload: String) -> bool {
-        let tx_opt = self.peers.read().unwrap().get(runner_id).cloned();
-        if let Some(tx) = tx_opt {
-            if tx.send(payload).is_ok() {
-                return true;
-            }
-            self.peers.write().unwrap().remove(runner_id);
+    /// Only if it is still this connection: the old one often ends after the new one has begun.
+    fn unregister(&self, runner_id: &str, tx: &mpsc::UnboundedSender<Outbound>) {
+        let mut peers = self.peers.write().unwrap();
+        if peers.get(runner_id).is_some_and(|current| current.same_channel(tx)) {
+            peers.remove(runner_id);
         }
-        false
     }
 
-    pub fn is_connected(&self, runner_id: &str) -> bool {
-        self.peers.read().unwrap().contains_key(runner_id)
+    pub fn push_wake(&self, runner_id: &str, frame: &SignedWakeFrame) {
+        let text = json!({"type": "wake", "frame": frame}).to_string();
+        self.send(runner_id, (Some(frame.wake.project.clone()), text));
+    }
+
+    /// `stop` or `close_warm`. They hold no text of a project.
+    pub fn push_command(&self, runner_id: &str, frame: &SignedRunnerCommand) {
+        self.send(runner_id, (None, json!({"type": "command", "frame": frame}).to_string()));
+    }
+
+    fn send(&self, runner_id: &str, message: Outbound) {
+        if let Some(tx) = self.peers.read().unwrap().get(runner_id) {
+            let _ = tx.send(message);
+        }
     }
 }
 
@@ -128,262 +108,117 @@ pub fn phase3_router() -> Router<Arc<HubState>> {
         .route("/watch", get(crate::guest::join_page))
 }
 
-#[derive(Deserialize)]
-struct RunnerWsInbound {
-    #[serde(rename = "type")]
-    msg_type: String, // hello | heartbeat
-    #[serde(default)]
-    runner_id: String,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    os: String,
-    #[serde(default)]
-    device_fp: String,
-    #[serde(default)]
-    projects: Vec<String>,
-    #[serde(default)]
-    projects_meta: Vec<ComputerProjectInfo>,
-    #[serde(default)]
-    agents: Vec<String>,
-    #[serde(default)]
-    status: String,
-}
-
 async fn runner_ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
-    let ctx = authorize(
-        &state,
-        &headers,
-        &Method::GET,
-        "/api/v1/runners/ws",
-        b"",
-        None,
-        false,
-    )?;
-    if guest::is_guest(&ctx) {
+    let ctx = authorize(&state, &headers, &Method::GET, "/api/v1/runners/ws", b"", None, false)?;
+    if guest::is_link_guest(&ctx) {
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:PROJECT_FORBIDDEN",
             "guest invite keys cannot attach a runner WebSocket",
         ));
     }
-    let key_member = guest::member_from_headers(&state, &headers);
-    Ok(ws.on_upgrade(move |socket| handle_runner_ws(socket, state, ctx, key_member)))
+    Ok(ws.on_upgrade(move |socket| async move {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut runner_id = None;
+        serve_runner(socket, &state, &headers, &ctx, &tx, rx, &mut runner_id).await;
+        if let Some(id) = runner_id {
+            state.runner_streams.unregister(&id, &tx);
+        }
+    }))
 }
 
-async fn handle_runner_ws(
+/// Runs until the connection ends or the caller loses their access. Rights are looked up each time,
+/// never remembered from the start of the connection.
+async fn serve_runner(
     mut socket: WebSocket,
-    state: Arc<HubState>,
-    ctx: IdentityContext,
-    key_member: Option<UserSummary>,
+    state: &Arc<HubState>,
+    headers: &HeaderMap,
+    ctx: &IdentityContext,
+    tx: &mpsc::UnboundedSender<Outbound>,
+    mut rx: mpsc::UnboundedReceiver<Outbound>,
+    runner_id: &mut Option<String>,
 ) {
-    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    let mut registered_runner_id: Option<String> = None;
-    let mut last_req: Option<RunnerHeartbeatRequest> = None;
-    // 30s keepalive Ping keeps the tunnel alive through Cloudflare Proxy (~100s WS idle limit) & BunkerWeb!
-    let mut keepalive = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(30),
-        Duration::from_secs(30),
-    );
-    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-
+    let mut events = state.events_tx.subscribe();
+    // Cloudflare and most proxies close a connection that is quiet for about 100 seconds.
+    let every = Duration::from_secs(30);
+    let mut keepalive = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    let mut said: Option<RunnerHeartbeatRequest> = None;
     loop {
         tokio::select! {
             _ = keepalive.tick() => {
-                if socket.send(WsMsg::Ping(Bytes::from_static(b"skein-runner-ka"))).await.is_err() {
-                    break;
-                }
-                // Refresh heartbeat timestamp while connected over WebSocket so runner stays online!
-                if let Some(ref mut hb) = last_req {
-                    hb.status = "online".to_string();
-                    let _ = state.db.upsert_wake_runner(hb);
+                if guest::is_gone(state, headers) || socket.send(WsMsg::Ping(Bytes::new())).await.is_err() {
+                    return;
                 }
             }
-            Some(outbound) = rx.recv() => {
-                if socket.send(WsMsg::Text(outbound.into())).await.is_err() {
-                    break;
+            event = events.recv() => {
+                // People, computers and sign-ins are not in a project. A gap may have hidden one.
+                let look = !matches!(&event, Ok(ev) if ev.project != "global");
+                if look && guest::is_gone(state, headers) {
+                    return;
+                }
+            }
+            Some((project, text)) = rx.recv() => {
+                if project.is_some_and(|p| !guest::may_open(state, headers, &p)) {
+                    continue;
+                }
+                if socket.send(WsMsg::Text(text.into())).await.is_err() {
+                    return;
                 }
             }
             incoming = socket.recv() => {
-                match incoming {
-                    Some(Ok(WsMsg::Text(raw))) => {
-                        let Ok(msg) = serde_json::from_str::<RunnerWsInbound>(&raw) else {
-                            continue;
-                        };
-                        if !matches!(msg.msg_type.as_str(), "hello" | "heartbeat") {
-                            continue;
-                        }
-                        let rid = if !msg.runner_id.trim().is_empty() {
-                            msg.runner_id.trim().to_string()
-                        } else if let Some(ref r) = registered_runner_id {
-                            r.clone()
-                        } else {
-                            continue;
-                        };
-
-                        // Enforce exact same device_fp / runner_id ownership & member project walls as HTTP heartbeat!
-                        if !ctx.is_admin {
-                            let expected_rid = format!(
-                                "runner-{}",
-                                ctx.device_fp.chars().take(10).collect::<String>()
-                            );
-                            if !ctx.device_fp.is_empty()
-                                && (rid != expected_rid
-                                    || (!msg.device_fp.is_empty() && msg.device_fp != ctx.device_fp))
-                            {
-                                let _ = socket
-                                    .send(WsMsg::Text(
-                                        json!({"type": "error", "code": "ERR:FORBIDDEN", "error": "runner_id does not match device"})
-                                            .to_string()
-                                            .into(),
-                                    ))
-                                    .await;
-                                break;
-                            }
-                        }
-
-                        let mut projects = if !msg.projects.is_empty() {
-                            msg.projects.clone()
-                        } else {
-                            last_req.as_ref().map(|r| r.projects.clone()).unwrap_or_default()
-                        };
-                        let mut projects_meta = if !msg.projects_meta.is_empty() {
-                            msg.projects_meta.clone()
-                        } else {
-                            last_req.as_ref().map(|r| r.projects_meta.clone()).unwrap_or_default()
-                        };
-                        if let Some(ref u) = key_member {
-                            let allowed: Vec<String> = u.projects.iter().map(|p| p.slug.clone()).collect();
-                            if projects.iter().any(|p| p == "*") {
-                                projects = allowed.clone();
-                            } else {
-                                projects.retain(|p| allowed.iter().any(|a| a == p));
-                            }
-                            projects_meta.retain(|m| allowed.iter().any(|a| a == &m.slug));
-                        }
-
-                        let hb = RunnerHeartbeatRequest {
-                            runner_id: rid.clone(),
-                            name: if msg.name.trim().is_empty() {
-                                last_req.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| rid.clone())
-                            } else {
-                                msg.name.clone()
-                            },
-                            os: if msg.os.trim().is_empty() {
-                                last_req.as_ref().map(|r| r.os.clone()).unwrap_or_else(|| "unknown".to_string())
-                            } else {
-                                msg.os.clone()
-                            },
-                            device_fp: if msg.device_fp.trim().is_empty() {
-                                ctx.device_fp.clone()
-                            } else {
-                                msg.device_fp.clone()
-                            },
-                            projects,
-                            projects_meta,
-                            agents: if !msg.agents.is_empty() {
-                                msg.agents.clone()
-                            } else {
-                                last_req.as_ref().map(|r| r.agents.clone()).unwrap_or_default()
-                            },
-                            transport: "wss".to_string(),
-                            status: if msg.status.trim().is_empty() {
-                                "online".to_string()
-                            } else {
-                                msg.status.clone()
-                            },
-                        };
-
-                        let Ok(runner) = state.db.upsert_wake_runner(&hb) else {
-                            continue;
-                        };
-                        if !hb.projects_meta.is_empty() {
-                            let _ = state
-                                .db
-                                .update_runner_projects_meta(&runner.runner_id, &hb.projects_meta);
-                        }
-                        if registered_runner_id.as_deref() != Some(runner.runner_id.as_str()) {
-                            if let Some(prev) = registered_runner_id.take() {
-                                state.runner_streams.unregister(&prev);
-                            }
-                            state.runner_streams.register(&runner.runner_id, tx.clone());
-                            registered_runner_id = Some(runner.runner_id.clone());
-                        }
-                        for p in &runner.projects {
-                            state.emit_event(
-                                "runner_updated",
-                                p,
-                                serde_json::to_value(&runner).unwrap_or(json!({})),
-                            );
-                            if hb.status == "started" {
-                                state.emit_event("wake_updated", p, json!({}));
-                            }
-                        }
-
-                        // Send welcome ack + immediately flush any pending signed commands & wakes!
-                        let _ = socket
-                            .send(WsMsg::Text(
-                                json!({"type": "welcome", "runner": runner}).to_string().into(),
-                            ))
-                            .await;
-                        if let Ok(Some(key)) = state
-                            .db
-                            .get_runner_wake_key(&runner.runner_id, &state.master_key)
-                        {
-                            let now = Utc::now().timestamp();
-                            for cmd in state
-                                .db
-                                .drain_runner_commands(&runner.runner_id)
-                                .unwrap_or_default()
-                            {
-                                if let Ok(frame) =
-                                    sign_runner_command(&key, &cmd, &runner.runner_id, now)
-                                {
-                                    let _ = socket
-                                        .send(WsMsg::Text(
-                                            json!({"type": "command", "frame": frame})
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
-                                }
-                            }
-                            for wake in state
-                                .db
-                                .pending_wakes_for_runner(&runner)
-                                .unwrap_or_default()
-                            {
-                                if let Ok(frame) =
-                                    sign_wake_frame(&key, &wake, &runner.runner_id, now)
-                                {
-                                    let _ = socket
-                                        .send(WsMsg::Text(
-                                            json!({"type": "wake", "frame": frame})
-                                                .to_string()
-                                                .into(),
-                                        ))
-                                        .await;
-                                }
-                            }
-                        }
-                        last_req = Some(hb);
+                let raw = match incoming {
+                    Some(Ok(WsMsg::Text(raw))) => raw,
+                    Some(Ok(WsMsg::Close(_)) | Err(_)) | None => return,
+                    _ => continue,
+                };
+                let Some(asked) = read_beat(&raw, said.take()) else { continue };
+                said = Some(RunnerHeartbeatRequest { status: "online".to_string(), ..asked.clone() });
+                let (runner, wakes, commands) = match accept_heartbeat(state, headers, ctx, asked) {
+                    Ok(accepted) => accepted,
+                    Err((_, Json(refusal))) => {
+                        let _ = socket.send(WsMsg::Text(refusal.to_string().into())).await;
+                        return;
                     }
-                    Some(Ok(WsMsg::Ping(p))) => {
-                        let _ = socket.send(WsMsg::Pong(p)).await;
+                };
+                if runner_id.as_ref() != Some(&runner.runner_id) {
+                    if let Some(old) = runner_id.replace(runner.runner_id.clone()) {
+                        state.runner_streams.unregister(&old, tx);
                     }
-                    Some(Ok(WsMsg::Close(_))) | None => break,
-                    _ => {}
+                    state.runner_streams.register(&runner.runner_id, tx.clone());
+                }
+                let mut out = vec![json!({"type": "welcome", "runner": runner})];
+                out.extend(commands.iter().map(|c| json!({"type": "command", "frame": c})));
+                out.extend(wakes.iter().map(|w| json!({"type": "wake", "frame": w})));
+                for message in out {
+                    if socket.send(WsMsg::Text(message.to_string().into())).await.is_err() {
+                        return;
+                    }
                 }
             }
         }
     }
+}
 
-    if let Some(rid) = registered_runner_id {
-        state.runner_streams.unregister(&rid);
+/// `hello` describes the runner in full, `heartbeat` only what can change while it runs.
+fn read_beat(raw: &str, said: Option<RunnerHeartbeatRequest>) -> Option<RunnerHeartbeatRequest> {
+    let mut value: Value = serde_json::from_str(raw).ok()?;
+    match value["type"].as_str() {
+        Some("hello") => {
+            value["transport"] = json!("wss");
+            serde_json::from_value(value).ok()
+        }
+        Some("heartbeat") => {
+            let mut beat = said?;
+            if let Ok(meta) = serde_json::from_value(value["projects_meta"].take()) {
+                beat.projects_meta = meta;
+            }
+            Some(beat)
+        }
+        _ => said,
     }
 }
 
@@ -581,12 +416,17 @@ pub(crate) async fn send_invite_email(
          Open your one-time invite link to join:\n{join_url}\n\n\
          Keep this link private — anyone with it can claim the invite."
     );
+    let [inviter, project_name] = [inviter, project_name].map(html_text);
     let html = format!(
         "<p>Hi!</p><p><strong>{inviter}</strong> invited you to collaborate on <strong>{project_name}</strong> in Skein.</p>\
          <p><a href=\"{join_url}\">Join project in Skein</a></p>\
          <p style=\"color:#666;font-size:12px\">Keep this link private — it contains your one-time invite token.</p>"
     );
     send_smtp_mail(state, &cfg, to_email.trim(), &subject, &plain, &html).await
+}
+
+fn html_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 async fn send_smtp_mail(
@@ -789,12 +629,11 @@ async fn get_watch_snapshot(
     headers: HeaderMap,
     Query(q): Query<WatchSnapshotQuery>,
 ) -> Result<Response, ApiErr> {
-    let raw_tok = headers
-        .get("x-skein-watch")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or(q.token)
-        .unwrap_or_default();
+    let from_header = headers.get("x-skein-watch").and_then(|v| v.to_str().ok()).map(str::to_string);
+    // A shared cache goes by the address. Without the token in it, one project's answer would be
+    // handed to the viewers of another, or to anyone.
+    let cache = if from_header.is_some() { "private, max-age=3" } else { "public, max-age=3, s-maxage=3" };
+    let raw_tok = from_header.or(q.token).unwrap_or_default();
     let Some(viewer) = state
         .db
         .authenticate_watch_token(&raw_tok)
@@ -922,7 +761,7 @@ async fn get_watch_snapshot(
     let mut resp = Json(payload).into_response();
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3, s-maxage=3"),
+        HeaderValue::from_static(cache),
     );
     Ok(resp)
 }
@@ -941,6 +780,3 @@ fn scrub_streamer_paths(input: &str) -> String {
     }
     out
 }
-
-#[allow(dead_code)]
-pub(crate) fn _guest_type_marker(_g: Option<&Extension<Guest>>) {}

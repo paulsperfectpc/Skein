@@ -743,9 +743,8 @@ async fn patch_access_settings(
                 "proxy_mode must be none, cloudflare_tunnel, bunkerweb, caddy, or custom",
             ));
         }
-        if p == "cloudflare_tunnel" {
-            next.cloudflare.tunnel_configured = true;
-        }
+        // Behind any other proxy, Cloudflare's headers are just what the visitor wrote.
+        next.cloudflare.tunnel_configured = p == "cloudflare_tunnel";
         next.proxy_mode = p;
     }
     if let Some(u) = req.public_url {

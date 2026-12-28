@@ -1282,32 +1282,36 @@ async fn provision_runner_wake_key(
 async fn post_runner_heartbeat(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
-    Json(mut req): Json<RunnerHeartbeatRequest>,
+    Json(req): Json<RunnerHeartbeatRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let ctx = authorize(
-        &state,
-        &headers,
-        &Method::POST,
-        "/api/v1/runners/heartbeat",
-        &body_bytes,
-        None,
-        false,
-    )?;
-    if !ctx.is_admin
-        && !ctx.device_fp.is_empty()
-        && !req.device_fp.is_empty()
-        && ctx.device_fp != req.device_fp
-    {
-        return Err((
+    let path = "/api/v1/runners/heartbeat";
+    let ctx = authorize(&state, &headers, &Method::POST, path, &body_bytes, None, false)?;
+    let (runner, wakes, commands) = accept_heartbeat(&state, &headers, &ctx, req)?;
+    Ok(Json(json!({
+        "wake_key_enrolled": runner.wake_key_enrolled,
+        "runner": runner,
+        "pending_wakes": wakes,
+        "pending_commands": commands
+    })))
+}
+
+/// Notes that a runner is there, over HTTP or WebSocket, and hands it what is waiting. Limited to
+/// what the caller may do at this moment.
+pub(crate) fn accept_heartbeat(
+    state: &HubState,
+    headers: &HeaderMap,
+    ctx: &IdentityContext,
+    mut req: RunnerHeartbeatRequest,
+) -> std::result::Result<(WakeRunner, Vec<SignedWakeFrame>, Vec<SignedRunnerCommand>), guest::ApiErr> {
+    if !ctx.is_admin && !ctx.device_fp.is_empty() && !req.device_fp.is_empty() && ctx.device_fp != req.device_fp {
+        return Err(guest::api_err(
             StatusCode::FORBIDDEN,
-            Json(json!({
-                "error": "device fingerprint does not match runner heartbeat",
-                "code": "ERR:FORBIDDEN"
-            })),
+            "ERR:FORBIDDEN",
+            "device fingerprint does not match runner heartbeat",
         ));
     }
-    if let Some(user) = guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)? {
+    if let Some(user) = guest::check_own_runner(state, headers, ctx, &req.runner_id)? {
         req.device_fp = ctx.device_fp.clone();
         let mine = |slug: &str| user.projects.iter().any(|p| p.slug == slug);
         if req.projects.iter().any(|p| p == "*") {
@@ -1318,35 +1322,8 @@ async fn post_runner_heartbeat(
     }
     let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
     if !req.projects_meta.is_empty() {
-        let _ = state
-            .db
-            .update_runner_projects_meta(&runner.runner_id, &req.projects_meta);
+        let _ = state.db.update_runner_projects_meta(&runner.runner_id, &req.projects_meta);
     }
-    let wake_key = state
-        .db
-        .get_runner_wake_key(&runner.runner_id, &state.master_key)
-        .map_err(err_500)?;
-    let (pending_signed, pending_cmds): (Vec<SignedWakeFrame>, Vec<SignedRunnerCommand>) =
-        if let Some(ref key) = wake_key {
-            let now = chrono::Utc::now().timestamp();
-            let wakes = state
-                .db
-                .pending_wakes_for_runner(&runner)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|w| sign_wake_frame(key, &w, &runner.runner_id, now).ok())
-                .collect();
-            let cmds = state
-                .db
-                .drain_runner_commands(&runner.runner_id)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|c| sign_runner_command(key, &c, &runner.runner_id, now).ok())
-                .collect();
-            (wakes, cmds)
-        } else {
-            (Vec::new(), Vec::new())
-        };
     for p in &runner.projects {
         state.emit_event("runner_updated", p, serde_json::to_value(&runner).unwrap_or(json!({})));
         if req.status == "started" {
@@ -1354,12 +1331,15 @@ async fn post_runner_heartbeat(
             state.emit_event("wake_updated", p, json!({}));
         }
     }
-    Ok(Json(json!({
-        "runner": runner,
-        "wake_key_enrolled": wake_key.is_some(),
-        "pending_wakes": pending_signed,
-        "pending_commands": pending_cmds
-    })))
+    let Some(key) = state.db.get_runner_wake_key(&runner.runner_id, &state.master_key).map_err(err_500)? else {
+        return Ok((runner, Vec::new(), Vec::new()));
+    };
+    let now = chrono::Utc::now().timestamp();
+    let wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
+    let commands = state.db.drain_runner_commands(&runner.runner_id).unwrap_or_default();
+    let wakes = wakes.iter().filter_map(|w| sign_wake_frame(&key, w, &runner.runner_id, now).ok()).collect();
+    let commands = commands.iter().filter_map(|c| sign_runner_command(&key, c, &runner.runner_id, now).ok()).collect();
+    Ok((runner, wakes, commands))
 }
 
 /// Enqueues a signed control command (`stop` / `close_warm`) for a runner and publishes it over NATS if connected.

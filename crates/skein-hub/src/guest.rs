@@ -82,7 +82,9 @@ fn rule(method: &Method, route: &str) -> Rule {
         return HostOnly;
     };
     match (method.as_str(), tail) {
-        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents" | "inbox" | "overlaps") => Scope(|s| s.can_read_board),
+        ("GET", "messages" | "sync" | "presence" | "kickoff" | "metrics" | "agents" | "inbox") => Scope(|s| s.can_read_board),
+        // Names of files, branches, and what is not pushed yet.
+        ("GET", "overlaps") => Scope(|s| s.can_view_git),
         ("POST", "deliveries/{id}/ack") => Scope(|s| s.can_read_board),
         ("POST", "messages" | "send") => Scope(|s| s.can_post_board),
         ("GET", "events") | ("POST", "presence/heartbeat") => AnyGuest,
@@ -185,7 +187,7 @@ pub(crate) fn authorize_guest(
     Ok(identity(&inv))
 }
 
-fn is_link_guest(ctx: &IdentityContext) -> bool {
+pub(crate) fn is_link_guest(ctx: &IdentityContext) -> bool {
     ctx.user_id.starts_with("guest:") && ctx.key_fp.starts_with("skn_inv_")
 }
 
@@ -215,10 +217,6 @@ fn member(state: &HubState, headers: &HeaderMap) -> Option<(UserSummary, bool)> 
 fn api_key<'a>(state: &HubState, headers: &'a HeaderMap) -> Option<&'a str> {
     let name = state.config.read().unwrap().security.api_key_header.clone();
     headers.get(&name)?.to_str().ok().map(str::trim).filter(|k| !k.is_empty())
-}
-
-pub(crate) fn member_from_headers(state: &HubState, headers: &HeaderMap) -> Option<UserSummary> {
-    member(state, headers).map(|(u, _)| u)
 }
 
 fn member_invite(user: &UserSummary, project: &str) -> Option<InviteRecord> {
@@ -495,6 +493,15 @@ pub(crate) fn is_gone(state: &HubState, headers: &HeaderMap) -> bool {
     matches!(listener(state, headers), Listener::Gone)
 }
 
+/// Whether an open connection still gives access to a project.
+pub(crate) fn may_open(state: &HubState, headers: &HeaderMap, project: &str) -> bool {
+    match listener(state, headers) {
+        Listener::Gone => false,
+        Listener::Everything => true,
+        Listener::Only(invites) => invites.iter().any(|i| i.project == project),
+    }
+}
+
 /// Decides whether one live event may go out. Looks the caller up each time, so signing out, removing
 /// a person or revoking a key also ends what is already open.
 pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>, ev: &WsEvent) -> Relay {
@@ -652,12 +659,11 @@ pub(crate) async fn create_invite(
     out["token"] = json!(token);
     if let Some(email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let join_url = out["join_url"].as_str().unwrap_or("");
-        let inviter = if req.created_by.trim().is_empty() {
-            "Your teammate"
-        } else {
-            req.created_by.trim()
-        };
-        match crate::phase3::send_invite_email(&state, email, &name, inviter, join_url).await {
+        let mut inviter = author(&state, &ctx, None, req.created_by.trim(), "human").0;
+        if inviter.is_empty() {
+            inviter = "Your teammate".to_string();
+        }
+        match crate::phase3::send_invite_email(&state, email, &name, &inviter, join_url).await {
             Ok(()) => {
                 out["email_sent"] = json!(true);
             }

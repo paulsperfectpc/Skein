@@ -1,6 +1,7 @@
 //! People with an account: what they may open, who their messages are from, what their own computer
 //! may do, and that removing them ends all of it.
 
+use futures::{SinkExt, StreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use skein_core::{
@@ -8,6 +9,8 @@ use skein_core::{
     config::{SecurityMode, SkeinConfig},
 };
 use skein_hub::start_hub;
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 struct Caller {
     http: Client,
@@ -30,6 +33,29 @@ impl Caller {
     }
     async fn get(&self, path: &str) -> (StatusCode, Value) {
         self.call("GET", path, Value::Null).await
+    }
+}
+
+/// A computer's live connection.
+struct Live(tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>);
+
+impl Live {
+    async fn open(base: &str, key: &Caller, hello: &Value) -> Self {
+        let mut req = format!("{}/api/v1/runners/ws", base.replace("http", "ws")).into_client_request().unwrap();
+        req.headers_mut().insert("x-skein-key", key.header.1.parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        ws.send(Message::Text(hello.to_string().into())).await.unwrap();
+        Self(ws)
+    }
+    /// The next message, or `null` if none comes or the Hub has hung up.
+    async fn next(&mut self) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(1), self.0.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => return serde_json::from_str(&text).unwrap(),
+                Ok(Some(Ok(Message::Ping(_)))) => {}
+                _ => return Value::Null,
+            }
+        }
     }
 }
 
@@ -168,15 +194,38 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     let (status, r) = robin.call("POST", "/api/v1/projects/garden/wake", wake).await;
     assert!(status.is_success(), "{r}");
     let wake = db.list_wake_requests("garden", 1).unwrap().remove(0);
-    assert_eq!((wake.owner_key, wake.requested_by), (format!("user:{robin_id}"), "Robin".to_string()));
+    assert_eq!((&wake.owner_key, wake.requested_by.as_str()), (&format!("user:{robin_id}"), "Robin"));
 
     // A second invite adds its project; removing the person ends browser, link and computer.
     let second = invite("secret").await;
     let (status, r) = robin.call("POST", "/api/v1/invites/accept", json!({"token": second})).await;
     assert_eq!((status, &r["project"]), (StatusCode::OK, &json!("secret")));
     assert!(robin.get("/api/v1/projects/secret/messages?sprint=s1").await.0.is_success());
+
+    // The live connection of their computer follows what they may do now, not when it began.
+    let mut hello = json!({"type": "hello", "runner_id": studio["runner_id"], "name": "Laptop", "projects": ["*"], "agents": ["claude"]});
+    assert_eq!(Live::open(&base, &key, &hello).await.next().await["code"], "ERR:FORBIDDEN", "not as someone else's worker");
+    hello["runner_id"] = laptop["runner_id"].clone();
+    let mut old = Live::open(&base, &key, &hello).await;
+    assert_eq!(old.next().await["runner"]["projects"], json!(["garden", "secret"]));
     let garden_only = json!({"projects": [{"slug": "garden", "scopes": scopes}]});
     assert!(owner.call("PATCH", &format!("/api/v1/people/{robin_id}"), garden_only).await.0.is_success());
+    let mut live = Live::open(&base, &key, &hello).await;
+    assert_eq!(live.next().await["type"], "welcome");
+    drop(old);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let runner_id = laptop["runner_id"].as_str().unwrap();
+    for project in ["secret", "garden"] {
+        let wake = skein_core::types::WakeRequest { project: project.to_string(), ..wake.clone() };
+        let frame = skein_core::security::sign_wake_frame("k", &wake, runner_id, 0).unwrap();
+        hub.state.runner_streams.push_wake(runner_id, &frame);
+    }
+    // Ours carry the time 0. Others may have been waiting in the project.
+    let mut pushed = live.next().await;
+    while pushed["frame"]["issued_at"].as_i64().is_some_and(|at| at != 0) {
+        pushed = live.next().await;
+    }
+    assert_eq!(pushed["frame"]["wake"]["project"], "garden", "nothing from a project they left, and the new connection counts");
     let link_guest = |t: &String| as_caller("X-Skein-Invite", t.clone());
     assert_eq!(link_guest(&second).get("/api/v1/projects/secret/messages").await.0, StatusCode::UNAUTHORIZED);
     assert!(link_guest(&link).get("/api/v1/projects/garden/messages").await.0.is_success());
@@ -185,6 +234,8 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     for (who, caller) in [("browser", robin), ("computer", key), ("link", link_guest(&link))] {
         assert_eq!(caller.get("/api/v1/projects/garden/messages").await.0, StatusCode::UNAUTHORIZED, "{who}");
     }
+    let ends = async { while let Some(Ok(_)) = live.0.next().await {} };
+    tokio::time::timeout(Duration::from_secs(2), ends).await.expect("the live connection ends with the person");
     let _ = std::fs::remove_dir_all(tmp);
 }
 
