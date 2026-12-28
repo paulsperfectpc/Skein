@@ -55,6 +55,7 @@ pub async fn run_mcp_server(
     let hb_client = SkeinClient {
         cfg: client.cfg.clone(),
         http: reqwest::Client::builder()
+            .user_agent(crate::client::USER_AGENT)
             .timeout(Duration::from_millis(1200))
             .build()
             .unwrap_or_default(),
@@ -227,6 +228,7 @@ pub async fn run_mcp_server(
         let off_client = SkeinClient {
             cfg: client.cfg.clone(),
             http: reqwest::Client::builder()
+                .user_agent(crate::client::USER_AGENT)
                 .timeout(Duration::from_millis(500))
                 .build()
                 .unwrap_or_default(),

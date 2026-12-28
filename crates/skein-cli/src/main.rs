@@ -1687,6 +1687,7 @@ async fn run_computer_login(
         .collect();
 
     let http = reqwest::Client::builder()
+        .user_agent(crate::client::USER_AGENT)
         .timeout(std::time::Duration::from_secs(15))
         .build()?;
     let resp = http

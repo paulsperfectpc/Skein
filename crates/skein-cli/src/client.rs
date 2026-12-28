@@ -13,6 +13,9 @@ use skein_core::skills::{
     build_agent_id, canonical_runtime, default_display_name, local_computer_slug, parse_agent_id,
 };
 
+/// Firewalls such as Cloudflare or BunkerWeb turn away callers without a name.
+pub const USER_AGENT: &str = concat!("skein/", env!("CARGO_PKG_VERSION"));
+
 pub struct SkeinClient {
     pub cfg: ClientConfig,
     pub http: reqwest::Client,
@@ -24,6 +27,7 @@ impl SkeinClient {
             cfg.device_fp = Some(compute_device_fingerprint());
         }
         let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_default();

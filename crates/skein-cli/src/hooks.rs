@@ -194,6 +194,7 @@ pub async fn run_hook(
 
     let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
     let fast_http = reqwest::Client::builder()
+        .user_agent(crate::client::USER_AGENT)
         .timeout(Duration::from_millis(1800))
         .build()
         .unwrap_or_default();

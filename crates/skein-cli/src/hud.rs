@@ -38,6 +38,7 @@ pub async fn run_statusline(client: &SkeinClient) -> Result<()> {
     let claude_json: Value = serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}));
 
     let fast_http = reqwest::Client::builder()
+        .user_agent(crate::client::USER_AGENT)
         .timeout(Duration::from_millis(250))
         .build()
         .unwrap_or_default();
