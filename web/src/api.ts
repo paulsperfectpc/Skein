@@ -33,6 +33,7 @@ import type {
   ProjectAccess,
   ProjectAgent,
   ProjectHandshakesResponse,
+  ProjectImportResult,
   ProjectSettings,
   ProjectSkill,
   PublicAddressTest,
@@ -246,6 +247,39 @@ export const api = {
     post<{ recovery_key: string }>('/api/v1/settings/encryption/recovery-key', { password }),
   removeReadableCopy: () => post<void>('/api/v1/settings/encryption/remove-plaintext', { confirm: true }),
   exportAll: () => requestJson<unknown>('/api/v1/export'),
+  exportProject: async (
+    project: string
+  ): Promise<{ blob: Blob; exceedsImportLimit: boolean }> => {
+    const res = await hubFetch(`/api/v1/projects/${enc(project)}/export`);
+    if (!res.ok) {
+      const text = await res.text();
+      let msg = `Export failed (${res.status})`;
+      let code: string | undefined;
+      try {
+        const j = JSON.parse(text);
+        if (j?.error) msg = j.error;
+        if (j?.code) code = j.code;
+      } catch {
+        if (text) msg = text;
+      }
+      throw new ApiError(res.status, msg, code);
+    }
+    const blob = await res.blob();
+    const exceedsImportLimit =
+      res.headers.get('X-Skein-Export-Too-Large-For-Import') === '1' ||
+      blob.size > 100 * 1024 * 1024;
+    return { blob, exceedsImportLimit };
+  },
+  importProject: (file: File, opts?: { slug?: string; name?: string }) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (opts?.slug?.trim()) form.append('slug', opts.slug.trim());
+    if (opts?.name?.trim()) form.append('name', opts.name.trim());
+    return requestJson<ProjectImportResult>('/api/v1/projects/import', {
+      method: 'POST',
+      body: form,
+    });
+  },
   getStorage: () => requestJson<StorageSummary>('/api/v1/storage/summary'),
   purgeLongMessages: () => post<{ freed_bytes: number }>('/api/v1/storage/purge-overflow', {}),
 

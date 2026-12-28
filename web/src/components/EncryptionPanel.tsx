@@ -7,10 +7,11 @@ import { ConfirmButton, Secret } from './ui';
 
 interface EncryptionPanelProps {
   user?: UserSummary;
+  onImportedProject?: (slug: string) => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
-export function EncryptionPanel({ user, onNotify }: EncryptionPanelProps) {
+export function EncryptionPanel({ user, onImportedProject, onNotify }: EncryptionPanelProps) {
   const [status, setStatus] = useState<EncryptionStatus | null>(null);
   const [password, setPassword] = useState('');
   const [recoveryKey, setRecoveryKey] = useState('');
@@ -136,19 +137,42 @@ export function EncryptionPanel({ user, onNotify }: EncryptionPanelProps) {
           <h2 class="card-title">Take your data with you</h2>
           <p class="card-subtitle">
             One file with the chats, tasks, plans and memories of all projects. It is <strong>not</strong> encrypted, so
-            keep it somewhere safe.
+            keep it somewhere safe. You can also import a single-project export file into a new project here or from
+            Project Settings.
           </p>
         </div>
-        <button
-          type="button"
-          class="btn form-save"
-          disabled={busy}
-          onClick={() =>
-            void act(async () => saveAsFile('skein-export.json', JSON.stringify(await api.exportAll(), null, 2)))
-          }
-        >
-          Download everything
-        </button>
+        <div class="row-actions">
+          <button
+            type="button"
+            class="btn form-save"
+            disabled={busy}
+            onClick={() =>
+              void act(async () => saveAsFile('skein-export.json', JSON.stringify(await api.exportAll(), null, 2)))
+            }
+          >
+            Download everything
+          </button>
+          <label class={`btn ${busy ? 'disabled' : ''}`}>
+            Import project
+            <input
+              type="file"
+              accept=".json,application/json"
+              class="visually-hidden"
+              disabled={busy}
+              onChange={(e) => {
+                const el = e.target as HTMLInputElement;
+                const file = el.files?.[0];
+                el.value = '';
+                if (!file) return;
+                void act(async () => {
+                  const res = await api.importProject(file);
+                  onNotify(`Imported project "${res.project.name}" (${res.project.slug})`, 'ok');
+                  onImportedProject?.(res.project.slug);
+                });
+              }}
+            />
+          </label>
+        </div>
       </section>
     </>
   );

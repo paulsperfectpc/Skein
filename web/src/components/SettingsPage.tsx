@@ -29,6 +29,7 @@ import {
   formatTimeAgo,
   formatTtl,
   runtimeMeta,
+  saveAsFile,
 } from '../utils';
 import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
@@ -63,6 +64,7 @@ interface SettingsPageProps {
   onRefreshScratch: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onOpenConnect: () => void;
+  onImportedProject?: (slug: string) => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
@@ -187,6 +189,7 @@ export function SettingsPage({
   onRefreshScratch,
   onRefreshAll,
   onOpenConnect,
+  onImportedProject,
   onNotify,
 }: SettingsPageProps) {
   const sections = SECTIONS[scope].filter(
@@ -213,6 +216,9 @@ export function SettingsPage({
   });
   const [githubPatInput, setGithubPatInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [exportingProject, setExportingProject] = useState(false);
+  const [importingProject, setImportingProject] = useState(false);
+  const [exportSizeWarning, setExportSizeWarning] = useState<string | null>(null);
 
   // Roster toggles
   const [selectedRuntimes, setSelectedRuntimes] = useState<AgentRuntime[]>(() =>
@@ -289,6 +295,10 @@ export function SettingsPage({
   const [savingMem, setSavingMem] = useState(false);
   const [testingMem, setTestingMem] = useState(false);
   const [memTestResult, setMemTestResult] = useState<MemoryTestResponse | null>(null);
+
+  useEffect(() => {
+    setExportSizeWarning(null);
+  }, [project]);
 
   useEffect(() => {
     setSelectedRuntimes([...new Set(projectAgents.filter((a) => a.configured && a.enabled).map((a) => a.runtime))]);
@@ -473,6 +483,42 @@ export function SettingsPage({
     }
   }
 
+  async function exportCurrentProject() {
+    setExportingProject(true);
+    setExportSizeWarning(null);
+    try {
+      const { blob, exceedsImportLimit } = await api.exportProject(project);
+      saveAsFile(`skein-${project}.json`, blob);
+      if (exceedsImportLimit) {
+        const mib = (blob.size / (1024 * 1024)).toFixed(1);
+        const warning = `This export is ${mib} MiB (over the 100 MiB import limit), so it cannot be imported back in one piece.`;
+        setExportSizeWarning(warning);
+        onNotify(warning, 'info');
+      } else {
+        onNotify(`Exported ${settings.name || project}`, 'ok');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not export this project', 'error');
+    } finally {
+      setExportingProject(false);
+    }
+  }
+
+  async function importProjectFile(file?: File) {
+    if (!file) return;
+    setImportingProject(true);
+    try {
+      const res = await api.importProject(file);
+      onNotify(`Imported project "${res.project.name}" (${res.project.slug})`, 'ok');
+      await onRefreshAll();
+      onImportedProject?.(res.project.slug);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Project import failed', 'error');
+    } finally {
+      setImportingProject(false);
+    }
+  }
+
   async function importClaudeMem(file?: File) {
     if (!file) return;
     setImporting(true);
@@ -628,6 +674,45 @@ skein doctor --project ${project}`;
               {savingSettings ? 'Saving…' : 'Save'}
             </button>
           </form>
+        )}
+
+        {section === 'general' && isHost() && (
+          <section class="card stack">
+            <div>
+              <h2 class="card-title">Export and import</h2>
+              <p class="card-subtitle">
+                Export saves this project&apos;s settings, agents, tasks, plans, skills, chats and
+                memory as one unencrypted JSON file. Import creates a new project from a project
+                export file without changing existing projects.
+              </p>
+            </div>
+            <div class="row-actions">
+              <button
+                type="button"
+                class="btn"
+                disabled={exportingProject || importingProject}
+                onClick={() => void exportCurrentProject()}
+              >
+                {exportingProject ? 'Exporting…' : 'Export'}
+              </button>
+              <label class={`btn ${importingProject ? 'disabled' : ''}`}>
+                {importingProject ? 'Importing…' : 'Import project'}
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  class="visually-hidden"
+                  disabled={exportingProject || importingProject}
+                  onChange={(e) => {
+                    const el = e.target as HTMLInputElement;
+                    const f = el.files?.[0];
+                    el.value = '';
+                    void importProjectFile(f);
+                  }}
+                />
+              </label>
+            </div>
+            {exportSizeWarning && <p class="card-subtitle">{exportSizeWarning}</p>}
+          </section>
         )}
 
         {section === 'agents' && (
@@ -829,7 +914,9 @@ skein doctor --project ${project}`;
         )}
         {section === 'sign-in' && <SignInSettings onNotify={onNotify} />}
         {section === 'access' && <AccessPanel onNotify={onNotify} />}
-        {section === 'encryption' && <EncryptionPanel user={user} onNotify={onNotify} />}
+        {section === 'encryption' && (
+          <EncryptionPanel user={user} onImportedProject={onImportedProject} onNotify={onNotify} />
+        )}
 
         {section === 'computers' && (
           <>

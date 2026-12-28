@@ -9,6 +9,7 @@ pub mod db_auth;
 pub mod db_memory;
 pub mod db_v2;
 pub mod guardrails;
+pub mod project_import;
 pub mod security;
 pub mod skills;
 pub mod types;

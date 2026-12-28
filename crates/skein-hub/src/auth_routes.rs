@@ -2477,44 +2477,16 @@ async fn export_one_project(
     Path(project): Path<String>,
     headers: HeaderMap,
     guest: Option<Extension<crate::guest::Guest>>,
-) -> Result<Json<Value>, ApiErr> {
+) -> Result<Response, ApiErr> {
     let path = format!("/api/v1/projects/{project}/export");
     authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let scopes = guest.as_ref().map(|g| &g.0 .0.scopes);
-    let bundle = build_project_export(&state, &project, scopes).map_err(err_500)?;
-    Ok(Json(json!({
-        "schema": "skein.export.v1",
-        "exported_at": Utc::now().to_rfc3339(),
-        "project": bundle
-    })))
+    let scopes = guest.map(|g| g.0 .0.scopes.clone());
+    crate::project_import::export_one_project_response(state, project, scopes).await
 }
 
 /// `scopes` limits the export to what an invited person may read; `None` is the owner.
 fn build_project_export(state: &HubState, project: &str, scopes: Option<&InviteScopes>) -> anyhow::Result<Value> {
-    let may = |allowed: fn(&InviteScopes) -> bool| scopes.is_none_or(allowed);
-    let mut meta = state.db.export_project_metadata(project)?;
-    for (part, allowed) in [
-        ("settings", may(|_| false)),
-        ("tasks", may(|s| s.can_read_board || s.can_claim_tasks)),
-        ("plans", may(|s| s.can_read_plans)),
-        ("skills", may(|s| s.can_view_skills)),
-        ("files", may(|s| s.can_use_scratch)),
-    ] {
-        if !allowed {
-            meta.as_object_mut().map(|m| m.remove(part));
-        }
-    }
-    if may(|s| s.can_read_board) {
-        meta["messages"] = json!(state.messages_filtered(project, None, 0, None, Some("all"), None, 2000)?);
-    }
-    if may(|s| s.can_read_memory) {
-        meta["memory"] = json!({
-            "sessions": state.sessions(project, 500)?,
-            "prompts": state.prompts(project, None, 1000)?,
-            "summaries": state.summaries(project, 500)?
-        });
-    }
-    Ok(meta)
+    crate::project_import::build_project_export(state, project, scopes)
 }
 
 async fn get_storage_summary(

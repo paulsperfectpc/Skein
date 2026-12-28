@@ -899,6 +899,23 @@ export interface WireConfig {
   cooldown_secs: number;
 }
 
+export interface ProjectImportCounts {
+  agents: number;
+  tasks: number;
+  plans: number;
+  skills: number;
+  messages: number;
+  sessions: number;
+  prompts: number;
+  observations: number;
+  summaries: number;
+}
+
+export interface ProjectImportResult {
+  project: Project;
+  counts: ProjectImportCounts;
+}
+
 export interface WsEnvelope {
   type:
     | 'message'

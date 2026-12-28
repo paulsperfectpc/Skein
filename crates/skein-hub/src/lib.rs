@@ -13,6 +13,7 @@ pub(crate) mod memory;
 pub mod nats_bus;
 pub mod nats_sidecar;
 pub mod phase3;
+pub mod project_import;
 pub mod server;
 pub mod v2_routes;
 pub(crate) mod vault;

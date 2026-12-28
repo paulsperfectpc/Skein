@@ -915,6 +915,10 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               onRefreshScratch={refreshScratch}
               onRefreshAll={loadWorkspace}
               onOpenConnect={() => setShowConnectModal(true)}
+              onImportedProject={(slug) => {
+                void loadWorkspace();
+                selectProject(slug);
+              }}
               onNotify={notify}
               activity={
                 <ActivityLog
