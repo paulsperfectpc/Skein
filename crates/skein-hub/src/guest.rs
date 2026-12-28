@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use skein_core::{
+    auth::CidrBlock,
     config::{SecurityMode, WireTier},
     security::constant_time_eq,
     types::*,
@@ -532,15 +533,34 @@ pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>
 // ---------- Links and prompts ----------
 
 /// Base URL for links that leave the host's network. The Host header is only right when the host
-/// is already browsing through the public address, so SKEIN_PUBLIC_URL wins.
+/// is already browsing through the public address, so the address in the settings wins. It starts
+/// as SKEIN_PUBLIC_URL.
 fn public_base(headers: &HeaderMap, state: &HubState) -> String {
-    std::env::var("SKEIN_PUBLIC_URL")
-        .ok()
-        .filter(|u| !u.trim().is_empty())
-        .unwrap_or_else(|| hub_base_from_headers(headers, state))
-        .trim()
-        .trim_end_matches('/')
-        .to_string()
+    let set = state.access_shield.policy.read().unwrap().public_url.clone();
+    let base = if set.trim().is_empty() { hub_base_from_headers(headers, state) } else { set };
+    base.trim().trim_end_matches('/').to_string()
+}
+
+/// A guest link is a key. It may only travel over HTTPS, over Tailscale, or not at all.
+fn check_shareable(base: &str) -> Result<(), ApiErr> {
+    let url = reqwest::Url::parse(base).ok();
+    let host = url.as_ref().and_then(|u| u.host_str()).unwrap_or_default().trim_matches(['[', ']']);
+    let is_private = host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| {
+            let tailscale = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"];
+            ip.is_loopback() || tailscale.iter().any(|n| CidrBlock::parse(n).is_ok_and(|n| n.contains(ip)))
+        });
+    if is_private || url.as_ref().is_some_and(|u| u.scheme() == "https") {
+        return Ok(());
+    }
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        "ERR:HTTPS_REQUIRED",
+        format!(
+            "Friends can only join over HTTPS, and this Hub is at {base}. Enter its https:// address under \
+             Settings, Access from outside"
+        ),
+    ))
 }
 
 /// Base URL to hand back to the caller. The host's own agents keep the address they came in on: a
@@ -619,13 +639,15 @@ pub(crate) async fn create_invite(
             "expires_in_secs is above 10 years; leave it out for a key that never expires",
         ));
     }
+    let base = public_base(&headers, &state);
+    check_shareable(&base)?;
     let (invite, token) = state.db.create_project_invite(&project, &req).map_err(err_500)?;
     state.emit_event("invite_updated", &project, json!({ "invite": invite }));
     state
         .audit(&ctx, "hub", "http", "https", "invite.create", &project, invite.id.as_bytes(), 0)
         .await;
     let name = state.db.get_project_settings(&project).map(|s| s.name).unwrap_or_else(|_| project.clone());
-    let mut out = guest_links(&public_base(&headers, &state), &name, &token);
+    let mut out = guest_links(&base, &name, &token);
     out["invite"] = json!(invite);
     out["token"] = json!(token);
     if let Some(email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {

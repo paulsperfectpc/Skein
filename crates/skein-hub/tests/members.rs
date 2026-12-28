@@ -206,6 +206,7 @@ async fn the_owner_cannot_lock_themselves_out() {
             .request(Method::from_bytes(method.as_bytes()).unwrap(), format!("{base}{path}"))
             .header("X-Skein-Key", &key)
             .header("X-Forwarded-For", "203.0.113.9")
+            .header("X-Forwarded-Proto", "https")
             .json(&body);
         async move {
             let r = req.send().await.unwrap();
@@ -217,6 +218,7 @@ async fn the_owner_cannot_lock_themselves_out() {
         json!({"access_mode": "local_only"}),
         json!({"access_mode": "warp_only"}),
         json!({"access_mode": "ip_allowlist", "ip_allowlist": ["198.51.100.0/24"]}),
+        json!({"access_mode": "ip_allowlist"}),
         json!({"ip_blocklist": ["203.0.113.0/24"]}),
         json!({"cloudflare": {"access_enabled": true}}),
         json!({"trusted_proxies": [], "access_mode": "local_only"}),
@@ -226,6 +228,28 @@ async fn the_owner_cannot_lock_themselves_out() {
     }
     let profile = json!({"policy": {"access_mode": "local_only"}});
     assert_eq!(call("POST", "/api/v1/settings/access/import", profile).await.0, 400);
+
+    // From outside only over HTTPS, and a link to share only with an address that has it.
+    let plain = Client::new().get(format!("{base}/api/v1/info")).header("X-Forwarded-For", "203.0.113.9");
+    let r = plain.send().await.unwrap();
+    assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["code"].as_str()), (403, Some("ERR:HTTPS_REQUIRED")));
+    let invite = || async {
+        let r = Client::new()
+            .post(format!("{base}/api/v1/projects/garden/invites"))
+            .header("X-Skein-Key", &key)
+            .header("Host", "192.168.1.20:8787")
+            .json(&json!({"label": "Robin"}))
+            .send()
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.json::<Value>().await.unwrap())
+    };
+    assert_eq!(invite().await.1["code"], "ERR:HTTPS_REQUIRED");
+    assert_eq!(call("PATCH", access, json!({"public_url": "skein.example.com"})).await.0, 400);
+    assert_eq!(call("PATCH", access, json!({"public_url": "https://skein.example.com/"})).await.0, 200);
+    let (status, made) = invite().await;
+    assert_eq!(status, 201);
+    assert!(made["join_url"].as_str().unwrap().starts_with("https://skein.example.com/join#"));
 
     // Pausing stops the work, not the owner's way back.
     assert_eq!(call("PATCH", access, json!({"access_mode": "paused"})).await.0, 200);

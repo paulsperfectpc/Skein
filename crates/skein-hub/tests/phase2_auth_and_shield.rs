@@ -226,6 +226,7 @@ async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
     let ext_backup = http
         .post(format!("{base}/api/v1/auth/backup"))
         .header("CF-Connecting-IP", "203.0.113.55")
+        .header("X-Forwarded-Proto", "https")
         .json(&json!({"password": backup_pw}))
         .send()
         .await
@@ -578,6 +579,7 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
         .patch(format!("{base}/api/v1/settings/access"))
         .header("X-Skein-Key", &admin_key)
         .header("CF-Connecting-IP", "203.0.113.10")
+        .header("X-Forwarded-Proto", "https")
         .json(&json!({"ip_blocklist": ["203.0.113.10/32"]}))
         .send()
         .await

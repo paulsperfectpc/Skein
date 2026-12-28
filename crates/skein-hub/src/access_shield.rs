@@ -50,6 +50,8 @@ pub struct CallerInfo {
     pub is_local: bool,
     /// A proxy sits in between, but it does not say (or we may not believe) for whom.
     pub hidden_by_proxy: bool,
+    /// From outside without HTTPS: anyone on the way could read passwords and keys.
+    pub readable_on_the_way: bool,
 }
 
 impl Default for CallerInfo {
@@ -63,6 +65,7 @@ impl Default for CallerInfo {
             is_https: false,
             is_local: false,
             hidden_by_proxy: false,
+            readable_on_the_way: false,
         }
     }
 }
@@ -292,6 +295,10 @@ pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &Access
     } else {
         String::new()
     };
+    let is_local = !hidden_by_proxy && is_local_or_tailscale_ip(ip);
+    // The Hub itself speaks plain HTTP. Whoever lies about this only exposes their own password.
+    let says_https = text("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https"));
+    let public_https = policy.public_url.trim().to_ascii_lowercase().starts_with("https://");
     let is_https = (via_trusted_proxy && text("x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https")))
         || policy.public_url.trim().to_ascii_lowercase().starts_with("https://");
 
@@ -302,8 +309,9 @@ pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &Access
         forwarded,
         country,
         is_https,
-        is_local: !hidden_by_proxy && is_local_or_tailscale_ip(ip),
+        is_local,
         hidden_by_proxy,
+        readable_on_the_way: !is_local && !says_https && !(forwarded && public_https),
     }
 }
 
@@ -330,6 +338,16 @@ async fn refusal(
     // The way back in when everything else fails: a browser on the machine itself.
     if caller.ip.is_loopback() && !caller.forwarded {
         return None;
+    }
+
+    if caller.readable_on_the_way {
+        return no(
+            "plain_http",
+            "ERR:HTTPS_REQUIRED",
+            "From outside its own network, this Skein Hub only answers over HTTPS. Without HTTPS, use Tailscale \
+             or an SSH tunnel: ssh -L 8787:localhost:8787 <server>, then open http://localhost:8787"
+                .to_string(),
+        );
     }
 
     // While paused the owner can still load the page, sign in and switch the Hub back on.
@@ -374,7 +392,6 @@ async fn refusal(
         // The home network stays allowed so nobody locks themselves out; in the cloud there is none.
         "ip_allowlist"
             if (is_cloud_mode() || !caller.is_local)
-                && !policy.ip_allowlist.is_empty()
                 && !ip_matches_any(caller.ip, &policy.ip_allowlist) =>
         {
             return no("ip_not_allowed", "ERR:IP_BLOCKED", "your IP address is not on this Hub's allowlist".to_string());
@@ -515,6 +532,20 @@ fn validate_cidr_list(items: &[String]) -> Result<Vec<String>, ApiErr> {
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+fn valid_public_url(raw: &str) -> Result<String, ApiErr> {
+    let url = raw.trim().trim_end_matches('/');
+    let is_address = reqwest::Url::parse(url)
+        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.has_host() && u.path() == "/" && u.query().is_none());
+    if url.is_empty() || is_address {
+        return Ok(url.to_string());
+    }
+    Err(api_err(
+        StatusCode::BAD_REQUEST,
+        "ERR:BAD_REQUEST",
+        "the public address must look like https://skein.example.com, without anything after it",
+    ))
 }
 
 fn validate_country_list(items: &[String]) -> Result<Vec<String>, ApiErr> {
@@ -718,7 +749,7 @@ async fn patch_access_settings(
         next.proxy_mode = p;
     }
     if let Some(u) = req.public_url {
-        next.public_url = u.trim().trim_end_matches('/').to_string();
+        next.public_url = valid_public_url(&u)?;
     }
     if let Some(b) = req.backup_local_only {
         next.backup_local_only = b;
@@ -1474,6 +1505,21 @@ mod tests {
         assert_eq!((c.is_local, c.hidden_by_proxy), (false, true));
         assert!(!caller(proxy, &[proxy], false, &[]).is_local);
         assert!(!caller("127.0.0.1", &[], false, &[("x-forwarded-for", "unknown")]).is_local);
+    }
+
+    #[test]
+    fn outside_callers_need_https() {
+        let https = ("x-forwarded-proto", "https");
+        let outside = ("x-forwarded-for", "203.0.113.9");
+        let readable = |peer, headers: &[(&'static str, &str)]| {
+            caller(peer, &["172.18.0.5"], false, headers).readable_on_the_way
+        };
+        assert!(readable("203.0.113.9", &[]));
+        assert!(readable("172.18.0.5", &[outside]));
+        assert!(readable("172.18.0.5", &[outside, ("x-forwarded-proto", "http")]));
+        assert!(!readable("172.18.0.5", &[outside, https]));
+        assert!(!readable("192.168.1.20", &[]));
+        assert!(!readable("100.101.102.103", &[]));
     }
 
     #[test]
