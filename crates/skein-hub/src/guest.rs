@@ -266,6 +266,23 @@ pub(crate) fn check_own_runner(
     Ok(Some(user))
 }
 
+/// Whether the person who asked for this agent may still start agents. A job can wait for hours, and
+/// they may have been removed since.
+pub(crate) fn may_still_wake(state: &HubState, wake: &WakeRequest) -> bool {
+    let scopes = match wake.owner_key.split_once(':') {
+        Some(("user", id)) => state.db.get_project_member_scopes(&wake.project, id).ok().flatten(),
+        Some(("guest", id)) => state
+            .db
+            .get_project_invite(&wake.project, id)
+            .ok()
+            .flatten()
+            .filter(|i| i.status == "active")
+            .map(|i| i.scopes),
+        _ => return true,
+    };
+    scopes.is_some_and(|s| s.can_wake_runners)
+}
+
 /// Who a post is from as far as the Hub knows: name, type, and `user:<id>` for a person with an
 /// account. What the client says about itself only counts for the owner's own agents and tools.
 pub(crate) fn author(

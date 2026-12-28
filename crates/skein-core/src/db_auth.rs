@@ -357,11 +357,13 @@ impl SkeinDb {
         tx.execute("DELETE FROM project_members WHERE user_id = ?1", params![user_id])?;
         tx.execute("DELETE FROM identities WHERE user_id = ?1", params![user_id])?;
         revoke_left_over_invites(&tx, user_id, &now)?;
-        tx.execute(
-            "UPDATE wake_runners SET wake_key_enc = '', status = 'offline'
-             WHERE device_fp != '' AND device_fp IN (SELECT device_fp FROM devices WHERE owner_user_id = ?1)",
-            params![user_id],
-        )?;
+        let computers: Vec<String> = tx
+            .prepare("SELECT device_fp FROM devices WHERE owner_user_id = ?1")?
+            .query_map(params![user_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for fp in &computers {
+            switch_off_runner(&tx, fp, &now)?;
+        }
         tx.execute(
             "UPDATE devices SET status = 'revoked', updated_at = ?2 WHERE owner_user_id = ?1",
             params![user_id, now],
@@ -1204,12 +1206,7 @@ impl SkeinDb {
             "UPDATE devices SET status = 'revoked', updated_at = ?2 WHERE id = ?1",
             params![dev_id, now],
         )?;
-        if !fp.trim().is_empty() {
-            tx.execute(
-                "UPDATE wake_runners SET wake_key_enc = '', status = 'offline' WHERE device_fp = ?1",
-                params![fp],
-            )?;
-        }
+        switch_off_runner(&tx, &fp, &now)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1621,6 +1618,25 @@ fn ensure_name_free(conn: &rusqlite::Connection, name: &str, own_id: &str) -> Re
     if taken || wanted == "backup" {
         bail!("ERR:NAME_TAKEN: that name is already in use on this Hub");
     }
+    Ok(())
+}
+
+/// A removed computer gets nothing more, and what waited for it does not wait forever.
+fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) -> Result<()> {
+    if device_fp.trim().is_empty() {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE wake_requests SET status = 'failed', updated_at = ?2,
+                result_note = 'The computer was removed from Skein before the agent finished'
+         WHERE status IN ('queued', 'dispatched', 'running')
+           AND runner_id IN (SELECT runner_id FROM wake_runners WHERE device_fp = ?1)",
+        params![device_fp, now],
+    )?;
+    conn.execute(
+        "UPDATE wake_runners SET wake_key_enc = '', status = 'offline' WHERE device_fp = ?1",
+        params![device_fp],
+    )?;
     Ok(())
 }
 

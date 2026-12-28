@@ -1399,9 +1399,10 @@ impl SkeinDb {
             let a_s: String = r.get(5)?;
             let hb: String = r.get(8)?;
             let wake_key_enc: String = r.get(10)?;
-            let online = DateTime::parse_from_rfc3339(&hb)
-                .map(|dt| dt.with_timezone(&Utc) >= cutoff)
-                .unwrap_or(false);
+            let status: String = r.get(7)?;
+            // A computer that was removed is gone at once, not when its last check-in gets old.
+            let online = status != "offline"
+                && DateTime::parse_from_rfc3339(&hb).is_ok_and(|dt| dt.with_timezone(&Utc) >= cutoff);
             Ok(WakeRunner {
                 runner_id: r.get(0)?,
                 name: r.get(1)?,
@@ -1410,7 +1411,7 @@ impl SkeinDb {
                 projects: serde_json::from_str(&p_s).unwrap_or_default(),
                 agents: serde_json::from_str(&a_s).unwrap_or_default(),
                 transport: r.get(6)?,
-                status: if online { r.get(7)? } else { "offline".to_string() },
+                status: if online { status } else { "offline".to_string() },
                 is_online: online,
                 wake_key_enrolled: !wake_key_enc.trim().is_empty(),
                 last_heartbeat: hb,
@@ -1568,8 +1569,17 @@ impl SkeinDb {
              FROM wake_requests
              WHERE status IN ('queued', 'dispatched')
                AND (runner_id = '' OR runner_id = ?1)
-             ORDER BY created_at ASC LIMIT 20",
+             ORDER BY created_at ASC",
         )?;
+        // What others wrote before a member connected this computer was not meant for it.
+        let member: Option<(String, String)> = conn
+            .query_row(
+                "SELECT 'user:' || u.id, d.created_at FROM devices d JOIN users u ON u.id = d.owner_user_id
+                 WHERE d.device_fp = ?1 AND d.device_fp != '' AND d.status = 'approved' AND u.role = 'member'",
+                params![runner.device_fp],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
         let rows = stmt.query_map(params![runner.runner_id], row_to_wake)?;
         let mut matched = Vec::new();
         let mut seen_conv_keys: HashSet<(String, String, String)> = HashSet::new();
@@ -1579,6 +1589,11 @@ impl SkeinDb {
                 .iter()
                 .any(|p| p == "*" || p.eq_ignore_ascii_case(&w.project));
             if !proj_ok {
+                continue;
+            }
+            if member.as_ref().is_some_and(|(owner, since)| {
+                w.runner_id.is_empty() && w.owner_key != *owner && w.created_at < *since
+            }) {
                 continue;
             }
             // Rule 4: One writer at a time per (project, agent, owner). If this conversation
@@ -1606,6 +1621,9 @@ impl SkeinDb {
             }
             seen_conv_keys.insert(key);
             matched.push(w);
+            if matched.len() == 20 {
+                break;
+            }
         }
         Ok(matched)
     }

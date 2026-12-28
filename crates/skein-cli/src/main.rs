@@ -1677,6 +1677,13 @@ async fn run_computer_login(
     } else {
         runner::RunnerConfig::default()
     };
+    // Folders were allowed for one Hub. Another one, with other people, does not inherit them.
+    let old_hub = std::mem::replace(&mut rcfg.hub_url, base.clone());
+    let left_behind = if old_hub.trim_end_matches('/') == base {
+        Vec::new()
+    } else {
+        std::mem::take(&mut rcfg.projects).into_keys().collect()
+    };
     let projects_meta: Vec<skein_core::types::ComputerProjectInfo> = rcfg
         .projects
         .iter()
@@ -1749,25 +1756,18 @@ async fn run_computer_login(
     ccfg.device_fp = Some(fp);
     ccfg.nkey_seed_path = Some(seed_path.display().to_string());
     ccfg.computer_name = Some(computer_name.clone());
-    if let Some(u) = nats_url.clone() {
-        ccfg.nats_url = u;
-    }
-    if let Some(t) = nats_token.clone() {
-        ccfg.nats_token = Some(t);
-    }
+    // Without an address, nothing may be left of another Hub's: the worker would listen there.
+    let nats_url = nats_url.unwrap_or_default();
+    ccfg.nats_url = nats_url.clone();
+    ccfg.nats_token = nats_token.clone();
     let client_path = ccfg.save()?;
 
     // Save runner credentials & identity (preserving local project allowlist & can_edit!)
     rcfg.runner_id = runner_id.clone();
     rcfg.name = computer_name.clone();
-    rcfg.hub_url = base.clone();
     rcfg.wake_key = Some(wake_key);
-    if let Some(u) = nats_url {
-        rcfg.nats_url = u;
-    }
-    if let Some(t) = nats_token {
-        rcfg.nats_token = Some(t);
-    }
+    rcfg.nats_url = nats_url;
+    rcfg.nats_token = nats_token;
     runner::save_runner_config(&rcfg_path, &rcfg)?;
 
     println!(
@@ -1778,6 +1778,12 @@ async fn run_computer_login(
         client_path.display(),
         rcfg_path.display()
     );
+    if !left_behind.is_empty() {
+        println!(
+            "It was connected to {old_hub}. The folders allowed there are not open to this Hub: {}.",
+            left_behind.join(", ")
+        );
+    }
     println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner start`.");
     Ok(())
 }

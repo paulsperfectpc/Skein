@@ -1335,7 +1335,20 @@ pub(crate) fn accept_heartbeat(
         return Ok((runner, Vec::new(), Vec::new()));
     };
     let now = chrono::Utc::now().timestamp();
-    let wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
+    let mut wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
+    wakes.retain(|w| {
+        let allowed = guest::may_still_wake(state, w);
+        if !allowed {
+            let refused = UpdateWakeStatusRequest {
+                status: "failed".into(),
+                result_note: format!("{} may no longer start agents here", w.requested_by),
+                ..Default::default()
+            };
+            let _ = state.db.update_wake_status(&w.project, &w.id, &refused);
+            state.emit_event("wake_updated", &w.project, json!({}));
+        }
+        allowed
+    });
     let commands = state.db.drain_runner_commands(&runner.runner_id).unwrap_or_default();
     let wakes = wakes.iter().filter_map(|w| sign_wake_frame(&key, w, &runner.runner_id, now).ok()).collect();
     let commands = commands.iter().filter_map(|c| sign_runner_command(&key, c, &runner.runner_id, now).ok()).collect();

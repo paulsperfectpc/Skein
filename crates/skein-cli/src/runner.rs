@@ -299,7 +299,7 @@ pub fn run_runner_init(
     save_runner_config(&path, &cfg)?;
     println!("Saved Skein Runner allowlist to {}", path.display());
     println!("  Runner ID : {}", cfg.runner_id);
-    println!("  Hub URL   : {} (NATS: {})", cfg.hub_url, cfg.nats_url);
+    println!("  Hub URL   : {}", cfg.hub_url);
     println!(
         "  Allowlist : project `{}` -> {} (agents: {})",
         project,
@@ -2117,15 +2117,15 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let all_agents: Vec<String> = all_agents_set.into_iter().collect();
 
     // Try outbound authenticated NATS subscription first; gracefully continue in HTTP heartbeat mode if unreachable
-    let nats_conn = if let Some(tok) = nats_token {
-        async_nats::ConnectOptions::with_token(tok)
-            .connect(&cfg.nats_url)
-            .await
+    let nats_conn = if cfg.nats_url.is_empty() {
+        None // this Hub keeps its message server to itself
+    } else if let Some(tok) = nats_token {
+        async_nats::ConnectOptions::with_token(tok).connect(&cfg.nats_url).await.ok()
     } else {
-        async_nats::connect(&cfg.nats_url).await
+        async_nats::connect(&cfg.nats_url).await.ok()
     };
     let nats_subs = match nats_conn {
-        Ok(nc) => {
+        Some(nc) => {
             let cmd_subj = format!(
                 "skein.runner.{}.cmd",
                 sanitize_nats_token(&cfg.runner_id)
@@ -2141,7 +2141,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
                 _ => None,
             }
         }
-        Err(_) => {
+        None => {
             println!(
                 "Skein Runner `{}` running in outbound HTTPS heartbeat mode ({}) — zero inbound ports required!",
                 cfg.name, cfg.hub_url
@@ -2555,6 +2555,8 @@ async fn run_outbound_runner_ws(
             Ok(r) => r,
             Err(_) => return,
         };
+        // Firewalls in front of a Hub turn away clients without a name.
+        req.headers_mut().insert("user-agent", tokio_tungstenite::tungstenite::http::HeaderValue::from_static(crate::client::USER_AGENT));
         if let Some(ref k) = client.cfg.api_key {
             if let Ok(hv) = k.trim().parse() {
                 req.headers_mut().insert("x-skein-key", hv);

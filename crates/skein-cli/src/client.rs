@@ -315,6 +315,7 @@ impl SkeinClient {
         // Guests have no NATS access; the configured address would be their own local server.
         let nats = match self.invite() {
             Some(_) => None,
+            None if self.cfg.nats_url.is_empty() => None,
             None => {
                 let tok = self
                     .cfg

@@ -1419,7 +1419,7 @@ fn default_owner_host() -> String {
     "host".to_string()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateWakeStatusRequest {
     pub runner_id: String,
     pub status: String, // running | completed | failed | rejected

@@ -316,3 +316,85 @@ async fn the_owner_cannot_lock_themselves_out() {
     assert_eq!(call("GET", "/api/v1/projects", Value::Null).await.0, 200);
     let _ = std::fs::remove_dir_all(tmp);
 }
+
+/// An agent job can wait for a computer. By then, who asked may be gone, and the computer may be
+/// one that nobody meant.
+#[tokio::test]
+async fn waiting_jobs_only_go_where_they_were_meant_to() {
+    let tmp = std::env::temp_dir().join(format!("skein_waiting_{}", uuid::Uuid::new_v4()));
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = tmp.display().to_string();
+    cfg.security.mode = SecurityMode::Strict;
+    cfg.memory.provider = "deterministic".to_string();
+    let hub = start_hub(cfg).await.expect("start hub");
+    let db = &hub.state.db;
+    let base = format!("http://{}", hub.addr);
+    let as_caller = |header, value: String| Caller { http: Client::new(), base: base.clone(), header: (header, value) };
+    let browser = |id: &str| as_caller("Cookie", format!("skein_session={}", db.create_web_session(id, "test", "127.0.0.1").unwrap().1));
+    let nobody = as_caller("X-Test", "1".to_string());
+
+    let pw = hash_password("owner-test-password").unwrap();
+    let owner = browser(&db.create_owner_and_backup_users("Alex", &pw, &pw).unwrap().id);
+    assert!(owner.call("POST", "/api/v1/projects", json!({"slug": "garden", "name": "Garden"})).await.0.is_success());
+    let mut friends = Vec::new();
+    for name in ["Robin", "Sam"] {
+        let body = json!({"label": name, "max_uses": 1, "scopes": {"can_wake_runners": true}});
+        let link = owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].clone();
+        let body = json!({"token": link, "name": name, "password": "friend-test-password"});
+        friends.push(nobody.call("POST", "/api/v1/invites/accept", body).await.1["user"]["id"].as_str().unwrap().to_string());
+    }
+    let (robin, sam) = (browser(&friends[0]), browser(&friends[1]));
+    let ask = |who: &Caller, agent: &str, prompt: &str| {
+        let body = json!({"sprint": "s1", "target_agent": agent, "prompt": prompt});
+        let (http, base, header) = (who.http.clone(), who.base.clone(), who.header.clone());
+        async move { assert!(Caller { http, base, header }.call("POST", "/api/v1/projects/garden/wake", body).await.0.is_success()) }
+    };
+    let status = |prompt: &str| db.list_wake_requests("garden", 50).unwrap().into_iter().find(|w| w.prompt == prompt).unwrap().status;
+    let connect = |who: &Caller, fp: &'static str| {
+        let (http, base, header) = (who.http.clone(), who.base.clone(), who.header.clone());
+        async move {
+            let who = Caller { http, base, header };
+            let code = who.call("POST", "/api/v1/computers/code", Value::Null).await.1["code"].clone();
+            let computer = Caller { header: ("X-Test", "1".to_string()), ..who };
+            computer.call("POST", "/api/v1/computers/connect", json!({"code": code, "name": fp, "device_fp": fp})).await.1
+        }
+    };
+    let check_in = |computer: &Value, fp: &'static str| {
+        let key = as_caller("X-Skein-Key", computer["api_key"].as_str().unwrap().to_string());
+        let beat = json!({"runner_id": computer["runner_id"], "name": fp, "os": "linux", "device_fp": fp, "projects": ["garden"],
+            "agents": ["claude", "gemini", "codex"], "transport": "http", "status": "online"});
+        async move {
+            let r = key.call("POST", "/api/v1/runners/heartbeat", beat).await.1;
+            let wakes = r["pending_wakes"].as_array().unwrap_or_else(|| panic!("{r}")).clone();
+            wakes.iter().map(|w| w["wake"]["prompt"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+
+    ask(&owner, "gemini", "owner, before").await;
+    ask(&robin, "claude", "robin, before").await;
+    ask(&sam, "codex", "sam, before").await;
+    let laptop = connect(&sam, "bbbbbbbbbb22").await;
+    assert_eq!(check_in(&laptop, "bbbbbbbbbb22").await, ["sam, before"], "Sam's computer is not for what others wrote earlier");
+
+    ask(&robin, "claude", "robin, now").await;
+    assert_eq!(status("robin, now"), "dispatched");
+    assert!(check_in(&laptop, "bbbbbbbbbb22").await.contains(&"robin, now".to_string()));
+    assert_eq!(owner.call("DELETE", &format!("/api/v1/people/{}", friends[0]), Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert!(!check_in(&laptop, "bbbbbbbbbb22").await.contains(&"robin, now".to_string()));
+    assert_eq!(status("robin, now"), "failed");
+
+    let studio = connect(&owner, "aaaaaaaaaa11").await;
+    let caught_up = check_in(&studio, "aaaaaaaaaa11").await;
+    assert_eq!(caught_up, ["owner, before", "sam, before"], "the owner's computer catches up, without Robin");
+    assert_eq!(status("robin, before"), "failed");
+
+    // A removed computer is offline at once, and nothing waits for it.
+    let online = |list: Value| list["runners"].as_array().unwrap().iter().filter(|r| r["is_online"] == true).count();
+    assert_eq!(online(owner.get("/api/v1/projects/garden/runners").await.1), 2);
+    let path = format!("/api/v1/computers/{}", laptop["computer_id"].as_str().unwrap());
+    assert_eq!(sam.call("DELETE", &path, Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(online(owner.get("/api/v1/projects/garden/runners").await.1), 1);
+    let _ = std::fs::remove_dir_all(tmp);
+}
