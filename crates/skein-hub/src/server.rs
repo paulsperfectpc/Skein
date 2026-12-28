@@ -30,7 +30,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing::info;
 
 use skein_core::{
-    config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
+    config::{format_bytes_human, parse_byte_size, SavedSettings, SecurityMode, SkeinConfig, WireTier},
     crypto,
     db::{DbError, SkeinDb},
     guardrails::{
@@ -95,15 +95,16 @@ impl HubState {
         if let Some(saved) = crypto::load_persisted_memory_config(&data_dir) {
             cfg.memory = saved;
         }
-        if let Some(idle_h) = skein_core::config::load_persisted_conversation_idle_hours(&data_dir) {
+        let saved = SavedSettings::load(&data_dir);
+        if let Some(idle_h) = saved.conversation_idle_hours {
             cfg.hub.conversation_idle_hours = idle_h;
         } else if let Ok(env_h) = std::env::var("SKEIN_CONVERSATION_IDLE_HOURS") {
             if let Ok(parsed) = env_h.trim().parse::<u32>() {
                 cfg.hub.conversation_idle_hours = parsed;
             }
         }
-        let scratch_max_bytes = cfg.scratch.max_bytes_clamped();
-        let scratch_ttl_secs = cfg.scratch.default_ttl_secs;
+        let scratch_max_bytes = saved.scratch_max_bytes.unwrap_or(cfg.scratch.max_bytes_clamped()).max(MIN_SCRATCH_MAX_BYTES);
+        let scratch_ttl_secs = saved.scratch_ttl_secs.unwrap_or(cfg.scratch.default_ttl_secs);
         let max_file_bytes = cfg.scratch.max_file_bytes();
         let breaker = CircuitBreaker::from_config(&cfg.wire);
         let web_dir = cfg.hub.web_dir.as_ref().map(PathBuf::from);
@@ -1802,6 +1803,11 @@ async fn resize_scratch_config(
         *state.scratch_ttl_secs.write().unwrap() = ttl.max(60);
         state.config.write().unwrap().scratch.default_ttl_secs = ttl.max(60);
     }
+    SavedSettings::update(&state.data_dir, |s| {
+        s.scratch_max_bytes = new_max.or(s.scratch_max_bytes);
+        s.scratch_ttl_secs = req.default_ttl_secs.map(|t| t.max(60)).or(s.scratch_ttl_secs);
+    })
+    .map_err(err_500)?;
 
     state.sync_metrics_kv("global").await;
     state

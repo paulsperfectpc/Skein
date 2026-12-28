@@ -15,8 +15,8 @@ use std::path::PathBuf;
 
 use skein_core::{
     config::{
-        active_hub, default_config_path, hub_dir, parse_byte_size, skein_home_dir, ClientConfig, SecurityMode,
-        SkeinConfig, WireTier,
+        active_hub, default_config_path, hub_dir, parse_byte_size, skein_home_dir, ClientConfig, SavedSettings,
+        SecurityMode, SkeinConfig, WireTier,
     },
     db::SkeinDb,
     security::{compute_device_fingerprint, generate_user_nkey},
@@ -747,8 +747,10 @@ async fn main() -> Result<()> {
                 cfg.hub.manage_local_nats = false;
             }
             if let Some(s) = scratch_max {
-                let _ = parse_byte_size(&s)?;
+                let bytes = parse_byte_size(&s)?;
                 cfg.scratch.max_size = s;
+                // Said just now, so it counts more than what was once chosen in Settings.
+                SavedSettings::update(&cfg.resolved_data_dir(), |s| s.scratch_max_bytes = Some(bytes))?;
             }
             if let Some(w) = web_dir {
                 cfg.hub.web_dir = Some(w);

@@ -654,30 +654,33 @@ pub fn jetstream_file_store_bytes() -> u64 {
     6 * 1024 * 1024 * 1024 // 6 GiB
 }
 
+/// What was changed on the Settings page, in `<data_dir>/hub_settings.json`. It counts more than the
+/// config file and the environment, so a restart keeps it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct PersistedHubSettings {
-    #[serde(default)]
-    conversation_idle_hours: Option<u32>,
+#[serde(default)]
+pub struct SavedSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_idle_hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_max_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch_ttl_secs: Option<u64>,
 }
 
-/// Loads persisted `conversation_idle_hours` from `<data_dir>/hub_settings.json` (if present).
-pub fn load_persisted_conversation_idle_hours(data_dir: &Path) -> Option<u32> {
-    let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).ok()?;
-    let parsed: PersistedHubSettings = serde_json::from_str(&raw).ok()?;
-    parsed.conversation_idle_hours
-}
+impl SavedSettings {
+    pub fn load(data_dir: &Path) -> Self {
+        let raw = std::fs::read_to_string(data_dir.join("hub_settings.json")).unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
 
-/// Persists `conversation_idle_hours` to `<data_dir>/hub_settings.json` so restarts preserve it.
-pub fn save_persisted_conversation_idle_hours(data_dir: &Path, hours: u32) -> Result<()> {
-    std::fs::create_dir_all(data_dir)?;
-    let path = data_dir.join("hub_settings.json");
-    let mut cur: PersistedHubSettings = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    cur.conversation_idle_hours = Some(hours);
-    std::fs::write(&path, serde_json::to_string_pretty(&cur)?)?;
-    Ok(())
+    /// Changes some of them and keeps the rest.
+    pub fn update(data_dir: &Path, change: impl FnOnce(&mut Self)) -> Result<()> {
+        std::fs::create_dir_all(data_dir)?;
+        let mut saved = Self::load(data_dir);
+        change(&mut saved);
+        std::fs::write(data_dir.join("hub_settings.json"), serde_json::to_string_pretty(&saved)?)?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

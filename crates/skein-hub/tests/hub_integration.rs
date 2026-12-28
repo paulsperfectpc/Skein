@@ -933,3 +933,35 @@ async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
     drop(hub.sidecar);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn the_storage_size_from_settings_survives_a_restart() {
+    let dir = std::env::temp_dir().join(format!("skein_settings_{}", uuid::Uuid::new_v4()));
+    let start = || async {
+        let mut cfg = SkeinConfig::default();
+        cfg.hub.http_addr = "127.0.0.1:0".to_string();
+        cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
+        cfg.hub.manage_local_nats = false;
+        cfg.hub.data_dir = dir.display().to_string();
+        cfg.memory.provider = "deterministic".to_string();
+        cfg.security.mode = SecurityMode::Open;
+        start_hub(cfg).await.unwrap()
+    };
+    let hub = start().await;
+    let change = |url: String, body: Value| async move {
+        let resp = reqwest::Client::new().patch(url).json(&body).send().await.unwrap();
+        assert_eq!(resp.status(), 200, "{body}");
+    };
+    let url = |hub: &skein_hub::RunningHub| format!("http://{}/api/v1/scratch/config", hub.addr);
+    // One after the other: a change keeps what was saved before.
+    change(url(&hub), json!({"max_bytes": 5_368_709_120u64, "default_ttl_secs": 3600})).await;
+    change(url(&hub), json!({"max_size": "10GiB"})).await;
+    hub.server_task.abort();
+    drop(hub);
+
+    let hub = start().await;
+    let now: Value = reqwest::get(url(&hub)).await.unwrap().json().await.unwrap();
+    assert_eq!((&now["max_bytes"], &now["default_ttl_secs"]), (&json!(10_737_418_240u64), &json!(3600)));
+    hub.server_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
