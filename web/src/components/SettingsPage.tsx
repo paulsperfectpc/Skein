@@ -29,6 +29,7 @@ import {
   formatTimeAgo,
   formatTtl,
   runtimeMeta,
+  saveAsFile,
 } from '../utils';
 import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
@@ -63,6 +64,7 @@ interface SettingsPageProps {
   onRefreshScratch: () => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onOpenConnect: () => void;
+  onImportedProject?: (slug: string) => void;
   onNotify: (msg: string, kind?: 'ok' | 'error' | 'info') => void;
 }
 
@@ -187,6 +189,7 @@ export function SettingsPage({
   onRefreshScratch,
   onRefreshAll,
   onOpenConnect,
+  onImportedProject,
   onNotify,
 }: SettingsPageProps) {
   const sections = SECTIONS[scope].filter(
@@ -213,6 +216,8 @@ export function SettingsPage({
   });
   const [githubPatInput, setGithubPatInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
+  const [exportingProject, setExportingProject] = useState(false);
+  const [importingProject, setImportingProject] = useState(false);
 
   // Roster toggles
   const [selectedRuntimes, setSelectedRuntimes] = useState<AgentRuntime[]>(() =>
@@ -473,6 +478,34 @@ export function SettingsPage({
     }
   }
 
+  async function exportCurrentProject() {
+    setExportingProject(true);
+    try {
+      const data = await api.exportProject(project);
+      saveAsFile(`skein-${project}.json`, JSON.stringify(data, null, 2));
+      onNotify(`Exported ${settings.name || project}`, 'ok');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Could not export this project', 'error');
+    } finally {
+      setExportingProject(false);
+    }
+  }
+
+  async function importProjectFile(file?: File) {
+    if (!file) return;
+    setImportingProject(true);
+    try {
+      const res = await api.importProject(file);
+      onNotify(`Imported project "${res.project.name}" (${res.project.slug})`, 'ok');
+      await onRefreshAll();
+      onImportedProject?.(res.project.slug);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Project import failed', 'error');
+    } finally {
+      setImportingProject(false);
+    }
+  }
+
   async function importClaudeMem(file?: File) {
     if (!file) return;
     setImporting(true);
@@ -628,6 +661,44 @@ skein doctor --project ${project}`;
               {savingSettings ? 'Saving…' : 'Save'}
             </button>
           </form>
+        )}
+
+        {section === 'general' && isHost() && (
+          <section class="card stack">
+            <div>
+              <h2 class="card-title">Export and import</h2>
+              <p class="card-subtitle">
+                Export saves this project&apos;s settings, agents, tasks, plans, skills, chats and
+                memory as one unencrypted JSON file. Import creates a new project from a project
+                export file without changing existing projects.
+              </p>
+            </div>
+            <div class="row-actions">
+              <button
+                type="button"
+                class="btn"
+                disabled={exportingProject || importingProject}
+                onClick={() => void exportCurrentProject()}
+              >
+                {exportingProject ? 'Exporting…' : 'Export'}
+              </button>
+              <label class={`btn ${importingProject ? 'disabled' : ''}`}>
+                {importingProject ? 'Importing…' : 'Import project'}
+                <input
+                  type="file"
+                  accept=".json,application/json"
+                  class="visually-hidden"
+                  disabled={exportingProject || importingProject}
+                  onChange={(e) => {
+                    const el = e.target as HTMLInputElement;
+                    const f = el.files?.[0];
+                    el.value = '';
+                    void importProjectFile(f);
+                  }}
+                />
+              </label>
+            </div>
+          </section>
         )}
 
         {section === 'agents' && (
@@ -829,7 +900,9 @@ skein doctor --project ${project}`;
         )}
         {section === 'sign-in' && <SignInSettings onNotify={onNotify} />}
         {section === 'access' && <AccessPanel onNotify={onNotify} />}
-        {section === 'encryption' && <EncryptionPanel user={user} onNotify={onNotify} />}
+        {section === 'encryption' && (
+          <EncryptionPanel user={user} onImportedProject={onImportedProject} onNotify={onNotify} />
+        )}
 
         {section === 'computers' && (
           <>

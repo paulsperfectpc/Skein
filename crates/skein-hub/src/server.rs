@@ -505,6 +505,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .merge(crate::v2_routes::v2_router())
         // v3.0 Phase 2 Sign-In, Accounts, Providers, People, Computers, Encryption & Export
         .merge(crate::auth_routes::auth_router())
+        .merge(crate::project_import::router())
         .merge(crate::background::background_router())
         // Core-Unified Access Shield & Cloudflare Security API Controls (Self-Host + Skein Cloud)
         .merge(crate::access_shield::access_router())

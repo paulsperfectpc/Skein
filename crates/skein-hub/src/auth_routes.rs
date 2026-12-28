@@ -2491,30 +2491,7 @@ async fn export_one_project(
 
 /// `scopes` limits the export to what an invited person may read; `None` is the owner.
 fn build_project_export(state: &HubState, project: &str, scopes: Option<&InviteScopes>) -> anyhow::Result<Value> {
-    let may = |allowed: fn(&InviteScopes) -> bool| scopes.is_none_or(allowed);
-    let mut meta = state.db.export_project_metadata(project)?;
-    for (part, allowed) in [
-        ("settings", may(|_| false)),
-        ("tasks", may(|s| s.can_read_board || s.can_claim_tasks)),
-        ("plans", may(|s| s.can_read_plans)),
-        ("skills", may(|s| s.can_view_skills)),
-        ("files", may(|s| s.can_use_scratch)),
-    ] {
-        if !allowed {
-            meta.as_object_mut().map(|m| m.remove(part));
-        }
-    }
-    if may(|s| s.can_read_board) {
-        meta["messages"] = json!(state.messages_filtered(project, None, 0, None, Some("all"), None, 2000)?);
-    }
-    if may(|s| s.can_read_memory) {
-        meta["memory"] = json!({
-            "sessions": state.sessions(project, 500)?,
-            "prompts": state.prompts(project, None, 1000)?,
-            "summaries": state.summaries(project, 500)?
-        });
-    }
-    Ok(meta)
+    crate::project_import::build_project_export(state, project, scopes)
 }
 
 async fn get_storage_summary(

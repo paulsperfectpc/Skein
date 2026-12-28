@@ -33,6 +33,7 @@ import type {
   ProjectAccess,
   ProjectAgent,
   ProjectHandshakesResponse,
+  ProjectImportResult,
   ProjectSettings,
   ProjectSkill,
   PublicAddressTest,
@@ -246,6 +247,18 @@ export const api = {
     post<{ recovery_key: string }>('/api/v1/settings/encryption/recovery-key', { password }),
   removeReadableCopy: () => post<void>('/api/v1/settings/encryption/remove-plaintext', { confirm: true }),
   exportAll: () => requestJson<unknown>('/api/v1/export'),
+  exportProject: (project: string) =>
+    requestJson<unknown>(`/api/v1/projects/${enc(project)}/export`),
+  importProject: (file: File, opts?: { slug?: string; name?: string }) => {
+    const form = new FormData();
+    form.append('file', file);
+    if (opts?.slug?.trim()) form.append('slug', opts.slug.trim());
+    if (opts?.name?.trim()) form.append('name', opts.name.trim());
+    return requestJson<ProjectImportResult>('/api/v1/projects/import', {
+      method: 'POST',
+      body: form,
+    });
+  },
   getStorage: () => requestJson<StorageSummary>('/api/v1/storage/summary'),
   purgeLongMessages: () => post<{ freed_bytes: number }>('/api/v1/storage/purge-overflow', {}),
 
