@@ -114,9 +114,6 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "and it is gone afterwards");
     assert!(hub.state.db.list_prompts("garden", None, 10).unwrap().is_empty(), "a note about a note");
 
-    let computers = hub.state.db.list_computers(None).unwrap();
-    assert!(computers.len() == 1 && computers[0].online, "{computers:?}");
-
     // Switched off, it stops without a restart.
     let (ok, out) = run(&home, &bin, &["runner", "memory", "off", "--config", config]).await;
     assert!(ok, "{out}");
@@ -125,4 +122,5 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     let out = worker.wait_with_output().await.unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(said.contains("claude haiku") && !said.contains("Fixed the login"), "{said}");
+    assert!(said.contains("Connected to Hub as") && !said.contains("refused"), "{said}");
 }
