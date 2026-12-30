@@ -10,6 +10,8 @@ use std::process::Command;
 fn skein_cmd(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skein"));
     cmd.env("SKEIN_HOME", home)
+        .env("SKEIN_DATA_DIR", home.join("data"))
+        .env("HOME", home)
         .env_remove("SKEIN_WAKE_ID")
         .env_remove("SKEIN_RUNNER_CHILD")
         .env_remove("SKEIN_HUB_DIR")

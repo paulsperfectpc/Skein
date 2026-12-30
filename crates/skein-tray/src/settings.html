@@ -102,7 +102,7 @@ form.path-form input { flex: 1; min-width: 220px; padding: 6px 10px; border-radi
     <strong class="from" id="computer">This computer</strong>
     <svg viewBox="0 0 132 44" aria-hidden="true">
       <path pathLength="1" d="M4 34C22 4 34 4 48 22S76 40 88 22 114 4 128 34"/>
-      <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 40 88 22 114 40 128 10"/>
+      <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 4 88 22 114 40 128 10"/>
     </svg>
     <strong id="hub">No Hub</strong>
   </div>
@@ -221,10 +221,11 @@ function drawHubs(hubs) {
   }));
 
   const hasHub = hubs.length > 0;
-  const connecting = busy === 'connect' || busy === 'login';
+  // While the browser is open the buttons stay: somebody who closed the page has to get it back.
+  const connecting = busy === 'login';
   $('connect-hub').hidden = hasHub;
   $('connect-hub').disabled = connecting;
-  $('connect-hub').textContent = busy === 'connect' ? 'Waiting for browser…' : 'Connect to a Hub';
+  $('connect-hub').textContent = busy === 'connect' ? 'Open the browser again' : 'Connect to a Hub';
 
   $('show-add').hidden = addOpen;
   $('show-add').textContent = hasHub ? 'Add a Hub' : 'Connect by address';
@@ -507,7 +508,7 @@ function tell(msg) {
     if (working && ['use', 'power'].includes(msg.failed.do)) {
       const stop = working[1].replace('this would stop ', '').replace(/(^|, )(\w+) on/g, (_, sep, id) => `${sep}${(APPS[id] || [id])[0]} on`);
       notice(`An agent is still working: ${stop}.`, msg.failed.do === 'use' ? 'Stop it and switch' : 'Stop it and turn off', () => ask({ ...msg.failed, force: true }));
-    } else {
+    } else if (!msg.error.includes('within 10 minutes')) { // a page that somebody closed
       notice(msg.error);
       if (msg.failed.do === 'pick_projects') pathOpen = true;
     }

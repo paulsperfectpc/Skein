@@ -165,20 +165,25 @@ try {
 
     #[cfg(target_os = "macos")]
     {
+        // Not `choose folder`: started from here it opens behind the other windows.
+        const SCRIPT: &str = "
+ObjC.import('AppKit');
+$.NSApplication.sharedApplication.setActivationPolicy(1);
+const panel = $.NSOpenPanel.openPanel;
+panel.canChooseFiles = false;
+panel.canChooseDirectories = true;
+panel.message = 'Choose the folder that holds your projects';
+panel.level = 3;
+$.NSApp.activateIgnoringOtherApps(true);
+panel.runModal == 1 ? panel.URL.path.js : ''
+";
         let out = Command::new("osascript")
-            .args([
-                "-e",
-                r#"POSIX path of (choose folder with prompt "Choose the folder that holds your projects")"#,
-            ])
+            .args(["-l", "JavaScript", "-e", SCRIPT])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("Could not open the folder chooser: {e}"))?;
         if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            if err.contains("-128") || err.to_ascii_lowercase().contains("cancel") {
-                return Ok(None);
-            }
-            return Err(err.trim().to_string());
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
         }
         let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Ok((!picked.is_empty()).then_some(picked))

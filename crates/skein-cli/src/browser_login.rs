@@ -50,7 +50,7 @@ pub async fn sign_in(hub: Option<&str>) -> Result<(String, String)> {
 }
 
 /// People type `skein.example.com`. Only at home a Hub has no certificate.
-fn with_scheme(typed: &str) -> String {
+pub fn with_scheme(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
     if typed.contains("://") {
         return typed.to_string();

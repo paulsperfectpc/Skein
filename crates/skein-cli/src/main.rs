@@ -110,9 +110,6 @@ enum Commands {
         /// Create missing ticked projects on the Hub without asking
         #[arg(long)]
         create_missing: bool,
-        /// Sign in to the Hub only (skip project search, worker, and install)
-        #[arg(long, hide = true)]
-        login_only: bool,
         /// Skip turning on the background worker
         #[arg(long)]
         no_worker: bool,
@@ -928,7 +925,6 @@ async fn async_main() -> Result<()> {
             projects,
             all,
             create_missing,
-            login_only,
             no_worker,
             no_install,
             yes,
@@ -940,7 +936,6 @@ async fn async_main() -> Result<()> {
                 projects,
                 all,
                 create_missing,
-                login_only,
                 no_worker,
                 no_install,
                 yes,
@@ -959,7 +954,7 @@ async fn async_main() -> Result<()> {
                 (Some(hub), Some(code)) => (hub, code),
                 (hub, _) => browser_login::sign_in(hub.as_deref()).await?,
             };
-            let config = run_computer_login(&hub_url, &code, name, runner_config).await?;
+            let config = run_computer_login(&hub_url, &code, name, runner_config, true).await?;
             if memory {
                 memory_run::set(&config, Some(MemorySwitch::On), None, None).await?;
                 if ours {
@@ -1936,6 +1931,7 @@ async fn run_computer_login(
     code: &str,
     name: Option<String>,
     runner_config: Option<PathBuf>,
+    next_steps: bool,
 ) -> Result<PathBuf> {
     runner::refuse_for_woken_agents()?;
     let base = hub_url.trim().trim_end_matches('/').to_string();
@@ -2090,6 +2086,9 @@ async fn run_computer_login(
     }
     if payload["is_member"] == true {
         println!("This Hub belongs to someone else, so what you type is only shared from folders you open to it.");
+    }
+    if !next_steps {
+        return Ok(rcfg_path);
     }
     let init = init_command(&project_slugs(&SkeinClient::from_config(ccfg)).await.unwrap_or_default());
     println!(

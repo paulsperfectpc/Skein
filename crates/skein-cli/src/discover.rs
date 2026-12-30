@@ -96,7 +96,6 @@ const SKIP_DIRS: &[&str] = &[
     "sendto",
     "proc",
     "sys",
-    "dev",
     "run",
     "tmp",
     "var",

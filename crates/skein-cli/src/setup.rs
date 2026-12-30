@@ -19,8 +19,9 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use skein_core::config::{expand_tilde, hub_home_dir};
+use skein_core::config::{active_hub, expand_tilde, hub_home_dir};
 
+use crate::browser_login;
 use crate::client::{sanitize_slug, SkeinClient};
 use crate::discover::{self, clean_path, is_forbidden_project_root, path_key, DiscoveredProject};
 use crate::hubs;
@@ -36,7 +37,6 @@ pub struct SetupOptions {
     pub projects: Vec<String>,
     pub all: bool,
     pub create_missing: bool,
-    pub login_only: bool,
     pub no_worker: bool,
     pub no_install: bool,
     pub yes: bool,
@@ -60,6 +60,11 @@ pub struct FindProjectsReport {
     pub is_member: bool,
     pub hub_projects: Vec<String>,
     pub projects: Vec<FoundProjectView>,
+}
+
+/// A file that cannot be read stops everything. Taken for empty, saving it again would lose the key and every folder.
+fn open_projects(path: &Path) -> Result<BTreeMap<String, AllowedProjectConfig>> {
+    Ok(if path.exists() { runner::load_runner_config(path)?.projects } else { BTreeMap::new() })
 }
 
 /// Refuses guests from modifying local folder allowlists or running setup on a guest invite.
@@ -203,7 +208,7 @@ pub fn apply_allowed_projects(
     }
 
     let mut cfg = if config_path.exists() {
-        runner::load_runner_config(config_path).unwrap_or_default()
+        runner::load_runner_config(config_path)?
     } else {
         RunnerConfig {
             hub_url: client.cfg.hub_url.clone(),
@@ -290,9 +295,7 @@ pub async fn run_runner_find(folder: Option<PathBuf>, json_out: bool) -> Result<
 
     let discovered = discover::find_projects(&root);
     let rcfg_path = runner::default_runner_config_path();
-    let existing_open = runner::load_runner_config(&rcfg_path)
-        .map(|c| c.projects)
-        .unwrap_or_default();
+    let existing_open = open_projects(&rcfg_path)?;
     let hub_projects = fetch_hub_project_slugs(&client).await;
     let projects = match_discovered_projects(&discovered, &existing_open, &hub_projects);
 
@@ -410,103 +413,74 @@ pub async fn run_runner_add(
     Ok(())
 }
 
-/// Normalizes a typed Hub address the same way as `browser_login` (`localhost`/`.local`/IP -> `http://`,
-/// otherwise `https://`) so `hubs::is_known` recognizes an address typed without a scheme.
-fn normalize_hub_address(typed: &str) -> String {
-    let typed = typed.trim().trim_end_matches('/');
-    if typed.contains("://") {
-        return typed.to_string();
-    }
-    let host = typed.split([':', '/']).next().unwrap_or_default();
-    let at_home = host == "localhost"
-        || host.ends_with(".local")
-        || host.parse::<std::net::Ipv4Addr>().is_ok();
-    format!("{}://{typed}", if at_home { "http" } else { "https" })
+async fn sign_in(hub: Option<&str>) -> Result<()> {
+    let (hub, code) = browser_login::sign_in(hub).await?;
+    connect(&hub, &code).await
 }
 
-/// Ensures this computer is connected to the target Hub (or active Hub if `address` is omitted).
-/// Uses T80's `browser_login::sign_in` when no one-time code was given, and skips sign-in cleanly
-/// if this computer is already connected to the target Hub.
+async fn connect(hub: &str, code: &str) -> Result<()> {
+    crate::run_computer_login(hub, code, None, None, false).await.map(|_| ())
+}
+
+/// A computer that was removed on the Hub still has its files here.
+async fn still_accepted(hub: &str) -> Result<bool> {
+    let client = SkeinClient::load();
+    if client.invite().is_some() {
+        return Ok(true); // refused with its own words later
+    }
+    match client.get_json("/api/v1/projects").await {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().starts_with("HTTP 401") => Ok(false),
+        Err(e) => Err(e.context(format!("{hub} does not answer as it should. Try again in a minute"))),
+    }
+}
+
+/// Signs in, unless this computer is connected already.
 async fn ensure_signed_in(opts: &SetupOptions) -> Result<()> {
-    let known_hubs = hubs::list();
-
-    if let Some(ref addr) = opts.address {
-        let trimmed = addr.trim();
-        if !trimmed.is_empty() {
-            let normalized = normalize_hub_address(trimmed);
-            if hubs::is_known(&normalized) || hubs::is_known(trimmed) {
-                let target = if hubs::is_known(&normalized) {
-                    normalized.as_str()
-                } else {
-                    trimmed
-                };
-                let active_matches = known_hubs.iter().any(|h| {
-                    h.active
-                        && h.url
-                            .trim_end_matches('/')
-                            .eq_ignore_ascii_case(target.trim_end_matches('/'))
-                });
-                if !active_matches {
-                    hubs::use_hub(target, false)?;
-                }
-                println!("Already connected to {target}.");
-                return Ok(());
+    let typed = opts.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(browser_login::with_scheme);
+    if let Some(code) = &opts.code {
+        let hub = typed.context(
+            "pass the Hub address together with `--code`, for example: skein setup <address> --code <CODE>",
+        )?;
+        return connect(&hub, code).await;
+    }
+    let hub = match typed {
+        Some(hub) if !hubs::is_known(&hub) => return sign_in(Some(&hub)).await,
+        Some(hub) => {
+            if hubs::id_for(&hub) != active_hub() {
+                hubs::use_hub(&hub, false)?;
             }
-            if let Some(ref code) = opts.code {
-                crate::run_computer_login(&normalized, code, None, None).await?;
-                return Ok(());
-            }
-            let (hub_url, code) = crate::browser_login::sign_in(Some(trimmed)).await?;
-            crate::run_computer_login(&hub_url, &code, None, None).await?;
+            Some(hub)
+        }
+        None => hubs::list().into_iter().find(|h| h.active && !h.guest).map(|h| h.url),
+    };
+    if let Some(hub) = hub {
+        if still_accepted(&hub).await? {
+            println!("Already connected to {hub}.");
             return Ok(());
         }
+        println!("{hub} no longer accepts this computer. Connecting it again.");
+        return sign_in(Some(&hub)).await;
     }
-
-    // No explicit address passed: if already connected to an active non-guest Hub, keep using it!
-    if !opts.login_only {
-        if let Some(active) = known_hubs.iter().find(|h| h.active && !h.guest) {
-            println!(
-                "Using Hub: {} ({} project{} already open).",
-                active.url,
-                active.folders.len(),
-                if active.folders.len() == 1 { "" } else { "s" }
-            );
-            return Ok(());
-        }
+    if !io::stdin().is_terminal() {
+        return sign_in(None).await;
     }
-
-    // Not connected to any non-guest Hub yet (or explicitly asked to connect via `--login-only`).
-    if opts.code.is_some() {
-        bail!("pass the Hub address together with `--code`, for example: skein setup <address> --code <CODE>");
-    }
-    if !opts.login_only && io::stdin().is_terminal() {
-        println!("This computer is not connected to a Hub yet.");
-        println!("  1) A Hub of your Skein account (opens browser)");
-        println!("  2) A Hub of your own (enter its address)");
-        loop {
-            let choice = prompt_line("Choose 1 or 2 [1]: ")?;
-            match choice.as_str() {
-                "" | "1" => {
-                    let (hub_url, code) = crate::browser_login::sign_in(None).await?;
-                    crate::run_computer_login(&hub_url, &code, None, None).await?;
-                    return Ok(());
+    println!("This computer is not connected to a Hub yet.");
+    println!("  1) A Hub of your Skein account (opens browser)");
+    println!("  2) A Hub of your own (enter its address)");
+    loop {
+        match prompt_line("Choose 1 or 2 [1]: ")?.as_str() {
+            "" | "1" => return sign_in(None).await,
+            "2" => {
+                let addr = prompt_line("Hub address (for example http://localhost:8787): ")?;
+                if addr.is_empty() {
+                    bail!("cancelled: no Hub address entered");
                 }
-                "2" => {
-                    let addr = prompt_line("Hub address (for example http://localhost:8787): ")?;
-                    if addr.is_empty() {
-                        bail!("cancelled: no Hub address entered");
-                    }
-                    let (hub_url, code) = crate::browser_login::sign_in(Some(&addr)).await?;
-                    crate::run_computer_login(&hub_url, &code, None, None).await?;
-                    return Ok(());
-                }
-                _ => println!("Please enter 1 or 2."),
+                return sign_in(Some(&addr)).await;
             }
+            _ => println!("Please enter 1 or 2."),
         }
     }
-    let (hub_url, code) = crate::browser_login::sign_in(None).await?;
-    crate::run_computer_login(&hub_url, &code, None, None).await?;
-    Ok(())
 }
 
 fn prompt_line(prompt: &str) -> Result<String> {
@@ -517,17 +491,13 @@ fn prompt_line(prompt: &str) -> Result<String> {
     Ok(buf.trim().to_string())
 }
 
-fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+/// Enter means yes. Nobody there to ask means no.
+fn prompt_yes_no(prompt: &str) -> Result<bool> {
     if !io::stdin().is_terminal() {
-        return Ok(default_yes);
+        return Ok(false);
     }
-    let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
-    let ans = prompt_line(&format!("{prompt} {suffix}: "))?.to_ascii_lowercase();
-    if ans.is_empty() {
-        Ok(default_yes)
-    } else {
-        Ok(ans.starts_with('y'))
-    }
+    let ans = prompt_line(&format!("{prompt} [Y/n]: "))?.to_ascii_lowercase();
+    Ok(ans.is_empty() || ans.starts_with('y'))
 }
 
 /// Interactive folder picker: suggests common project roots that exist on this computer,
@@ -651,6 +621,13 @@ fn pick_projects_interactive(items: &[FoundProjectView]) -> Result<Vec<usize>> {
 }
 
 fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> Result<Vec<usize>> {
+    let (cols, rows) = terminal::size()?;
+    if selectable.len() + 4 > rows as usize {
+        bail!("more projects than lines on the screen");
+    }
+    // A row that wraps would be counted wrong when the list is drawn again.
+    // shortcut: counts letters, not columns, so a long Chinese or Japanese path can still wrap.
+    let fit = |row: String| -> String { row.chars().filter(|c| !c.is_control()).take(cols as usize - 1).collect() };
     let mut checked = vec![false; selectable.len()];
     let mut cursor = 0usize;
 
@@ -664,11 +641,10 @@ fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> 
                 write!(stdout, "\x1b[{drawn_lines}A\r\x1b[J")?;
             }
             let mut lines = 0usize;
-            write!(
-                stdout,
-                "Tick the projects this Hub may use (Up/Down move, Space tick, a all, Enter confirm, Esc skip):\r\n"
-            )?;
-            lines += 1;
+            for row in ["Tick the projects this Hub may use", "Up/Down move, Space tick, a all, Enter confirm, Esc skip:"] {
+                write!(stdout, "{}\r\n", fit(row.into()))?;
+                lines += 1;
+            }
 
             for (pos, &item_i) in selectable.iter().enumerate() {
                 let p = &items[item_i];
@@ -678,16 +654,13 @@ fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> 
                     Some(m) => format!("on Hub: {m}"),
                     None => "new on Hub".to_string(),
                 };
-                write!(
-                    stdout,
-                    " {arrow} [{box_ch}] {} ({}, {tag}) — {}\r\n",
-                    p.slug, p.marker, p.path
-                )?;
+                let row = format!(" {arrow} [{box_ch}] {} ({}, {tag}) — {}", p.slug, p.marker, p.path);
+                write!(stdout, "{}\r\n", fit(row))?;
                 lines += 1;
             }
             let already = items.len() - selectable.len();
             if already > 0 {
-                write!(stdout, "     ({already} already open — kept unchanged)\r\n")?;
+                write!(stdout, "{}\r\n", fit(format!("     ({already} already open — kept unchanged)")))?;
                 lines += 1;
             }
             stdout.flush()?;
@@ -730,7 +703,10 @@ fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> 
                             .modifiers
                             .contains(crossterm::event::KeyModifiers::CONTROL) =>
                     {
-                        return Ok(Vec::new());
+                        // Raw mode takes the signal away, and here it means stop, not skip.
+                        terminal::disable_raw_mode()?;
+                        println!("\nStopped. Run `skein setup` again whenever you like.");
+                        std::process::exit(130);
                     }
                     _ => {}
                 }
@@ -754,18 +730,13 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
 
     // Step 1: Ensure signed in to a Hub
     ensure_signed_in(&opts).await?;
-    if opts.login_only {
-        return Ok(());
-    }
 
     let client = SkeinClient::load();
     refuse_for_guests(&client)?;
 
     // Show what is already open so re-running setup is always clear and safe.
     let rcfg_path = hub_home_dir().join("runner.toml");
-    let existing_open = runner::load_runner_config(&rcfg_path)
-        .map(|c| c.projects)
-        .unwrap_or_default();
+    let existing_open = open_projects(&rcfg_path)?;
     if !existing_open.is_empty() {
         println!("\nAlready open to {}:", client.cfg.hub_url);
         for (slug, entry) in &existing_open {
@@ -863,7 +834,6 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
                                     missing.len(),
                                     names.join(", ")
                                 ),
-                                true,
                             )?;
                         if should_create {
                             for (slug, res) in create_missing_projects_on_hub(&client, &missing).await {
@@ -1049,6 +1019,11 @@ mod tests {
         )
         .unwrap();
 
+        let damaged = tmp.join("damaged.toml");
+        std::fs::write(&damaged, "[runner\nwake_key = \"mine\"").unwrap();
+        assert!(apply_allowed_projects(&damaged, &client, &[("beta".into(), proj2.clone())], None).is_err());
+        assert!(std::fs::read_to_string(&damaged).unwrap().contains("mine"), "never replaced by an empty one");
+
         let saved = runner::load_runner_config(&rcfg_path).unwrap();
         assert_eq!(saved.projects.len(), 2);
         assert!(saved.projects["alpha"].can_edit, "existing project must stay editable");
@@ -1081,8 +1056,7 @@ mod tests {
 
     #[test]
     fn guests_are_refused() {
-        let mut cfg = ClientConfig::default();
-        cfg.invite_token = Some("skn_inv_test".into());
+        let cfg = ClientConfig { invite_token: Some("skn_inv_test".into()), ..Default::default() };
         let client = SkeinClient::from_config(cfg);
         assert!(refuse_for_guests(&client).is_err());
     }
