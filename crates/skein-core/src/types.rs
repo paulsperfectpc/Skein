@@ -1609,6 +1609,9 @@ pub struct DeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_after_epoch: Option<i64>,
     pub created_at: String,
+    /// Who asked: `host`, `user:<id>` or `guest:<invite id>`. Empty when nobody knows. Stays in the Hub.
+    #[serde(skip)]
+    pub owner_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -750,7 +750,7 @@ fn authorize_at_inner(
 
     // 2. Phase 2 browser session cookie (`__Host-skein_session` / `skein_session`) with strict Origin check.
     if let Some((user, _sid)) =
-        crate::auth_routes::authenticate_session_cookie(state, headers, method, path == "/ws")?
+        crate::auth_routes::authenticate_session_cookie(state, headers, method, path.ends_with("/ws"))?
     {
         if user.role == "owner" || user.role == "backup" {
             return Ok(crate::auth_routes::user_to_identity_context(
@@ -2017,6 +2017,10 @@ async fn post_heartbeat(
         .map(skein_core::skills::slugify)
         .or_else(|| parsed_id.as_ref().map(|(_, c)| c.clone()))
         .unwrap_or_default();
+    guest::check_own_computer(&state, &headers, &project, &computer)?;
+    if let Some((_, named)) = &parsed_id {
+        guest::check_own_computer(&state, &headers, &project, named)?;
+    }
     let display_name = req
         .display_name
         .as_deref()

@@ -474,7 +474,7 @@ pub(crate) fn worker_for<'a>(runners: &'a [WakeRunner], runtime: &str, computer:
     runners.iter().find(|r| r.can_wake() && is_worker_for(r, runtime, computer))
 }
 
-fn runner_computer_slug(runner: &WakeRunner) -> String {
+pub(crate) fn runner_computer_slug(runner: &WakeRunner) -> String {
     let base = runner.name.trim().strip_suffix("-Runner").unwrap_or(runner.name.trim());
     let s = slugify(base);
     if s.is_empty() || s == "skill" {
@@ -2220,6 +2220,7 @@ async fn post_send(
                     "delivered",
                     None,
                     fallback_epoch,
+                    &owner_key,
                 )
                 .map_err(err_500)?;
             // Publish directly to this agent's NATS subject too so `board_wait` wakes immediately.
@@ -2266,6 +2267,7 @@ async fn post_send(
                     "waking",
                     Some(&wake.id),
                     None,
+                    &owner_key,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
@@ -2310,6 +2312,7 @@ async fn post_send(
                     "queued",
                     wake_id.as_deref(),
                     None,
+                    &owner_key,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));

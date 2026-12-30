@@ -174,23 +174,14 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 // Rule 4 (Draft 5): 20s fallback targets an agent that may still be open in a terminal.
                 // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
                 // non-Claude tools start fresh, and guest messages always start fresh.
-                let (resume_mode, owner_key, allow_mem) = if dlv.sender_type.eq_ignore_ascii_case("guest") {
-                    (
-                        crate::v2_routes::WakeResumeMode::Fresh,
-                        state
-                            .db
-                            .message_person(dlv.message_id)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| format!("guest:{}", dlv.sender)),
-                        false,
-                    )
+                // Who asked is what the Hub noted when the message came in, never what the message says about itself.
+                let (resume_mode, allow_mem) = if dlv.owner_key == "host" {
+                    (crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal, true)
+                } else if let Some(rights) = crate::guest::wake_rights(&state, &dlv.project, &dlv.owner_key) {
+                    (crate::v2_routes::WakeResumeMode::Fresh, rights.can_read_memory)
                 } else {
-                    (
-                        crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal,
-                        "host".to_string(),
-                        true,
-                    )
+                    let _ = state.db.drop_delivery_fallback(&dlv.id);
+                    continue;
                 };
                 if let Ok(wake) = crate::v2_routes::dispatch_signed_wake_for_agent(
                     &state,
@@ -202,7 +193,7 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     &wake_prompt,
                     "",
                     resume_mode,
-                    &owner_key,
+                    &dlv.owner_key,
                     allow_mem,
                     matched,
                 )

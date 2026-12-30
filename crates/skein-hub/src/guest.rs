@@ -270,18 +270,48 @@ pub(crate) fn check_own_runner(
 /// Whether the person who asked for this agent may still start agents. A job can wait for hours, and
 /// they may have been removed since.
 pub(crate) fn may_still_wake(state: &HubState, wake: &WakeRequest) -> bool {
-    let scopes = match wake.owner_key.split_once(':') {
-        Some(("user", id)) => state.db.get_project_member_scopes(&wake.project, id).ok().flatten(),
-        Some(("guest", id)) => state
+    !wake.owner_key.contains(':') || wake_rights(state, &wake.project, &wake.owner_key).is_some()
+}
+
+/// What an invited person may do right now, if starting agents is part of it. `None` for everybody else.
+pub(crate) fn wake_rights(state: &HubState, project: &str, owner_key: &str) -> Option<InviteScopes> {
+    let scopes = match owner_key.split_once(':')? {
+        ("user", id) => state.db.get_project_member_scopes(project, id).ok().flatten(),
+        ("guest", id) => state
             .db
-            .get_project_invite(&wake.project, id)
+            .get_project_invite(project, id)
             .ok()
             .flatten()
             .filter(|i| i.status == "active")
             .map(|i| i.scopes),
-        _ => return true,
+        _ => None,
     };
-    scopes.is_some_and(|s| s.can_wake_runners)
+    scopes.filter(|s| s.can_wake_runners)
+}
+
+/// A member may not say what goes on at a computer that only belongs to somebody else. Two computers can
+/// have the same name, then both may.
+pub(crate) fn check_own_computer(
+    state: &HubState,
+    headers: &HeaderMap,
+    project: &str,
+    computer: &str,
+) -> Result<(), ApiErr> {
+    let Some((user, _)) = member(state, headers) else {
+        return Ok(());
+    };
+    let there: Vec<_> = state
+        .db
+        .list_wake_runners(Some(project))
+        .map_err(err_500)?
+        .into_iter()
+        .filter(|r| crate::v2_routes::runner_computer_slug(r) == computer)
+        .collect();
+    let own = state.db.list_computers(Some(&user.id)).map_err(err_500)?;
+    if there.is_empty() || there.iter().any(|r| own.iter().any(|c| c.runner_id == r.runner_id)) {
+        return Ok(());
+    }
+    Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this agent is on another person's computer"))
 }
 
 /// Who a post is from as far as the Hub knows: name, type, and `user:<id>` for a person with an

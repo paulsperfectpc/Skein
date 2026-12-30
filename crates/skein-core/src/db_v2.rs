@@ -279,6 +279,11 @@ impl SkeinDb {
             "ALTER TABLE wake_requests ADD COLUMN handoff_context TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // Empty for messages from before: nobody knows who asked, so nothing starts for them by itself.
+        let _ = conn.execute(
+            "ALTER TABLE message_deliveries ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
 
         Ok(())
     }
@@ -1834,15 +1839,16 @@ impl SkeinDb {
         status: &str,
         wake_id: Option<&str>,
         fallback_after_epoch: Option<i64>,
+        owner_key: &str,
     ) -> Result<SendDeliveryResult> {
         let id = format!("dlv_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO message_deliveries
-             (id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-            params![id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, now],
+             (id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, created_at, updated_at, owner_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
+            params![id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, now, owner_key],
         )?;
         let fallback_wake_at = fallback_after_epoch.and_then(|e| {
             DateTime::<Utc>::from_timestamp(e, 0).map(|dt| dt.to_rfc3339())
@@ -1926,7 +1932,7 @@ impl SkeinDb {
         let rt = canonical_runtime(agent_id);
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
-                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at, d.owner_key
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
              WHERE d.project = ?1
@@ -1952,6 +1958,7 @@ impl SkeinDb {
                     wake_id: r.get(10)?,
                     fallback_after_epoch: r.get(11)?,
                     created_at: r.get(12)?,
+                    owner_key: r.get(13)?,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -1988,7 +1995,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
-                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at
+                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at, d.owner_key
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
              WHERE d.status = 'delivered'
@@ -2013,11 +2020,21 @@ impl SkeinDb {
                     wake_id: r.get(10)?,
                     fallback_after_epoch: r.get(11)?,
                     created_at: r.get(12)?,
+                    owner_key: r.get(13)?,
                 })
             })?
             .filter_map(|r| r.ok())
             .collect();
         Ok(items)
+    }
+
+    /// The message stays to be read, but it no longer starts an agent by itself.
+    pub fn drop_delivery_fallback(&self, delivery_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE message_deliveries SET fallback_after_epoch = NULL, updated_at = ?1 WHERE id = ?2",
+            params![Utc::now().to_rfc3339(), delivery_id],
+        )?;
+        Ok(())
     }
 
     pub fn mark_delivery_waking(&self, delivery_id: &str, wake_id: &str, status: &str) -> Result<bool> {
