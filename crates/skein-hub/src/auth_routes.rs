@@ -914,8 +914,22 @@ fn join_project(state: &HubState, inv: &skein_core::types::InviteRecord, user_id
     Ok(())
 }
 
+fn lookup_active_invite(state: &HubState, token: &str) -> Result<skein_core::types::InviteRecord, ApiErr> {
+    let (code, msg) = match state.db.lookup_active_invite_by_token(token).map_err(err_500)? {
+        skein_core::types::InviteAuthResult::Valid(rec) => return Ok(*rec),
+        skein_core::types::InviteAuthResult::Expired => ("ERR:INVITE_EXPIRED", "this invite key has expired"),
+        skein_core::types::InviteAuthResult::MaxUsesExceeded => ("ERR:INVITE_MAX_USES", "this invite key has no uses left"),
+        skein_core::types::InviteAuthResult::Revoked | skein_core::types::InviteAuthResult::Invalid => {
+            ("ERR:INVITE_INVALID", "this invite key is invalid or was revoked")
+        }
+    };
+    Err(api_err(StatusCode::UNAUTHORIZED, code, msg))
+}
+
 /// Applies an invite to an existing account without counting a duplicate acceptance as another use.
-/// Owners already have access to every project, so their invite stays unused.
+/// Owners already have access to every project, so opening even a used-up link succeeds without
+/// consuming a use or counting as a failed sign-in; the same holds for a member who already joined
+/// with this link.
 fn accept_invite_for_existing_user(
     state: &HubState,
     token: &str,
@@ -923,7 +937,7 @@ fn accept_invite_for_existing_user(
     role: &str,
     on_fail: impl Fn(),
 ) -> Result<skein_core::types::InviteRecord, ApiErr> {
-    let inv = crate::guest::authenticate(state, token, false).inspect_err(|_| on_fail())?;
+    let inv = lookup_active_invite(state, token).inspect_err(|_| on_fail())?;
     if role != "member" {
         return Ok(inv);
     }
@@ -2181,8 +2195,9 @@ async fn accept_invite_oauth(
     let Some((norm_id, _, _)) = provider_meta(&pid) else {
         return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", "unknown provider"));
     };
-    // Validate token without consuming yet (consumed upon OAuth completion)
-    if let Err(e) = crate::guest::authenticate(&state, &req.token, false) {
+    // Validate token without consuming yet (consumed upon OAuth completion); allow a spent link
+    // to start OAuth so the callback can still admit the owner or an account that already used it.
+    if let Err(e) = lookup_active_invite(&state, &req.token) {
         let _ = state.access_shield.record_auth_failure(caller.ip);
         return Err(e);
     }

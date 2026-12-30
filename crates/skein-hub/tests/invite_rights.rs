@@ -332,3 +332,171 @@ fn rights_reduced_before_update_are_revoked_when_database_opens() {
     assert!(matches!(db2.authenticate_invite_token(&broad_tok, false).unwrap(), InviteAuthResult::Revoked));
     assert!(matches!(db2.authenticate_invite_token(&narrow_tok, false).unwrap(), InviteAuthResult::Valid(_)));
 }
+
+/// Opening a used-up 1-use link that is neither revoked nor expired succeeds without counting
+/// another use or recording a failed sign-in for both the member who already joined with it and
+/// the Hub owner, while another person is still refused.
+#[tokio::test]
+async fn your_own_used_up_link_and_owner_opening_friends_link_succeed() {
+    let w = world("audit_own_spent", 1).await;
+    let inv_id = w.hub.state.db.list_project_invites("garden").unwrap()[0].id.clone();
+    assert_eq!(w.hub.state.db.get_project_invite("garden", &inv_id).unwrap().unwrap().use_count, 1);
+
+    // 1-use link, same person accepts twice -> second time 200, use_count still 1.
+    let (st, body) = w.robin.call("POST", "/api/v1/invites/accept", json!({"token": w.link})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(w.hub.state.db.get_project_invite("garden", &inv_id).unwrap().unwrap().use_count, 1);
+
+    // The owner opens the 1-use link Robin used up -> 200, use_count still 1, not recorded as a use.
+    let (st, body) = w.owner.call("POST", "/api/v1/invites/accept", json!({"token": w.link})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(w.hub.state.db.get_project_invite("garden", &inv_id).unwrap().unwrap().use_count, 1);
+
+    // Starting OAuth with the spent link is allowed so the callback can still recognize Robin or the owner.
+    let nobody = w.caller("X-Test", "1");
+    let (st, body) = nobody
+        .call("POST", "/api/v1/invites/accept/oauth", json!({"token": w.link, "provider": "github"}))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        w.hub.state.access_shield.auth_failures.read().unwrap().is_empty(),
+        "own spent link and owner opening a friend's spent link must not record failed sign-ins"
+    );
+
+    // Another existing member (Sam) who did NOT join with this 1-use link is still refused.
+    let (_, other_inv) = w
+        .owner
+        .call("POST", "/api/v1/projects/garden/invites", json!({"label": "Sam", "max_uses": 1, "scopes": all_scopes()}))
+        .await;
+    let sam_link = other_inv["token"].as_str().unwrap().to_string();
+    let (st, joined) = nobody
+        .call("POST", "/api/v1/invites/accept", json!({"token": sam_link, "name": "Sam", "password": "sam-test-password"}))
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{joined}");
+    let sam_id = joined["user"]["id"].as_str().unwrap().to_string();
+    let (_, sam_tok) = w.hub.state.db.create_web_session(&sam_id, "test", "127.0.0.1").unwrap();
+    let sam = w.caller("Cookie", &format!("skein_session={sam_tok}"));
+    let (st, body) = sam.call("POST", "/api/v1/invites/accept", json!({"token": w.link})).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "ERR:INVITE_MAX_USES");
+
+    // A brand-new account trying to register with the spent 1-use link is still refused.
+    let (st, body) = nobody
+        .call("POST", "/api/v1/invites/accept", json!({"token": w.link, "name": "Pat", "password": "pat-test-password"}))
+        .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "ERR:INVITE_MAX_USES");
+
+    // Once revoked, neither Robin nor the owner nor OAuth start can open it.
+    w.hub.state.db.revoke_project_invite("garden", &inv_id).unwrap();
+    assert_eq!(w.robin.call("POST", "/api/v1/invites/accept", json!({"token": w.link})).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(w.owner.call("POST", "/api/v1/invites/accept", json!({"token": w.link})).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        nobody
+            .call("POST", "/api/v1/invites/accept/oauth", json!({"token": w.link, "provider": "github"}))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    w.hub.server_task.abort();
+}
+
+/// Editing another project of Robin's under People must not bump `garden`'s `updated_at`,
+/// so a newer link created for `garden` still updates Robin's rights in `garden`.
+#[tokio::test]
+async fn editing_another_project_does_not_block_a_newer_link_for_this_project() {
+    let w = world("audit_other_project", 0).await;
+    assert!(w.owner.call("POST", "/api/v1/projects", json!({"slug": "secret", "name": "Secret"})).await.0.is_success());
+
+    // Lower Robin's rights in `garden` and add Robin to `secret` with full rights.
+    let mut less_garden = all_scopes();
+    less_garden["can_wake_runners"] = json!(false);
+    let (st, r) = w
+        .owner
+        .call(
+            "PATCH",
+            &format!("/api/v1/people/{}", w.robin_id),
+            json!({"projects": [
+                {"slug": "garden", "scopes": less_garden},
+                {"slug": "secret", "scopes": all_scopes()}
+            ]}),
+        )
+        .await;
+    assert!(st.is_success(), "{r}");
+    assert_eq!(w.robin.get("/api/v1/projects/garden/runners").await.0, StatusCode::FORBIDDEN);
+
+    // Owner creates a NEWER link for `garden` with more rights (`can_wake_runners = true`).
+    let (_, newer_garden) = w
+        .owner
+        .call("POST", "/api/v1/projects/garden/invites", json!({"label": "GardenUpgrade", "max_uses": 0, "scopes": all_scopes()}))
+        .await;
+    let newer_garden_link = newer_garden["token"].as_str().unwrap().to_string();
+
+    // Before Robin accepts it, the owner edits Robin's OTHER project (`secret`) under People,
+    // leaving `garden`'s scopes untouched.
+    let mut less_secret = all_scopes();
+    less_secret["can_read_memory"] = json!(false);
+    let (st, r) = w
+        .owner
+        .call(
+            "PATCH",
+            &format!("/api/v1/people/{}", w.robin_id),
+            json!({"projects": [
+                {"slug": "garden", "scopes": less_garden},
+                {"slug": "secret", "scopes": less_secret}
+            ]}),
+        )
+        .await;
+    assert!(st.is_success(), "{r}");
+
+    // Robin now accepts the newer `garden` link -> `garden` rights ARE updated, while `secret` stays reduced!
+    let (st, body) = w.robin.call("POST", "/api/v1/invites/accept", json!({"token": newer_garden_link})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(
+        w.robin.get("/api/v1/projects/garden/runners").await.0,
+        StatusCode::OK,
+        "editing another project must not make the newer garden link count as older"
+    );
+    assert_eq!(
+        w.robin.get("/api/v1/projects/secret/memory/sessions").await.0,
+        StatusCode::FORBIDDEN,
+        "secret rights must remain reduced"
+    );
+
+    w.hub.server_task.abort();
+}
+
+/// Accepting a newer link with fewer rights immediately revokes the older, wider link
+/// without waiting for a restart or database reopen.
+#[tokio::test]
+async fn accepting_a_newer_link_with_fewer_rights_revokes_older_wider_link_immediately() {
+    let w = world("audit_narrower_link", 0).await;
+    let runners = "/api/v1/projects/garden/runners";
+    let old_link_caller = w.caller("X-Skein-Invite", &w.link);
+    assert_eq!(old_link_caller.get(runners).await.0, StatusCode::OK);
+
+    // Owner creates a newer link for `garden` with fewer rights (no can_wake_runners).
+    let mut less = all_scopes();
+    less["can_wake_runners"] = json!(false);
+    let (_, narrow_inv) = w
+        .owner
+        .call("POST", "/api/v1/projects/garden/invites", json!({"label": "Narrow", "max_uses": 0, "scopes": less}))
+        .await;
+    let narrow_link = narrow_inv["token"].as_str().unwrap().to_string();
+    let narrow_id = narrow_inv["invite"]["id"].as_str().unwrap().to_string();
+
+    // Robin accepts the newer, narrower link -> rights narrow AND the older wider link is revoked at once.
+    let (st, body) = w.robin.call("POST", "/api/v1/invites/accept", json!({"token": narrow_link})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(w.robin.get(runners).await.0, StatusCode::FORBIDDEN);
+
+    let (st, body) = old_link_caller.get(runners).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["code"], "ERR:INVITE_INVALID");
+
+    // The newer narrower link itself remains active.
+    assert_eq!(w.hub.state.db.get_project_invite("garden", &narrow_id).unwrap().unwrap().status, "active");
+
+    w.hub.server_task.abort();
+}

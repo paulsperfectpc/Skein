@@ -785,6 +785,7 @@ impl SkeinDb {
             "INSERT OR IGNORE INTO invite_uses (invite_id, user_id) VALUES (?1, ?2)",
             params![invite_id, user_id],
         )?;
+        revoke_left_over_invites(&tx, user_id, &now)?;
         tx.commit()?;
         Ok(())
     }
@@ -887,13 +888,54 @@ impl SkeinDb {
             if exists.is_none() {
                 return Ok(None);
             }
+            let existing: std::collections::HashMap<
+                String,
+                (Option<InviteScopes>, String, String, String),
+            > = {
+                let mut stmt = tx.prepare(
+                    "SELECT project, scopes_json, added_by, created_at, updated_at
+                     FROM project_members WHERE user_id = ?1",
+                )?;
+                let rows = stmt.query_map(params![user_id], |r| {
+                    let project: String = r.get(0)?;
+                    let sj: String = r.get(1)?;
+                    let added_by: String = r.get(2)?;
+                    let created_at: String = r.get(3)?;
+                    let updated_at: String = r.get(4)?;
+                    Ok((
+                        project,
+                        (
+                            serde_json::from_str::<InviteScopes>(&sj).ok(),
+                            added_by,
+                            created_at,
+                            updated_at,
+                        ),
+                    ))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
             tx.execute("DELETE FROM project_members WHERE user_id = ?1", params![user_id])?;
             for m in projects {
                 let sj = serde_json::to_string(&m.scopes)?;
+                let (added_by, created_at, updated_at) = match existing.get(&m.slug) {
+                    Some((Some(old_scopes), old_added_by, old_created_at, old_updated_at))
+                        if scopes_equal(old_scopes, &m.scopes) =>
+                    {
+                        (
+                            old_added_by.as_str(),
+                            old_created_at.as_str(),
+                            old_updated_at.as_str(),
+                        )
+                    }
+                    Some((_, _, old_created_at, _)) => {
+                        (updated_by, old_created_at.as_str(), now.as_str())
+                    }
+                    None => (updated_by, now.as_str(), now.as_str()),
+                };
                 tx.execute(
                     "INSERT INTO project_members (project, user_id, scopes_json, added_by, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                    params![m.slug, user_id, sj, updated_by, now],
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![m.slug, user_id, sj, added_by, created_at, updated_at],
                 )?;
             }
             revoke_left_over_invites(&tx, user_id, &now)?;
@@ -1875,6 +1917,11 @@ fn scopes_exceed(invite: &InviteScopes, member: &InviteScopes) -> bool {
         || (can_read_plans && !member.can_read_plans)
         || (can_read_memory && !member.can_read_memory)
         || (can_wake_runners && !member.can_wake_runners)
+}
+
+/// Whether `a` and `b` grant the exact same set of rights.
+fn scopes_equal(a: &InviteScopes, b: &InviteScopes) -> bool {
+    !scopes_exceed(a, b) && !scopes_exceed(b, a)
 }
 
 /// Ends every invite this person joined with when they are no longer in that project

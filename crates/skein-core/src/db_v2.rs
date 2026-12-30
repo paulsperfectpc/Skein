@@ -3001,6 +3001,14 @@ impl SkeinDb {
         self.get_project_invite(project, id)
     }
 
+    /// Looks up an invite token checking only that it exists, is not revoked, and is not expired.
+    /// Does not check `max_uses` or record a use, so callers can decide whether an owner or an
+    /// account that already joined with this link may open it again.
+    pub fn lookup_active_invite_by_token(&self, raw_token: &str) -> Result<InviteAuthResult> {
+        let conn = self.conn.lock().unwrap();
+        fetch_active_invite(&conn, raw_token, Utc::now())
+    }
+
     /// Authenticates a raw guest invite token (`skn_inv_...`) by SHA-256 hash.
     /// Pass `increment_use = true` on session/handshake entry and `false` on steady-state API calls.
     pub fn authenticate_invite_token(
@@ -3008,36 +3016,12 @@ impl SkeinDb {
         raw_token: &str,
         increment_use: bool,
     ) -> Result<InviteAuthResult> {
-        let trimmed = raw_token.trim();
-        if !trimmed.starts_with("skn_inv_") || trimmed.len() < 16 {
-            return Ok(InviteAuthResult::Invalid);
-        }
-        let token_hash = sha256_hex(trimmed.as_bytes());
-        let conn = self.conn.lock().unwrap();
-        let rec_opt = conn
-            .query_row(
-                "SELECT id, project, label, token_prefix, scopes_json, wire_tier,
-                        max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at
-                 FROM project_invites WHERE token_hash = ?1",
-                params![token_hash],
-                row_to_invite,
-            )
-            .optional()?;
-
-        let Some(mut rec) = rec_opt else {
-            return Ok(InviteAuthResult::Invalid);
-        };
-        if rec.revoked_at.is_some() {
-            return Ok(InviteAuthResult::Revoked);
-        }
         let now = Utc::now();
-        if let Some(exp) = &rec.expires_at {
-            if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
-                if dt.with_timezone(&Utc) <= now {
-                    return Ok(InviteAuthResult::Expired);
-                }
-            }
-        }
+        let conn = self.conn.lock().unwrap();
+        let mut rec = match fetch_active_invite(&conn, raw_token, now)? {
+            InviteAuthResult::Valid(rec) => *rec,
+            other => return Ok(other),
+        };
         if rec.max_uses > 0 {
             if increment_use && rec.use_count >= rec.max_uses {
                 return Ok(InviteAuthResult::MaxUsesExceeded);
@@ -3638,6 +3622,41 @@ fn reencrypt_project_db_rows_tx(
     }
 
     Ok(updated)
+}
+
+fn fetch_active_invite(
+    conn: &rusqlite::Connection,
+    raw_token: &str,
+    now: DateTime<Utc>,
+) -> Result<InviteAuthResult> {
+    let trimmed = raw_token.trim();
+    if !trimmed.starts_with("skn_inv_") || trimmed.len() < 16 {
+        return Ok(InviteAuthResult::Invalid);
+    }
+    let token_hash = sha256_hex(trimmed.as_bytes());
+    let rec_opt = conn
+        .query_row(
+            "SELECT id, project, label, token_prefix, scopes_json, wire_tier,
+                    max_uses, use_count, expires_at, revoked_at, last_used_at, created_by, created_at
+             FROM project_invites WHERE token_hash = ?1",
+            params![token_hash],
+            row_to_invite,
+        )
+        .optional()?;
+    let Some(rec) = rec_opt else {
+        return Ok(InviteAuthResult::Invalid);
+    };
+    if rec.revoked_at.is_some() {
+        return Ok(InviteAuthResult::Revoked);
+    }
+    if let Some(exp) = &rec.expires_at {
+        if let Ok(dt) = DateTime::parse_from_rfc3339(exp) {
+            if dt.with_timezone(&Utc) <= now {
+                return Ok(InviteAuthResult::Expired);
+            }
+        }
+    }
+    Ok(InviteAuthResult::Valid(Box::new(rec)))
 }
 
 fn compute_invite_status(
