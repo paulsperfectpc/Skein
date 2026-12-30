@@ -97,7 +97,7 @@ build_one() {
     if [[ "$base_target" == *windows* ]]; then
       cargo zigbuild --release --locked -p skein-tray --target "$cargo_target"
     else
-      echo "    NOTE: without skein-tray. Its Linux build needs GTK, so it comes from .github/workflows/release.yml."
+      echo "    NOTE: without skein-tray. Its Linux build needs GTK: ./scripts/build-linux-tray.sh <folder> makes it, with Docker."
     fi
   else
     cargo build --release --locked --bin skein --features skein-hub/embed-ui --target "$base_target"
