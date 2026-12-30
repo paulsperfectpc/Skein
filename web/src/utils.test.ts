@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { backupContents, fileTooLarge, keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
+import { backupContents, delayText, fileTooLarge, keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
 
 const html = (md: string) => renderMarkdownSafe(md).replace(/\n/g, '');
 
@@ -41,6 +41,8 @@ test('codes and keys are accepted however people type them', () => {
   assert.equal(tidyCode(''), '');
   assert.equal(keyEnd('SKN-RK-AB12-CD3'), 'B12CD3');
   assert.equal(keyEnd('b12-cd3 '), 'B12CD3');
+  // Viewers of a stream are told exactly how far behind they are.
+  assert.deepEqual([15, 45, 60, 90, 300].map(delayText), ['15 seconds', '45 seconds', 'a minute', '1.5 minutes', '5 minutes']);
   assert.equal(waitText(20), 'a minute');
   assert.equal(waitText(61), '2 minutes');
   assert.equal(waitText(3600), 'an hour');

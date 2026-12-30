@@ -141,6 +141,11 @@ impl SkeinDb {
             "ALTER TABLE computer_codes ADD COLUMN project TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE project_viewers ADD COLUMN started_at TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        conn.execute("UPDATE project_viewers SET started_at = updated_at WHERE started_at = ''", [])?;
         Ok(())
     }
 
@@ -1577,7 +1582,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at
+                "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at, started_at
                  FROM project_viewers WHERE project = ?1",
                 params![project],
                 |r| {
@@ -1592,6 +1597,7 @@ impl SkeinDb {
                         watch_url: None,
                         token: None,
                         updated_at: r.get(7)?,
+                        started_at: r.get(8)?,
                     })
                 },
             )
@@ -1606,6 +1612,7 @@ impl SkeinDb {
             token_prefix: String::new(),
             watch_url: None,
             token: None,
+            started_at: String::new(),
             updated_at: String::new(),
         }))
     }
@@ -1620,6 +1627,7 @@ impl SkeinDb {
         show_files: Option<bool>,
         streamer_safe_mode: Option<bool>,
         rotate_token: bool,
+        start_over: bool,
     ) -> Result<ProjectViewerConfig> {
         let prev = self.get_project_viewer(project)?;
         let next_enabled = enabled.unwrap_or(prev.enabled);
@@ -1628,6 +1636,8 @@ impl SkeinDb {
         let next_files = show_files.unwrap_or(prev.show_files);
         let next_safe = streamer_safe_mode.unwrap_or(prev.streamer_safe_mode);
         let now = Utc::now().to_rfc3339();
+        let switched_on = next_enabled && !prev.enabled;
+        let started_at = if switched_on || start_over { now.clone() } else { prev.started_at };
 
         let existing_hash: String = {
             let conn = self.conn.lock().unwrap();
@@ -1650,8 +1660,8 @@ impl SkeinDb {
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO project_viewers (project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, token_hash, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO project_viewers (project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, token_hash, updated_at, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(project) DO UPDATE SET
                enabled = excluded.enabled,
                delay_secs = excluded.delay_secs,
@@ -1660,7 +1670,8 @@ impl SkeinDb {
                streamer_safe_mode = excluded.streamer_safe_mode,
                token_prefix = excluded.token_prefix,
                token_hash = excluded.token_hash,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at,
+               started_at = excluded.started_at",
             params![
                 project,
                 if next_enabled { 1 } else { 0 },
@@ -1670,7 +1681,8 @@ impl SkeinDb {
                 if next_safe { 1 } else { 0 },
                 prefix,
                 hash,
-                now
+                now,
+                started_at
             ],
         )?;
         Ok(ProjectViewerConfig {
@@ -1683,6 +1695,7 @@ impl SkeinDb {
             token_prefix: prefix,
             watch_url: None,
             token: raw_token,
+            started_at,
             updated_at: now,
         })
     }
@@ -1695,7 +1708,7 @@ impl SkeinDb {
         let hash = sha256_hex(trimmed.as_bytes());
         let conn = self.conn.lock().unwrap();
         conn.query_row(
-            "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at
+            "SELECT project, enabled, delay_secs, show_work, show_files, streamer_safe_mode, token_prefix, updated_at, started_at
              FROM project_viewers
              WHERE token_hash = ?1 AND enabled = 1",
             params![hash],
@@ -1711,6 +1724,7 @@ impl SkeinDb {
                     watch_url: None,
                     token: None,
                     updated_at: r.get(7)?,
+                    started_at: r.get(8)?,
                 })
             },
         )

@@ -1518,12 +1518,13 @@ pub(crate) fn build_conversation_handoff(
     }
 }
 
-async fn post_conversation_system_notice(
+/// A line in the chat that nobody said. Empty `agent_id`: it comes from Skein itself.
+pub(crate) async fn post_system_line(
     state: &HubState,
     project: &str,
     sprint: &str,
     agent_id: &str,
-    conversation_id: &str,
+    conversation_id: Option<&str>,
     text: &str,
 ) {
     let wire_tier = state.config.read().unwrap().wire.default_tier;
@@ -1560,8 +1561,10 @@ async fn post_conversation_system_notice(
         })
         .await
     {
-        let _ = state.db.set_message_conversation_id(msg.id, conversation_id);
-        msg.conversation_id = Some(conversation_id.to_string());
+        if let Some(id) = conversation_id {
+            let _ = state.db.set_message_conversation_id(msg.id, id);
+            msg.conversation_id = Some(id.to_string());
+        }
         state.emit_event("message", project, serde_json::to_value(&msg).unwrap_or(json!({})));
     }
 }
@@ -1850,7 +1853,7 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
                 "user_ended" => "Started a new conversation with recent context.",
                 _ => "Started a new conversation with recent context.",
             };
-            post_conversation_system_notice(state, project, sprint, &conv_agent_id, &conv.id, notice).await;
+            post_system_line(state, project, sprint, &conv_agent_id, Some(&conv.id), notice).await;
         }
     }
 
@@ -2690,12 +2693,12 @@ async fn update_wake_status(
         let display = default_display_name(
             conv_agent_id.split('@').next().unwrap_or(&wake.target_agent),
         );
-        post_conversation_system_notice(
+        post_system_line(
             &state,
             &project,
             &wake.sprint,
             &conv_agent_id,
-            &wake.conversation_id,
+            Some(&wake.conversation_id),
             &format!(
                 "{display}'s previous saved conversation could not be continued, so a new conversation started with recent context."
             ),

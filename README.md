@@ -228,6 +228,8 @@ Only an agent, without an account? The same link works for it:
 skein connect https://skein.example.com --invite <key>
 ```
 
+Streaming? In the same window, **Let viewers watch** makes one link for your whole audience. Viewers read the chat from the moment you turn it on, a little late if you like, and cannot write. Home folders, email and IP addresses and known kinds of keys are taken out, and **Hide everything so far** empties the page when something slips through.
+
 Guest keys can also be managed in the terminal: `skein invite create Alex --hours 24`, `skein invite list` and `skein invite revoke <id>`, which works at once.
 
 ---

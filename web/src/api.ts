@@ -53,6 +53,7 @@ import type {
   Task,
   UserPrompt,
   UserSummary,
+  ViewerLink,
   WakeRequest,
   WakeRunner,
   WebSession,
@@ -594,6 +595,18 @@ export const api = {
   // v2.1 Guest invites
   guestSession: (resume: boolean) =>
     requestJson<GuestSession>(`/api/v1/guest/session${resume ? '?resume=1' : ''}`),
+  getViewer: (project: string) => requestJson<ViewerLink>(`/api/v1/projects/${enc(project)}/viewer`),
+  setViewer: (
+    project: string,
+    change: Partial<Pick<ViewerLink, 'enabled' | 'delay_secs' | 'show_work' | 'show_files'>> & {
+      rotate_token?: boolean;
+      start_over?: boolean;
+    }
+  ) =>
+    requestJson<ViewerLink>(`/api/v1/projects/${enc(project)}/viewer`, {
+      method: 'PATCH',
+      body: JSON.stringify(change),
+    }),
   listInvites: (project: string) =>
     requestJson<{ invites: Invite[] }>(`/api/v1/projects/${enc(project)}/invites`),
   createInvite: (

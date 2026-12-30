@@ -465,6 +465,10 @@ export function tidyCode(typed: string): string {
 /** The last 6 characters of a key, without hyphens. */
 export const keyEnd = (key: string) => key.replace(/[^0-9a-z]/gi, '').slice(-6).toUpperCase();
 
+/** How far behind viewers of a stream are. Unlike `waitText`, seconds stay seconds. */
+export const delayText = (seconds: number) =>
+  seconds < 60 ? `${seconds} seconds` : seconds === 60 ? 'a minute' : `${Math.round(seconds / 6) / 10} minutes`;
+
 export function waitText(seconds: number): string {
   if (seconds < 60) return 'a minute';
   const minutes = Math.ceil(seconds / 60);

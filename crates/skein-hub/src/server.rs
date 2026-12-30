@@ -81,6 +81,7 @@ pub struct HubState {
     pub access_shield: crate::access_shield::AccessShieldState,
     pub auth: crate::auth_routes::AuthRuntimeState,
     pub runner_streams: crate::phase3::RunnerStreamRegistry,
+    pub(crate) watch_cache: crate::phase3::WatchCache,
     pub events_tx: broadcast::Sender<WsEvent>,
 }
 
@@ -142,6 +143,7 @@ impl HubState {
             access_shield: crate::access_shield::AccessShieldState::new(access_policy),
             auth: crate::auth_routes::AuthRuntimeState::new(false, false),
             runner_streams: crate::phase3::RunnerStreamRegistry::default(),
+            watch_cache: Default::default(),
             events_tx,
         }))
     }

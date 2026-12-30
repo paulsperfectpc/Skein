@@ -11,12 +11,13 @@ use axum::{
         ws::{Message as WsMsg, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use chrono::Utc;
+use regex::Regex;
 use lettre::{
     message::{header::ContentType, MultiPart, SinglePart},
     transport::smtp::{
@@ -29,8 +30,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, LazyLock, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -41,7 +42,7 @@ use skein_core::{
 
 use crate::guest::{self, api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
-use crate::v2_routes::{accept_heartbeat, build_project_roster_for_owner, hub_base_from_headers};
+use crate::v2_routes::{accept_heartbeat, build_project_roster_for_owner, hub_base_from_headers, post_system_line};
 
 // =========================================================================
 // 1. Live Remote Runner WebSocket Registry (`GET /api/v1/runners/ws`)
@@ -581,6 +582,9 @@ struct PatchViewerRequest {
     streamer_safe_mode: Option<bool>,
     #[serde(default)]
     rotate_token: bool,
+    /// Hides everything so far.
+    #[serde(default)]
+    start_over: bool,
 }
 
 async fn patch_project_viewer(
@@ -593,6 +597,7 @@ async fn patch_project_viewer(
     let ctx = authorize(&state, &headers, &Method::PATCH, &path, &body, Some(&project), true)?;
     let req: PatchViewerRequest = serde_json::from_slice(&body)
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?;
+    let before = viewer_line(&state.db.get_project_viewer(&project).map_err(err_500)?);
     let mut cfg = state
         .db
         .upsert_project_viewer(
@@ -603,6 +608,7 @@ async fn patch_project_viewer(
             req.show_files,
             req.streamer_safe_mode,
             req.rotate_token,
+            req.start_over,
         )
         .map_err(err_500)?;
     if let Some(ref tok) = cfg.token {
@@ -612,7 +618,21 @@ async fn patch_project_viewer(
     state
         .audit(&ctx, "hub", "http", "https", "viewer.update", &project, b"", 0)
         .await;
+    // Everybody in the project should know that strangers read along.
+    let line = viewer_line(&cfg);
+    if line != before {
+        let sprint = state.db.get_project_settings(&project).map(|s| s.default_sprint).unwrap_or_default();
+        post_system_line(&state, &project, &sprint, "", None, line).await;
+    }
     Ok(Json(cfg))
+}
+
+fn viewer_line(link: &ProjectViewerConfig) -> &'static str {
+    match (link.enabled, link.show_work) {
+        (false, _) => "The stream link is off. Viewers see nothing any more.",
+        (true, false) => "The stream link is on. Anyone who has it can read this chat from here on.",
+        (true, true) => "The stream link is on. Anyone who has it can read this chat from here on, and see what agents read, change and run.",
+    }
 }
 
 #[derive(Deserialize)]
@@ -621,20 +641,25 @@ struct WatchSnapshotQuery {
     token: Option<String>,
 }
 
-/// Edge-cached read-only snapshot for Streamer Viewer Mode (`Cache-Control: public, max-age=3, s-maxage=3`).
-/// Strict privacy rules:
-/// - Chat messages ONLY (`audience == "chat"`) older than `now - delay_secs` (never memory!)
-/// - Local paths & secret patterns scrubbed
-/// - Files & Show-Work activity omitted unless streamer explicitly enabled them
+/// The finished answer of each project, and the `updated_at` of the settings it was made with.
+#[derive(Default)]
+pub struct WatchCache(Mutex<HashMap<String, (Instant, String, Bytes)>>);
+
+const WATCH_TTL: Duration = Duration::from_secs(3);
+
+/// What viewers of a stream may see (`Cache-Control: public, max-age=3, s-maxage=3`):
+/// - chat from after the link was switched on and older than the delay, never memory
+/// - no home folders, addresses or known kinds of keys, and no names of computers
+/// - names of shared files and the steps of agents only if the streamer turned them on
 async fn get_watch_snapshot(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     Query(q): Query<WatchSnapshotQuery>,
 ) -> Result<Response, ApiErr> {
     let from_header = headers.get("x-skein-watch").and_then(|v| v.to_str().ok()).map(str::to_string);
-    // A shared cache goes by the address. Without the token in it, one project's answer would be
-    // handed to the viewers of another, or to anyone.
-    let cache = if from_header.is_some() { "private, max-age=3" } else { "public, max-age=3, s-maxage=3" };
+    // A cache goes by the address, the one in the browser too. Without the token in it, a wrong or
+    // ended link would get the answer of a good one.
+    let cache = if from_header.is_some() { "no-store" } else { "public, max-age=3, s-maxage=3" };
     let raw_tok = from_header.or(q.token).unwrap_or_default();
     let Some(viewer) = state
         .db
@@ -648,75 +673,91 @@ async fn get_watch_snapshot(
         ));
     };
 
+    // A raid opens the link thousands of times. The answer is made once, while the others wait for it.
+    let body = {
+        let mut made = state.watch_cache.0.lock().unwrap_or_else(|e| e.into_inner());
+        match made.get(&viewer.project) {
+            Some((at, settings, body)) if at.elapsed() < WATCH_TTL && *settings == viewer.updated_at => body.clone(),
+            _ => {
+                let body = Bytes::from(watch_snapshot(&state, &viewer).map_err(err_500)?.to_string());
+                made.insert(viewer.project.clone(), (Instant::now(), viewer.updated_at.clone(), body.clone()));
+                body
+            }
+        }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, cache),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Result<Value> {
     let now = Utc::now();
-    let cutoff = now - chrono::Duration::seconds(viewer.delay_secs as i64);
     let project = &viewer.project;
+    let from = chrono::DateTime::parse_from_rfc3339(&viewer.started_at)?.with_timezone(&Utc);
+    let until = now - chrono::Duration::seconds(viewer.delay_secs as i64);
+    let shown = |at: &str| {
+        chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| (from..=until).contains(&at.with_timezone(&Utc)))
+    };
     let project_name = state
         .db
         .get_project_settings(project)
         .map(|s| s.name)
         .unwrap_or_else(|_| project.clone());
 
-    let raw_msgs = state
-        .messages_filtered(project, None, 0, None, Some("chat"), None, 100)
-        .map_err(err_500)?;
-    let delayed_messages: Vec<Value> = raw_msgs
-        .into_iter()
-        .filter(|m| {
-            chrono::DateTime::parse_from_rfc3339(&m.created_at)
-                .map(|dt| dt.with_timezone(&Utc) <= cutoff)
-                .unwrap_or(false)
-        })
+    let mut msgs = state.db.list_chat_between(project, &from.to_rfc3339(), &until.to_rfc3339(), 100)?;
+    state.open(project, msgs.iter_mut().map(|m| &mut m.text));
+    let messages: Vec<Value> = msgs
+        .iter()
+        // Of a message that was moved into a file, only a note for agents is left here.
+        .filter(|m| shown(&m.created_at) && m.spilled_handle.is_none())
         .map(|m| {
             json!({
                 "id": m.id,
-                "sender": m.sender,
+                "sender": viewer_name(&m.sender),
                 "sender_type": m.sender_type,
-                "text": scrub_streamer_paths(&redact_sensitive(&m.text)),
+                "text": viewer_message(m),
                 "created_at": m.created_at
             })
         })
         .collect();
 
-    let roster = build_project_roster_for_owner(&state, project, "host");
+    let roster = build_project_roster_for_owner(state, project, "host");
     let agents: Vec<Value> = roster
-        .into_iter()
+        .iter()
+        // Others are only names in the settings that never connected.
+        .filter(|a| a.last_seen_at.is_some() || a.runner_online)
         .map(|a| {
-            let working = a
-                .conversation
-                .as_ref()
-                .is_some_and(|c| c.state == "working");
             json!({
-                "agent_id": a.agent_id,
-                "display_name": a.display_name,
+                "display_name": viewer_name(&a.display_name),
                 "runtime": a.runtime,
-                "state": a.state,
-                "working": working
+                "working": a.conversation.as_ref().is_some_and(|c| c.state == "working")
             })
         })
         .collect();
 
     let mut payload = json!({
-        "project": project,
-        "project_name": project_name,
+        "project_name": viewer_text(&project_name),
         "delay_secs": viewer.delay_secs,
         "generated_at": now.to_rfc3339(),
         "agents": agents,
-        "messages": delayed_messages
+        "messages": messages
     });
 
     if viewer.show_files {
         let files: Vec<Value> = state
             .db
-            .list_scratch(Some(project))
-            .unwrap_or_default()
+            .list_scratch(Some(project))?
             .into_iter()
             .filter(|f| f.kind == "file")
             .map(|f| {
                 json!({
-                    "filename": f.filename,
+                    "filename": viewer_text(&f.filename),
                     "raw_bytes": f.raw_bytes,
-                    "uploader": f.uploader,
                     "created_at": f.created_at
                 })
             })
@@ -725,60 +766,59 @@ async fn get_watch_snapshot(
     }
 
     if viewer.show_work {
-        let wakes = state.db.list_wake_requests(project, 5).unwrap_or_default();
         let mut activity = Vec::new();
-        for w in wakes {
-            if let Ok(mut steps) = state.db.list_wake_activity_steps(project, &w.id) {
-                state.open(project, steps.iter_mut().map(|s| &mut s.text));
-                let safe_steps: Vec<Value> = steps
-                    .into_iter()
-                    .filter(|s| {
-                        chrono::DateTime::parse_from_rfc3339(&s.at)
-                            .map(|dt| dt.with_timezone(&Utc) <= cutoff)
-                            .unwrap_or(false)
+        for w in state.db.list_wake_requests(project, 5)? {
+            let mut steps = state.db.list_wake_activity_steps(project, &w.id)?;
+            state.open(project, steps.iter_mut().map(|s| &mut s.text));
+            let steps: Vec<Value> = steps
+                .into_iter()
+                .filter(|s| shown(&s.at))
+                .map(|s| {
+                    json!({
+                        "n": s.n,
+                        "kind": s.kind,
+                        "tool": s.tool,
+                        "text": viewer_text(&s.text),
+                        "done": s.done,
+                        "at": s.at
                     })
-                    .map(|s| {
-                        json!({
-                            "n": s.n,
-                            "kind": s.kind,
-                            "tool": s.tool,
-                            "text": scrub_streamer_paths(&redact_sensitive(&s.text)),
-                            "done": s.done,
-                            "at": s.at
-                        })
-                    })
-                    .collect();
-                if !safe_steps.is_empty() {
-                    activity.push(json!({
-                        "wake_id": w.id,
-                        "agent": w.target_agent,
-                        "steps": safe_steps
-                    }));
-                }
+                })
+                .collect();
+            if !steps.is_empty() {
+                activity.push(json!({ "wake_id": w.id, "agent": viewer_name(&w.target_agent), "steps": steps }));
             }
         }
         payload["activity"] = json!(activity);
     }
-
-    let mut resp = Json(payload).into_response();
-    resp.headers_mut().insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_static(cache),
-    );
-    Ok(resp)
+    Ok(payload)
 }
 
-/// Scrubs absolute macOS/Linux/Windows home directory paths so streamers never leak local usernames/paths.
-fn scrub_streamer_paths(input: &str) -> String {
-    let mut out = input.to_string();
-    for pat in [
-        r"(?i)/Users/[^/\s'\x22`]+",
-        r"(?i)/home/[^/\s'\x22`]+",
-        r"(?i)[A-Z]:\\Users\\[^\\\s'\x22`]+",
-    ] {
-        if let Ok(re) = regex::Regex::new(pat) {
-            out = re.replace_all(&out, "~").into_owned();
-        }
-    }
-    out
+/// The text of a message without what the Hub puts around it: the tag and the list of files.
+fn viewer_message(m: &Message) -> String {
+    static FILES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\n+Files:(?:\s+#o[a-f0-9]+)+\s*$").unwrap());
+    let text = m.text.strip_prefix(&format!("[{}]", m.tag)).unwrap_or(&m.text);
+    viewer_text(FILES.replace(text, "").trim())
+}
+
+/// A name without the computer behind the @ and without the number of an old invite.
+fn viewer_name(raw: &str) -> String {
+    viewer_text(raw.split('@').next().unwrap_or_default().split(" (").next().unwrap_or_default())
+}
+
+/// Takes out what gives a streamer away: known kinds of keys, home folders, email and IP addresses.
+fn viewer_text(input: &str) -> String {
+    static PRIVATE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
+        [
+            (r"(?i)/(?:Users|home)/[^/\s'\x22`]+", "~"),
+            (r"(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s'\x22`]+", "~"),
+            // The same folder in the names Claude Code gives to its own folders.
+            (r"(?i)-(?:Users|home)-[^-/\s'\x22`]+", "-~"),
+            (r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", "[email]"),
+            (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[address]"),
+            (r"(?i)\b(?:[0-9a-f]{1,4}:+){3,7}[0-9a-f]{1,4}\b", "[address]"),
+        ]
+        .map(|(pattern, instead)| (Regex::new(pattern).unwrap(), instead))
+        .into()
+    });
+    PRIVATE.iter().fold(redact_sensitive(input), |text, (re, instead)| re.replace_all(&text, *instead).into_owned())
 }

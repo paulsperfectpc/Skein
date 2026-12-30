@@ -83,7 +83,7 @@ pub fn redact_sensitive(input: &str) -> String {
                 "[REDACTED:API_KEY]",
             ),
             (
-                Regex::new(r"\bskn_(?:wk|nats|inv)_[A-Za-z0-9]{16,}\b").unwrap(),
+                Regex::new(r"\bskn_[a-z]+_[A-Za-z0-9]{16,}\b").unwrap(),
                 "[REDACTED:SKEIN_KEY]",
             ),
             (

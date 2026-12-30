@@ -1231,6 +1231,22 @@ impl SkeinDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// The newest chat between two times, oldest first. For the viewer link, which shows nothing outside of them.
+    pub fn list_chat_between(&self, project: &str, from: &str, until: &str, limit: usize) -> Result<Vec<Message>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+             FROM (SELECT * FROM messages WHERE project = ?1 ORDER BY id DESC LIMIT 500)
+             WHERE audience = 'chat' AND sender_type != 'system' AND created_at >= ?2 AND created_at <= ?3
+             ORDER BY id DESC LIMIT ?4",
+        )?;
+        let mut msgs = stmt
+            .query_map(params![project, from, until, limit as i64], Self::row_to_message)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        msgs.reverse();
+        Ok(msgs)
+    }
+
     pub fn list_message_index(
         &self,
         project: &str,

@@ -2238,5 +2238,8 @@ pub struct ProjectViewerConfig {
     pub watch_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Viewers see nothing from before. Set when the link is switched on, and by "Hide everything so far".
+    #[serde(default)]
+    pub started_at: String,
     pub updated_at: String,
 }

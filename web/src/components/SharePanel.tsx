@@ -4,6 +4,7 @@ import { expiresIn } from '../guest';
 import type { CreatedInvite, Invite, InviteScopes, WireTier } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
 import { ConfirmButton } from './ui';
+import { WatchLink } from './WatchLink';
 
 interface SharePanelProps {
   project: string;
@@ -304,6 +305,8 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
           </div>
         ))}
       </section>
+
+      <WatchLink project={project} onNotify={onNotify} />
     </div>
   );
 }

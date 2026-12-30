@@ -406,7 +406,7 @@ function AgentButton({
   );
 }
 
-function Bubble({
+export function Bubble({
   project,
   message: m,
   before,

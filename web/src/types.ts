@@ -921,6 +921,30 @@ export interface WorkStep {
   done: boolean;
 }
 
+/** The link for viewers of a stream. */
+export interface ViewerLink {
+  enabled: boolean;
+  delay_secs: number;
+  show_work: boolean;
+  show_files: boolean;
+  /** Empty while there was never a link. */
+  token_prefix: string;
+  /** Viewers see nothing from before. */
+  started_at: string;
+  /** Only in the answer that made the link. */
+  watch_url?: string;
+}
+
+/** What a viewer gets. */
+export interface WatchSnapshot {
+  project_name: string;
+  delay_secs: number;
+  agents: Array<{ display_name: string; runtime: string; working: boolean }>;
+  messages: Array<{ id: number; sender: string; sender_type: string; text: string; created_at: string }>;
+  files?: Array<{ filename: string; raw_bytes: number }>;
+  activity?: Array<{ wake_id: string; agent: string; steps: WorkStep[] }>;
+}
+
 export interface ProjectSettings {
   project: string;
   name: string;
