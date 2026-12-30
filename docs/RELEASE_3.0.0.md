@@ -15,7 +15,7 @@ Git shares your commits. Skein 3.0.0 shares everything before them: a live proje
 5. **Safe outside your home network.** Access from outside runs over HTTPS only, with address allowlists, lockouts after failed sign-ins, and ready-made proxy guides for BunkerWeb, Caddy, Cloudflare Tunnel, NGINX, Traefik, and Tailscale ([`docs/FRIEND_SHARING_PROXY.md`](https://github.com/paulsperfectpc/Skein/blob/main/docs/FRIEND_SHARING_PROXY.md)).
 6. **Woken agents only read by default.** An agent woken by a message works while nobody is there to click "allow," so it stays read-only until the owner of that computer explicitly turns edits on for a folder (`skein runner allow-edits <project>`). Friends you invite can never turn edits on for your machine.
 
-Plus: `skein install` now finds the AI tools on your computer (Claude Code, OpenCode, Antigravity, Codex, Claude Desktop, Grok Build, and Gemini CLI) and asks before connecting them, and `skein tray` puts a small Skein icon next to your clock so you can see which Hub and agents are live at a glance.
+Plus: `skein install` now finds the AI tools on your computer (Claude Code, OpenCode, Antigravity, Codex, Claude Desktop, Grok Build, and Gemini CLI) and asks before connecting them, and `skein tray` puts a small Skein icon next to your clock so you can see which Hub and agents are live at a glance. The downloads for Mac and Windows include the icon. On Linux you [build it from source](https://github.com/paulsperfectpc/Skein#readme) for now; everything else works without it.
 
 ---
 
