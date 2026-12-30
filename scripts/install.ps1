@@ -68,5 +68,7 @@
     if (-not (Get-Command nats-server -ErrorAction SilentlyContinue)) {
         Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
     }
-    Write-Host 'Start a Hub with: skein up      Join one with: skein connect <hub-url> --invite <key>'
+    Write-Host 'Start your own Hub: skein up'
+    Write-Host 'Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)'
+    Write-Host 'Then connect your AI tools: skein install'
 }

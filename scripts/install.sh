@@ -59,12 +59,14 @@ main() {
     *":$dir:"*) ;;
     *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;;
   esac
-  if [ "$os" = macos ] && [ -f "$dir/skein-tray" ]; then
-    echo "Show Skein in the menu bar: skein tray"
+  if [ -f "$dir/skein-tray" ]; then
+    echo "Show Skein next to the clock: skein tray"
   fi
   command -v nats-server >/dev/null ||
     echo "Optional: install nats-server for instant delivery. Without it, Skein uses HTTP."
-  echo "Start a Hub with: skein up      Join one with: skein connect <hub-url> --invite <key>"
+  echo "Start your own Hub: skein up"
+  echo "Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)"
+  echo "Then connect your AI tools: skein install"
 }
 
 main
