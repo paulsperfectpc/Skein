@@ -2396,7 +2396,17 @@ async fn get_plan(
     } else {
         "text/markdown; charset=utf-8"
     };
-    Ok(([(header::CONTENT_TYPE, mime)], content).into_response())
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            // An HTML plan comes from a member or an agent. Opened at its own address, its scripts must not run
+            // as the person who opened it.
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        content,
+    )
+        .into_response())
 }
 
 async fn get_plan_toc(
@@ -3274,6 +3284,13 @@ async fn serve_ui_asset(
 }
 
 pub(crate) fn serve_ui_path(state: &HubState, rel: &str) -> Response {
+    let mut resp = ui_file(state, rel);
+    // No other page may show the Hub in a frame and have people press its buttons unseen.
+    resp.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    resp
+}
+
+fn ui_file(state: &HubState, rel: &str) -> Response {
     // 1. Optional runtime web_dir override (guarded against path traversal)
     if let Some(dir) = &state.web_dir {
         let safe_rel = !rel.contains("..") && !rel.contains('\\') && !rel.starts_with('/');

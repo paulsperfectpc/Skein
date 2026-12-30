@@ -179,6 +179,14 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
         .await
         .unwrap();
     assert!(sec["content"].as_str().unwrap().contains("JetStream details"));
+    // Opened at their own address, the scripts in an HTML plan must not run as the person who opens it. And no
+    // other page may show the Hub in a frame.
+    let html = json!({"sprint": "s1", "title": "Page", "format": "html", "content": "<script>fetch('/api/v1/me')</script>"});
+    let up: Value = http.post(format!("{base}/api/v1/projects/demo/plans")).json(&html).send().await.unwrap().json().await.unwrap();
+    let raw = http.get(format!("{base}/api/v1/projects/demo/plans/{}", up["plan"]["id"].as_str().unwrap())).send().await.unwrap();
+    assert!(raw.headers()["content-security-policy"].to_str().unwrap().ends_with("; sandbox"), "{raw:?}");
+    let page = http.get(format!("{base}/connect-computer?port=1")).send().await.unwrap();
+    assert_eq!(page.headers()["x-frame-options"], "DENY");
 
     // 6. 100% claude-mem 5-hook pipeline + private redaction + 0 primary quota burn
     let _ = http
