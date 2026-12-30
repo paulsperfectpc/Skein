@@ -1,6 +1,6 @@
 # Skein IDE Status-Bar Extension (`ide/vscode-skein`)
 
-Lightweight (~160-line) status-bar extension for **VS Code**, **Cursor**, **Windsurf**, and **Antigravity**.
+Lightweight (~160-line) status-bar extension for **VS Code**, **Grok Build** (formerly Cursor), **Windsurf**, and **Antigravity**.
 
 ## What It Shows
 - **Live Status-Bar Pill:** `⚡ Skein: Saved 41.2k tok · 6/12 tasks`

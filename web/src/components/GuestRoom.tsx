@@ -233,7 +233,7 @@ export function GuestConnectModal({
     <Dialog label="Connect my agent" onClose={onClose}>
       <DialogHeader
         title="Connect my agent"
-        subtitle={`Paste the prompt into Claude, Codex, Gemini or Cursor. Your agent gets the same access as you, only in ${session.project_name}.`}
+        subtitle={`Paste the prompt into Claude, Codex, Gemini or Grok Build (formerly Cursor). Your agent gets the same access as you, only in ${session.project_name}.`}
         onClose={onClose}
       />
         {blocks.map((b) => (

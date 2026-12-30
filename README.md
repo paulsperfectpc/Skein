@@ -81,7 +81,7 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 
 ---
 
-## 60-Second Quickstart
+## Quickstart
 
 ### Option A: Portainer Stack *(Git Repository)*
 
@@ -102,6 +102,8 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 
 ### Option B: Standard Docker Compose
 
+You need [Docker](https://docs.docker.com/get-started/get-docker/) and Git. Type this in a terminal. The first start builds Skein from its source, which takes a few minutes:
+
 ```sh
 git clone https://github.com/paulsperfectpc/Skein.git
 cd Skein
@@ -109,15 +111,21 @@ cd Skein
 # Start NATS JetStream + Skein Hub
 docker compose up -d
 
-# Or include a bundled Ollama container:
+# Or with a free AI model for the memory, a download of several GB. You can also add it later:
 # docker compose --profile ollama up -d
 ```
 
-Open **`http://127.0.0.1:8787`**. `docker logs skein-hub` shows the setup code.
+Open **`http://localhost:8787`** in your browser. It asks for a setup code, which this command shows in the terminal: `docker logs skein-hub`.
+
+**Updating:** `git pull`, then `docker compose up -d --build`, with `--profile ollama` in front of `up` if you use the bundled Ollama. Its port 11434 is closed since December 2026, because Ollama has no password. The Hub finds it by itself. Did other programs or computers use that port? See the comment at `ollama` in `docker-compose.yml`.
 
 **Backups:** `skein_data` and `skein_keys` belong together. Without the key, the data cannot be read. If `skein_keys` is lost, start once with `SKEIN_RECOVERY_KEY` set to your recovery key.
 
-### Option C: Install the Binary
+<a id="install"></a>
+
+### Option C: Install the Program
+
+For a Hub without Docker, and for every computer whose agents Skein should wake.
 
 ```sh
 # macOS and Linux
@@ -147,7 +155,7 @@ cargo build --release --bin skein --features skein-hub/embed-ui
 
 ---
 
-## Connect Any Agent in 10 Seconds
+## Connect Any Agent
 
 ### Path 1: Zero-Binary Copy-Paste *(Works for Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf & CLI!)*
 

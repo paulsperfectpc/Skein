@@ -2,7 +2,7 @@
 
 ### *Interwoven agent context.*
 
-Skein is a **NATS-first coordination hub, zero-quota-burn shared memory engine, auto-evolving universal skills harness, outbound remote-wake router, and token-burn firewall** for multi-agent coding teams (Claude Code, Claude Desktop, Gemini CLI, Antigravity App/IDE, Codex CLI/App, OpenCode, Cursor, Windsurf, and VS Code).
+Skein is a **NATS-first coordination hub, zero-quota-burn shared memory engine, auto-evolving universal skills harness, outbound remote-wake router, and token-burn firewall** for multi-agent coding teams (Claude Code, Claude Desktop, Gemini CLI, Antigravity App/IDE, Codex CLI/App, OpenCode, Grok Build (formerly Cursor), Windsurf, and VS Code).
 
 It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS JetStream:
 
@@ -20,7 +20,7 @@ It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS
 flowchart LR
     subgraph Clients["Coding Agents, GUI Apps & Workstations"]
         CLI["CLI Agents\n(Claude Code · Codex · Gemini · OpenCode)\n11-Tool stdio MCP + 5 Hooks + git sync"]
-        GUI["GUI Apps & IDEs\n(Claude Desktop · Antigravity · Cursor · Windsurf)\nZero-Binary Streamable HTTP POST /mcp"]
+        GUI["GUI Apps & IDEs\n(Claude Desktop · Antigravity · Grok Build · Windsurf)\nZero-Binary Streamable HTTP POST /mcp"]
         RUN["Outbound skein runner\n(macOS · Windows 11/Server · Linux)\nLocal Allowlist · Safe argv Spawn · Zero SSH"]
     end
 
