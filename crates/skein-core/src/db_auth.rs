@@ -1042,8 +1042,6 @@ impl SkeinDb {
         Ok((code, ttl_secs))
     }
 
-    /// Atomically validates and consumes a one-time computer connect code.
-    /// Returns `Ok(Ok(owner_user_id))` on success, or `Ok(Err("ERR:CODE_EXPIRED"|"ERR:CODE_INVALID"))`.
     /// It was a code for this project, and it is used up or too old. Says nothing about codes that never existed.
     pub fn is_spent_code(&self, raw_code: &str, project: &str) -> Result<bool> {
         let hash = sha256_hex(normalize_code(raw_code).as_bytes());
@@ -1058,6 +1056,8 @@ impl SkeinDb {
             .unwrap_or(false))
     }
 
+    /// Atomically validates and consumes a one-time computer connect code.
+    /// Returns `Ok(Ok(owner_user_id))` on success, or `Ok(Err("ERR:CODE_EXPIRED"|"ERR:CODE_INVALID"))`.
     /// A code only works for what it was made for: the same project, or a computer (`""`).
     pub fn consume_computer_code(&self, raw_code: &str, project: &str) -> Result<Result<String, &'static str>> {
         let norm = normalize_code(raw_code);

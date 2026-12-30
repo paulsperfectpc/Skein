@@ -74,6 +74,11 @@ async fn an_agent_cannot_write_as_a_person() {
         }
         let (_, sent) = post(&base, &agent, "/api/v1/projects/garden/send", json!({"sender": "Helper", "text": "hello", "targets": ["claude"]})).await;
         assert_eq!(sent["message"]["sender_type"], "agent", "{sent}");
+
+        let settings = format!("{base}/api/v1/projects/garden/settings");
+        let change = |key: &str| Client::new().patch(&settings).header("X-Skein-Key", key).json(&json!({"name": "Mine now"})).send();
+        assert_eq!(change(&agent).await.unwrap().status().as_u16(), 403, "settings are for people");
+        assert_eq!(change(&admin).await.unwrap().status().as_u16(), 200);
     }
 
     // `skein post --human` on the owner's computer.

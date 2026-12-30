@@ -2949,6 +2949,9 @@ async fn update_project_settings(
     let path = format!("/api/v1/projects/{project}/settings");
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::PATCH, &path, &body_bytes, Some(&project), false)?;
+    if ctx.device_fp.starts_with(skein_core::security::AGENT_KEY) {
+        return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "an agent cannot change the settings of its project, ask the user"));
+    }
 
     let token_ref_override = if let Some(tok) = &req.github_token {
         state.db.save_github_token(&state.master_key, &project, tok).map_err(err_500)?;
