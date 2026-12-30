@@ -13,7 +13,7 @@ All `v1.0.0` and `v2.0.0` endpoints, schemas, and invariants remain **100% backw
 | Hub HTTP / WS / UI / Streamable HTTP `/mcp` Address | `0.0.0.0:8787` | `SKEIN_HTTP_ADDR` |
 | NATS Broker URL | `nats://127.0.0.1:4222` | `SKEIN_NATS_URL` |
 | Local Telemetry WS/HTTP (IDE Widget) | `127.0.0.1:8788` (or Hub `/ws` & `/api/v1/metrics`) | `SKEIN_TELEMETRY_ADDR` |
-| Hub Data Directory | `~/.skein/hub` | `SKEIN_DATA_DIR` |
+| Hub Data Directory | `~/.skein/hub`, or `hub` in `SKEIN_HOME` when that is set | `SKEIN_DATA_DIR` |
 | Dedicated Scratch Workspace Dir | `<data_dir>/scratch` (`/var/lib/skein/scratch` in Docker) | `SKEIN_SCRATCH_DIR` |
 | Flexible Scratch Pool Quota | **`2 GiB`** (`2147483648` bytes) | `SKEIN_SCRATCH_MAX_SIZE` |
 | Largest Single File | **`100 MB`** (`100000000` bytes) | `SKEIN_SCRATCH_MAX_FILE_SIZE` |

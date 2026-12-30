@@ -3210,14 +3210,14 @@ mod tests {
         std::fs::write(dir.join(format!("opencode{cmd_ext}")), b"").unwrap();
         std::fs::write(dir.join(format!("grok{ext}")), b"").unwrap();
 
-        let detected = detect_installed_agents_in_paths(&[dir.clone()]);
+        let detected = detect_installed_agents_in_paths(std::slice::from_ref(&dir));
         assert_eq!(detected, vec!["claude", "opencode", "cursor"]);
         assert!(!detected.contains(&"codex".to_string()));
         assert!(!detected.contains(&"gemini".to_string()));
 
         let empty = std::env::temp_dir().join(format!("skein_detect_empty_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(detect_installed_agents_in_paths(&[empty.clone()]).is_empty());
+        assert!(detect_installed_agents_in_paths(std::slice::from_ref(&empty)).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&empty);

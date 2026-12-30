@@ -105,7 +105,11 @@ fn windows_task_xml(s: &ServiceSpec) -> String {
         .env
         .iter()
         .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| format!("$env:{k}={}; ", ps(v)))
+        .map(|(k, v)| match *k {
+            // What is installed later is only in the PATH of that day.
+            "PATH" => format!("$env:PATH+={}; ", ps(&format!(";{v}"))),
+            k => format!("$env:{k}={}; ", ps(v)),
+        })
         .collect();
     // PowerShell only hides the console window, which would otherwise stay open all day.
     let args = format!(
@@ -226,9 +230,8 @@ pub fn stop() -> Result<()> {
             let _ = run("schtasks", &["/End", "/TN", &windows_task()]);
             // Ending the task ends the PowerShell around the worker, not always the worker itself.
             if let Some(pid) = worker_pid {
-                let _ = run("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
-            } else if let Ok(exe) = std::env::current_exe() {
-                kill_windows_runner_fallback(&exe);
+                // Windows gives numbers out again, so an old one may be somebody else's program by now.
+                let _ = run("taskkill", &["/T", "/F", "/FI", &format!("PID eq {pid}"), "/FI", "IMAGENAME eq skein.exe"]);
             }
             forget_worker_state();
             Ok(())
@@ -336,20 +339,6 @@ pub fn worker_state() -> Option<WorkerState> {
 fn raw_worker_pid() -> Option<u32> {
     let state: WorkerState = serde_json::from_slice(&std::fs::read(worker_state_path()).ok()?).ok()?;
     (state.pid > 0).then_some(state.pid)
-}
-
-/// Last-resort Windows cleanup if `stop()` runs before `worker.json` was written.
-fn kill_windows_runner_fallback(exe: &Path) {
-    let esc = exe.display().to_string().replace('\'', "''");
-    let me = std::process::id();
-    let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name='skein.exe'\" -ErrorAction SilentlyContinue | \
-         Where-Object {{ $_.ProcessId -ne {me} -and $_.ExecutablePath -eq '{esc}' -and $_.CommandLine -like '*runner start*' }} | \
-         ForEach-Object {{ taskkill /T /F /PID $_.ProcessId | Out-Null }}"
-    );
-    let _ = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .output();
 }
 
 /// An app on this computer that is connected through `skein mcp`.
@@ -627,7 +616,7 @@ mod tests {
         let task = windows_task_xml(&spec());
         assert!(task.contains("<UserId>PC\\Sam &amp; Co</UserId>"));
         assert!(task.contains("InteractiveToken") && task.contains("LogonTrigger"));
-        assert!(task.contains("$env:PATH='/a b/bin:/usr/bin'; "), "{task}");
+        assert!(task.contains("$env:PATH+=';/a b/bin:/usr/bin'; "), "{task}");
         assert!(task.contains("&amp; '/opt/A &amp; B/100%/skein' runner start --config '/home/o''neil/$x/runner.toml'&quot;"), "{task}");
     }
 

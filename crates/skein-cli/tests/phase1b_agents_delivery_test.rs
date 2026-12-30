@@ -136,9 +136,9 @@ async fn phase1b_two_agents_heartbeat_everyone_send_resume_single_reply_and_dura
         .unwrap();
     gemini_in.flush().await.unwrap();
 
-    // Poll roster until BOTH distinct agents show as awake
+    // Poll roster until BOTH distinct agents show as awake. macOS checks a new program first, which can take seconds.
     let mut both_awake = false;
-    for _ in 0..30 {
+    for _ in 0..150 {
         let roster: Value = http
             .get(format!("{base}/api/v1/projects/{project}/agents"))
             .header("X-Skein-Key", &admin_key)

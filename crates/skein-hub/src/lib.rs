@@ -274,6 +274,15 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
 pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     let data_dir = cfg.resolved_data_dir();
     let scratch_dir = cfg.resolved_scratch_dir();
+    // The data used to be in ~/.skein/hub, also with a SKEIN_HOME.
+    let before = skein_core::config::expand_tilde(&cfg.hub.data_dir);
+    if before != data_dir && !data_dir.exists() && before.exists() {
+        warn!(
+            "This Hub starts empty in {}, because SKEIN_HOME is set. Another one is in {}. To go on with that one, set SKEIN_DATA_DIR to it.",
+            data_dir.display(),
+            before.display()
+        );
+    }
     std::fs::create_dir_all(&data_dir)?;
     std::fs::create_dir_all(&scratch_dir)?;
 
