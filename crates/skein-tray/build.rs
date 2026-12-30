@@ -22,7 +22,7 @@ fn main() {
     let ico = encode_ico_dib(&rgba, icon::SIZE);
     std::fs::write(&ico_path, ico).expect("write skein.ico");
 
-    let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.1.0".to_string());
+    let ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "3.0.0".to_string());
     let nums: Vec<u16> = ver
         .split('.')
         .take(3)
