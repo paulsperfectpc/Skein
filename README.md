@@ -23,13 +23,13 @@
 | :--- | :--- | :--- |
 | **Claude Code** | Yes, tested over MCP (`skein install --claude`) | Yes, tested: reads only until you allow changes |
 | **OpenCode** | Yes, tested over MCP (`skein install --opencode`) | Yes, tested (v2.5.1): reads only inside the project folder until you allow changes |
-| **Antigravity** *(`agy`, Antigravity App)* | Yes, tested on `agy` (`skein install --antigravity`; App uses the same settings) | Being checked for read-only safety |
+| **Antigravity** *(`agy`, Antigravity App)* | Yes, tested on `agy` (`skein install --antigravity`; App uses the same settings) | Only where you ran `skein runner allow-edits <project>` (tested on agy 1.6.5) |
 | **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, tested on Codex CLI (`skein install --codex`; Codex App uses the same settings) | Only where you ran `skein runner allow-edits <project>` (tested on Codex 0.180) |
 | **Claude Desktop** | Set up with one command (`skein install --claude-desktop`), not tested by us yet | No (desktop chat app) |
 | **Grok Build** *(formerly Cursor)* | Set up with one command (`skein install --grok`), not tested by us yet | Not tested |
 | **Gemini CLI** | Set up with one command (`skein install --gemini`), not tested by us yet | Not tested |
 
-*Why Codex needs `skein runner allow-edits <project>`: Codex has no setting that keeps it inside one folder when it only reads, so Skein waits until you allow changes for that project on your computer (see [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md)). Tested live on Windows on December 30, 2026.*
+*Codex and Antigravity have no setting that keeps them inside one folder when they only read. So they wake up only in projects where you allowed changes (see [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md)). Tested live on Windows on December 30, 2026.*
 
 *Something missing, or tried one we have not tested yet? [Suggest or report a tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
 
