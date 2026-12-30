@@ -1240,21 +1240,40 @@ fn kill_process_group_sync(pid: u32) {
 }
 
 /// Start options that hold an agent to reading, or let it change files (tested: Claude Code 2.1.358, agy 1.6.5).
+/// For Claude reading mode: `--setting-sources user` ignores project `.claude/settings.json` hooks and
+/// `.mcp.json` servers while keeping user-level hooks (such as Skein's), and `--add-dir <project_dir>`
+/// paired with `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1` keeps project `CLAUDE.md` (and `@` imports)
+/// loaded without opening reads outside `<project_dir>`.
 /// Note: Antigravity `agy` has `read_only_tested = false` in both stream and one-shot candidates
 /// because `search_web` cannot be disabled via CLI `--settings`, temp/config folders remain readable
 /// outside the project, and workspace `.agents/hooks.json` still runs; the hardened `--settings` below
 /// is kept as defense-in-depth when `can_edit == false`.
-fn edit_args(agent_family: &str, can_edit: bool) -> Vec<String> {
-    let args: &[&str] = match (agent_family, can_edit) {
-        ("claude", true) => &["--permission-mode", "acceptEdits"],
-        ("claude", false) => &["--permission-mode", "default", "--disallowedTools=Write,Edit,NotebookEdit"],
-        ("gemini", false) => &[
-            "--settings",
-            r#"{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#,
+fn edit_args(agent_family: &str, can_edit: bool, project_dir: &Path) -> Vec<String> {
+    match (agent_family, can_edit) {
+        ("claude", true) => vec!["--permission-mode".to_string(), "acceptEdits".to_string()],
+        ("claude", false) => vec![
+            "--permission-mode".to_string(),
+            "default".to_string(),
+            "--disallowedTools=Write,Edit,NotebookEdit".to_string(),
+            "--setting-sources".to_string(),
+            "user".to_string(),
+            "--add-dir".to_string(),
+            project_dir.display().to_string(),
         ],
-        _ => &[],
-    };
-    args.iter().map(|a| a.to_string()).collect()
+        ("gemini", false) => vec![
+            "--settings".to_string(),
+            r#"{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#.to_string(),
+        ],
+        _ => vec![],
+    }
+}
+
+fn claude_read_only_env(can_edit: bool) -> Vec<(&'static str, &'static str)> {
+    if can_edit {
+        vec![]
+    } else {
+        vec![("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1262,6 +1281,7 @@ struct StreamCandidate {
     bin: &'static str,
     protocol: StreamProtocol,
     args: Vec<String>,
+    extra_env: Vec<(&'static str, &'static str)>,
     /// Only true for binaries whose read-only boundary (edits, commands, outside reads,
     /// web search/fetch, MCP) has been live-tested and closed via CLI flags.
     read_only_tested: bool,
@@ -1280,6 +1300,7 @@ fn stream_candidate_binaries(
     resume_session_id: &str,
     fork_session: bool,
     can_edit: bool,
+    project_dir: &Path,
 ) -> Vec<StreamCandidate> {
     let sid = resume_session_id.trim();
     match agent_family {
@@ -1294,7 +1315,7 @@ fn stream_candidate_binaries(
                 "--settings".to_string(),
                 r#"{"showThinkingSummaries":true}"#.to_string(),
             ];
-            args.extend(edit_args(agent_family, can_edit));
+            args.extend(edit_args(agent_family, can_edit, project_dir));
             if !sid.is_empty() {
                 args.push("--resume".to_string());
                 args.push(sid.to_string());
@@ -1302,10 +1323,12 @@ fn stream_candidate_binaries(
                     args.push("--fork-session".to_string());
                 }
             }
+            let extra_env = claude_read_only_env(can_edit);
             let mk = |bin: &'static str| StreamCandidate {
                 bin,
                 protocol: StreamProtocol::Claude,
                 args: args.clone(),
+                extra_env: extra_env.clone(),
                 read_only_tested: true,
             };
             #[cfg(target_os = "windows")]
@@ -1332,7 +1355,7 @@ fn stream_candidate_binaries(
                 "--output-format".to_string(),
                 "stream-json".to_string(),
             ];
-            args.extend(edit_args(agent_family, can_edit));
+            args.extend(edit_args(agent_family, can_edit, project_dir));
             if !sid.is_empty() && !fork_session {
                 args.push("--conversation".to_string());
                 args.push(sid.to_string());
@@ -1341,6 +1364,7 @@ fn stream_candidate_binaries(
                 bin,
                 protocol: StreamProtocol::Agy,
                 args: args.clone(),
+                extra_env: vec![],
                 read_only_tested: false,
             };
             #[cfg(target_os = "windows")]
@@ -1646,12 +1670,13 @@ fn candidate_binaries(
     wake: &WakeRequest,
     prompt_arg: &str,
     can_edit: bool,
+    project_dir: &Path,
 ) -> Vec<OneshotCandidate> {
     let family = normalize_agent_family(agent_family);
     let sid = wake.resume_session_id.trim();
     match family.as_str() {
         "claude" => {
-            let mut args = edit_args("claude", can_edit);
+            let mut args = edit_args("claude", can_edit, project_dir);
             if !sid.is_empty() {
                 args.push("--resume".to_string());
                 args.push(sid.to_string());
@@ -1664,14 +1689,14 @@ fn candidate_binaries(
             expand_platform_bins(
                 ("claude", "claude.exe", "claude.cmd"),
                 args,
-                vec![],
+                claude_read_only_env(can_edit),
                 None,
                 OneshotProtocol::Plain,
                 true,
             )
         }
         "gemini" => {
-            let mut agy_args = edit_args("gemini", can_edit);
+            let mut agy_args = edit_args("gemini", can_edit, project_dir);
             if !sid.is_empty() && !wake.fork_session {
                 agy_args.push("--conversation".to_string());
                 agy_args.push(sid.to_string());
@@ -2034,7 +2059,7 @@ async fn spawn_warm_session(
     fork_session: bool,
 ) -> std::result::Result<Option<WarmSession>, String> {
     let can_edit = rt.can_edit(&key);
-    let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit);
+    let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit, dir);
     for cand in candidates {
         let bin = cand.bin;
         let protocol = cand.protocol;
@@ -2056,6 +2081,9 @@ async fn spawn_warm_session(
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (ek, ev) in &cand.extra_env {
+            cmd.env(ek, ev);
+        }
         configure_process_group(&mut cmd);
 
         match cmd.spawn() {
@@ -2505,7 +2533,7 @@ async fn run_oneshot_turn(
     let inactivity = Duration::from_secs(rt.cfg.effective_inactivity_secs());
     let can_edit = rt.can_edit(key);
     let prompt_arg = build_wake_prompt(wake, include_handoff, can_edit);
-    let candidates = candidate_binaries(agent_family, wake, &prompt_arg, can_edit);
+    let candidates = candidate_binaries(agent_family, wake, &prompt_arg, can_edit, dir);
 
     for cand in candidates {
         let bin = cand.bin;
@@ -3642,8 +3670,9 @@ mod tests {
 
     #[test]
     fn candidate_binaries_supports_agy_conversation_resume_and_claude_fork_session() {
+        let pdir = Path::new("/ws/safe-app");
         // Stream-json args for Claude & agy
-        let s_claude = stream_candidate_binaries("claude", "sess-1", false, true);
+        let s_claude = stream_candidate_binaries("claude", "sess-1", false, true, pdir);
         assert_eq!(
             s_claude[0].args,
             vec![
@@ -3662,10 +3691,40 @@ mod tests {
             ]
         );
         assert!(s_claude[0].read_only_tested);
-        let s_claude_fork = stream_candidate_binaries("claude", "sess-1", true, true);
+        assert!(s_claude[0].extra_env.is_empty());
+        let s_claude_fork = stream_candidate_binaries("claude", "sess-1", true, true, pdir);
         assert!(s_claude_fork[0].args.contains(&"--fork-session".to_string()));
 
-        let s_agy = stream_candidate_binaries("gemini", "conv-99", false, true);
+        // Claude reading mode skips project hooks/MCP (`--setting-sources user`) while keeping CLAUDE.md via `--add-dir`
+        let s_claude_ro = stream_candidate_binaries("claude", "sess-1", false, false, pdir);
+        assert_eq!(
+            s_claude_ro[0].args,
+            vec![
+                "-p",
+                "--verbose",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--settings",
+                r#"{"showThinkingSummaries":true}"#,
+                "--permission-mode",
+                "default",
+                "--disallowedTools=Write,Edit,NotebookEdit",
+                "--setting-sources",
+                "user",
+                "--add-dir",
+                "/ws/safe-app",
+                "--resume",
+                "sess-1"
+            ]
+        );
+        assert_eq!(
+            s_claude_ro[0].extra_env,
+            vec![("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")]
+        );
+
+        let s_agy = stream_candidate_binaries("gemini", "conv-99", false, true, pdir);
         assert_eq!(
             s_agy[0].args,
             vec![
@@ -3682,21 +3741,44 @@ mod tests {
             "agy cannot close search_web / outside temp reads / workspace hooks via CLI settings"
         );
         // Non-Claude with fork_session=true omits --conversation (fresh conversation!)
-        let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true, true);
+        let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true, true, pdir);
         assert!(!s_agy_fork[0].args.contains(&"--conversation".to_string()));
 
         // One-shot fallback args for Claude, agy, gemini CLI, codex, opencode, and grok/cursor
-        let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", true);
+        let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", true, pdir);
         assert_eq!(c_normal[0].args, vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "-p", "hello"]);
+        assert!(c_normal[0].extra_env.is_empty());
         assert!(c_normal[0].read_only_tested);
 
-        let c_fork = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", true), "hello", true);
+        let c_ro = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", false, pdir);
+        assert_eq!(
+            c_ro[0].args,
+            vec![
+                "--permission-mode",
+                "default",
+                "--disallowedTools=Write,Edit,NotebookEdit",
+                "--setting-sources",
+                "user",
+                "--add-dir",
+                "/ws/safe-app",
+                "--resume",
+                "sess-1",
+                "-p",
+                "hello"
+            ]
+        );
+        assert_eq!(
+            c_ro[0].extra_env,
+            vec![("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")]
+        );
+
+        let c_fork = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", true), "hello", true, pdir);
         assert_eq!(
             c_fork[0].args,
             vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "--fork-session", "-p", "hello"]
         );
 
-        let g_normal = candidate_binaries("gemini", &mk_wake("safe-app", "gemini", "conv-99", false), "hello", true);
+        let g_normal = candidate_binaries("gemini", &mk_wake("safe-app", "gemini", "conv-99", false), "hello", true, pdir);
         let agy_entry = g_normal.iter().find(|c| c.bin.starts_with("agy")).unwrap();
         let gem_entry = g_normal.iter().find(|c| c.bin.starts_with("gemini")).unwrap();
         assert_eq!(agy_entry.args, vec!["--conversation", "conv-99", "-p", "hello"]);
@@ -3704,7 +3786,7 @@ mod tests {
         assert_eq!(gem_entry.args, vec!["-p", "hello"]);
         assert!(!gem_entry.read_only_tested);
 
-        let x_fresh_ro = candidate_binaries("codex", &mk_wake("safe-app", "codex", "", false), "hello", false);
+        let x_fresh_ro = candidate_binaries("codex", &mk_wake("safe-app", "codex", "", false), "hello", false, pdir);
         assert_eq!(
             x_fresh_ro[0].args,
             vec![
@@ -3724,7 +3806,7 @@ mod tests {
         assert_eq!(x_fresh_ro[0].protocol, OneshotProtocol::Codex);
         assert!(!x_fresh_ro[0].read_only_tested, "Codex can read outside workspace / call MCP outside sandbox");
 
-        let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello", true);
+        let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello", true, pdir);
         assert_eq!(
             x_normal[0].args,
             vec![
@@ -3742,7 +3824,7 @@ mod tests {
                 "-"
             ]
         );
-        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello", false);
+        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello", false, pdir);
         assert_eq!(
             x_fork[0].args,
             vec![
@@ -3763,7 +3845,7 @@ mod tests {
             ]
         );
 
-        let oc_ro = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "ses_1", true), "hello", false);
+        let oc_ro = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "ses_1", true), "hello", false, pdir);
         assert_eq!(
             oc_ro[0].args,
             vec![
@@ -3793,7 +3875,7 @@ mod tests {
         assert_eq!(oc_ro[0].protocol, OneshotProtocol::OpenCode);
         assert!(oc_ro[0].read_only_tested);
 
-        let oc_rw = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "", false), "hello", true);
+        let oc_rw = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "", false), "hello", true, pdir);
         assert_eq!(
             oc_rw[0].args,
             vec!["run", "--standalone", "--format", "json", "--thinking", "--agent", "build"]
@@ -3801,7 +3883,7 @@ mod tests {
         assert!(!oc_rw[0].args.contains(&"--auto".to_string()));
         assert!(oc_rw[0].extra_env.is_empty());
 
-        let grok_rw = candidate_binaries("grok", &mk_wake("safe-app", "grok", "g-1", false), "hello", true);
+        let grok_rw = candidate_binaries("grok", &mk_wake("safe-app", "grok", "g-1", false), "hello", true, pdir);
         let grok_entry = grok_rw.iter().find(|c| c.bin.starts_with("grok")).unwrap();
         let cur_entry = grok_rw.iter().find(|c| c.bin.starts_with("cursor-agent")).unwrap();
         assert_eq!(grok_entry.args, vec!["-p", "--output-format", "streaming-json", "-r", "g-1", "hello"]);
@@ -3810,7 +3892,7 @@ mod tests {
         assert!(!cur_entry.args.contains(&"--force".to_string()));
         assert!(!cur_entry.read_only_tested);
 
-        let grok_ro = candidate_binaries("cursor", &mk_wake("safe-app", "cursor", "", false), "hello", false);
+        let grok_ro = candidate_binaries("cursor", &mk_wake("safe-app", "cursor", "", false), "hello", false, pdir);
         assert!(grok_ro[0].args.contains(&"--sandbox".to_string()));
         assert!(grok_ro[0].args.contains(&"read-only".to_string()));
         assert!(!grok_ro[0].read_only_tested);
@@ -3962,10 +4044,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!rt.can_edit(&key("game", "host")), "no settings file, no changes");
 
-        let claude = &stream_candidate_binaries("claude", "", false, false)[0];
+        let claude = &stream_candidate_binaries("claude", "", false, false, &dir)[0];
         assert!(claude.read_only_tested);
         assert!(claude.args.contains(&"--disallowedTools=Write,Edit,NotebookEdit".to_string()));
-        let agy = &stream_candidate_binaries("gemini", "", false, false)[0];
+        assert!(claude.args.contains(&"--setting-sources".to_string()));
+        assert!(claude.args.contains(&"user".to_string()));
+        assert!(claude.args.contains(&"--add-dir".to_string()));
+        assert!(claude.args.contains(&dir.display().to_string()));
+        assert_eq!(
+            claude.extra_env,
+            vec![("CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD", "1")]
+        );
+        let agy = &stream_candidate_binaries("gemini", "", false, false, &dir)[0];
         assert!(!agy.read_only_tested);
         assert!(agy
             .args
@@ -4009,7 +4099,7 @@ mod tests {
             false,
         )
         .await;
-        let agy_present = stream_candidate_binaries("gemini", "", false, false)
+        let agy_present = stream_candidate_binaries("gemini", "", false, false, &dir)
             .iter()
             .any(|c| is_binary_installed(c.bin));
         if agy_present {

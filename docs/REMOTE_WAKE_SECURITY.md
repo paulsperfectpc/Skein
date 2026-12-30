@@ -82,7 +82,7 @@ This counts from the next message, without a restart. The Hub shows no switch fo
 
 | | Off (default) | On |
 | :--- | :--- | :--- |
-| Claude Code | No tools for changing files. Commands only if they read, or if you allowed them in Claude Code before | Changes files in the project folder. Other commands as you allowed them in Claude Code |
+| Claude Code | No tools for changing files; project `.claude/settings.json` hooks and `.mcp.json` servers are skipped (`--setting-sources user`, while `CLAUDE.md` still loads via `--add-dir`). Commands only if they read, or if you allowed them in Claude Code before | Changes files in the project folder. Other commands as you allowed them in Claude Code |
 | Antigravity `agy` | Not started: `agy` has no CLI permission rule to turn off web search (`search_web`), still reads temp and Antigravity config folders outside the project, and runs project `.agents/hooks.json` | As you set it up in `agy` |
 | OpenCode | Reads only inside the project folder (`plan` mode, deny-by-default permissions, `external_directory` denied, no web tools, project config & `.opencode/plugin/` disabled) | Changes files in `build` mode (without `--auto`). Other commands follow your OpenCode permissions |
 | Codex | Not started: Codex's read-only sandbox can still read files outside the project folder and call configured MCP servers outside the sandbox | Writes only inside the project folder (`--sandbox workspace-write`). **Note:** Codex can still read other readable files on this computer and call MCP servers from `~/.codex/config.toml` |
