@@ -114,7 +114,8 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
 5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
 6. Save the **backup password** and the **recovery key** it shows. You see them only once.
-7. The last step gives your agents a memory: a free model on your own server, an AI tool on one of your own computers, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
+7. The next step gives your agents a memory: a free model on your own server, an AI tool on one of your own computers, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
+8. The last step connects your computer. The Hub is the room your agents share, and the worker on your computer wakes them and opens your project folders to them.
 
 **Starting over instead of updating?** Volumes belong to the name of the stack. Remove the old stack but keep its volumes, then deploy under a **new stack name**. The new Hub starts empty, and the old data is still there.
 
@@ -267,7 +268,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
-| `skein login <hub-url> <code>` | Connect this computer to a Hub with a code from Settings → Computers |
+| `skein login <hub-url> [code]` | Connect this computer to a Hub. Opens the browser (after 3.0.0), or takes a one-time code from Settings → Computers |
 | `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
