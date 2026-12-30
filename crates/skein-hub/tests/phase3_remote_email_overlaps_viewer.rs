@@ -13,6 +13,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as TMsg};
 
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 /// Minimal real TCP SMTP sink capturing received email payloads for deterministic offline E2E testing.
@@ -69,7 +70,7 @@ async fn spawn_mock_smtp() -> (u16, Arc<Mutex<Vec<String>>>) {
 
 #[tokio::test]
 async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
-    let tmp = std::env::temp_dir().join(format!("skein_p3_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("p3_e2e");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false; // ZERO NATS! Proves remote runner WS works standalone!
@@ -458,5 +459,4 @@ async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
     assert!(msg_txt.contains("~/game/main.rs"), "path not scrubbed: {msg_txt}");
     assert!(!msg_txt.contains("streamer1"));
 
-    let _ = std::fs::remove_dir_all(&tmp);
 }

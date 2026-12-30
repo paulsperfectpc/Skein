@@ -3231,6 +3231,7 @@ fn migrate_plaintext_file_to_sqlcipher(path: &Path, key_hex: &str) -> Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn task_cas_revision_and_memory_fts_work() {
@@ -3375,7 +3376,7 @@ mod tests {
 
     #[test]
     fn sqlcipher_encrypts_full_db_preserves_fts5_migrates_plaintext_and_refuses_wrong_key() {
-        let tmp = std::env::temp_dir().join(format!("skein_sqlcipher_t_{}", uuid::Uuid::new_v4()));
+        let tmp = TestDir::new("sqlcipher_t");
         std::fs::create_dir_all(&tmp).unwrap();
         let db_path = tmp.join("skein.sqlite3");
         let canary = "ultra-secret-canary-phrase-99421";
@@ -3461,6 +3462,5 @@ mod tests {
         let reopened = SkeinDb::open_encrypted(&db_path, &master).unwrap();
         assert_eq!(reopened.list_messages("demo", Some("s1"), 0, None, 20).unwrap().len(), 1);
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

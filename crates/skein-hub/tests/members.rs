@@ -8,6 +8,7 @@ use skein_core::{
     auth::hash_password,
     config::{SecurityMode, SkeinConfig},
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -61,7 +62,7 @@ impl Live {
 
 #[tokio::test]
 async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
-    let tmp = std::env::temp_dir().join(format!("skein_members_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("members");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -262,12 +263,11 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     }
     let ends = async { while let Some(Ok(_)) = live.0.next().await {} };
     tokio::time::timeout(Duration::from_secs(2), ends).await.expect("the live connection ends with the person");
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
 async fn the_owner_cannot_lock_themselves_out() {
-    let tmp = std::env::temp_dir().join(format!("skein_lockout_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("lockout");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -337,13 +337,12 @@ async fn the_owner_cannot_lock_themselves_out() {
     // "Only admins" means a signed-in admin. With just a key, nobody could switch it off again.
     let r = call("PATCH", access, json!({"access_mode": "paused"})).await;
     assert_eq!((r.0, r.1["code"].as_str()), (400, Some("ERR:LOCKOUT_GUARD")));
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 /// The owner keeps working, everyone else is out at once: friends, keys, and what is already connected.
 #[tokio::test]
 async fn only_admins_shuts_everyone_else_out() {
-    let tmp = std::env::temp_dir().join(format!("skein_only_admins_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("only_admins");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -402,14 +401,13 @@ async fn only_admins_shuts_everyone_else_out() {
     for (who, caller) in others {
         assert_eq!(caller.get(board).await.0, 200, "{who} after");
     }
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 /// An agent job can wait for a computer. By then, who asked may be gone, and the computer may be
 /// one that nobody meant.
 #[tokio::test]
 async fn waiting_jobs_only_go_where_they_were_meant_to() {
-    let tmp = std::env::temp_dir().join(format!("skein_waiting_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("waiting");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -484,5 +482,4 @@ async fn waiting_jobs_only_go_where_they_were_meant_to() {
     let path = format!("/api/v1/computers/{}", laptop["computer_id"].as_str().unwrap());
     assert_eq!(sam.call("DELETE", &path, Value::Null).await.0, StatusCode::NO_CONTENT);
     assert_eq!(online(owner.get("/api/v1/projects/garden/runners").await.1), 1);
-    let _ = std::fs::remove_dir_all(tmp);
 }

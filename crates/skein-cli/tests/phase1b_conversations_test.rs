@@ -18,6 +18,7 @@
 async fn phase1b_conversations_stay_open_e2e() {
     use serde_json::{json, Value};
     use skein_core::config::SkeinConfig;
+    use skein_core::test_dir::TestDir;
     use skein_hub::start_hub;
     use std::net::TcpListener;
     use std::os::unix::fs::PermissionsExt;
@@ -39,7 +40,7 @@ async fn phase1b_conversations_stay_open_e2e() {
         unsafe { kill(pid, 0) == 0 }
     }
 
-    let tmp = std::env::temp_dir().join(format!("skein_conv_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("conv_e2e");
     let hub_dir = tmp.join("hub");
     let home_dir = tmp.join("home");
     let proj_dir = tmp.join("workspace");
@@ -1302,5 +1303,4 @@ for raw in sys.stdin:
     let _ = runner_proc.kill().await;
     hub.server_task.abort();
     drop(hub.sidecar);
-    let _ = std::fs::remove_dir_all(&tmp);
 }

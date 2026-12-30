@@ -1,5 +1,6 @@
 use serde_json::Value;
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 use std::path::Path;
 use std::process::Stdio;
@@ -20,7 +21,7 @@ async fn skein(home: &Path, args: &[&str]) -> (bool, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn invite_create_join_list_and_revoke() {
-    let dir = std::env::temp_dir().join(format!("skein_cli_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("cli");
     let mut cfg = SkeinConfig::default();
     cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".into();
@@ -68,7 +69,6 @@ async fn invite_create_join_list_and_revoke() {
     assert!(ok, "{out}");
     let (ok, out) = skein(&guest, &["sync"]).await;
     assert!(!ok && out.contains("401"), "{out}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 async fn start(dir: &Path) -> (skein_hub::RunningHub, String) {
@@ -100,7 +100,7 @@ async fn prompt(home: &Path, session: &str, folder: &Path, text: &str) {
 /// One computer, our own Hub and a friend's. Neither may see what belongs to the other.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_hubs_on_one_computer_stay_apart() {
-    let dir = std::env::temp_dir().join(format!("skein_login_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("login");
     let (ours, our_url) = start(&dir.join("ours")).await;
     let (theirs, their_url) = start(&dir.join("theirs")).await;
     let (home, garden, private) = (dir.join("home"), dir.join("garden"), dir.join("private"));
@@ -189,13 +189,12 @@ async fn two_hubs_on_one_computer_stay_apart() {
     // The same Hub again, for instance with a new key: the folders stay.
     login(&ours, &our_url, &alex.id).await;
     assert!(files(&home).contains("projects.garden") && std::fs::read_dir(home.join("hubs")).unwrap().next().is_none());
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// A worker that was set up by hand for another address does not bring its folders along.
 #[tokio::test(flavor = "multi_thread")]
 async fn login_to_another_hub_leaves_nothing_of_the_old_one() {
-    let dir = std::env::temp_dir().join(format!("skein_login_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("login");
     let (hub, url) = start(&dir.join("hub")).await;
     let owner = hub.state.db.create_owner_and_backup_users("Alex", "x", "x").unwrap();
     let home = dir.join("home");
@@ -221,5 +220,4 @@ async fn login_to_another_hub_leaves_nothing_of_the_old_one() {
     assert!(ok, "{out}");
     let (out, saved) = login().await;
     assert!(!out.contains("was connected to") && saved.contains("projects.garden"), "{out} {saved}");
-    let _ = std::fs::remove_dir_all(dir);
 }

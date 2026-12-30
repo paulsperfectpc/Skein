@@ -3,19 +3,20 @@
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 struct Hub {
     hub: RunningHub,
     base: String,
-    dir: PathBuf,
+    dir: TestDir,
     http: reqwest::Client,
 }
 
-async fn hub_at(dir: PathBuf, mode: SecurityMode) -> Hub {
+async fn hub_at(dir: TestDir, mode: SecurityMode) -> Hub {
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -29,7 +30,7 @@ async fn hub_at(dir: PathBuf, mode: SecurityMode) -> Hub {
 }
 
 async fn new_hub(mode: SecurityMode) -> Hub {
-    hub_at(std::env::temp_dir().join(format!("skein_v21_{}", uuid::Uuid::new_v4())), mode).await
+    hub_at(TestDir::new("v21"), mode).await
 }
 
 impl Hub {

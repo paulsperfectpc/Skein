@@ -693,9 +693,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_accepts_the_launch_agent() {
-        let f = std::env::temp_dir().join(format!("skein-{}.plist", uuid::Uuid::new_v4()));
+        let dir = skein_core::test_dir::TestDir::made("plist");
+        let f = dir.join("skein.plist");
         std::fs::write(&f, launchd_plist(&spec())).unwrap();
         run("plutil", &["-lint", &f.display().to_string()]).unwrap();
-        let _ = std::fs::remove_file(f);
     }
 }

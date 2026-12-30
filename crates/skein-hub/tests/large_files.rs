@@ -6,6 +6,7 @@ use skein_core::{
     config::{SecurityMode, SkeinConfig},
     security::sign_hmac_request,
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -16,10 +17,11 @@ const FILES: &str = "/api/v1/projects/ferry/scratch";
 struct Hub {
     hub: RunningHub,
     base: String,
+    _dir: TestDir,
 }
 
 async fn hub(change: impl FnOnce(&mut SkeinConfig)) -> Hub {
-    let dir = std::env::temp_dir().join(format!("skein_files_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("files");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -31,7 +33,7 @@ async fn hub(change: impl FnOnce(&mut SkeinConfig)) -> Hub {
     cfg.security.mode = SecurityMode::Strict;
     change(&mut cfg);
     let hub = start_hub(cfg).await.unwrap();
-    Hub { base: format!("http://{}", hub.addr), hub }
+    Hub { base: format!("http://{}", hub.addr), hub, _dir: dir }
 }
 
 /// Bytes that do not get smaller when they are packed.

@@ -750,6 +750,7 @@ impl SkeinDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use crate::config::WireTier;
 
     const OLD: [u8; 32] = [1; 32];
@@ -757,10 +758,8 @@ mod tests {
     const PASSWORD: &str = "a long enough password";
     const ROOM: Room = Room { max_file: 1_000_000, all_files: 10_000_000 };
 
-    fn dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("skein_backup_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn dir() -> TestDir {
+        TestDir::made("backup")
     }
 
     fn tables(conn: &Connection) -> Vec<String> {
@@ -866,7 +865,8 @@ mod tests {
     const FILES: Room = Room { max_file: 2_000_000, ..ROOM };
 
     fn read(file: &[u8], password: &str, room: Room, piece: usize) -> Result<(SkeinDb, Vec<String>)> {
-        let path = dir().join("new.sqlite3");
+        let folder = dir();
+        let path = folder.join("new.sqlite3");
         let mut stored = Vec::new();
         let mut restore = Restore::new(password, &path, &NEW, room)?;
         for part in file.chunks(piece) {
@@ -887,7 +887,8 @@ mod tests {
 
     #[test]
     fn no_table_is_forgotten() {
-        let db = SkeinDb::open_encrypted(&dir().join("a.sqlite3"), &OLD).unwrap();
+        let folder = dir();
+        let db = SkeinDb::open_encrypted(&folder.join("a.sqlite3"), &OLD).unwrap();
         let conn = db.conn.lock().unwrap();
         let mut told: Vec<&str> = TABLES.iter().map(|t| t.name).chain(LEFT_OUT.iter().map(|t| t.0)).collect();
         let mut there = tables(&conn);
@@ -904,7 +905,8 @@ mod tests {
 
     #[test]
     fn everything_comes_back_and_no_key_is_in_the_file() {
-        let old = full_hub(&dir().join("old.sqlite3"));
+        let folder = dir();
+        let old = full_hub(&folder.join("old.sqlite3"));
         let file = write(&old);
         let (new, stored) = read(&file, PASSWORD, FILES, 7919).unwrap();
         assert_eq!(stored, ["#o00000000", "#o00000001"]);
@@ -949,7 +951,8 @@ mod tests {
 
     #[test]
     fn a_wrong_password_and_every_kind_of_damage_are_noticed() {
-        let file = write(&full_hub(&dir().join("old.sqlite3")));
+        let folder = dir();
+        let file = write(&full_hub(&folder.join("old.sqlite3")));
         let try_with = |file: &[u8]| code(read(file, PASSWORD, FILES, 1 << 20));
         assert_eq!(code(read(&file, "another long password", FILES, 1 << 20)), "ERR:BACKUP_PASSWORD_WRONG");
         assert_eq!(try_with(b"PK\x03\x04 this is a zip"), "ERR:NOT_A_BACKUP");
@@ -1020,7 +1023,8 @@ mod tests {
 
     #[test]
     fn the_new_database_takes_the_place_of_the_empty_one() {
-        let old = full_hub(&dir().join("old.sqlite3"));
+        let folder = dir();
+        let old = full_hub(&folder.join("old.sqlite3"));
         let home = dir();
         let hub = SkeinDb::open_encrypted(&home.join("skein.sqlite3"), &NEW).unwrap();
         hub.ensure_project("default", None, WireTier::T1, "").unwrap();
@@ -1041,7 +1045,8 @@ mod tests {
 
     #[test]
     fn t40_delete_project_clears_every_table_except_audit_keeps_other_byte_for_byte_and_frees_pages() {
-        let path = dir().join("t40_full.sqlite3");
+        let folder = dir();
+        let path = folder.join("t40_full.sqlite3");
         let db = full_hub(&path);
         // Add non-`project`-column child rows (plan_sections, invite_uses) and per-project hub_settings
         // plus real FTS5-indexed observations/prompts/summaries for both projects.
@@ -1192,7 +1197,8 @@ mod tests {
 
     #[test]
     fn t40_delete_project_recovers_when_existing_db_fts_index_is_out_of_step() {
-        let path = dir().join("t40_fts_drift.sqlite3");
+        let folder = dir();
+        let path = folder.join("t40_fts_drift.sqlite3");
         let db = SkeinDb::open_encrypted(&path, &OLD).unwrap();
         db.create_project_explicit("drifted", Some("Drifted"), WireTier::T1, "").unwrap();
         {

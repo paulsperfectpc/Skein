@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 fn dir_contains_bytes(root: &Path, needle: &[u8]) -> Option<String> {
@@ -33,7 +34,7 @@ fn dir_contains_bytes(root: &Path, needle: &[u8]) -> Option<String> {
 
 #[tokio::test]
 async fn phase2_wave3_full_disk_and_nats_encrypted_and_wrong_key_refuses_start() {
-    let root = std::env::temp_dir().join(format!("skein_wave3_enc_{}", uuid::Uuid::new_v4()));
+    let root = TestDir::new("wave3_enc");
     let data_dir = root.join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
 
@@ -171,5 +172,4 @@ async fn phase2_wave3_full_disk_and_nats_encrypted_and_wrong_key_refuses_start()
     );
     assert!(res.is_err(), "opening SQLCipher DB with wrong key must fail");
 
-    let _ = std::fs::remove_dir_all(&root);
 }

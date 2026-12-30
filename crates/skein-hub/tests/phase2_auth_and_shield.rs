@@ -20,6 +20,7 @@ use skein_core::{
     auth::{JwkKey, JwksDocument},
     config::{SecurityMode, SkeinConfig},
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 fn extract_cookie_pair(resp: &reqwest::Response, prefix: &str) -> Option<String> {
@@ -43,7 +44,7 @@ fn has_cookie_attr(resp: &reqwest::Response, needle: &str) -> bool {
 
 #[tokio::test]
 async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
-    let tmp = std::env::temp_dir().join(format!("skein_p2_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("p2_e2e");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -515,12 +516,11 @@ async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
     assert_eq!(member_exp["projects"][0]["project"], "coop-game");
     assert!(member_exp["projects"][0].get("memory").is_none());
 
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
-    let tmp = std::env::temp_dir().join(format!("skein_shield_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("shield_e2e");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -878,5 +878,4 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
     assert!(gh_view["last_test"]["message"].as_str().unwrap().contains("mockdev"));
 
     let _ = Query::<HashMap<String, String>>::default;
-    let _ = std::fs::remove_dir_all(&tmp);
 }

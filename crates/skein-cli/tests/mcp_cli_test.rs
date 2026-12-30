@@ -2,6 +2,7 @@ use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Stdio};
+use skein_core::test_dir::TestDir;
 
 #[test]
 fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
@@ -14,9 +15,10 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
     assert!(help_txt.contains("Interwoven agent context"));
 
     // 2. MCP stdio initialize + tools/list
+    let home = TestDir::new("mcp"); // not the settings of whoever runs the tests
     let mut child = Command::new(bin)
         .arg("mcp")
-        .env("SKEIN_HOME", std::env::temp_dir().join("skein_mcp_test")) // not the settings of whoever runs the tests
+        .env("SKEIN_HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -65,7 +67,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
     // 3. statusline parses Claude Code JSON stdin gracefully even when hub offline
     let mut sl = Command::new(bin)
         .arg("statusline")
-        .env("SKEIN_HOME", std::env::temp_dir().join("skein_sl_test"))
+        .env("SKEIN_HOME", &home)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -84,7 +86,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
 #[test]
 fn a_woken_agent_reports_to_the_project_it_was_woken_for() {
     let hub = TcpListener::bind("127.0.0.1:0").unwrap();
-    let home = std::env::temp_dir().join(format!("skein_wake_env_{}", std::process::id()));
+    let home = TestDir::new("wake_env");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         home.join("client.toml"),
@@ -114,7 +116,6 @@ fn a_woken_agent_reports_to_the_project_it_was_woken_for() {
     }
     let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}");
     let _ = hook.wait();
-    let _ = std::fs::remove_dir_all(&home);
     let seen = String::from_utf8_lossy(&seen);
     assert!(seen.starts_with("POST /api/v1/projects/the-right-one/memory/hooks/stop"), "{seen}");
     assert!(seen.contains("claude@test-mac"), "{seen}");
@@ -141,7 +142,7 @@ fn slow_hub(answer: &'static str) -> String {
 fn a_session_waits_for_its_memory_and_nothing_else_waits() {
     let url = slow_hub(r#"{"context":"Yesterday Codex fixed the login."}"#);
     let run = |hub: &str, event: &str| {
-        let home = std::env::temp_dir().join(format!("skein_slow_{}", uuid::Uuid::new_v4()));
+        let home = TestDir::new("slow");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(home.join("client.toml"), format!("hub_url = \"{hub}\"\n")).unwrap();
         let begun = std::time::Instant::now();
@@ -155,7 +156,6 @@ fn a_session_waits_for_its_memory_and_nothing_else_waits() {
         write!(hook.stdin.take().unwrap(), r#"{{"session_id":"s","cwd":"/work"}}"#).unwrap();
         let out = String::from_utf8(hook.wait_with_output().unwrap().stdout).unwrap();
         let waiting = home.join("spool").read_dir().map_or(0, |d| d.count());
-        let _ = std::fs::remove_dir_all(home);
         (out, waiting, begun.elapsed().as_secs())
     };
     let (out, waiting, _) = run(&url, "session-start");
@@ -171,7 +171,7 @@ fn a_session_waits_for_its_memory_and_nothing_else_waits() {
 
 #[test]
 fn a_closed_session_ends_also_while_it_says_hello() {
-    let home = std::env::temp_dir().join(format!("skein_closed_{}", uuid::Uuid::new_v4()));
+    let home = TestDir::new("closed");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("client.toml"), format!("hub_url = \"{}\"\n", slow_hub("{}"))).unwrap();
     let mut session = Command::new(env!("CARGO_BIN_EXE_skein"))
@@ -188,6 +188,5 @@ fn a_closed_session_ends_also_while_it_says_hello() {
         session.try_wait().unwrap().is_some()
     });
     let _ = session.kill();
-    let _ = std::fs::remove_dir_all(home);
     assert!(ended, "it would say hello for ever");
 }

@@ -9,8 +9,9 @@ use skein_core::{
     crypto::load_or_create_master_key,
     db::SkeinDb,
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 async fn hub_at(dir: &Path) -> RunningHub {
     let mut cfg = SkeinConfig::default();
@@ -24,8 +25,8 @@ async fn hub_at(dir: &Path) -> RunningHub {
     start_hub(cfg).await.unwrap()
 }
 
-fn new_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("skein_disk_{}", uuid::Uuid::new_v4()));
+fn new_dir() -> TestDir {
+    let dir = TestDir::new("disk");
     std::fs::create_dir_all(dir.join("data")).unwrap();
     dir
 }
@@ -35,7 +36,7 @@ fn main_key(dir: &Path) -> [u8; 32] {
 }
 
 /// Stops the Hub and gives only its database and main key to a new disk.
-fn move_database(hub: RunningHub, from: &Path) -> PathBuf {
+fn move_database(hub: RunningHub, from: &Path) -> TestDir {
     hub.server_task.abort();
     drop(hub);
     let to = new_dir();

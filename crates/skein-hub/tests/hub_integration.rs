@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
 use skein_core::config::{SecurityMode, SkeinConfig, WireTier};
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 fn free_port() -> u16 {
@@ -12,7 +13,7 @@ fn free_port() -> u16 {
 
 #[tokio::test]
 async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
-    let tmp = std::env::temp_dir().join(format!("skein_hub_test_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("hub_test");
     let nats_port = free_port();
     let mut cfg = SkeinConfig::default();
     cfg.security.mode = SecurityMode::Open; // exercises open -> strict transition below
@@ -320,12 +321,11 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
 
     hub.server_task.abort();
     drop(hub.sidecar);
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[test]
 fn claude_mem_sqlite_import_migrates_all_four_tables() {
-    let tmp = std::env::temp_dir().join(format!("skein_cmem_import_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("cmem_import");
     std::fs::create_dir_all(&tmp).unwrap();
     let src_path = tmp.join("claude-mem.db");
     {
@@ -389,12 +389,11 @@ fn claude_mem_sqlite_import_migrates_all_four_tables() {
     let sums = db.list_summaries("my-proj", 10).unwrap();
     assert_eq!(sums.len(), 1);
     assert!(sums[0].learned.contains("10065"));
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
-    let tmp = std::env::temp_dir().join(format!("skein_bench_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("bench");
     let mut cfg = SkeinConfig::default();
     cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
@@ -450,12 +449,11 @@ async fn verbose_111_msg_replay_achieves_over_75_percent_token_savings() {
     );
 
     hub.server_task.abort();
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
-    let tmp = std::env::temp_dir().join(format!("skein_v2_it_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("v2_it");
     let mut cfg = SkeinConfig::default();
     cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
@@ -763,7 +761,6 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
     assert!(!overview["recent_skill_updates"].as_array().unwrap().is_empty());
 
     hub.server_task.abort();
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
@@ -771,7 +768,7 @@ async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
     use skein_core::security::{sign_wake_frame, verify_wake_frame, WAKE_MAX_AGE_SECS};
     use skein_core::types::SignedWakeFrame;
 
-    let tmp = std::env::temp_dir().join(format!("skein_phase0_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("phase0");
     let nats_port = free_port();
     let mut cfg = SkeinConfig::default();
     // Do NOT override cfg.security.mode: new installs MUST default to strict!
@@ -931,12 +928,11 @@ async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
 
     hub.server_task.abort();
     drop(hub.sidecar);
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn settings_from_the_page_work_and_survive_a_restart() {
-    let dir = std::env::temp_dir().join(format!("skein_settings_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("settings");
     let start = || async {
         let mut cfg = SkeinConfig::default();
         cfg.hub.http_addr = "127.0.0.1:0".to_string();
@@ -976,5 +972,4 @@ async fn settings_from_the_page_work_and_survive_a_restart() {
     let now: Value = reqwest::get(url(&hub)).await.unwrap().json().await.unwrap();
     assert_eq!((&now["max_bytes"], &now["default_ttl_secs"]), (&json!(10_737_418_240u64), &json!(3600)));
     hub.server_task.abort();
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,6 +6,7 @@ use skein_core::{
     auth::hash_password,
     config::{SecurityMode, SkeinConfig},
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 const PATH: &str = "/api/v1/me/background";
@@ -19,7 +20,7 @@ fn picture(mark: &str, size: usize) -> Vec<u8> {
 
 #[tokio::test]
 async fn a_picture_belongs_to_one_person() {
-    let tmp = std::env::temp_dir().join(format!("skein_background_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("background");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -140,5 +141,4 @@ async fn a_picture_belongs_to_one_person() {
     assert!(db.delete_user(&robin_id).unwrap());
     assert!(db.get_user_background(&robin_id).unwrap().is_none());
 
-    let _ = std::fs::remove_dir_all(&tmp);
 }

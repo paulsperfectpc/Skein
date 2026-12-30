@@ -868,6 +868,7 @@ fn write_json(path: &Path, doc: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skein_core::test_dir::TestDir;
 
     #[test]
     fn install_keeps_what_belongs_to_the_user() {
@@ -889,19 +890,18 @@ mod tests {
 
     #[test]
     fn a_file_that_is_not_plain_json_is_left_alone() {
-        let path = std::env::temp_dir().join(format!("skein_install_{}.json", uuid::Uuid::new_v4()));
+        let dir = TestDir::made("install");
+        let path = dir.join("settings.json");
         assert_eq!(read_json_or_obj(&path).unwrap(), json!({}));
         for (text, fine) in [("", true), ("\u{feff}{\"a\":1}", true), ("{ // note\n}", false), ("[]", false)] {
             std::fs::write(&path, text).unwrap();
             assert_eq!(read_json_or_obj(&path).is_ok(), fine, "{text}");
         }
-        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
     fn codex_config_toml_merges_preserving_comments_and_refuses_invalid_toml() {
-        let dir = std::env::temp_dir().join(format!("skein_codex_toml_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("codex_toml");
         let path = dir.join("config.toml");
 
         let orig = "# Keep my comment\n[tui]\nstatus_line = [\"model\"]\n\n[mcp_servers.other]\ncommand = \"echo\"\nargs = [\"hi\"]\n";
@@ -948,13 +948,11 @@ mod tests {
         .is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken\nfoo = ");
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn opencode_cursor_and_antigravity_merge_preserving_user_entries() {
-        let dir = std::env::temp_dir().join(format!("skein_install_all_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("install_all");
 
         // OpenCode v2 preserves existing `claude-mem` server
         let oc = opencode_config_path(&dir);
@@ -1015,7 +1013,6 @@ mod tests {
         assert!(!found.contains(&DetectedApp::ClaudeCode));
         assert!(!found.contains(&DetectedApp::CursorGrok));
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1042,7 +1039,7 @@ mod tests {
 
     #[test]
     fn remove_legacy_antigravity_project_hook_keeps_other_hooks_and_ignores_broken_json() {
-        let dir = std::env::temp_dir().join(format!("skein_agy_legacy_{}", uuid::Uuid::new_v4()));
+        let dir = TestDir::new("agy_legacy");
         let agents = dir.join(".agents");
         std::fs::create_dir_all(&agents).unwrap();
         let hooks = agents.join("hooks.json");
@@ -1069,13 +1066,11 @@ mod tests {
         assert_eq!(remove_legacy_project_antigravity_hook(&dir).unwrap(), None);
         assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{ // not plain json\n");
 
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn writing_http_key_sets_owner_only_perms() {
-        let dir = std::env::temp_dir().join(format!("skein_key_perms_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("key_perms");
         let target = McpTarget::Http {
             url: "https://hub.example/mcp?project=demo".into(),
             key: Some("sk_secret_test".into()),
@@ -1095,6 +1090,5 @@ mod tests {
                 assert_eq!(mode, 0o600, "{} should be 0600 when a key is written", p.display());
             }
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,6 +12,7 @@
 
 use serde_json::{json, Value};
 use skein_core::config::SkeinConfig;
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 use std::process::Stdio;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use tokio::io::AsyncWriteExt;
 async fn phase1b_two_agents_heartbeat_everyone_send_resume_single_reply_and_durable_files() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = std::env::temp_dir().join(format!("skein_p1b_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("p1b_e2e");
     let hub_dir = tmp.join("hub");
     let home_dir = tmp.join("home");
     let proj_dir = tmp.join("shared-folder");
@@ -688,5 +689,4 @@ async fn phase1b_two_agents_heartbeat_everyone_send_resume_single_reply_and_dura
 
     let _ = runner_proc.kill().await;
     hub.server_task.abort();
-    let _ = std::fs::remove_dir_all(&tmp);
 }

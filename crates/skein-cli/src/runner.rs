@@ -3584,6 +3584,7 @@ async fn run_outbound_runner_ws(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skein_core::test_dir::TestDir;
 
     fn mk_wake(project: &str, target: &str, resume: &str, fork: bool) -> WakeRequest {
         WakeRequest {
@@ -3609,7 +3610,7 @@ mod tests {
 
     #[test]
     fn allowlist_rejects_unapproved_project_and_unapproved_agent() {
-        let tmp = std::env::temp_dir().join(format!("skein_runner_t_{}", uuid::Uuid::new_v4()));
+        let tmp = TestDir::new("runner_t");
         std::fs::create_dir_all(&tmp).unwrap();
 
         let mut cfg = RunnerConfig::default();
@@ -3635,7 +3636,6 @@ mod tests {
                 .is_err()
         );
 
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -4015,10 +4015,9 @@ mod tests {
 
     #[test]
     fn woken_agents_only_read_until_the_owner_of_the_computer_allows_more() {
-        let dir = std::env::temp_dir().join(format!("skein_edits_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("edits");
         let file = dir.join("runner.toml");
-        run_runner_init(Some(file.clone()), "game".into(), Some(dir.clone()), vec!["claude".into()], None).unwrap();
+        run_runner_init(Some(file.clone()), "game".into(), Some(dir.to_path_buf()), vec!["claude".into()], None).unwrap();
         // As written by older versions, without the new line.
         let old = std::fs::read_to_string(&file).unwrap().replace("can_edit = false", "");
         assert!(!old.contains("can_edit"));
@@ -4036,12 +4035,11 @@ mod tests {
         assert!(rt.can_edit(&key("game", "host")), "counts without a restart");
         assert!(!rt.can_edit(&key("game", "guest:inv_alex")), "never for guests");
         assert!(!rt.can_edit(&key("other", "host")));
-        run_runner_init(Some(file.clone()), "game".into(), Some(dir.clone()), vec![], None).unwrap();
+        run_runner_init(Some(file.clone()), "game".into(), Some(dir.to_path_buf()), vec![], None).unwrap();
         assert!(rt.can_edit(&key("game", "host")), "setting up the same folder again keeps it");
         run_runner_allow_edits(Some(file.clone()), "game", true).unwrap();
         assert!(!rt.can_edit(&key("game", "host")));
         assert!(run_runner_allow_edits(Some(file.clone()), "typo", false).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
         assert!(!rt.can_edit(&key("game", "host")), "no settings file, no changes");
 
         let claude = &stream_candidate_binaries("claude", "", false, false, &dir)[0];
@@ -4069,13 +4067,12 @@ mod tests {
 
     #[tokio::test]
     async fn stream_session_refuses_agy_without_allow_edits() {
-        let dir = std::env::temp_dir().join(format!("skein_agy_gate_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("agy_gate");
         let file = dir.join("runner.toml");
         run_runner_init(
             Some(file.clone()),
             "safe-app".into(),
-            Some(dir.clone()),
+            Some(dir.to_path_buf()),
             vec!["gemini".into()],
             None,
         )
@@ -4109,7 +4106,6 @@ mod tests {
         } else {
             assert!(res.unwrap().is_none(), "uninstalled agy must not spawn");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4281,24 +4277,21 @@ mod tests {
 
     #[test]
     fn detect_installed_agents_only_reports_present_binaries() {
-        let dir = std::env::temp_dir().join(format!("skein_detect_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::made("detect");
         let ext = if cfg!(windows) { ".exe" } else { "" };
         let cmd_ext = if cfg!(windows) { ".cmd" } else { "" };
         std::fs::write(dir.join(format!("claude{ext}")), b"").unwrap();
         std::fs::write(dir.join(format!("opencode{cmd_ext}")), b"").unwrap();
         std::fs::write(dir.join(format!("grok{ext}")), b"").unwrap();
 
-        let detected = detect_installed_agents_in_paths(std::slice::from_ref(&dir));
+        let detected = detect_installed_agents_in_paths(&[dir.to_path_buf()]);
         assert_eq!(detected, vec!["claude", "opencode", "cursor"]);
         assert!(!detected.contains(&"codex".to_string()));
         assert!(!detected.contains(&"gemini".to_string()));
 
-        let empty = std::env::temp_dir().join(format!("skein_detect_empty_{}", uuid::Uuid::new_v4()));
+        let empty = TestDir::new("detect_empty");
         std::fs::create_dir_all(&empty).unwrap();
-        assert!(detect_installed_agents_in_paths(std::slice::from_ref(&empty)).is_empty());
+        assert!(detect_installed_agents_in_paths(&[empty.to_path_buf()]).is_empty());
 
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&empty);
     }
 }

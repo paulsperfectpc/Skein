@@ -236,6 +236,7 @@ impl SkeinDb {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     const MASTER: [u8; 32] = [7; 32];
 
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn the_files_of_an_older_hub_are_read_once() {
-        let dir = std::env::temp_dir().join(format!("skein_settings_{}", uuid::Uuid::new_v4()));
+        let dir = TestDir::new("settings");
         std::fs::create_dir_all(dir.join("projects/ferry")).unwrap();
         let sealed = |text: &str| seal_text(&MASTER, text).unwrap();
         // Written the way 2.1.0 did.
@@ -303,6 +304,5 @@ mod tests {
         assert_eq!((db.model_key(&MASTER, "openai"), db.previous_project_key("ferry").unwrap()), (None, None));
         db.conn.lock().unwrap().execute("DROP TABLE hub_settings", []).unwrap();
         assert!(db.previous_project_key("ferry").is_err(), "an error is not the same as no key");
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

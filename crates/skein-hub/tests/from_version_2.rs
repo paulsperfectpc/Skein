@@ -3,6 +3,7 @@
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
 use std::path::Path;
 
@@ -24,7 +25,7 @@ async fn call(hub: &RunningHub, method: Method, path: &str, body: Value) -> Valu
 
 #[tokio::test]
 async fn old_files_are_encrypted_at_the_next_start() {
-    let tmp = std::env::temp_dir().join(format!("skein_v2_files_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("v2_files");
     let hub = hub_in(&tmp).await;
     call(&hub, Method::POST, "/api/v1/projects", json!({"slug": "garden", "name": "Garden"})).await;
     let text = "The walrus gate opens at noon. ".repeat(50);
@@ -51,12 +52,11 @@ async fn old_files_are_encrypted_at_the_next_start() {
         assert_eq!(Client::new().get(url).send().await.unwrap().text().await.unwrap(), text);
     }
     assert_eq!(std::fs::read_dir(tmp.join("scratch")).unwrap().count(), 1, "nothing left beside it");
-    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
 async fn an_old_computer_says_that_it_has_to_be_connected_again() {
-    let tmp = std::env::temp_dir().join(format!("skein_v2_computer_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("v2_computer");
     let hub = hub_in(&tmp).await;
     let db = &hub.state.db;
     let master_key = skein_core::crypto::load_or_create_master_key_with_location(&tmp).unwrap().0;
@@ -110,5 +110,4 @@ async fn an_old_computer_says_that_it_has_to_be_connected_again() {
     assert!(db.get_runner_wake_key(&runner, &master_key).unwrap().is_none());
     assert!(db.list_computers(None).unwrap().iter().any(|c| c.id == first));
     drop(hub);
-    let _ = std::fs::remove_dir_all(&tmp);
 }

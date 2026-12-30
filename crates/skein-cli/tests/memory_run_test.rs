@@ -3,6 +3,7 @@
 
 use serde_json::{json, Value};
 use skein_core::config::SkeinConfig;
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -30,7 +31,7 @@ async fn run(home: &Path, bin: &Path, args: &[&str]) -> (bool, String) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
-    let dir = std::env::temp_dir().join(format!("skein_note_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("note");
     let (home, bin, tmp) = (dir.join("home"), dir.join("bin"), dir.join("tmp"));
     for d in [&home, &bin, &tmp] {
         std::fs::create_dir_all(d).unwrap();
@@ -116,5 +117,4 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     let out = worker.wait_with_output().await.unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(said.contains("claude haiku") && !said.contains("Fixed the login"), "{said}");
-    let _ = std::fs::remove_dir_all(dir);
 }

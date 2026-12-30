@@ -14,6 +14,8 @@ pub mod guardrails;
 pub mod project_import;
 pub mod security;
 pub mod skills;
+#[doc(hidden)]
+pub mod test_dir;
 pub mod types;
 
 pub const APP_NAME: &str = "skein";

@@ -520,6 +520,7 @@ pub fn verify_rs256_jwt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use rsa::traits::PublicKeyParts;
     use rsa::RsaPrivateKey;
 
@@ -534,7 +535,7 @@ mod tests {
         assert!(rk.starts_with("SKN-RK-"));
         assert_eq!(recovery_key_last6(&rk).len(), 6);
 
-        let tmp = std::env::temp_dir().join(format!("skein_rk_{}", uuid::Uuid::new_v4()));
+        let tmp = TestDir::new("rk");
         let master = crate::crypto::generate_dek();
         write_recovery_wrap(&tmp, &master, &rk).unwrap();
         let recovered = unwrap_master_with_recovery(&tmp, &rk).unwrap();
@@ -546,7 +547,6 @@ mod tests {
         write_recovery_wrap(&tmp, &master, &rk2).unwrap();
         assert_eq!(unwrap_master_with_recovery(&tmp, &rk2).unwrap(), master);
         assert!(unwrap_master_with_recovery(&tmp, &rk).is_err());
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

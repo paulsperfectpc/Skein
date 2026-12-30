@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 use std::{path::Path, process::Stdio};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -28,7 +29,7 @@ fn client_for(home: &Path, url: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn names_and_searches_arrive_whole() {
-    let dir = std::env::temp_dir().join(format!("skein_files_cli_{}", uuid::Uuid::new_v4()));
+    let dir = TestDir::new("files_cli");
     let mut cfg = SkeinConfig::default();
     cfg.security.mode = SecurityMode::Open;
     cfg.hub.http_addr = "127.0.0.1:0".into();

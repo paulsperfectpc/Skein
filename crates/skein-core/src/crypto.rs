@@ -285,10 +285,11 @@ pub fn generate_watch_token() -> (String, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn a_master_key_is_never_replaced_by_a_new_one() {
-        let root = std::env::temp_dir().join(format!("skein_keys_{}", uuid::Uuid::new_v4()));
+        let root = TestDir::new("keys");
         let (data, keys) = (root.join("data"), root.join("keys"));
         std::fs::create_dir_all(&data).unwrap();
 
@@ -317,18 +318,16 @@ mod tests {
         assert!(!keys.join("master.key").exists());
         assert_eq!(load_or_create_key_file(&data, &keys, Some(&recovery)).unwrap(), old);
         assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), old);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn first_start_creates_and_syncs_master_key_on_fresh_dir() {
-        let root = std::env::temp_dir().join(format!("skein_fresh_key_{}", uuid::Uuid::new_v4()));
+        let root = TestDir::new("fresh_key");
         let (data, keys) = (root.join("hub"), root.join(".hub-keys"));
         std::fs::create_dir_all(&data).unwrap();
         let created = load_or_create_key_file(&data, &keys, None)
             .expect("first master.key creation and sync_all must succeed on Windows and Unix");
         assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), created);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

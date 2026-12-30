@@ -7,6 +7,7 @@ use skein_core::{
     config::{SecurityMode, SkeinConfig},
     types::InviteScopes,
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
 
 async fn post(base: &str, key: &str, path: &str, body: Value) -> (u16, Value) {
@@ -16,7 +17,7 @@ async fn post(base: &str, key: &str, path: &str, body: Value) -> (u16, Value) {
 
 #[tokio::test]
 async fn an_agent_cannot_write_as_a_person() {
-    let tmp = std::env::temp_dir().join(format!("skein_names_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("names");
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".into();
     cfg.hub.manage_local_nats = false;

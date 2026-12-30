@@ -14,8 +14,9 @@ use skein_core::{
     config::{SecurityMode, SkeinConfig, WireTier},
     types::{CreateWakeRequest, UpdateWakeStatusRequest},
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 fn backdate_message(dir: &Path, msg_id: i64, created_at: &str) {
     let (master_key, _, _) = skein_core::crypto::load_or_create_master_key_with_location(dir).unwrap();
@@ -29,10 +30,8 @@ fn backdate_message(dir: &Path, msg_id: i64, created_at: &str) {
     .unwrap();
 }
 
-fn tmp_dir(label: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("skein_t40_{label}_{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+fn tmp_dir(label: &str) -> TestDir {
+    TestDir::made(&format!("t40_{label}"))
 }
 
 fn free_port() -> u16 {
@@ -372,7 +371,6 @@ async fn t40_rights_for_member_guest_agent_and_no_mcp_tool() {
     assert_eq!(last_body["code"], "ERR:LAST_PROJECT");
 
     drop(hub);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -646,7 +644,6 @@ async fn t40_running_agent_blocks_delete_and_routes_mcp_runner_hooks_cannot_revi
     assert!(!hub.state.db.is_project_deleted("alpha").unwrap());
 
     drop(hub);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -776,7 +773,6 @@ async fn t40_part2_prune_old_messages_preserves_tasks_plans_notes_and_frees_page
     assert!(live_after < live_before, "freed pages must reduce live bytes ({live_after} < {live_before})");
 
     drop(hub);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -924,7 +920,6 @@ async fn t40_nats_purge_isolates_prefix_and_special_slugs_and_retries_after_nats
 
     hub2.server_task.abort();
     drop(hub2);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1005,5 +1000,4 @@ async fn t40_failed_file_removal_retries_on_next_start_leaving_no_orphans() {
 
     hub2.server_task.abort();
     drop(hub2);
-    let _ = std::fs::remove_dir_all(&dir);
 }

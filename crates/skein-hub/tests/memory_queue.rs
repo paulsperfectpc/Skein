@@ -3,9 +3,10 @@
 use axum::{extract::State, routing::post, Json, Router};
 use serde_json::{json, Value};
 use skein_core::config::{MemoryConfig, SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -48,8 +49,8 @@ async fn model(delay_ms: u64) -> (String, Arc<Model>) {
     (url, model)
 }
 
-fn folder() -> PathBuf {
-    std::env::temp_dir().join(format!("skein-memory-{}", uuid::Uuid::new_v4()))
+fn folder() -> TestDir {
+    TestDir::new("memory")
 }
 
 async fn hub(dir: &Path, model_url: &str) -> (RunningHub, String) {
@@ -125,7 +126,6 @@ async fn an_agent_never_waits_and_a_repeated_event_is_stored_once() {
     let sums: Value = reqwest::get(format!("{base}{P}/memory/summaries")).await.unwrap().json().await.unwrap();
     assert_eq!(sums["summaries"][0]["learned"], "l", "the summary comes after the notes");
     assert_eq!(model.notes.load(Ordering::SeqCst), 3, "each note is written once");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -147,7 +147,6 @@ async fn waiting_notes_survive_a_restart_and_a_new_project_key() {
 
     let (_hub2, base) = hub(&dir, &fast).await;
     until("both notes after the restart", &base, "", &["Changed colors", "Fixed login"]).await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -162,7 +161,6 @@ async fn search_by_meaning_works_without_any_model_server() {
     // Fixed rules write this note, and it wakes the worker, which also takes the notes from before.
     send(&base, &format!("{P}/memory/hooks/post_tool_use"), step("ok", "e1")).await;
     until("found by meaning, past a note without words", &base, "password%20reset", &old_notes[..1]).await;
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -220,7 +218,6 @@ async fn a_session_is_remembered_the_way_claude_mem_does_it() {
         assert!(context.contains(part), "{part} is missing in {context}");
     }
     assert!(!context.contains("- #1 "), "the list has no room for a file that was only read: {context}");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[tokio::test]
@@ -253,5 +250,4 @@ async fn what_the_agent_said_waits_for_a_slow_model() {
     assert_eq!(asked.len(), 2, "one summary for each session");
     assert!(asked[0].contains("I chose A because B is slow.\n\nTests are green.\n"), "{}", asked[0]);
     assert!(asked[1].contains("xx\n\nThe end.\n") && !asked[1].contains("Too old."), "{}", asked[1]);
-    let _ = std::fs::remove_dir_all(dir);
 }

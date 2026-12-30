@@ -3670,6 +3670,7 @@ fn row_to_conversation(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentConversat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use crate::skills::compile_skill_bundle;
 
     #[test]
@@ -4127,7 +4128,7 @@ mod tests {
 
     #[test]
     fn import_from_claude_mem_is_idempotent_and_preserves_timestamps() {
-        let tmp = std::env::temp_dir().join(format!("skein_idem_{}", uuid::Uuid::new_v4()));
+        let tmp = TestDir::new("idem");
         std::fs::create_dir_all(&tmp).unwrap();
         let src_path = tmp.join("claude-mem.db");
         {
@@ -4156,7 +4157,6 @@ mod tests {
         let sums = db.list_summaries("proj-x", 10).unwrap();
         assert_eq!(sums.len(), 1);
         assert_eq!(sums[0].created_at_epoch, 1700000400);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

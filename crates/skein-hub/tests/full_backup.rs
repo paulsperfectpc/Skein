@@ -3,8 +3,8 @@
 use reqwest::{Client, Method, Response, StatusCode};
 use serde_json::{json, Value};
 use skein_core::config::{SecurityMode, SkeinConfig};
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
-use std::path::PathBuf;
 
 const PASSWORD: &str = "a password for the backup";
 const OWNER: &str = "owner-test-password";
@@ -12,10 +12,10 @@ const OWNER: &str = "owner-test-password";
 struct Hub {
     hub: RunningHub,
     base: String,
-    dir: PathBuf,
+    dir: TestDir,
 }
 
-async fn hub_at(dir: PathBuf) -> Hub {
+async fn hub_at(dir: TestDir) -> Hub {
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -29,7 +29,7 @@ async fn hub_at(dir: PathBuf) -> Hub {
 }
 
 async fn new_hub() -> Hub {
-    hub_at(std::env::temp_dir().join(format!("skein_full_{}", uuid::Uuid::new_v4()))).await
+    hub_at(TestDir::new("full")).await
 }
 
 /// A browser: keeps its cookies.
@@ -314,7 +314,7 @@ async fn a_restart_in_the_middle_leaves_nothing_behind() {
     let names = || [files_in(&new.dir.join("data")), files_in(&new.dir.join("files"))].concat();
     assert_eq!(names().iter().filter(|f| f.starts_with(".skein-restore-")).count(), 4, "database, its log and the files");
     // A power cut: nothing is tidied up.
-    let copy = std::env::temp_dir().join(format!("skein_full_{}", uuid::Uuid::new_v4()));
+    let copy = TestDir::new("full");
     assert!(std::process::Command::new("cp").arg("-r").arg(&new.dir).arg(&copy).status().unwrap().success());
 
     let after = hub_at(copy).await;

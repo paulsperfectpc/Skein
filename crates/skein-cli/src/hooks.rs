@@ -408,6 +408,7 @@ fn atty_stdin() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skein_core::test_dir::TestDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -438,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_file_has_the_same_name_on_every_computer() {
-        let home = std::env::temp_dir().join(format!("skein_repo_{}", uuid::Uuid::new_v4()));
+        let home = TestDir::new("repo");
         let deep = home.join("game").join("src");
         std::fs::create_dir_all(&deep).unwrap();
         std::fs::create_dir_all(home.join("game").join(".git")).unwrap();
@@ -446,7 +447,6 @@ mod tests {
         assert_eq!(in_repo("player.gd", &deep), "src/player.gd");
         let outside = home.join("notes.md").to_string_lossy().to_string();
         assert_eq!(in_repo(&outside, &deep), outside);
-        let _ = std::fs::remove_dir_all(home);
     }
 
     #[tokio::test]
@@ -470,7 +470,7 @@ mod tests {
             }
         });
 
-        let hub_dir = std::env::temp_dir().join(format!("skein_spool_test_{}", uuid::Uuid::new_v4()));
+        let hub_dir = TestDir::new("spool_test");
         let spool_dir = hub_dir.join("spool");
         std::fs::create_dir_all(&spool_dir).unwrap();
 
@@ -498,6 +498,5 @@ mod tests {
         }
 
         server.abort();
-        let _ = std::fs::remove_dir_all(&hub_dir);
     }
 }

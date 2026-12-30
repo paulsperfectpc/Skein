@@ -7,6 +7,7 @@
 
 use serde_json::{json, Value};
 use skein_core::config::SkeinConfig;
+use skein_core::test_dir::TestDir;
 use skein_core::security::{generate_wake_key, sign_wake_frame};
 use skein_core::types::WakeRequest;
 use skein_hub::start_hub;
@@ -26,7 +27,7 @@ fn free_port() -> u16 {
 async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = std::env::temp_dir().join(format!("skein_p0_e2e_{}", uuid::Uuid::new_v4()));
+    let tmp = TestDir::new("p0_e2e");
     let hub_dir = tmp.join("hub");
     let home_dir = tmp.join("home");
     let proj_dir = tmp.join("proj");
@@ -262,5 +263,4 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
     let _ = runner_proc.kill().await;
     hub.server_task.abort();
     drop(hub.sidecar);
-    let _ = std::fs::remove_dir_all(&tmp);
 }

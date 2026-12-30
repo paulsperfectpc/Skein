@@ -12,6 +12,7 @@ use skein_core::{
         UploadPlanRequest, UpsertTaskRequest,
     },
 };
+use skein_core::test_dir::TestDir;
 use skein_hub::{start_hub, RunningHub};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -94,8 +95,8 @@ impl Caller {
     }
 }
 
-async fn spawn_test_hub(label: &str) -> (RunningHub, Caller, std::path::PathBuf) {
-    let tmp = std::env::temp_dir().join(format!("skein_t31_{label}_{}", uuid::Uuid::new_v4()));
+async fn spawn_test_hub(label: &str) -> (RunningHub, Caller, TestDir) {
+    let tmp = TestDir::new(&format!("t31_{label}"));
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -611,13 +612,11 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
     assert_eq!(run_s, StatusCode::OK);
     assert!(run_v["runners"].as_array().unwrap().is_empty());
 
-    let _ = std::fs::remove_dir_all(tmp1);
-    let _ = std::fs::remove_dir_all(tmp2);
 }
 
 #[tokio::test]
 async fn import_requires_free_name_and_never_writes_into_existing_project() {
-    let (hub, owner, tmp) = spawn_test_hub("free_name").await;
+    let (hub, owner, _tmp) = spawn_test_hub("free_name").await;
 
     let (st, _) = owner
         .call("POST", "/api/v1/projects", json!({"slug": "garden", "name": "Garden"}))
@@ -664,12 +663,11 @@ async fn import_requires_free_name_and_never_writes_into_existing_project() {
         .await;
     assert_eq!(bad_s, StatusCode::BAD_REQUEST);
 
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
 async fn import_is_all_or_nothing_on_invalid_foreign_data() {
-    let (hub, owner, tmp) = spawn_test_hub("atomic").await;
+    let (hub, owner, _tmp) = spawn_test_hub("atomic").await;
 
     // Valid project/tasks/messages, BUT duplicate `memory_session_id` in summaries!
     let broken = json!({
@@ -706,12 +704,11 @@ async fn import_is_all_or_nothing_on_invalid_foreign_data() {
     assert!(hub.state.db.export_project_messages("doomed").unwrap().is_empty());
     assert!(hub.state.db.list_tasks("doomed", None, None, None).unwrap().is_empty());
 
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
 async fn only_principals_who_may_create_projects_may_import() {
-    let (hub, owner, tmp) = spawn_test_hub("auth").await;
+    let (hub, owner, _tmp) = spawn_test_hub("auth").await;
     let base = format!("http://{}", hub.addr);
 
     owner
@@ -869,12 +866,11 @@ async fn only_principals_who_may_create_projects_may_import() {
     assert_eq!(st_admin, StatusCode::CREATED, "admin import failed: {b_admin}");
     assert_eq!(b_admin["project"]["slug"], "admin-ok");
 
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
 async fn foreign_data_schema_and_sanitization_hardening() {
-    let (hub, owner, tmp) = spawn_test_hub("hardening").await;
+    let (hub, owner, _tmp) = spawn_test_hub("hardening").await;
 
     // 1. Wrong schema -> 400 ERR:BAD_SCHEMA
     let (s1, b1) = owner
@@ -965,13 +961,12 @@ async fn foreign_data_schema_and_sanitization_hardening() {
         "foreign observation_vectors must never be imported"
     );
 
-    let _ = std::fs::remove_dir_all(tmp);
 }
 
 #[tokio::test]
 async fn hundred_kb_prompt_and_long_fields_round_trip_completely() {
     let (hub1, owner1, tmp1) = spawn_test_hub("bigprompt1").await;
-    let (_hub2, owner2, tmp2) = spawn_test_hub("bigprompt2").await;
+    let (_hub2, owner2, _tmp2) = spawn_test_hub("bigprompt2").await;
 
     let db1 = &hub1.state.db;
     let hub1_master_key = load_or_create_master_key(&tmp1).unwrap();
@@ -1070,14 +1065,12 @@ async fn hundred_kb_prompt_and_long_fields_round_trip_completely() {
         normalize_export_except_ids(&export2)
     );
 
-    let _ = std::fs::remove_dir_all(tmp1);
-    let _ = std::fs::remove_dir_all(tmp2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn twenty_four_thousand_notes_export_and_import_completely() {
     let (hub1, owner1, tmp1) = spawn_test_hub("bulk24k_1").await;
-    let (_hub2, owner2, tmp2) = spawn_test_hub("bulk24k_2").await;
+    let (_hub2, owner2, _tmp2) = spawn_test_hub("bulk24k_2").await;
 
     const N: usize = 24_000;
     let mut obs_json = String::with_capacity(N * 170);
@@ -1161,8 +1154,6 @@ async fn twenty_four_thousand_notes_export_and_import_completely() {
     assert_eq!(obs2[N - 1]["title"], "Note 0");
     assert_eq!(obs2[N - 1]["narrative"], "Narrative body for note 0");
 
-    let _ = std::fs::remove_dir_all(tmp1);
-    let _ = std::fs::remove_dir_all(tmp2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1215,7 +1206,7 @@ async fn bench_twenty_thousand_120_word_notes_release() {
     assert_eq!(committed.counts.observations, N);
 
     // 2. Measure end-to-end HTTP RAW JSON upload into a fresh slug on a fresh Hub.
-    let (_hub_raw, owner_raw, tmp_raw) = spawn_test_hub("bench20k_raw").await;
+    let (_hub_raw, owner_raw, _tmp_raw) = spawn_test_hub("bench20k_raw").await;
     let t_raw = Instant::now();
     let resp_raw = owner_raw
         .http
@@ -1234,7 +1225,7 @@ async fn bench_twenty_thousand_120_word_notes_release() {
     assert_eq!(raw_body["counts"]["observations"], N);
 
     // 3. Measure end-to-end HTTP MULTIPART upload into a fresh slug on a fresh Hub.
-    let (_hub_mp, owner_mp, tmp_mp) = spawn_test_hub("bench20k_mp").await;
+    let (_hub_mp, owner_mp, _tmp_mp) = spawn_test_hub("bench20k_mp").await;
     let t_mp = Instant::now();
     let (status, body) = owner_mp
         .import_multipart("/api/v1/projects/import", raw_bytes, Some("bench-http"), None)
@@ -1248,7 +1239,4 @@ async fn bench_twenty_thousand_120_word_notes_release() {
         prep_secs + commit_secs
     );
 
-    let _ = std::fs::remove_dir_all(tmp);
-    let _ = std::fs::remove_dir_all(tmp_raw);
-    let _ = std::fs::remove_dir_all(tmp_mp);
 }
