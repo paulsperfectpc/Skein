@@ -77,7 +77,7 @@ async fn fetch_hub_project_slugs(client: &SkeinClient) -> Vec<String> {
     }
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_default();
     let fast = SkeinClient {
