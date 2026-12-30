@@ -44,7 +44,11 @@ pub async fn run_hook(
     let session = raw.get("session_id").or_else(|| raw.get("conversationId")).and_then(|v| v.as_str());
     let hub = crate::hubs::hub_dir_of_session(session, event.eq_ignore_ascii_case("session-end"));
     let client = &SkeinClient::from_config(ClientConfig::load_from(&hub));
-    let folder = raw["cwd"].as_str().map(PathBuf::from).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
+    let payload_folder = hook_payload_folder(&raw);
+    let folder = payload_folder
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_default();
     let opened = client.cfg.is_member.then(|| crate::hubs::open_project(&hub, &folder)).flatten();
     // Hooks fire in every folder. What we type and do is not for somebody else's Hub, except in the
     // folders that were opened to it. Nor for any Hub once we signed out of the one this session began on.
@@ -60,13 +64,10 @@ pub async fn run_hook(
         .or_else(|| project_override.map(str::to_string))
         .or_else(|| wake_env("SKEIN_PROJECT"))
         .or_else(|| {
-            raw.get("cwd")
-                .and_then(|v| v.as_str())
-                .and_then(|cwd| {
-                    std::path::Path::new(cwd)
-                        .file_name()
-                        .map(|n| crate::client::sanitize_slug(&n.to_string_lossy()))
-                })
+            payload_folder.as_deref().and_then(|p| {
+                p.file_name()
+                    .map(|n| crate::client::sanitize_slug(&n.to_string_lossy()))
+            })
         })
         .or_else(detect_project_slug_from_cwd)
         .unwrap_or_else(|| client.resolve_project(None));
@@ -291,11 +292,7 @@ pub async fn run_hook(
 
     // Best-effort silent Git snapshot push on SessionStart / Stop so Visual Repo Map stays fresh!
     if event.contains("start") || event.contains("stop") {
-        let dir = raw
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(PathBuf::from)
-            .or_else(|| std::env::current_dir().ok());
+        let dir = payload_folder.or_else(|| std::env::current_dir().ok());
         if let Some(d) = dir {
             let _ = tokio::time::timeout(
                 Duration::from_millis(650),
@@ -306,6 +303,25 @@ pub async fn run_hook(
     }
 
     Ok(())
+}
+
+/// Extracts the project folder reported by the host agent on stdin (`cwd`, falling back to
+/// Antigravity's `workspacePaths[0]`). Essential for global hooks where the hook process itself
+/// starts in `~/.gemini/config` rather than the active project folder.
+fn hook_payload_folder(raw: &Value) -> Option<PathBuf> {
+    raw.get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            raw.get("workspacePaths")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(PathBuf::from)
 }
 
 /// The path as it is called in the repo. It is the same on every computer, and says nothing about the home folder.
@@ -405,6 +421,19 @@ mod tests {
         let claude = format_pre_tool_overlap(false, &lines);
         assert_eq!(claude["hookSpecificOutput"]["hookEventName"], "PreToolUse");
         assert!(claude["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("app.rs"));
+    }
+
+    #[test]
+    fn global_hook_uses_payload_cwd_or_workspace_paths() {
+        let with_cwd = json!({"cwd": "/tmp/projects/garden", "workspacePaths": ["/tmp/projects/other"]});
+        let p1 = hook_payload_folder(&with_cwd).unwrap();
+        assert_eq!(p1.file_name().unwrap(), "garden");
+
+        let ws_only = json!({"cwd": "", "workspacePaths": ["/tmp/projects/garden"]});
+        let p2 = hook_payload_folder(&ws_only).unwrap();
+        assert_eq!(p2.file_name().unwrap(), "garden");
+
+        assert!(hook_payload_folder(&json!({})).is_none());
     }
 
     #[test]

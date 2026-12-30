@@ -565,7 +565,7 @@ The Hub never calls a computer. A worker with memory switched on asks the Hub fo
 | `skein connect <hub-url> [--nats <nats-url>] [--invite <token>]` | Configure local client connection (host or project-scoped guest invite!) |
 | `skein invite create\|list\|revoke ...` | Create, list, or revoke project-scoped expiring friend invite keys |
 | `skein runner init\|start\|status\|install-service\|uninstall-service` | Outbound remote-wake daemon + 1-cmd Windows 11/Server Scheduled Task, macOS LaunchAgent & Linux `systemd --user` installer |
-| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire MCP server, hooks, Claude `statusLine`, Antigravity `~/.gemini/config/mcp_config.json` + `.agents/hooks.json` |
+| `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes] [--url <url>] [--key <key>]` | Find installed AI tools and ask before wiring MCP + hooks (keeps existing settings); Antigravity uses global `~/.gemini/config/mcp_config.json` + `~/.gemini/config/hooks.json` |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` sanity check |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert ...` | Manage canonical skills & compile `AGENTS.md` (managed fence) + `.agents/` + `.claude/` + `.gemini/` |
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |

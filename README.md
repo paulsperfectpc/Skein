@@ -171,8 +171,8 @@ Skein negotiates capabilities automatically, exposes all **11 MCP tools** over H
 # 1. Connect this computer. Settings → Computers shows this command with your code
 skein login http://127.0.0.1:8787 K7QP-2M9X
 
-# 2. Wire 11-tool stdio MCP, memory hooks, Claude statusLine, Antigravity config & IDE widget
-skein install --claude --codex --gemini --antigravity --vscode
+# 2. Find the AI tools on this computer and ask before connecting them (existing settings are kept)
+skein install
 
 # 3. Sync project skills (safe managed fences) & push a <25ms Visual Git snapshot
 skein skills sync --project my-app
@@ -196,7 +196,7 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 | :--- | :--- |
 | **Claude Code** | 11-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
 | **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
-| **Antigravity / Gemini CLI / Codex CLI / OpenCode** | Native `skein install --antigravity`, `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
+| **Antigravity / Gemini CLI / Codex CLI / OpenCode / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
 | **VS Code / Cursor / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
 | **Web interface, built into the Hub** | Each project opens on `Home`, a chat with its agents that wakes sleeping ones when you send. `Files`, `Repo`, `Memory`, `Skills` and `Plans` sit next to it. Project settings are behind the project, Hub settings behind your name |
 
@@ -248,7 +248,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
 | `skein login <hub-url> <code>` | Connect this computer to a Hub with a code from Settings → Computers |
-| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire 11-tool MCP, memory hooks, `statusLine`, Antigravity & IDE widget |
+| `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
 | `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |

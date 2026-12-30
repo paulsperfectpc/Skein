@@ -663,7 +663,7 @@ nats_url = "nats://100.x.y.z:4222"`,
     },
   };
 
-  const skillCommands = `skein install --claude --codex --gemini --antigravity --vscode
+  const skillCommands = `skein install
 skein skills sync --project ${project}
 skein doctor --project ${project}`;
 

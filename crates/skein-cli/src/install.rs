@@ -149,6 +149,12 @@ enum McpTarget {
     Http { url: String, key: Option<String> },
 }
 
+impl McpTarget {
+    fn has_key(&self) -> bool {
+        matches!(self, Self::Http { key: Some(_), .. })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DetectedApp {
     ClaudeCode,
@@ -489,6 +495,9 @@ fn merge_toml_mcp_server(path: &Path, target: &McpTarget) -> Result<()> {
         std::fs::create_dir_all(p)?;
     }
     std::fs::write(path, updated)?;
+    if target.has_key() {
+        skein_core::auth::enforce_owner_only_perms(path);
+    }
     Ok(())
 }
 
@@ -511,6 +520,15 @@ fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<S
         }
         end += 1;
     }
+    // Walk back over blank lines and `#` comment lines that belong to the next table (or trailing notes).
+    while end > start + 1 {
+        let prev = lines[end - 1].trim();
+        if prev.is_empty() || prev.starts_with('#') {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
     let mut out = String::new();
     for line in &lines[..start] {
         out.push_str(line);
@@ -518,7 +536,7 @@ fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<S
     }
     out.push_str(replacement);
     if end < lines.len() {
-        if !out.ends_with("\n\n") {
+        if !lines[end].trim().is_empty() && !out.ends_with("\n\n") {
             out.push('\n');
         }
         for line in &lines[end..] {
@@ -529,16 +547,20 @@ fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<S
     Some(out)
 }
 
-fn merge_mcp_servers_json(path: &Path, entry: Value) -> Result<()> {
+fn merge_mcp_servers_json(path: &Path, target: &McpTarget) -> Result<()> {
     let mut doc = read_json_or_obj(path)?;
     if !doc["mcpServers"].is_object() {
         doc["mcpServers"] = json!({});
     }
-    doc["mcpServers"]["skein"] = entry;
-    write_json(path, &doc)
+    doc["mcpServers"]["skein"] = json_mcp_entry(target);
+    write_json(path, &doc)?;
+    if target.has_key() {
+        skein_core::auth::enforce_owner_only_perms(path);
+    }
+    Ok(())
 }
 
-fn merge_opencode_json(path: &Path, entry: Value) -> Result<()> {
+fn merge_opencode_json(path: &Path, target: &McpTarget) -> Result<()> {
     let mut doc = read_json_or_obj(path)?;
     if doc.get("$schema").is_none() {
         doc["$schema"] = json!("https://opencode.ai/config.json");
@@ -549,14 +571,39 @@ fn merge_opencode_json(path: &Path, entry: Value) -> Result<()> {
     if !doc["mcp"]["servers"].is_object() {
         doc["mcp"]["servers"] = json!({});
     }
-    doc["mcp"]["servers"]["skein"] = entry;
-    write_json(path, &doc)
+    doc["mcp"]["servers"]["skein"] = opencode_mcp_entry(target);
+    write_json(path, &doc)?;
+    if target.has_key() {
+        skein_core::auth::enforce_owner_only_perms(path);
+    }
+    Ok(())
+}
+
+/// Removes Skein's old project-level `skein-memory-and-git` hook entry from `.agents/hooks.json`
+/// in `project_dir` so Antigravity does not fire every lifecycle hook twice alongside global hooks.
+/// Leaves every other hook entry untouched, and leaves non-plain/broken JSON files alone.
+fn remove_legacy_project_antigravity_hook(project_dir: &Path) -> Result<Option<PathBuf>> {
+    let legacy = project_dir.join(".agents").join("hooks.json");
+    if !legacy.is_file() {
+        return Ok(None);
+    }
+    let Ok(mut doc) = read_json_or_obj(&legacy) else {
+        return Ok(None);
+    };
+    let removed = doc
+        .as_object_mut()
+        .is_some_and(|obj| obj.remove("skein-memory-and-git").is_some());
+    if !removed {
+        return Ok(None);
+    }
+    write_json(&legacy, &doc)?;
+    Ok(Some(legacy))
 }
 
 fn install_antigravity_global(home: &Path, bin_path: &str, target: &McpTarget) -> Result<(PathBuf, PathBuf)> {
     let config_dir = home.join(".gemini").join("config");
     let agy_mcp = config_dir.join("mcp_config.json");
-    merge_mcp_servers_json(&agy_mcp, json_mcp_entry(target))?;
+    merge_mcp_servers_json(&agy_mcp, target)?;
 
     let hooks_path = config_dir.join("hooks.json");
     let mut hdoc = read_json_or_obj(&hooks_path)?;
@@ -670,7 +717,7 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
 
         let mcp_path = home.join(".claude.json");
         let target = target_for(&opts, &bin_path, "claude-code");
-        merge_mcp_servers_json(&mcp_path, json_mcp_entry(&target))?;
+        merge_mcp_servers_json(&mcp_path, &target)?;
         println!(
             "Connected Claude Code MCP ({}) + memory hooks ({})",
             mcp_path.display(),
@@ -685,7 +732,7 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
             bin_path: bin_path.clone(),
             runtime: "claude-desktop",
         };
-        merge_mcp_servers_json(&cd_path, json_mcp_entry(&target))?;
+        merge_mcp_servers_json(&cd_path, &target)?;
         println!(
             "Connected Claude Desktop MCP ({}). Restart Claude Desktop to load Skein.",
             cd_path.display()
@@ -705,14 +752,14 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     if opts.opencode {
         let oc_cfg = opencode_config_path(&home);
         let target = target_for(&opts, &bin_path, "opencode");
-        merge_opencode_json(&oc_cfg, opencode_mcp_entry(&target))?;
+        merge_opencode_json(&oc_cfg, &target)?;
         println!("Connected OpenCode MCP ({}).", oc_cfg.display());
     }
 
     if opts.cursor {
         let cursor_mcp = home.join(".cursor").join("mcp.json");
         let target = target_for(&opts, &bin_path, "cursor");
-        merge_mcp_servers_json(&cursor_mcp, json_mcp_entry(&target))?;
+        merge_mcp_servers_json(&cursor_mcp, &target)?;
         println!(
             "Connected Grok Build (formerly Cursor) MCP ({}).",
             cursor_mcp.display()
@@ -728,7 +775,7 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     if opts.gemini {
         let gem_path = home.join(".gemini").join("settings.json");
         let target = target_for(&opts, &bin_path, "gemini");
-        merge_mcp_servers_json(&gem_path, json_mcp_entry(&target))?;
+        merge_mcp_servers_json(&gem_path, &target)?;
         println!("Connected Gemini CLI MCP ({}).", gem_path.display());
     }
 
@@ -740,6 +787,14 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
             agy_mcp.display(),
             hooks_path.display()
         );
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Ok(Some(legacy)) = remove_legacy_project_antigravity_hook(&cwd) {
+                println!(
+                    "Removed old project-level Skein hook from {} (global hooks now cover every project).",
+                    legacy.display()
+                );
+            }
+        }
     }
 
     if opts.vscode {
@@ -911,10 +966,10 @@ mod tests {
         .unwrap();
         merge_opencode_json(
             &oc,
-            opencode_mcp_entry(&McpTarget::Stdio {
+            &McpTarget::Stdio {
                 bin_path: "/usr/local/bin/skein".into(),
                 runtime: "opencode",
-            }),
+            },
         )
         .unwrap();
         let oc_doc: Value = serde_json::from_str(&std::fs::read_to_string(&oc).unwrap()).unwrap();
@@ -960,6 +1015,86 @@ mod tests {
         assert!(!found.contains(&DetectedApp::ClaudeCode));
         assert!(!found.contains(&DetectedApp::CursorGrok));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replace_toml_section_preserves_comments_above_next_table() {
+        let orig = "# top comment\n[mcp_servers.skein]\ncommand = \"old-skein\"\nargs = [\"mcp\"]\n\n# keep me: other server\n# second comment line\n[mcp_servers.other]\ncommand = \"echo\"\n";
+        let target = McpTarget::Stdio {
+            bin_path: "new-skein".into(),
+            runtime: "codex",
+        };
+        let replacement = render_toml_skein_section(&target);
+        let once = replace_toml_section(orig, "[mcp_servers.skein]", &replacement).unwrap();
+        assert!(once.contains("# top comment"));
+        assert!(once.contains("# keep me: other server"));
+        assert!(once.contains("# second comment line"));
+        assert!(once.contains("[mcp_servers.other]"));
+        let tbl: toml::Table = toml::from_str(&once).unwrap();
+        assert_eq!(tbl["mcp_servers"]["skein"]["command"].as_str(), Some("new-skein"));
+        assert_eq!(tbl["mcp_servers"]["other"]["command"].as_str(), Some("echo"));
+
+        // Re-running must be idempotent and never accumulate blank lines or lose comments
+        let twice = replace_toml_section(&once, "[mcp_servers.skein]", &replacement).unwrap();
+        assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn remove_legacy_antigravity_project_hook_keeps_other_hooks_and_ignores_broken_json() {
+        let dir = std::env::temp_dir().join(format!("skein_agy_legacy_{}", uuid::Uuid::new_v4()));
+        let agents = dir.join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let hooks = agents.join("hooks.json");
+
+        // Removes only `skein-memory-and-git` and keeps user hooks intact
+        std::fs::write(
+            &hooks,
+            r#"{"skein-memory-and-git":{"enabled":true},"my-lint":{"enabled":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            remove_legacy_project_antigravity_hook(&dir).unwrap(),
+            Some(hooks.clone())
+        );
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&hooks).unwrap()).unwrap();
+        assert!(after.get("skein-memory-and-git").is_none());
+        assert_eq!(after["my-lint"]["enabled"], true);
+
+        // Second call is a no-op
+        assert_eq!(remove_legacy_project_antigravity_hook(&dir).unwrap(), None);
+
+        // Broken JSON stays untouched
+        std::fs::write(&hooks, "{ // not plain json\n").unwrap();
+        assert_eq!(remove_legacy_project_antigravity_hook(&dir).unwrap(), None);
+        assert_eq!(std::fs::read_to_string(&hooks).unwrap(), "{ // not plain json\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writing_http_key_sets_owner_only_perms() {
+        let dir = std::env::temp_dir().join(format!("skein_key_perms_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = McpTarget::Http {
+            url: "https://hub.example/mcp?project=demo".into(),
+            key: Some("sk_secret_test".into()),
+        };
+        let toml_p = dir.join("config.toml");
+        let json_p = dir.join("mcp.json");
+        let oc_p = dir.join("opencode.json");
+        merge_toml_mcp_server(&toml_p, &target).unwrap();
+        merge_mcp_servers_json(&json_p, &target).unwrap();
+        merge_opencode_json(&oc_p, &target).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&toml_p, &json_p, &oc_p] {
+                let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} should be 0600 when a key is written", p.display());
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -737,8 +737,9 @@ pub fn evaluate_handshake(
             ("claude", "windows") => "%APPDATA%\\Claude\\claude_desktop_config.json",
             ("claude", _) => "~/Library/Application Support/Claude/claude_desktop_config.json",
             ("gemini", _) => "~/.gemini/config/mcp_config.json",
-            ("cursor", _) => "~/.cursor/mcp.json",
+            ("cursor" | "grok" | "grok-build", _) => "~/.cursor/mcp.json",
             ("codex", _) => "~/.codex/config.toml",
+            ("opencode", _) => "~/.config/opencode/opencode.json",
             _ => "~/.config/mcp_config.json",
         };
         let snippet = mcp_settings(&mcp_url, with_key.then_some(KEY_PLACEHOLDER));
@@ -758,22 +759,38 @@ pub fn evaluate_handshake(
         });
     } else {
         let install_flag = match canon.as_str() {
+            "claude" if req.runtime.to_ascii_lowercase().contains("desktop") => "--claude-desktop",
             "claude" => "--claude",
             "gemini" => "--antigravity",
             "codex" => "--codex",
-            _ => "--claude",
+            "opencode" => "--opencode",
+            "cursor" | "grok" | "grok-build" => "--cursor",
+            _ => "",
+        };
+        let install_cmd = if install_flag.is_empty() {
+            "skein install".to_string()
+        } else {
+            format!("skein install {install_flag}")
         };
         // Claude Code writes its settings itself. Naming the file too would be a second way to do the same.
-        let by_command = canon == "claude" && with_key && !req.capabilities.has_skein_cli;
+        let by_command = canon == "claude" && !req.runtime.to_ascii_lowercase().contains("desktop") && with_key && !req.capabilities.has_skein_cli;
         let fix_cmd = if by_command {
             Some(claude_mcp_add(&mcp_url))
         } else {
-            req.capabilities.has_skein_cli.then(|| format!("skein install {install_flag}"))
+            req.capabilities.has_skein_cli.then_some(install_cmd.clone())
         };
-        let cfg_hint = match canon.as_str() {
-            "claude" => "~/.claude.json",
-            "gemini" => "~/.gemini/config/mcp_config.json",
-            "codex" => "~/.codex/skein-mcp.json",
+        let cfg_hint = match (canon.as_str(), req.os.to_ascii_lowercase().as_str()) {
+            ("claude", "windows") if req.runtime.to_ascii_lowercase().contains("desktop") => {
+                "%APPDATA%\\Claude\\claude_desktop_config.json"
+            }
+            ("claude", _) if req.runtime.to_ascii_lowercase().contains("desktop") => {
+                "~/Library/Application Support/Claude/claude_desktop_config.json"
+            }
+            ("claude", _) => "~/.claude.json",
+            ("gemini", _) => "~/.gemini/config/mcp_config.json",
+            ("codex", _) => "~/.codex/config.toml",
+            ("opencode", _) => "~/.config/opencode/opencode.json",
+            ("cursor" | "grok" | "grok-build", _) => "~/.cursor/mcp.json",
             _ => "~/.gemini/config/mcp_config.json",
         };
         let snippet = mcp_settings(&mcp_url, with_key.then_some(KEY_PLACEHOLDER));
@@ -786,7 +803,7 @@ pub fn evaluate_handshake(
             explanation: if by_command {
                 "Ask the user, then run this command with your key. It works from the next session on.".to_string()
             } else if req.capabilities.has_skein_cli {
-                format!("Run `skein install {install_flag}` (or point MCP at `{mcp_url}`) after confirming with the user.")
+                format!("Run `{install_cmd}` (or `skein install` to detect tools and ask, or point MCP at `{mcp_url}`) after confirming with the user.")
             } else {
                 format!("No local `skein` CLI detected—either wire Streamable HTTP MCP directly to `{mcp_url}` (instant!) or build `skein` CLI for local hooks.")
             },
@@ -832,7 +849,7 @@ pub fn evaluate_handshake(
             label: "Zero-quota memory & git hooks active".to_string(),
             detail: "Captures prompts/observations/summaries asynchronously via BYOM".to_string(),
         });
-    } else if !is_gui && req.capabilities.has_skein_cli {
+    } else if !is_gui && req.capabilities.has_skein_cli && matches!(canon.as_str(), "claude" | "gemini") {
         let flag = if canon == "gemini" {
             "--antigravity"
         } else {
@@ -847,7 +864,7 @@ pub fn evaluate_handshake(
             explanation: "Auto-captures claude-mem observations (0 primary quota burn) and pushes Git repo snapshots on SessionStart/Stop.".to_string(),
             fix_command: Some(format!("skein install {flag}")),
             config_path_hint: Some(if canon == "gemini" {
-                ".agents/hooks.json".to_string()
+                "~/.gemini/config/hooks.json".to_string()
             } else {
                 "~/.claude/settings.json".to_string()
             }),
@@ -1306,5 +1323,34 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("/mcp?project=my-app"));
+    }
+
+    #[test]
+    fn handshake_install_hints_match_t49_targets() {
+        let mut caps = HandshakeCapabilities::default();
+        caps.has_skein_cli = true;
+        for (rt, expected_flag, expected_cfg, expected_hook_cfg) in [
+            ("codex", "skein install --codex", "~/.codex/config.toml", None),
+            ("opencode", "skein install --opencode", "~/.config/opencode/opencode.json", None),
+            ("cursor", "skein install --cursor", "~/.cursor/mcp.json", None),
+            ("antigravity", "skein install --antigravity", "~/.gemini/config/mcp_config.json", Some("~/.gemini/config/hooks.json")),
+        ] {
+            let req = HandshakeRequest {
+                project: "my-app".to_string(),
+                agent_name: rt.to_string(),
+                runtime: rt.to_string(),
+                surface: "cli".to_string(),
+                os: "linux".to_string(),
+                capabilities: caps.clone(),
+                code: None,
+            };
+            let (_status, _passed, missing, _next) =
+                evaluate_handshake("http://127.0.0.1:8787", "0.2.0", &req, false, false);
+            let mcp = missing.iter().find(|m| m.id == "mcp_server").unwrap();
+            assert_eq!(mcp.fix_command.as_deref(), Some(expected_flag), "{rt}");
+            assert_eq!(mcp.config_path_hint.as_deref(), Some(expected_cfg), "{rt}");
+            let hooks = missing.iter().find(|m| m.id == "lifecycle_hooks");
+            assert_eq!(hooks.and_then(|h| h.config_path_hint.as_deref()), expected_hook_cfg, "{rt}");
+        }
     }
 }
