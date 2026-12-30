@@ -1526,7 +1526,7 @@ impl SkeinDb {
                     matched_runner_id,
                     req.requested_by,
                     req.prompt,
-                    req.resume_session_id,
+                    crate::security::session_id_for_command(&req.resume_session_id),
                     if req.fork_session { 1 } else { 0 },
                     conversation_id,
                     owner,
@@ -1769,9 +1769,10 @@ impl SkeinDb {
             }
         }
         let canon = canonical_runtime(runtime);
+        // Only for sessions from before agents had a name. Any other belongs to another agent.
         let mut stmt = conn.prepare(
             "SELECT content_session_id, agent_runtime FROM sessions
-             WHERE project = ?1 ORDER BY started_at_epoch DESC LIMIT 50",
+             WHERE project = ?1 AND agent_id = '' ORDER BY started_at_epoch DESC LIMIT 50",
         )?;
         let rows = stmt.query_map(params![project], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -2224,6 +2225,16 @@ impl SkeinDb {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Whether this conversation runs on that worker.
+    pub fn runner_has_conversation(&self, project: &str, conversation_id: &str, runner_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_conversations
+             WHERE id = ?1 AND project = ?2 AND runner_id = ?3 AND runner_id != '')",
+            params![conversation_id, project, runner_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn update_conversation_state(
         &self,
         project: &str,

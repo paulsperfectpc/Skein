@@ -2017,9 +2017,10 @@ async fn post_heartbeat(
         .map(skein_core::skills::slugify)
         .or_else(|| parsed_id.as_ref().map(|(_, c)| c.clone()))
         .unwrap_or_default();
-    guest::check_own_computer(&state, &headers, &project, &computer)?;
-    if let Some((_, named)) = &parsed_id {
-        guest::check_own_computer(&state, &headers, &project, named)?;
+    for named in [Some(&computer), parsed_id.as_ref().map(|(_, c)| c)].into_iter().flatten() {
+        if !guest::may_speak_for(&state, &headers, &ctx, &project, named)? {
+            return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this agent is on another person's computer"));
+        }
     }
     let display_name = req
         .display_name
@@ -2478,34 +2479,37 @@ async fn handle_memory_hook(
     let default_tier = state.config.read().unwrap().wire.default_tier;
     let _ = state.db.ensure_project(&project, None, default_tier, "");
 
-    let fp = if payload.device_fp.is_empty() {
+    let fp = if payload.device_fp.is_empty() || guest::is_guest(&ctx) {
         ctx.device_fp.clone()
     } else {
         payload.device_fp.clone()
     };
 
-    let hook_computer = payload
+    let named_computer = payload.agent_id.as_deref().and_then(skein_core::skills::parse_agent_id).map(|(_, c)| c);
+    let mut hook_computer = payload
         .computer
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(skein_core::skills::slugify)
-        .or_else(|| {
-            payload
-                .agent_id
-                .as_deref()
-                .and_then(skein_core::skills::parse_agent_id)
-                .map(|(_, c)| c)
-        })
+        .or_else(|| named_computer.clone())
         .unwrap_or_else(|| "workstation".to_string());
     let hook_runtime = skein_core::skills::canonical_runtime(&payload.agent_runtime);
-    let hook_agent_id = payload
+    let mut hook_agent_id = payload
         .agent_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| skein_core::skills::build_agent_id(&hook_runtime, &hook_computer));
+    // The notes are welcome, but under a name of their own: the next message to that agent continues its last session.
+    for named in [Some(hook_computer.clone()), named_computer].into_iter().flatten() {
+        if !guest::may_speak_for(&state, &headers, &ctx, &project, &named)? {
+            hook_computer = skein_core::skills::slugify(&format!("{named} {}", ctx.user_id));
+            hook_agent_id = skein_core::skills::build_agent_id(&hook_runtime, &hook_computer);
+            break;
+        }
+    }
     let _ = state.db.touch_agent_last_seen(
         &project,
         &hook_agent_id,

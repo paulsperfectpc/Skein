@@ -289,16 +289,19 @@ pub(crate) fn wake_rights(state: &HubState, project: &str, owner_key: &str) -> O
     scopes.filter(|s| s.can_wake_runners)
 }
 
-/// A member may not say what goes on at a computer that only belongs to somebody else. Two computers can
-/// have the same name, then both may.
-pub(crate) fn check_own_computer(
+/// Whether this person may say what goes on at this computer. An invited person may not when it only belongs
+/// to somebody else. Two computers can have the same name, then both may.
+pub(crate) fn may_speak_for(
     state: &HubState,
     headers: &HeaderMap,
+    ctx: &IdentityContext,
     project: &str,
     computer: &str,
-) -> Result<(), ApiErr> {
-    let Some((user, _)) = member(state, headers) else {
-        return Ok(());
+) -> Result<bool, ApiErr> {
+    let own = match member(state, headers) {
+        Some((user, _)) => state.db.list_computers(Some(&user.id)).map_err(err_500)?,
+        None if is_link_guest(ctx) => vec![],
+        None => return Ok(true),
     };
     let there: Vec<_> = state
         .db
@@ -307,11 +310,7 @@ pub(crate) fn check_own_computer(
         .into_iter()
         .filter(|r| crate::v2_routes::runner_computer_slug(r) == computer)
         .collect();
-    let own = state.db.list_computers(Some(&user.id)).map_err(err_500)?;
-    if there.is_empty() || there.iter().any(|r| own.iter().any(|c| c.runner_id == r.runner_id)) {
-        return Ok(());
-    }
-    Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this agent is on another person's computer"))
+    Ok(there.is_empty() || there.iter().any(|r| own.iter().any(|c| c.runner_id == r.runner_id)))
 }
 
 /// Who a post is from as far as the Hub knows: name, type, and `user:<id>` for a person with an

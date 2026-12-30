@@ -1688,7 +1688,13 @@ async fn post_runner_conversation_status(
         false,
     )?;
     guest::member_guest(&state, &headers, &req.project)?;
-    guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)?;
+    let member = guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)?;
+    let conversation = req.conversation_id.as_deref().unwrap_or_default();
+    if member.is_some()
+        && !state.db.runner_has_conversation(&req.project, conversation, &req.runner_id).map_err(err_500)?
+    {
+        return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this conversation is on another computer"));
+    }
     let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
     let updated = state
         .db

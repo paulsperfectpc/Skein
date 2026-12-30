@@ -189,6 +189,55 @@ async fn a_member_speaks_only_for_their_own_computers() {
     assert_eq!(w.hello(&twin, "claude@studio", "studio").await, StatusCode::OK);
 }
 
+/// The next message to an agent continues its last session. Only its own computer says which one that is.
+#[tokio::test]
+async fn nobody_else_names_the_session_an_agent_continues() {
+    let w = world("who_asked_session", 1).await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let (laptop, laptop_runner) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let body = json!({"label": "Sam", "max_uses": 0, "scopes": all_scopes()});
+    let link = w.owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].as_str().unwrap().to_string();
+    let sam = w.caller("X-Skein-Invite", &link);
+
+    let hook = |agent: &str, computer: &str, session: &str| {
+        json!({"session_id": session, "agent_id": agent, "agent_name": "Claude", "agent_runtime": "claude-code",
+            "computer": computer, "device_fp": "aaaaaaaaaa11", "prompt_text": "hello"})
+    };
+    let start = "/api/v1/projects/garden/memory/hooks/session_start";
+    let first = studio.call("POST", start, hook("claude@studio", "studio", "owners-session")).await.1;
+    assert_eq!(first["session"]["agent_id"], "claude@studio");
+    for (n, (agent, computer)) in [("claude@studio", "studio"), ("claude@studio", "laptop"), ("claude@laptop", "Studio")].into_iter().enumerate() {
+        let foreign = hook(agent, computer, &format!("foreign-{n}"));
+        for who in [&w.robin, &sam] {
+            assert_eq!(who.call("POST", start, foreign.clone()).await.0, StatusCode::FORBIDDEN, "only computers write notes");
+        }
+        let (status, r) = laptop.call("POST", start, foreign).await;
+        assert!(status.is_success(), "the notes are kept: {r}");
+        let named = r["session"]["agent_id"].as_str().unwrap();
+        assert!(named.starts_with("claude@studio-"), "{named}");
+    }
+    assert_eq!(w.hello(&sam, "claude@studio", "studio").await, StatusCode::FORBIDDEN);
+    assert_eq!(laptop.call("POST", start, hook("claude@laptop", "laptop", "robins-session")).await.1["session"]["agent_id"], "claude@laptop");
+
+    let wake = |resume: &'static str| {
+        let body = json!({"target_agent": "claude@studio", "prompt": "Go on", "sprint": "s1", "requested_by": "Alex", "resume_session_id": resume});
+        let owner = &w.owner;
+        async move { owner.call("POST", "/api/v1/projects/garden/wake", body).await.1["wake"].clone() }
+    };
+    let next = wake("").await;
+    assert_eq!((&next["owner_key"], &next["resume_session_id"]), (&json!("host"), &json!("owners-session")));
+    assert_eq!(wake("--help").await["resume_session_id"], "", "that is not a session");
+
+    // Nor does another computer change a conversation that is not on it.
+    let conversation = next["conversation_id"].clone();
+    for id in [conversation, Value::Null, json!("conv_unknown")] {
+        let body = json!({"runner_id": laptop_runner, "project": "garden", "agent_id": "claude@studio", "owner_key": "host",
+            "conversation_id": id, "tool_session_id": "robins-session", "state": "saved", "running": []});
+        assert_eq!(laptop.call("POST", "/api/v1/runners/conversations/status", body).await.0, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(wake("").await["resume_session_id"], "owners-session");
+}
+
 /// The live line of a worker takes the owner's browser cookie, so it has to check which page
 /// opened it, as `/ws` does. Here a page from another address opens it and speaks as the owner's computer.
 #[tokio::test]

@@ -1302,7 +1302,7 @@ fn stream_candidate_binaries(
     can_edit: bool,
     project_dir: &Path,
 ) -> Vec<StreamCandidate> {
-    let sid = resume_session_id.trim();
+    let sid = skein_core::security::session_id_for_command(resume_session_id);
     match agent_family {
         "claude" => {
             let mut args = vec![
@@ -1673,7 +1673,7 @@ fn candidate_binaries(
     project_dir: &Path,
 ) -> Vec<OneshotCandidate> {
     let family = normalize_agent_family(agent_family);
-    let sid = wake.resume_session_id.trim();
+    let sid = skein_core::security::session_id_for_command(&wake.resume_session_id);
     match family.as_str() {
         "claude" => {
             let mut args = edit_args("claude", can_edit, project_dir);
