@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -120,23 +120,14 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
 
     if claude {
         let settings_path = home.join(".claude").join("settings.json");
-        let mut doc = read_json_or_obj(&settings_path);
-        doc["statusLine"] = json!({
-            "type": "command",
-            "command": format!("{bin_path} statusline")
-        });
-        doc["hooks"] = json!({
-            "SessionStart": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook session-start --runtime claude-code")}]}],
-            "UserPromptSubmit": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook user-prompt --runtime claude-code")}]}],
-            "PreToolUse": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook pre-tool --runtime claude-code")}]}],
-            "PostToolUse": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook post-tool --runtime claude-code")}]}],
-            "Stop": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook stop --runtime claude-code")}]}],
-            "SessionEnd": [{"hooks": [{"type": "command", "command": format!("{bin_path} hook session-end --runtime claude-code")}]}]
-        });
+        let mut doc = read_json_or_obj(&settings_path)?;
+        if !add_claude_hooks(&mut doc, &bin_path) {
+            println!("Kept your own statusLine. Skein's is `{bin_path} statusline`.");
+        }
         write_json(&settings_path, &doc)?;
 
         let mcp_path = home.join(".claude.json");
-        let mut mcp_doc = read_json_or_obj(&mcp_path);
+        let mut mcp_doc = read_json_or_obj(&mcp_path)?;
         if !mcp_doc["mcpServers"].is_object() {
             mcp_doc["mcpServers"] = json!({});
         }
@@ -172,7 +163,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
 
     if gemini {
         let gem_path = home.join(".gemini").join("settings.json");
-        let mut doc = read_json_or_obj(&gem_path);
+        let mut doc = read_json_or_obj(&gem_path)?;
         if !doc["mcpServers"].is_object() {
             doc["mcpServers"] = json!({});
         }
@@ -187,7 +178,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
     if antigravity {
         // 1. Global Antigravity MCP config (`~/.gemini/config/mcp_config.json`)
         let agy_mcp = home.join(".gemini").join("config").join("mcp_config.json");
-        let mut doc = read_json_or_obj(&agy_mcp);
+        let mut doc = read_json_or_obj(&agy_mcp)?;
         if !doc["mcpServers"].is_object() {
             doc["mcpServers"] = json!({});
         }
@@ -200,7 +191,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         // 2. Workspace Antigravity lifecycle hooks (`.agents/hooks.json` with camelCase protojson contract!)
         if let Ok(cwd) = std::env::current_dir() {
             let hooks_path = cwd.join(".agents").join("hooks.json");
-            let mut hdoc = read_json_or_obj(&hooks_path);
+            let mut hdoc = read_json_or_obj(&hooks_path)?;
             hdoc["skein-memory-and-git"] = json!({
                 "enabled": true,
                 "SessionStart": [{
@@ -255,12 +246,53 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
     Ok(())
 }
 
-fn read_json_or_obj(path: &PathBuf) -> Value {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}))
+/// Adds Skein's hooks next to the ones that are there, and replaces those of an earlier install.
+/// Returns false when there is a statusLine that is not from Skein.
+fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
+    let ours = |command: &Value, end: &str| command.as_str().is_some_and(|c| c.contains("skein") && c.ends_with(end));
+    if !doc["hooks"].is_object() {
+        doc["hooks"] = json!({});
+    }
+    for (event, hook) in [
+        ("SessionStart", "session-start"),
+        ("UserPromptSubmit", "user-prompt"),
+        ("PreToolUse", "pre-tool"),
+        ("PostToolUse", "post-tool"),
+        ("Stop", "stop"),
+        ("SessionEnd", "session-end"),
+    ] {
+        let end = format!(" hook {hook} --runtime claude-code");
+        let mut groups = doc["hooks"][event].as_array().cloned().unwrap_or_default();
+        for group in &mut groups {
+            if let Some(hooks) = group["hooks"].as_array_mut() {
+                hooks.retain(|h| !ours(&h["command"], &end));
+            }
+        }
+        groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+        groups.push(json!({"hooks": [{"type": "command", "command": format!("{bin_path}{end}")}]}));
+        doc["hooks"][event] = json!(groups);
+    }
+    let free = doc["statusLine"].is_null() || ours(&doc["statusLine"]["command"], " statusline");
+    if free {
+        doc["statusLine"] = json!({"type": "command", "command": format!("{bin_path} statusline")});
+    }
+    free
+}
+
+/// A file that is there but cannot be read stays as it is. Starting empty would delete what is in it.
+fn read_json_or_obj(path: &PathBuf) -> Result<Value> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let doc: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .with_context(|| format!("{} is not plain JSON, so Skein did not change it", path.display()))?;
+    anyhow::ensure!(doc.is_object(), "{} is not a JSON object, so Skein did not change it", path.display());
+    Ok(doc)
 }
 
 fn write_json(path: &PathBuf, doc: &Value) -> Result<()> {
@@ -269,4 +301,37 @@ fn write_json(path: &PathBuf, doc: &Value) -> Result<()> {
     }
     std::fs::write(path, serde_json::to_string_pretty(doc)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_keeps_what_belongs_to_the_user() {
+        let mine = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "my-check.sh"}]});
+        let mut doc = json!({"model": "opus", "statusLine": {"command": "mine"}, "hooks": {"PreToolUse": [mine], "Notification": [mine]}});
+        assert!(!add_claude_hooks(&mut doc, "/old/skein"));
+        assert!(!add_claude_hooks(&mut doc, "/new/skein"), "a second install changes nothing but the path");
+        assert_eq!((&doc["model"], &doc["statusLine"]["command"]), (&json!("opus"), &json!("mine")));
+        assert_eq!(doc["hooks"]["Notification"], json!([mine]));
+        assert_eq!(doc["hooks"]["PreToolUse"][0], mine);
+        assert_eq!(doc["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(doc["hooks"]["PreToolUse"][1]["hooks"][0]["command"], "/new/skein hook pre-tool --runtime claude-code");
+
+        let mut empty = json!({});
+        assert!(add_claude_hooks(&mut empty, "skein") && add_claude_hooks(&mut empty, "skein"));
+        assert_eq!(empty["hooks"].as_object().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_file_that_is_not_plain_json_is_left_alone() {
+        let path = std::env::temp_dir().join(format!("skein_install_{}.json", uuid::Uuid::new_v4()));
+        assert_eq!(read_json_or_obj(&path).unwrap(), json!({}));
+        for (text, fine) in [("", true), ("\u{feff}{\"a\":1}", true), ("{ // note\n}", false), ("[]", false)] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(read_json_or_obj(&path).is_ok(), fine, "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 }
