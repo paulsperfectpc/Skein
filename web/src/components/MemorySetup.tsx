@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import type { MemoryConfig, ServerModel } from '../types';
+import type { MemoryComputer, MemoryConfig, ServerModel } from '../types';
 import { formatBytes } from '../utils';
 import { GatePage, signInError } from './Gate';
 import { Secret } from './ui';
@@ -21,6 +21,11 @@ const WAYS = [
   ...(OWN_SERVER
     ? [{ id: 'server', label: 'This server', hint: 'Free, and the notes never leave it. Skein downloads the model for you.' }]
     : []),
+  {
+    id: 'computer',
+    label: 'My computer',
+    hint: 'With Ollama, or with Claude Code, Codex or OpenCode and the plan you already have there.',
+  },
   { id: 'key', label: 'An API key', hint: 'For Claude, ChatGPT, Gemini, OpenRouter, OpenCode and others. You pay them for what the notes use.' },
 ];
 
@@ -67,11 +72,9 @@ export function MemorySetup({ onDone }: { onDone: () => void }) {
             ))}
           </fieldset>
         )}
-        {way === 'server' ? (
-          <OwnServerModel onLoading={setLoading} onReady={() => setReady(true)} />
-        ) : (
-          <KeyForm ready={ready} onReady={() => setReady(true)} />
-        )}
+        {way === 'server' && <OwnServerModel onLoading={setLoading} onReady={() => setReady(true)} />}
+        {way === 'computer' && <ComputerModel onReady={() => setReady(true)} />}
+        {way === 'key' && <KeyForm ready={ready} onReady={() => setReady(true)} />}
         {error && (
           <div class="warning-banner" role="alert">
             {error}
@@ -187,6 +190,103 @@ export function OwnServerModel({ onLoading, onReady }: { onLoading?: (yes: boole
       {problem && (
         <div class="warning-banner" role="alert">
           {problem}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Lets a model on a computer of the owner write the notes. The computer calls the Hub, never the other way. */
+export function ComputerModel({ onReady }: { onReady: () => void }) {
+  const [ready, setReady] = useState<MemoryComputer[] | null>(null);
+  const [command, setCommand] = useState('');
+  const [used, setUsed] = useState<MemoryComputer | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (used) return;
+    const look = () =>
+      api.memoryComputers().then(
+        (r) => setReady(r.computers),
+        (err) => setError(signInError(err))
+      );
+    void look();
+    const timer = window.setInterval(look, 3000);
+    return () => window.clearInterval(timer);
+  }, [used]);
+
+  async function makeCommand() {
+    try {
+      const code = await api.createComputerCode();
+      setCommand(`${code.command} --memory`);
+      window.setTimeout(() => setCommand(''), code.expires_in * 1000);
+    } catch (err) {
+      setError(signInError(err));
+    }
+  }
+
+  async function use(computer: MemoryComputer) {
+    setBusy(true);
+    setError('');
+    const choice = { provider: 'computer', computer: computer.runner_id };
+    try {
+      const test = await api.testMemoryConnection(choice);
+      if (!test.ok) return setError(test.detail);
+      await api.updateMemoryConfig(choice);
+      setUsed(computer);
+      onReady();
+    } catch (err) {
+      setError(signInError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (used)
+    return (
+      <div class="info-banner">
+        It works. {used.name} writes the notes with {used.model}, as long as it is on. Otherwise fixed rules write them.
+      </div>
+    );
+  return (
+    <div class="stack" aria-live="polite">
+      {ready?.map((c) => (
+        <button type="button" class="btn btn-primary" key={c.runner_id} disabled={busy} onClick={() => void use(c)}>
+          {busy ? 'Writing a test note…' : `Use ${c.name} with ${c.model}`}
+        </button>
+      ))}
+      {ready && !ready.length && (
+        <>
+          <p>
+            Run one command on your computer. It connects the computer to this Hub and asks which AI should write the
+            notes. Your sign-in there stays there.
+          </p>
+          {command ? (
+            <Secret label="Command" value={command}>
+              Works once, for 10 minutes. This page notices when the computer is ready.
+            </Secret>
+          ) : (
+            <button type="button" class="btn" onClick={() => void makeCommand()}>
+              Get the command
+            </button>
+          )}
+          <p class="card-subtitle">
+            Is it connected already? Then <code>skein runner memory on</code> is enough. Skein is not on it yet?{' '}
+            <a
+              href="https://github.com/paulsperfectpc/Skein#option-c-install-the-binary"
+              target="_blank"
+              rel="noreferrer"
+            >
+              Install it first
+            </a>
+            .
+          </p>
+        </>
+      )}
+      {error && (
+        <div class="warning-banner" role="alert">
+          {error}
         </div>
       )}
     </div>

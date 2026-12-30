@@ -35,7 +35,7 @@ import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
 import { ComputersPanel } from './ComputersPanel';
 import { EncryptionPanel } from './EncryptionPanel';
-import { OwnServerModel } from './MemorySetup';
+import { ComputerModel, OwnServerModel } from './MemorySetup';
 import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
@@ -99,6 +99,7 @@ const EFFORTS: ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 const PROVIDERS = [
   { id: 'ollama', label: 'Ollama, on this machine (recommended)' },
   { id: 'lmstudio', label: 'LM Studio or another address' },
+  { id: 'computer', label: 'One of my computers' },
   { id: 'gemini', label: 'Google Gemini' },
   { id: 'openrouter', label: 'OpenRouter' },
   { id: 'openai', label: 'OpenAI' },
@@ -154,9 +155,9 @@ const TIERS: Array<{ id: WireTier; label: string }> = [
 const REACH = { awake: 'Awake', wakes: 'Asleep, wakes when you send', waits: 'Offline' };
 const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
 
-function Field({ label, children }: { label: ComponentChildren; children: ComponentChildren }) {
+function Field({ label, hidden, children }: { label: ComponentChildren; hidden?: boolean; children: ComponentChildren }) {
   return (
-    <label class="field">
+    <label class="field" hidden={hidden}>
       <span>{label}</span>
       {children}
     </label>
@@ -448,6 +449,7 @@ export function SettingsPage({
   }
 
   const preset = memConfig.provider_presets?.[memConfig.provider];
+  const onComputer = memConfig.provider === 'computer';
   const keySaved = !!memConfig.api_keys_configured?.[memConfig.provider];
 
   function selectProvider(provider: string) {
@@ -463,6 +465,13 @@ export function SettingsPage({
         saved?.base_url ??
         (provider === 'ollama' ? 'http://127.0.0.1:11434' : next?.default_base_url || ''),
       model: saved?.model ?? (next?.models[0] || ''),
+    });
+  }
+
+  function reloadMemory() {
+    void api.getMemoryConfig().then((cfg) => {
+      setMemConfig(cfg);
+      setSavedMem(cfg);
     });
   }
 
@@ -1253,8 +1262,10 @@ skein doctor --project ${project}`;
               <div>
                 <h2 class="card-title">Memory model</h2>
                 <p class="card-subtitle">
-                  This model writes the summaries agents read when they start. It is separate from
-                  your coding agents, so their quota is not touched.
+                  This model writes the summaries agents read when they start.{' '}
+                  {onComputer
+                    ? 'Unless you use Ollama on that computer, it uses a little of the plan you have there.'
+                    : 'It is separate from your coding agents, so their quota is not touched.'}
                 </p>
               </div>
               {savedMem?.problem && (
@@ -1278,7 +1289,7 @@ skein doctor --project ${project}`;
                 </Field>
                 {memConfig.provider !== 'deterministic' && (
                   <>
-                    <Field label="Address">
+                    <Field label="Address" hidden={onComputer}>
                       <input
                         class="input"
                         value={memConfig.base_url}
@@ -1288,7 +1299,7 @@ skein doctor --project ${project}`;
                         }
                       />
                     </Field>
-                    <Field label="Model">
+                    <Field label="Model" hidden={onComputer}>
                       <input
                         class="input"
                         list="memory-models"
@@ -1304,7 +1315,7 @@ skein doctor --project ${project}`;
                         <option key={m} value={m} />
                       ))}
                     </datalist>
-                    <Field label="Most tokens per day with an API key, 0 for no limit">
+                    <Field label="Most tokens per day, 0 for no limit">
                       <input
                         class="input"
                         type="number"
@@ -1343,7 +1354,7 @@ skein doctor --project ${project}`;
                 )}
               </div>
 
-              {memConfig.provider !== 'deterministic' && (
+              {memConfig.provider !== 'deterministic' && !onComputer && (
                 <div class="field">
                   <label for="byom-key">
                     API key{' '}
@@ -1408,7 +1419,11 @@ skein doctor --project ${project}`;
                 </div>
               )}
 
-              <div class="form-save pill-row">
+              {onComputer && savedMem?.provider === 'computer' && (
+                <p>The notes are written with {savedMem.model}.</p>
+              )}
+
+              <div class="form-save pill-row" hidden={onComputer && savedMem?.provider !== 'computer'}>
                 <button type="button" class="btn" disabled={testingMem} onClick={() => void runByomTest()}>
                   {testingMem ? 'Testing…' : 'Test'}
                 </button>
@@ -1418,17 +1433,17 @@ skein doctor --project ${project}`;
               </div>
             </form>
 
+            {onComputer && (
+              <section class="card stack">
+                <h2 class="card-title">Choose the computer</h2>
+                <ComputerModel onReady={reloadMemory} />
+              </section>
+            )}
+
             {memConfig.provider === 'ollama' && (
               <section class="card stack">
                 <h2 class="card-title">Let Skein set up the model</h2>
-                <OwnServerModel
-                  onReady={() =>
-                    void api.getMemoryConfig().then((cfg) => {
-                      setMemConfig(cfg);
-                      setSavedMem(cfg);
-                    })
-                  }
-                />
+                <OwnServerModel onReady={reloadMemory} />
               </section>
             )}
 

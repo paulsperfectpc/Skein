@@ -535,6 +535,62 @@ async fn byom_settings_persist_and_keys_never_come_back() {
     assert_eq!(cfg["api_keys_configured"]["openai"], std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()));
 }
 
+#[tokio::test]
+async fn a_computer_of_the_owner_writes_the_notes() {
+    let h = new_hub(SecurityMode::Open).await;
+    let config = "/api/v1/memory/config";
+    let choice = json!({"provider": "computer", "computer": "runner-mac"});
+    let (_, t) = h.post("/api/v1/memory/test", None, choice.clone()).await;
+    assert_eq!(t["ok"], false, "nobody is there yet: {t}");
+
+    // Stands in for the worker: the first note works, then its tool is signed out.
+    let (url, key) = (format!("{}/api/v1/memory/computers/work", h.base), h.hub.state.admin_key.clone());
+    let worker = tokio::spawn(async move {
+        let http = reqwest::Client::new();
+        let mut done = Value::Null;
+        for n in 0.. {
+            let model = if n < 2 { "claude haiku" } else { "ollama qwen3:4b" };
+            let mut ask = json!({"runner_id": "runner-mac", "name": "Mac", "model": model});
+            if !done.is_null() {
+                ask["done"] = done.take();
+            }
+            let got: Value = http.post(&url).header("X-Skein-Key", &key).json(&ask).send().await.unwrap().json().await.unwrap();
+            let job = &got["job"];
+            assert!(job["system"].as_str().unwrap().len() > 20 && job["schema"]["type"] == "object", "{got}");
+            done = match n {
+                0 => json!({"id": job["id"], "text": "Sure:\n```json\n{\"title\": \"A note\"}\n```"}),
+                _ => json!({"id": job["id"], "error": "claude is signed out"}),
+            };
+        }
+    });
+    for _ in 0..100 {
+        let (_, list) = h.get("/api/v1/memory/computers", None).await;
+        if list["computers"][0]["model"] == "claude haiku" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, t) = h.post("/api/v1/memory/test", None, choice.clone()).await;
+    assert_eq!(t["ok"], true, "{t}");
+    let (st, cfg) = h.call(Method::PATCH, config, None, Some(choice)).await;
+    assert_eq!((st.as_u16(), &cfg["computer"], &cfg["model"]), (200, &json!("runner-mac"), &json!("claude haiku")));
+
+    let hook = json!({"session_id": "s", "agent_name": "C", "tool_name": "Edit", "tool_output": "ok", "files_modified": ["a.rs"]});
+    h.post("/api/v1/projects/p/memory/hooks/post_tool_use", None, hook).await;
+    let mut cfg = Value::Null;
+    for _ in 0..100 {
+        cfg = h.get(config, None).await.1;
+        if cfg["problem"].is_string() && cfg["model"] == "ollama qwen3:4b" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(cfg["model"], "ollama qwen3:4b", "the computer changed its tool: {cfg}");
+    let (_, found) = h.get("/api/v1/projects/p/memory/search?q=a.rs", None).await;
+    assert_eq!(found["results"].as_array().unwrap().len(), 1, "the fixed rules wrote it: {found}");
+    worker.abort();
+}
+
 /// Stands in for Ollama: it has no model until one is pulled, and a pull takes a moment.
 async fn fake_ollama() -> String {
     use axum::{body::Body, extract::State, routing::{get, post}, Json, Router};

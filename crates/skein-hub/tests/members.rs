@@ -129,6 +129,18 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     assert_eq!(robin.call("DELETE", &studio_path, Value::Null).await.0, StatusCode::NOT_FOUND);
     let key = as_caller("X-Skein-Key", laptop["api_key"].as_str().unwrap().to_string());
 
+    // The memory holds texts of every project, so only a computer of the owner may write it.
+    let work = |c: &Value| json!({"runner_id": c["runner_id"], "name": "x", "model": "claude haiku"});
+    assert_eq!(key.call("POST", "/api/v1/memory/computers/work", work(&laptop)).await.0, StatusCode::FORBIDDEN);
+    let studio_key = as_caller("X-Skein-Key", studio["api_key"].as_str().unwrap().to_string());
+    assert_eq!(studio_key.call("POST", "/api/v1/memory/computers/work", work(&laptop)).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(robin.get("/api/v1/memory/computers").await.0, StatusCode::FORBIDDEN);
+    // The question stays open until there is work, so one that is not refused does not answer yet.
+    let waits = studio_key.call("POST", "/api/v1/memory/computers/work", work(&studio));
+    assert!(tokio::time::timeout(std::time::Duration::from_secs(1), waits).await.is_err());
+    let (_, ready) = owner.get("/api/v1/memory/computers").await;
+    assert_eq!(ready["computers"], json!([{"runner_id": studio["runner_id"], "name": "x", "model": "claude haiku"}]));
+
     // The same walls for the browser and for the computer's key.
     for (who, caller) in [("browser", &robin), ("computer", &key)] {
         assert!(caller.get("/api/v1/projects/garden/messages?sprint=s1").await.0.is_success(), "{who}");

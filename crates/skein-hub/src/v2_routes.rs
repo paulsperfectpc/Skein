@@ -3036,6 +3036,9 @@ async fn test_memory_connection(
     if let Some(m) = given(req.model) {
         mem_cfg.model = m;
     }
+    if let Some(c) = given(req.computer) {
+        mem_cfg.computer = Some(c);
+    }
     if let Some(e) = given(req.reasoning_effort) {
         mem_cfg.reasoning_effort = skein_core::config::normalize_reasoning_effort(&e);
     }

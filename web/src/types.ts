@@ -404,10 +404,13 @@ export interface MemoryConfig {
     | 'anthropic'
     | 'openrouter'
     | 'opencode'
+    | 'computer'
     | 'deterministic'
     | string;
   base_url: string;
   model: string;
+  /** The worker whose computer writes the notes, for the provider "computer". */
+  computer?: string;
   reasoning_effort: ReasoningEffort;
   embedding_model: string;
   enable_vectors: boolean;
@@ -420,6 +423,14 @@ export interface MemoryConfig {
     string,
     { default_base_url: string; models: string[]; supports_effort: boolean; requires_api_key: boolean }
   >;
+}
+
+/** A computer of the owner that is ready to write the notes. */
+export interface MemoryComputer {
+  runner_id: string;
+  name: string;
+  /** The tool and its model, like "claude haiku". */
+  model: string;
 }
 
 /** The memory model on the machine of the Hub. */

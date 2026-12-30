@@ -5,6 +5,7 @@ pub mod access_shield;
 pub mod auth_routes;
 pub mod background;
 pub mod byom;
+pub mod computer_model;
 pub mod files;
 pub mod full_backup;
 pub(crate) mod guest;

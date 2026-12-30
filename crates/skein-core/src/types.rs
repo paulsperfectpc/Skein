@@ -1059,6 +1059,8 @@ pub struct MemoryTestRequest {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
+    pub computer: Option<String>,
+    #[serde(default)]
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub api_key: Option<String>,

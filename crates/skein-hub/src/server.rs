@@ -621,6 +621,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/memory/config",
             get(get_memory_config).patch(update_memory_config),
         )
+        .route("/api/v1/memory/computers", get(crate::computer_model::list))
+        .route("/api/v1/memory/computers/work", post(crate::computer_model::work))
         .route("/api/v1/memory/server", get(crate::server_model::get).post(crate::server_model::start))
         .route(
             "/api/v1/memory/import",
@@ -2845,6 +2847,13 @@ async fn update_memory_config(
     }
     if let Some(v) = text("model") {
         next.model = v;
+    }
+    if let Some(v) = text("computer") {
+        next.computer = Some(v).filter(|v| !v.is_empty());
+    }
+    if next.provider == "computer" {
+        let model = next.computer.as_deref().and_then(|c| state.byom.computers.model_of(c));
+        next.model = model.unwrap_or(next.model);
     }
     if let Some(v) = text("embedding_model") {
         next.embedding_model = v;

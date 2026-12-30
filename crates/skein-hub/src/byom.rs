@@ -52,6 +52,7 @@ pub struct ByomWorker {
     master_key: [u8; 32],
     /// Why the model did not write the last note, for the owner. Gone when it writes again.
     pub problem: RwLock<Option<String>>,
+    pub computers: crate::computer_model::Computers,
 }
 
 /// The model for search by meaning: the built-in one, or one from Ollama when that is switched on.
@@ -69,7 +70,7 @@ impl ByomWorker {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        Self { http, db, master_key, problem: RwLock::new(None) }
+        Self { http, db, master_key, problem: RwLock::new(None), computers: Default::default() }
     }
 
     pub(crate) fn report(&self, problem: &str) {
@@ -279,6 +280,9 @@ impl ByomWorker {
         if prov == "deterministic" || prov == "none" {
             return Ok("Tier-0 Deterministic mode active (0 GPU, 0 API keys, 0 primary quota burn).".to_string());
         }
+        if prov == "computer" {
+            return self.write_test_note(cfg, "").await;
+        }
         let base = provider_base(cfg);
         let key = match api_key {
             Some(k) => Some(k.to_string()),
@@ -335,19 +339,23 @@ impl ByomWorker {
         });
         if found {
             // The list says nothing about credit or about a machine that is too weak, a note does.
-            let prompt = "Write a short title for this change: the sign-in page now remembers the email address. Return strict JSON with the key: title.";
-            let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]});
-            let raw = self.ask(cfg, &key, prompt, &schema).await?;
-            let note: Value = parse_json_loose(&raw)?;
-            if note["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
-                bail!("{NOT_A_NOTE}");
-            }
-            return Ok(format!("{model} wrote a test note."));
+            return self.write_test_note(cfg, &key).await;
         }
         let hint = if prov == "ollama" { format!(" Run `ollama pull {model}`.") } else { String::new() };
         let sample = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
         let offers = if sample.is_empty() { String::new() } else { format!(" It offers {sample}.") };
         bail!("{base} answers, but it does not have the model {model}.{offers}{hint}");
+    }
+
+    async fn write_test_note(&self, cfg: &MemoryConfig, key: &str) -> Result<String> {
+        let prompt = "Write a short title for this change: the sign-in page now remembers the email address. Return strict JSON with the key: title.";
+        let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]});
+        let raw = self.ask(cfg, key, prompt, &schema).await?;
+        let note: Value = parse_json_loose(&raw).map_err(|_| anyhow::anyhow!(NOT_A_NOTE))?;
+        if note["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+            bail!("{NOT_A_NOTE}");
+        }
+        Ok(format!("{} wrote a test note.", cfg.model))
     }
 
     /// Refines an unpinned project skill using BYOM LLM (or deterministic fallback when Ollama is off).
@@ -470,6 +478,9 @@ impl ByomWorker {
 
     async fn ask(&self, cfg: &MemoryConfig, key: &str, prompt: &str, schema: &Value) -> Result<String> {
         let prov = cfg.provider.to_ascii_lowercase();
+        if prov == "computer" {
+            return self.computers.ask(cfg.computer.as_deref().unwrap_or_default(), SYSTEM_PROMPT, prompt, schema).await;
+        }
         let base = provider_base(cfg);
         let url = match prov.as_str() {
             "ollama" => format!("{base}/api/chat"),

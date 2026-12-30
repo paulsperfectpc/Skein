@@ -516,14 +516,34 @@ CREATE TABLE IF NOT EXISTS project_keys (
   - `reasoning_effort`: `"off" | "low" | "medium" | "high"` (default `"off"`)
   - `api_key_configured`: `bool` *(true if encrypted Hub vault OR env var has a key for current provider — raw key NEVER returned!)*
   - `api_keys_configured`: `Record<string, bool>` *(per-provider key presence map; `false` for Ollama and others without a key)*
-  - `provider_presets`: map of recommended models per provider (`gemini`, `ollama`, `lmstudio`, `openai`, `anthropic`, `openrouter`, `opencode`, `deterministic`). The first model of each is the suggestion.
+  - `provider_presets`: map of recommended models per provider (`gemini`, `ollama`, `lmstudio`, `openai`, `anthropic`, `openrouter`, `opencode`, `computer`, `deterministic`). The first model of each is the suggestion.
+  - `computer`: for the provider `computer`, the `runner_id` of the worker that writes the notes
   - `problem`: `string | null`, why the model did not write the last note
-- `PATCH /api/v1/memory/config` *(Host only)* → Accepts partial updates (`provider`, `base_url`, `model`, `reasoning_effort`, `disable_thinking`, `temperature`, `num_ctx`, `enable_vectors`, `embedding_model`, `daily_token_cap`, plus write-only **`api_key?: String`** where non-empty saves encrypted to `hub_settings` in the database and `""` clears it!). Persists `MemoryConfig` to `hub_settings` in the database so changes survive Docker/Portainer restarts!
-- `POST /api/v1/memory/test` *(Host only)* → Optional body `{provider?, base_url?, model?, reasoning_effort?, api_key?}` → Performs a **real live HTTP probe** against the provider (Gemini `/v1beta/models`, Ollama `/api/tags`, LM Studio `/models`, OpenAI/OpenRouter/OpenCode `/models`, Anthropic `/v1/models`, or instant OK for `deterministic`), then lets the model write a short test note, so a missing credit is noticed too, and returns `{ok, provider, model, reasoning_effort, latency_ms, detail}`.
+- `PATCH /api/v1/memory/config` *(Host only)* → Accepts partial updates (`provider`, `base_url`, `model`, `computer`, `reasoning_effort`, `disable_thinking`, `temperature`, `num_ctx`, `enable_vectors`, `embedding_model`, `daily_token_cap`, plus write-only **`api_key?: String`** where non-empty saves encrypted to `hub_settings` in the database and `""` clears it!). Persists `MemoryConfig` to `hub_settings` in the database so changes survive Docker/Portainer restarts!
+- `POST /api/v1/memory/test` *(Host only)* → Optional body `{provider?, base_url?, model?, computer?, reasoning_effort?, api_key?}` → Performs a **real live HTTP probe** against the provider (Gemini `/v1beta/models`, Ollama `/api/tags`, LM Studio `/models`, OpenAI/OpenRouter/OpenCode `/models`, Anthropic `/v1/models`, or instant OK for `deterministic`), then lets the model write a short test note, so a missing credit is noticed too, and returns `{ok, provider, model, reasoning_effort, latency_ms, detail}`.
 - `GET /api/v1/memory/server` *(Host only)* → The memory model on the machine of the Hub: `{ollama: url | null, docker: bool, memory_bytes, model, download_bytes, download: {model, completed, total, done, error} | null}`. `ollama` is where it answers (the configured address, this machine, `host.docker.internal` or the `ollama` container). `model` is one that is there already, or the largest of `qwen3:4b` (from 12 GiB of memory) and `qwen3:1.7b` (from 6 GiB) that fits; `null` when the machine is too small.
 - `POST /api/v1/memory/server` *(Host only)* → Saves that model as the memory model, downloads it through Ollama if needed and lets it write a test note. Goes on without the browser; `GET` shows the progress. `409 ERR:NO_OLLAMA` or `409 ERR:TOO_SMALL`.
 - `GET /api/v1/me` has `choose_memory: true` for the owner of a new Hub until the first `PATCH /memory/config` or `POST /memory/server`. The web app then shows the memory step before anything else.
 - `POST /api/v1/memory/import` *(Host only)* → Accepts raw SQLite bytes (or multipart `file` field) of a `claude-mem.db`, validates SQLite magic header `"SQLite format 3\0"`, runs `db.import_from_claude_mem`, and returns `200 {"sessions": N, "prompts": N, "observations": N, "summaries": N}`!
+
+### 7.6 Memory on a Computer of the Owner
+The Hub never calls a computer. A worker with memory switched on asks the Hub for work over HTTPS, so this is the same with NATS, WebSocket, behind a proxy and on Skein Cloud.
+
+- `GET /api/v1/memory/computers` *(Host only)* → `{computers: [{runner_id, name, model}]}`, the ones that are ready right now.
+- `PATCH /api/v1/memory/config {provider: "computer", computer: "<runner_id>"}` uses one of them. `POST /api/v1/memory/test` with the same two fields has it write a test note.
+- `POST /api/v1/memory/computers/work` *(the key of a computer of the owner, or the admin key; `403` for members, guests and keys limited to some projects, because the texts come from every project)*
+  - Body `{runner_id, name, model, done?: {id, text} | {id, error}}`. `model` is the tool and its model as people should read it: `claude haiku`, `codex gpt-6-luna`, `ollama qwen3:4b`. It must start with `ollama` for Ollama, because everything else counts toward the daily limit. `error` is one short sentence for the owner.
+  - Answer after at most 25 seconds: `{job: {id, system, prompt, schema} | null}`. Ask again at once, with the note of the last job in `done`. One job at a time.
+  - The Hub waits 180 seconds for a note, then the fixed rules write it. A computer that has not asked for 60 seconds counts as gone.
+
+**What the worker has to do** (`skein-cli`):
+- Commands: `skein login <hub> <CODE> --memory` connects the computer and switches memory on. `skein runner memory on [--with ollama|claude|codex|opencode] [--model <model>]`, `skein runner memory off`, `skein runner memory` (shows what is set). Without `--with` it looks for what is installed: one tool is taken, with several it asks, without a terminal it takes the first in the order above. Not for woken agents (`refuse_for_woken_agents`).
+- Saved in `runner.toml` as `[memory] with = "claude"`, `model = "haiku"`. Only the computer decides this, never the Hub. A running worker notices the change without a restart, and works without any allowed project folder.
+- The tool is the vendor's own, unchanged program with the sign-in it already has. Skein never reads, copies or sends a sign-in or a key of such a tool.
+- `system` and `prompt` contain text from agents and files, so nobody may be able to give orders with it: start the tool without any tools, MCP servers, project files or saved session, in an empty temporary folder, with the text on standard input and not in the arguments. If a tool cannot be started like that, do not offer it.
+- `SKEIN_MEMORY_RUN=1` is set for the tool, and `skein hook` ends at once when it sees it. Otherwise writing a note would make a note.
+- End the tool and its children after 170 seconds. Never print or log `system`, `prompt` or the note.
+- `401` and `403`: say why and stop asking until the settings change. `404` (an older Hub): ask again after 10 minutes. No connection: wait longer each time, up to 60 seconds.
 
 ---
 

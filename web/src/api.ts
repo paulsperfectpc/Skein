@@ -17,6 +17,7 @@ import type {
   HubInfo,
   Invite,
   InviteScopes,
+  MemoryComputer,
   MemoryConfig,
   MemoryImportCounts,
   MemorySearchResult,
@@ -561,12 +562,14 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(payload),
     }),
+  memoryComputers: () => requestJson<{ computers: MemoryComputer[] }>('/api/v1/memory/computers'),
   serverModel: () => requestJson<ServerModel>('/api/v1/memory/server'),
   useServerModel: () => post<ServerModel>('/api/v1/memory/server', {}),
   testMemoryConnection: (payload?: {
     provider?: string;
     base_url?: string;
     model?: string;
+    computer?: string;
     reasoning_effort?: string;
     api_key?: string;
   }) =>

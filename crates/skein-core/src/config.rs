@@ -217,9 +217,12 @@ impl ScratchConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemoryConfig {
-    pub provider: String, // ollama | lmstudio | openai | gemini | anthropic | openrouter | deterministic
+    pub provider: String, // ollama | lmstudio | openai | gemini | anthropic | openrouter | opencode | computer | deterministic
     pub base_url: String,
     pub model: String,
+    /// The worker whose computer writes the notes, for the provider `computer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     pub reasoning_effort: String, // off | low | medium | high
@@ -239,6 +242,7 @@ impl Default for MemoryConfig {
             provider: "ollama".to_string(),
             base_url: "http://127.0.0.1:11434".to_string(),
             model: "qwen3:4b".to_string(),
+            computer: None,
             api_key_env: None,
             reasoning_effort: "off".to_string(),
             disable_thinking: true,
@@ -644,6 +648,12 @@ pub fn byom_provider_presets() -> serde_json::Value {
             "models": ["glm-5.3-flash", "deepseek-v4.1-flash"],
             "supports_effort": true,
             "requires_api_key": true
+        },
+        "computer": {
+            "default_base_url": "",
+            "models": [],
+            "supports_effort": false,
+            "requires_api_key": false
         },
         "deterministic": {
             "default_base_url": "",

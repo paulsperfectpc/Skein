@@ -25,7 +25,12 @@ pub(crate) fn is_instant(cfg: &MemoryConfig) -> bool {
 }
 
 fn costs_money(cfg: &MemoryConfig) -> bool {
-    !is_instant(cfg) && !matches!(cfg.provider.as_str(), "ollama" | "lmstudio")
+    let free = match cfg.provider.as_str() {
+        // Any other tool there uses up the plan of its owner.
+        "computer" => cfg.model.starts_with("ollama"),
+        provider => matches!(provider, "ollama" | "lmstudio"),
+    };
+    !is_instant(cfg) && !free
 }
 
 impl HubState {
