@@ -208,7 +208,7 @@ impl Header {
         let params = Params::new(self.m, self.t, self.p, Some(32)).map_err(|e| anyhow::anyhow!("{e}"))?;
         let mut key = [0u8; 32];
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-            .hash_password_into(password.as_bytes(), &B64.decode(&self.salt)?, &mut key)
+            .hash_password_into(password.as_bytes(), &B64.decode(&self.salt).context("ERR:BACKUP_DAMAGED: This backup is damaged.")?, &mut key)
             .map_err(|e| anyhow::anyhow!("deriving the key of a backup: {e}"))?;
         Ok(Aes256Gcm::new_from_slice(&key)?)
     }
@@ -960,6 +960,9 @@ mod tests {
             bad[at] ^= 1;
             assert!(try_with(&bad).starts_with("ERR:"), "byte {at}");
         }
+        let mut bad = file.clone();
+        bad[40] = b'@'; // not a character of the salt
+        assert_eq!(try_with(&bad), "ERR:BACKUP_DAMAGED");
 
         // Cut or swapped exactly between two pieces.
         let mut starts = vec![MAGIC.len()];
