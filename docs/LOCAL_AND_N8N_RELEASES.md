@@ -21,7 +21,7 @@ rustup target add \
 ## 2. Build All 5 OS Archives Locally
 
 ```sh
-./scripts/build-release-local.sh --tag v3.0.1
+./scripts/build-release-local.sh --tag v3.0.2
 ```
 
 This creates `dist/` containing:
@@ -38,16 +38,16 @@ This creates `dist/` containing:
 Create a fine-grained GitHub Personal Access Token scoped to your repo with **Contents: Read and write**, then run:
 
 ```sh
-GITHUB_TOKEN=github_pat_... ./scripts/build-release-local.sh --tag v3.0.1 --publish
+GITHUB_TOKEN=github_pat_... ./scripts/build-release-local.sh --tag v3.0.2 --publish
 ```
 
 Or publish an already-built `dist/` directory:
 
 ```sh
-GITHUB_TOKEN=github_pat_... python3 scripts/publish-github-release.py v3.0.1 dist/
+GITHUB_TOKEN=github_pat_... python3 scripts/publish-github-release.py v3.0.2 dist/
 ```
 
-*(Prefer a browser? Drag and drop everything in `dist/` onto `https://github.com/paulsperfectpc/Skein/releases/new?tag=v3.0.1`.)*
+*(Prefer a browser? Drag and drop everything in `dist/` onto `https://github.com/paulsperfectpc/Skein/releases/new?tag=v3.0.2`.)*
 
 Once published, all 1-click installers (`scripts/install.ps1`, `scripts/install.sh`, Scoop, winget, Chocolatey, `npx skein-cli`) immediately pull from that GitHub Release with SHA-256 verification!
 

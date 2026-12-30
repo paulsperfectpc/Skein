@@ -5,8 +5,8 @@ Zero third-party dependencies (Python 3 stdlib only) and zero GitHub Actions nee
 Works standalone from a terminal OR as the final step of an n8n release workflow.
 
 Usage:
-  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.1 dist/
-  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.1 dist/ --repo owner/repo
+  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.2 dist/
+  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.2 dist/ --repo owner/repo
 """
 
 import argparse
@@ -83,7 +83,7 @@ def upload_asset(repo: str, release: dict, path: Path, token: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Upload Skein dist/ assets to GitHub Releases without GitHub Actions.")
-    parser.add_argument("tag", help="Release tag, e.g. v3.0.1")
+    parser.add_argument("tag", help="Release tag, e.g. v3.0.2")
     parser.add_argument("dist_dir", help="Directory containing built archives and SHA256SUMS.txt")
     parser.add_argument("--repo", default=os.environ.get("SKEIN_GITHUB_REPO", "paulsperfectpc/Skein"))
     parser.add_argument("--draft", action="store_true", help="Create as draft release")

@@ -1,4 +1,4 @@
-# Skein Remote Wake & Runner Security Guide (`v3.0.1`)
+# Skein Remote Wake & Runner Security Guide (`v3.0.2`)
 
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
 
@@ -136,6 +136,10 @@ A guest key can only wake your runners if you ticked **Start AI agents on your c
 That permission is off by default. With it on, the guest's words become instructions for an agent that
 runs with your files and logins, inside the folders in your allowlist. The runner's allowlist still
 applies, but it limits *where* an agent runs, not *what* it is told to do.
+
+An agent that works for a guest gets no more from the Hub than the guest: no memory without the right to read it, none of
+your messages, and never your own session. That holds for everything it does through `skein`. An agent that may run any
+command on your computer can do what you can do there, so allow commands in Claude Code with care.
 
 ---
 

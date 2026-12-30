@@ -31,7 +31,7 @@
             {
               "id": "tag-field",
               "name": "tag",
-              "value": "={{ $json.body?.ref ? $json.body.ref.replace('refs/tags/', '') : 'v3.0.1' }}",
+              "value": "={{ $json.body?.ref ? $json.body.ref.replace('refs/tags/', '') : 'v3.0.2' }}",
               "type": "string"
             },
             {
