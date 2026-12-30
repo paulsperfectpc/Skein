@@ -175,7 +175,7 @@ pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
     })?;
     let mut client = SkeinClient::load();
     client.cfg.hub_url = cfg.hub_url.clone();
-    let fp = compute_device_fingerprint();
+    let fp = client.device_fp();
     let resp = client
         .post_json(
             &format!("/api/v1/admin/runners/{}/key", cfg.runner_id),
@@ -3026,7 +3026,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         let client_ws = client.clone();
         let all_projects_ws = all_projects.clone();
         let all_agents_ws = all_agents.clone();
-        let fp_ws = compute_device_fingerprint();
+        let fp_ws = client.device_fp();
         tokio::spawn(async move {
             run_outbound_runner_ws(
                 rt_ws,
@@ -3115,7 +3115,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
 
     // Outbound heartbeat loop + clean signal handling (Rule 5: quitting runner kills all process groups!)
-    let fp = compute_device_fingerprint();
+    let fp = client.device_fp();
     let hb_interval_secs: u64 = if cfg.warm_idle_secs <= 5 { 1 } else { 12 };
 
     #[cfg(unix)]
