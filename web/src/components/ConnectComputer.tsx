@@ -10,7 +10,7 @@ const SCRIPTS = 'https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scr
 /** By its full path: a terminal that was open before the installation does not know `skein` yet. */
 const COMMANDS = {
   unix: (hub: string) => `curl -fsSL ${SCRIPTS}/install.sh | sh && ~/.local/bin/skein setup ${hub}`,
-  windows: (hub: string) => `irm ${SCRIPTS}/install.ps1 | iex; skein setup ${hub}`,
+  windows: (hub: string) => `irm ${SCRIPTS}/install.ps1 | iex; if ($?) { skein setup ${hub} }`,
 };
 
 /** One line that installs the worker and starts `skein setup`, for the system in front of the person. */
