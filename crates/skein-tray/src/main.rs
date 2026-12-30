@@ -235,7 +235,21 @@ panel.runModal == 1 ? panel.URL.path.js : ''
     }
 }
 
+fn strip_matching_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
 fn find_projects_in(folder: &str) -> Result<Value, String> {
+    let folder = strip_matching_quotes(folder);
     let raw = skein(&["runner", "find", "--json", "--", folder])?;
     serde_json::from_str(&raw).map_err(|e| format!("Could not read project list: {e}"))
 }
@@ -489,10 +503,11 @@ impl App {
     fn scan_folder(&self, folder: String) {
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let res = if folder.trim().is_empty() {
+            let cleaned = strip_matching_quotes(&folder);
+            let res = if cleaned.is_empty() {
                 Err("Type a folder path to search.".into())
             } else {
-                find_projects_in(folder.trim())
+                find_projects_in(cleaned)
             };
             let _ = proxy.send_event(Msg::Found(res));
         });
@@ -812,5 +827,12 @@ mod tests {
         // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
         assert_eq!(encode_utf16le_base64("hi"), "aABpAA==");
         assert_eq!(encode_utf16le_base64(""), "");
+    }
+
+    #[test]
+    fn strips_windows_copy_as_path_quotes() {
+        assert_eq!(strip_matching_quotes(r#" "C:\Users\Alex\Projects" "#), r"C:\Users\Alex\Projects");
+        assert_eq!(strip_matching_quotes("'/home/alex/code'"), "/home/alex/code");
+        assert_eq!(strip_matching_quotes(r"C:\Users\Alex\Projects"), r"C:\Users\Alex\Projects");
     }
 }
