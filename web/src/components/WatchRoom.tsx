@@ -137,6 +137,7 @@ export function WatchRoom() {
 
       <aside class="watch-side" aria-label="Agents and their work">
         <ul class="watch-agents">
+          {!agents.length && <li class="quiet">No agents yet</li>}
           {agents.map(([name, same]) => {
             const working = same.some((a) => a.working);
             return (
