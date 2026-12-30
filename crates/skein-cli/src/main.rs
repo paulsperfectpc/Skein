@@ -910,7 +910,7 @@ async fn async_main() -> Result<()> {
             if api_key.is_some() {
                 cfg.api_key = api_key;
             }
-            cfg.device_fp = Some(compute_device_fingerprint());
+            cfg.device_fp.get_or_insert_with(compute_device_fingerprint);
             if cfg.invite_token.is_some() {
                 let path = if resume { "/api/v1/guest/session?resume=1" } else { "/api/v1/guest/session" };
                 let session = SkeinClient::from_config(cfg.clone()).get_json(path).await?;
@@ -1722,7 +1722,7 @@ async fn async_main() -> Result<()> {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::write(&seed_path, &seed)?;
-            let fp = compute_device_fingerprint();
+            let fp = client.device_fp();
             let dev_name = name.unwrap_or_else(|| client.cfg.agent_name.clone());
             let res = client
                 .post_json(
@@ -1831,7 +1831,8 @@ async fn run_computer_login(
     std::fs::write(&seed_path, &seed)?;
     skein_core::auth::enforce_owner_only_perms(&seed_path);
 
-    let fp = compute_device_fingerprint();
+    // The same as last time, or this computer would be in the list twice.
+    let fp = ClientConfig::load_from(&dir).device_fp.unwrap_or_else(compute_device_fingerprint);
     let computer_name = name.unwrap_or_else(|| {
         std::env::var("HOSTNAME")
             .or_else(|_| std::env::var("COMPUTERNAME"))

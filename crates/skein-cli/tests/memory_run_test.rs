@@ -72,7 +72,12 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
 
     let http = reqwest::Client::new();
     let key = hub.state.admin_key.clone();
-    let mut worker = skein(&home, &bin, &["runner", "start", "--config", config]).env("TMPDIR", &tmp).spawn().unwrap();
+    // A Mac has another name in every network. After a restart there it is still the same computer.
+    let mut worker = skein(&home, &bin, &["runner", "start", "--config", config])
+        .env("TMPDIR", &tmp)
+        .env("HOSTNAME", "somewhere-else")
+        .spawn()
+        .unwrap();
     let ready = || async {
         let list: Value = http.get(format!("{url}/api/v1/memory/computers")).header("X-Skein-Key", &key).send().await.unwrap().json().await.unwrap();
         list["computers"].as_array().unwrap().first().cloned()
@@ -117,4 +122,5 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     let out = worker.wait_with_output().await.unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(said.contains("claude haiku") && !said.contains("Fixed the login"), "{said}");
+    assert!(said.contains("Connected to Hub as") && !said.contains("refused"), "{said}");
 }

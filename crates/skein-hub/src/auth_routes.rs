@@ -354,7 +354,8 @@ fn safe_return_to(raw: Option<&str>) -> String {
     let Some(r) = raw.map(str::trim) else {
         return "/".to_string();
     };
-    if r.starts_with('/') && !r.starts_with("//") && !r.contains('\\') && !r.contains('\r') && !r.contains('\n') {
+    // Browsers drop tabs and line breaks, so `/<tab>/other.site` would leave the Hub.
+    if r.starts_with('/') && !r.starts_with("//") && !r.contains('\\') && !r.contains(char::is_control) {
         r.to_string()
     } else {
         "/".to_string()
@@ -2572,4 +2573,17 @@ async fn purge_storage_overflow(
         "freed_bytes": freed_bytes,
         "summary": summary
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_return_to;
+
+    #[test]
+    fn signing_in_never_leads_away_from_the_hub() {
+        assert_eq!(safe_return_to(Some("/settings?tab=account")), "/settings?tab=account");
+        for away in ["https://other.site", "//other.site", "/\\other.site", "/\t/other.site", "/\n/other.site", "other.site"] {
+            assert_eq!(safe_return_to(Some(away)), "/", "{away:?}");
+        }
+    }
 }

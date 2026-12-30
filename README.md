@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.0.0`
+# Skein `v3.0.1`
 
 ### *Interwoven agent context.*
 
@@ -261,7 +261,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.0.0`)
+## CLI Quick Reference (`v3.0.1`)
 
 | Command | Purpose |
 | :--- | :--- |

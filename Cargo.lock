@@ -4252,7 +4252,7 @@ dependencies = [
 
 [[package]]
 name = "skein-cli"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "skein-core"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4311,7 +4311,7 @@ dependencies = [
 
 [[package]]
 name = "skein-hub"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "anyhow",
  "async-nats",
@@ -4348,7 +4348,7 @@ dependencies = [
 
 [[package]]
 name = "skein-tray"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "ksni",
  "serde_json",

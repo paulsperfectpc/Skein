@@ -53,6 +53,12 @@ impl SkeinClient {
         Self::from_config(ClientConfig::load_or_default())
     }
 
+    /// The one this computer signed in with. Computed again it can differ: a Mac takes its name from
+    /// the network it is in, and the Hub refuses a computer that changed.
+    pub fn device_fp(&self) -> String {
+        self.cfg.device_fp.clone().unwrap_or_else(compute_device_fingerprint)
+    }
+
     /// Stable lowercase slug for this computer (e.g. `macbook`).
     pub fn computer_slug(&self) -> String {
         local_computer_slug(self.cfg.computer_name.as_deref())
