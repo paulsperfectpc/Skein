@@ -31,7 +31,7 @@ pub fn run_init_wizard(
     } else {
         println!("=== Skein Setup Wizard — Interwoven agent context. ===");
         println!("Choose your BYOM memory summarizer (never burns Claude/Codex primary quota!):");
-        println!("  1) Ollama (Local Free — Recommended: qwen3:4b or qwen2.5-coder:7b)");
+        println!("  1) Ollama (Local Free — Recommended: gemma4:e2b, or qwen3:1.7b on a small computer)");
         println!("  2) LM Studio (Local OpenAI-compatible)");
         println!("  3) Gemini API (Flash / Flash-Lite)");
         println!("  4) OpenRouter API");
@@ -75,7 +75,7 @@ pub fn run_init_wizard(
             _ => {
                 cfg.memory.provider = "ollama".into();
                 cfg.memory.base_url = prompt_default("Ollama URL", "http://127.0.0.1:11434")?;
-                cfg.memory.model = prompt_default("Ollama model (8GB VRAM sweet spot: qwen3:4b)", "qwen3:4b")?;
+                cfg.memory.model = prompt_default("Ollama model", "gemma4:e2b")?;
             }
         }
         cfg.scratch.max_size =

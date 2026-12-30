@@ -633,7 +633,7 @@ pub fn byom_provider_presets() -> serde_json::Value {
         },
         "ollama": {
             "default_base_url": "http://host.docker.internal:11434",
-            "models": ["qwen3:4b", "qwen3.5:4b", "qwen2.5-coder:7b", "qwen3:8b", "qwen3:1.7b"],
+            "models": ["gemma4:e2b", "qwen3:4b", "qwen3.5:4b", "qwen2.5-coder:7b", "qwen3:8b", "qwen3:1.7b"],
             "supports_effort": true,
             "requires_api_key": false
         },

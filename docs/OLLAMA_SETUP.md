@@ -10,10 +10,10 @@ Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit
 
 | Hardware Profile | Recommended Model | Pull Size / VRAM | Tuning Notes |
 | :--- | :--- | :--- | :--- |
-| **8 GB VRAM *(Sweet Spot)*** | **`qwen3:4b`** *(or `qwen3.5:4b`)* | ~2.6–3.5 GB | Leaves ~4.5 GB headroom for 8k–16k KV cache; fast strict JSON schema extraction with `"think": false`. |
+| **8 GB graphics card, 12 GB of memory, or a Mac with 12 GB** | **`gemma4:e2b`** *(the setup picks it)* | ~4.6 GB | On the laptop we tested, four times as fast as `qwen3:4b`, and it invented less |
 | **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Excels at git diffs, stack traces, and API schemas; set `num_ctx = 8192` to avoid CPU offload. |
 | **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across multi-file refactors and long debugging sessions. |
-| **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait. |
+| **Smaller computers** | **`qwen3:1.7b`** | ~1.4 GB | Notes are written in the background, so a slow model never makes an agent wait |
 | **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. Fits next to `qwen3:4b` in 8 GB VRAM. |
 
 ---
@@ -22,8 +22,8 @@ Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit
 
 ### Step 1: Pull your model(s)
 ```sh
-# Recommended default (8 GB VRAM or Apple Silicon)
-ollama pull qwen3:4b
+# Recommended default
+ollama pull gemma4:e2b
 
 # Optional: code-heavy alternative
 # ollama pull qwen2.5-coder:7b

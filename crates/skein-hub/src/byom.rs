@@ -156,8 +156,8 @@ impl ByomWorker {
 
         let prompt = format!(
             "Synthesize this coding session into a structured 5-part summary (claude-mem format).\n\
+             Keep every decision together with its reason, also those from earlier turns. Leave a value empty when nothing is known, never guess.\n\n\
              User Prompts:\n{}\n\nObservations:\n{}\n\nLearned in earlier turns:\n{}\n\nThe agent's last message:\n{}\n\n\
-             Keep every decision together with its reason, also those from earlier turns. Leave a value empty when nothing is known, never guess.\n\
              Return strict JSON with keys: request, investigated, learned, completed, next_steps.",
             prompt_lines.join("\n"),
             obs_lines.join("\n"),
@@ -707,7 +707,8 @@ fn provider_body(cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Value {
             if on || cfg.disable_thinking {
                 body["think"] = json!(on);
             }
-            if !on {
+            // One that is not told may think, and that counts too.
+            if body["think"] == false {
                 body["options"]["num_predict"] = json!(MAX_ANSWER_TOKENS);
             }
             body
@@ -988,6 +989,8 @@ mod tests {
 
         assert_eq!(body("ollama", "qwen3:4b", "off")["think"], false);
         assert_eq!(body("ollama", "qwen3:4b", "low")["think"], true);
+        assert_eq!(body("ollama", "qwen3:4b", "off")["options"]["num_predict"], MAX_ANSWER_TOKENS);
+        assert!(body("ollama", "qwen3:4b", "low")["options"]["num_predict"].is_null(), "thinking needs room");
 
         let o4 = body("openai", "o4-mini", "medium");
         assert_eq!(o4["reasoning_effort"], "medium");

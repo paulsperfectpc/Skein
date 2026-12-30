@@ -220,10 +220,10 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 | Hardware Profile | Recommended `ollama pull` | Size / VRAM | Why It Fits |
 | :--- | :--- | :--- | :--- |
-| **8 GB VRAM *(Sweet Spot)*** | **`qwen3:4b`** *(or `qwen3.5:4b`)* | ~2.6–3.5 GB | Clean fit with ~4.5 GB headroom for 8k–16k KV cache; fast JSON schema extraction |
+| **8 GB graphics card, 12 GB of memory, or a Mac with 12 GB** | **`gemma4:e2b`** *(the setup picks it)* | ~4.6 GB | On the laptop we tested, four times as fast as `qwen3:4b`, and it invented less |
 | **8 GB Dedicated / Code-Heavy** | **`qwen2.5-coder:7b`** | ~4.7 GB | Code-specialized for diffs, traces, and schemas (`num_ctx: 8192`) |
 | **12–16 GB+ VRAM** | **`qwen3:8b`** *(or `qwen2.5-coder:14b`)* | ~5.2–9.0 GB | Richer synthesis across large multi-file refactors |
-| **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait |
+| **Smaller computers** | **`qwen3:1.7b`** | ~1.4 GB | Notes are written in the background, so a slow model never makes an agent wait |
 | **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. For other languages, switch on one from Ollama in Settings, Memory model, Advanced |
 
 **No server that can run a model, and no API key?** Let one of your computers write the notes: `skein runner memory on`. It looks at memory, processor and graphics card, offers a free model that fits, and times a real note before it says yes. Claude Code or Codex work too, with a small model and the plan you already have. Skein starts the tool without its tools and files, and never sees your sign-in. The notes count toward the limits of that plan. When the computer is off, the Hub writes simpler notes by fixed rules.

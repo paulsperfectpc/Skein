@@ -332,7 +332,7 @@ async fn model_here(machine: &Machine, wanted: Option<String>) -> Result<MemoryT
             return Ok(MemoryTool { with: MemoryWith::Ollama, model, about });
         }
         println!("That took {secs} seconds. It is too slow, because agents make many notes.");
-        let smaller = MODELS.iter().skip_while(|m| m.name != model).nth(1);
+        let smaller = MODELS.last().filter(|m| m.name != model);
         model = smaller.with_context(|| "This computer is too slow for an AI model of its own. Others can write the notes: skein runner memory on --with claude")?.name.to_string();
     }
 }
@@ -550,11 +550,11 @@ mod tests {
         assert_eq!(tool.about.as_deref(), Some("Test processor, 16 GB of memory. A note takes 9 seconds."));
         let asked = asked.lock().unwrap().clone();
         let pulls: Vec<_> = asked.iter().filter(|a| a.starts_with("/api/pull")).collect();
-        assert_eq!(pulls, ["/api/pull qwen3:4b", "/api/pull qwen3:1.7b"], "the large one is tried first");
+        assert_eq!(pulls, ["/api/pull gemma4:e2b", "/api/pull qwen3:1.7b"], "the best one is tried first");
 
         // Somebody who names a model gets it, slow or not.
-        let tool = model_here(&Machine::with(16, 8), Some("gemma4:e2b".into())).await.unwrap();
-        assert!(tool.model == "gemma4:e2b" && tool.about.unwrap().contains("80 seconds"));
+        let tool = model_here(&Machine::with(16, 8), Some("qwen3:4b".into())).await.unwrap();
+        assert!(tool.model == "qwen3:4b" && tool.about.unwrap().contains("80 seconds"));
         let no = model_here(&Machine::with(4, 2), None).await.unwrap_err().to_string();
         assert!(no.contains("too small") && no.contains("--with claude"), "{no}");
     }

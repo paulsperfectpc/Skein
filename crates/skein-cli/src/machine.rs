@@ -50,7 +50,7 @@ impl Machine {
         Self { processor: "Test processor".into(), threads, memory: Some(memory_gb * GIB), graphics: None }
     }
 
-    /// The largest of our models that should run well. How well it does, only a real note tells.
+    /// The best of our models that should run well. How well it does, only a real note tells.
     pub fn model(&self) -> Option<&'static Model> {
         MODELS.iter().find(|m| {
             let (built_in, card) = match &self.graphics {
@@ -137,11 +137,12 @@ mod tests {
         };
         let card = |said: &str| largest(windows_cards(said));
         assert_eq!(model(8.0, 8, Some(Graphics::BuiltIn)), Some("qwen3:1.7b"), "a small Mac");
-        assert_eq!(model(16.0, 4, Some(Graphics::BuiltIn)), Some("qwen3:4b"));
-        assert_eq!(model(15.5, 16, None), Some("qwen3:4b"));
+        assert_eq!(model(16.0, 4, Some(Graphics::BuiltIn)), Some("gemma4:e2b"));
+        assert_eq!(model(15.5, 16, None), Some("gemma4:e2b"));
         assert_eq!(model(15.5, 4, None), Some("qwen3:1.7b"), "much memory, slow processor");
         assert_eq!(model(7.7, 2, None), None);
-        assert_eq!(model(7.7, 2, card("NVIDIA GeForce RTX 4060|8585740288")), Some("qwen3:4b"), "the card does it alone");
+        assert_eq!(model(7.7, 2, card("NVIDIA GeForce RTX 4060|8585740288")), Some("gemma4:e2b"), "the card does it alone");
+        assert_eq!(model(7.7, 2, card("NVIDIA GeForce RTX 2060|6442450944")), Some("qwen3:4b"), "a smaller card");
         assert_eq!(model(3.8, 2, card("Intel(R) UHD Graphics|1073741824\nMicrosoft Remote Display Adapter|")), None);
     }
 
