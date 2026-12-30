@@ -394,6 +394,15 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
     Ok(())
 }
 
+fn normalize_agent_family(raw: &str) -> String {
+    let c = canonical_runtime(raw);
+    if matches!(c.as_str(), "grok" | "grok-build" | "cursor-agent") {
+        "cursor".to_string()
+    } else {
+        c
+    }
+}
+
 /// Pure security validation against the local `runner.toml` allowlist.
 /// Returns `Ok((project_dir, canonical_agent_family))` or `Err(rejection_reason)`.
 pub fn validate_wake_against_allowlist(
@@ -418,16 +427,16 @@ pub fn validate_wake_against_allowlist(
         entry
             .allowed_agents
             .first()
-            .cloned()
+            .map(|a| normalize_agent_family(a))
             .unwrap_or_else(|| "claude".to_string())
     } else {
-        canonical_runtime(&wake.target_agent)
+        normalize_agent_family(&wake.target_agent)
     };
 
     let allowed = entry
         .allowed_agents
         .iter()
-        .any(|a| a == "*" || canonical_runtime(a) == requested);
+        .any(|a| a == "*" || normalize_agent_family(a) == requested);
     if !allowed {
         return Err(format!(
             "agent '{}' (family '{}') is not in allowed_agents {:?} for project '{}'",
@@ -499,6 +508,8 @@ struct ActivityTracker {
     next_n: i64,
     tool_use_map: HashMap<String, i64>,
     agy_step_map: HashMap<i64, i64>,
+    codex_item_map: HashMap<String, i64>,
+    opencode_part_map: HashMap<String, i64>,
     all_steps: BTreeMap<i64, WakeActivityStep>,
     dirty: BTreeMap<i64, WakeActivityStep>,
 }
@@ -512,6 +523,8 @@ impl ActivityTracker {
             next_n: 1,
             tool_use_map: HashMap::new(),
             agy_step_map: HashMap::new(),
+            codex_item_map: HashMap::new(),
+            opencode_part_map: HashMap::new(),
             all_steps: BTreeMap::new(),
             dirty: BTreeMap::new(),
         }
@@ -584,7 +597,7 @@ impl ActivityTracker {
         };
         if matches!(
             lower.as_str(),
-            "read" | "edit" | "write" | "multiedit" | "notebookedit" | "view_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "edit_file" | "read_file"
+            "read" | "edit" | "write" | "multiedit" | "notebookedit" | "view_file" | "write_to_file" | "replace_file_content" | "multi_replace_file_content" | "edit_file" | "read_file" | "list" | "ls" | "patch" | "apply_patch"
         ) {
             return str_field(&["file_path", "path", "TargetFile", "AbsolutePath", "Path"])
                 .map(|p| self.relativize_path(&p))
@@ -592,6 +605,9 @@ impl ActivityTracker {
         }
         if matches!(lower.as_str(), "bash" | "run_command" | "shell") {
             return str_field(&["command", "CommandLine", "cmd"]).unwrap_or_default();
+        }
+        if matches!(lower.as_str(), "webfetch" | "web_fetch") {
+            return str_field(&["url", "Url"]).unwrap_or_default();
         }
         if matches!(lower.as_str(), "grep" | "glob" | "grep_search" | "find_by_name" | "websearch" | "search_web") {
             let pat = str_field(&["pattern", "query", "Query", "Pattern"]).unwrap_or_default();
@@ -758,6 +774,197 @@ impl ActivityTracker {
                     }
                 }
             }
+        }
+    }
+
+    fn ingest_codex(&mut self, val: &Value) {
+        let ev_type = val.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        if !matches!(ev_type, "item.started" | "item.updated" | "item.completed") {
+            return;
+        }
+        let Some(item) = val.get("item") else {
+            return;
+        };
+        let item_type = item.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        let item_id = item.get("id").and_then(|s| s.as_str()).unwrap_or("").trim();
+        let done = ev_type == "item.completed";
+        let get_or_alloc = |this: &mut Self| -> i64 {
+            if !item_id.is_empty() {
+                if let Some(&existing) = this.codex_item_map.get(item_id) {
+                    return existing;
+                }
+                let n = this.alloc_n();
+                this.codex_item_map.insert(item_id.to_string(), n);
+                n
+            } else {
+                this.alloc_n()
+            }
+        };
+
+        match item_type {
+            "reasoning" => {
+                let txt = item
+                    .get("text")
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        item.get("summary").and_then(|s| s.as_array()).map(|arr| {
+                            arr.iter()
+                                .filter_map(|el| {
+                                    el.as_str()
+                                        .or_else(|| el.get("text").and_then(|t| t.as_str()))
+                                })
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    })
+                    .unwrap_or_default();
+                if !txt.is_empty() {
+                    let n = get_or_alloc(self);
+                    self.record_step(n, "thinking", None, txt, done);
+                }
+            }
+            "agent_message" => {
+                let txt = item
+                    .get("text")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if txt.is_empty() {
+                    return;
+                }
+                let phase = item.get("phase").and_then(|s| s.as_str()).unwrap_or("");
+                if phase == "commentary" {
+                    let n = get_or_alloc(self);
+                    self.record_step(n, "thinking", None, txt.to_string(), done);
+                } else if done {
+                    let n = get_or_alloc(self);
+                    self.record_step(n, "text", None, txt.to_string(), true);
+                }
+            }
+            "command_execution" => {
+                // NEVER inspect `item.aggregated_output` (can hold file contents & secrets)!
+                let cmd = item
+                    .get("command")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let n = get_or_alloc(self);
+                self.record_step(n, "tool", Some("Shell".to_string()), cmd, done);
+            }
+            "file_change" => {
+                // Only record relativized paths; never contents or diffs.
+                let paths: Vec<String> = item
+                    .get("changes")
+                    .and_then(|c| c.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|ch| ch.get("path").and_then(|p| p.as_str()))
+                            .map(|p| self.relativize_path(p))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let n = get_or_alloc(self);
+                self.record_step(n, "tool", Some("Edit".to_string()), paths.join(", "), done);
+            }
+            "mcp_tool_call" => {
+                // NEVER inspect `item.result` (can hold file contents & secrets)!
+                let server = item.get("server").and_then(|s| s.as_str()).unwrap_or("").trim();
+                let tool = item.get("tool").and_then(|s| s.as_str()).unwrap_or("Tool").trim();
+                let label = if !server.is_empty() {
+                    format!("{server}.{tool}")
+                } else {
+                    tool.to_string()
+                };
+                let args = item.get("arguments");
+                let summary = args
+                    .and_then(|a| a.get("title"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.summarize_tool_input(tool, args));
+                let n = get_or_alloc(self);
+                self.record_step(n, "tool", Some(label), summary, done);
+            }
+            "web_search" => {
+                let query = item
+                    .get("query")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let n = get_or_alloc(self);
+                self.record_step(n, "tool", Some("WebSearch".to_string()), query, done);
+            }
+            _ => {}
+        }
+    }
+
+    fn ingest_opencode(&mut self, val: &Value) {
+        let ev_type = val.get("type").and_then(|s| s.as_str()).unwrap_or("");
+        let Some(part) = val.get("part") else {
+            return;
+        };
+        let part_key = part
+            .get("id")
+            .or_else(|| part.get("partID"))
+            .or_else(|| part.get("callID"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let get_or_alloc = |this: &mut Self| -> i64 {
+            if !part_key.is_empty() {
+                if let Some(&existing) = this.opencode_part_map.get(part_key) {
+                    return existing;
+                }
+                let n = this.alloc_n();
+                this.opencode_part_map.insert(part_key.to_string(), n);
+                n
+            } else {
+                this.alloc_n()
+            }
+        };
+
+        match ev_type {
+            "reasoning" => {
+                let txt = part.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+                if !txt.is_empty() {
+                    let n = get_or_alloc(self);
+                    self.record_step(n, "thinking", None, txt.to_string(), true);
+                }
+            }
+            "tool_use" => {
+                // NEVER inspect `part.state.output` or `part.state.metadata` (can hold file contents & secrets)!
+                let tool = part
+                    .get("tool")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("Tool")
+                    .trim();
+                let state = part.get("state");
+                let status = state
+                    .and_then(|s| s.get("status"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("");
+                let done = matches!(status, "completed" | "error" | "done");
+                let summary = self.summarize_tool_input(tool, state.and_then(|s| s.get("input")));
+                let n = get_or_alloc(self);
+                self.record_step(n, "tool", Some(tool.to_string()), summary, done);
+            }
+            "text" => {
+                let txt = part.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+                if !txt.is_empty() {
+                    let n = get_or_alloc(self);
+                    self.record_step(n, "text", None, txt.to_string(), true);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1118,99 +1325,468 @@ fn stream_candidate_binaries(
     }
 }
 
-/// Builds one-shot candidate executables for tools without `stream-json` (Codex, Gemini CLI, OpenCode)
-/// and fallback invocation shapes.
+/// Deny-by-default OpenCode v2 permission config (live-tested on OpenCode v2.5.1).
+/// Removes write, edit, shell/bash, automation, worktree, and arbitrary MCP tools completely.
+const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","webfetch":"allow","websearch":"allow"}}"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OneshotProtocol {
+    Plain,
+    Codex,
+    OpenCode,
+    /// Claude/Cursor/Grok stream-json NDJSON (`session_id`, `assistant`, `tool_use`, `result`).
+    StreamJson,
+}
+
+#[derive(Debug, Clone)]
+struct OneshotCandidate {
+    bin: &'static str,
+    args: Vec<String>,
+    extra_env: Vec<(&'static str, &'static str)>,
+    /// When `Some`, write this prompt to child stdin and close stdin (avoids Windows `.cmd` newline
+    /// restrictions and command-line length limits). When `None`, stdin is `Stdio::null()`.
+    stdin_prompt: Option<String>,
+    protocol: OneshotProtocol,
+    /// Only true for binaries whose read-only flags have been live-tested against adversarial writes.
+    read_only_tested: bool,
+}
+
+fn is_binary_installed(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    let exts: &[&str] = if cfg!(windows) && p.extension().is_none() {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
+    std::env::split_paths(&path_var)
+        .any(|dir| exts.iter().any(|ext| dir.join(format!("{bin}{ext}")).is_file()))
+}
+
+struct OneshotParseState {
+    protocol: OneshotProtocol,
+    saw_structured: bool,
+    session_id: Option<String>,
+    final_reply: Option<String>,
+    fallback_reply: Option<String>,
+    opencode_step_texts: Vec<String>,
+    error_msg: Option<String>,
+    plain_lines: Vec<String>,
+}
+
+impl OneshotParseState {
+    fn new(protocol: OneshotProtocol, initial_session_id: Option<String>) -> Self {
+        Self {
+            protocol,
+            saw_structured: false,
+            session_id: initial_session_id,
+            final_reply: None,
+            fallback_reply: None,
+            opencode_step_texts: Vec::new(),
+            error_msg: None,
+            plain_lines: Vec::new(),
+        }
+    }
+
+    fn ingest_line(&mut self, line: &str, activity: Option<&mut ActivityTracker>) {
+        if self.protocol == OneshotProtocol::Plain {
+            self.plain_lines.push(line.to_string());
+            return;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            if !self.saw_structured {
+                self.plain_lines.push(line.to_string());
+            }
+            return;
+        };
+        let is_obj = val.is_object()
+            && (val.get("type").is_some()
+                || val.get("sessionID").is_some()
+                || val.get("session_id").is_some()
+                || val.get("thread_id").is_some());
+        if !is_obj {
+            if !self.saw_structured {
+                self.plain_lines.push(line.to_string());
+            }
+            return;
+        }
+        self.saw_structured = true;
+
+        match self.protocol {
+            OneshotProtocol::Codex => {
+                let ev_type = val.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                if ev_type == "thread.started" {
+                    if let Some(tid) = val
+                        .get("thread_id")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        self.session_id = Some(tid.to_string());
+                    }
+                }
+                if let Some(tr) = activity {
+                    tr.ingest_codex(&val);
+                }
+                if ev_type == "item.completed" {
+                    if let Some(item) = val.get("item") {
+                        if item.get("type").and_then(|s| s.as_str()) == Some("agent_message") {
+                            let txt = item
+                                .get("text")
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("")
+                                .trim();
+                            if !txt.is_empty() {
+                                let phase = item.get("phase").and_then(|s| s.as_str()).unwrap_or("");
+                                if phase == "commentary" {
+                                    self.fallback_reply = Some(txt.to_string());
+                                } else {
+                                    self.final_reply = Some(txt.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if ev_type == "error" || ev_type == "turn.failed" {
+                    let msg = val
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .or_else(|| val.get("message"))
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(m) = msg {
+                        self.error_msg = Some(m.to_string());
+                    }
+                }
+            }
+            OneshotProtocol::OpenCode => {
+                if let Some(sid) = val
+                    .get("sessionID")
+                    .or_else(|| val.get("session_id"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.session_id = Some(sid.to_string());
+                }
+                if let Some(tr) = activity {
+                    tr.ingest_opencode(&val);
+                }
+                let ev_type = val.get("type").and_then(|s| s.as_str()).unwrap_or("");
+                match ev_type {
+                    "step_start" => self.opencode_step_texts.clear(),
+                    "text" => {
+                        let txt = val
+                            .get("part")
+                            .and_then(|p| p.get("text"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        if !txt.is_empty() {
+                            self.opencode_step_texts.push(txt.to_string());
+                            self.final_reply = Some(self.opencode_step_texts.join("\n\n"));
+                        }
+                    }
+                    "error" => {
+                        let msg = val
+                            .get("error")
+                            .and_then(|e| e.get("message").or_else(|| e.get("data").and_then(|d| d.get("message"))))
+                            .or_else(|| val.get("error"))
+                            .or_else(|| val.get("part").and_then(|p| p.get("error")))
+                            .or_else(|| val.get("message"))
+                            .and_then(|s| s.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(m) = msg {
+                            self.error_msg = Some(m.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            OneshotProtocol::StreamJson => {
+                if let Some(sid) = val
+                    .get("session_id")
+                    .or_else(|| val.get("sessionID"))
+                    .and_then(|s| s.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.session_id = Some(sid.to_string());
+                }
+                if let Some(tr) = activity {
+                    tr.ingest(StreamProtocol::Claude, &val);
+                }
+                if val.get("type").and_then(|s| s.as_str()) == Some("assistant") {
+                    if let Some(blocks) = val
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(|c| c.as_array())
+                    {
+                        let joined: Vec<&str> = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("text"))
+                            .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        if !joined.is_empty() {
+                            self.fallback_reply = Some(joined.join("\n\n"));
+                        }
+                    }
+                }
+                if let Some((text, sid, is_err, err_msg)) =
+                    parse_turn_result(StreamProtocol::Claude, &val)
+                {
+                    if let Some(s) = sid {
+                        self.session_id = Some(s);
+                    }
+                    if is_err {
+                        self.error_msg = err_msg.or_else(|| (!text.is_empty()).then_some(text));
+                    } else if !text.is_empty() {
+                        self.final_reply = Some(text);
+                    }
+                }
+            }
+            OneshotProtocol::Plain => {}
+        }
+    }
+
+    fn reply_text(&self) -> String {
+        if self.saw_structured {
+            self.final_reply
+                .clone()
+                .or_else(|| self.fallback_reply.clone())
+                .unwrap_or_default()
+        } else {
+            self.plain_lines.join("\n").trim().to_string()
+        }
+    }
+}
+
+fn expand_platform_bins(
+    bins: (&'static str, &'static str, &'static str),
+    args: Vec<String>,
+    extra_env: Vec<(&'static str, &'static str)>,
+    stdin_prompt: Option<String>,
+    protocol: OneshotProtocol,
+    read_only_tested: bool,
+) -> Vec<OneshotCandidate> {
+    let (base, win_exe, win_cmd) = bins;
+    let mk = |bin: &'static str| OneshotCandidate {
+        bin,
+        args: args.clone(),
+        extra_env: extra_env.clone(),
+        stdin_prompt: stdin_prompt.clone(),
+        protocol,
+        read_only_tested,
+    };
+    #[cfg(target_os = "windows")]
+    {
+        vec![mk(win_exe), mk(win_cmd), mk(base)]
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (win_exe, win_cmd);
+        vec![mk(base)]
+    }
+}
+
+/// Builds one-shot candidate executables for tools without persistent warm `stream-json`
+/// (Codex, OpenCode, Grok Build / Cursor CLI, Gemini CLI fallback) and fallback invocation shapes.
 fn candidate_binaries(
     agent_family: &str,
     wake: &WakeRequest,
     prompt_arg: &str,
     can_edit: bool,
-) -> Vec<(&'static str, Vec<String>)> {
-    match agent_family {
+) -> Vec<OneshotCandidate> {
+    let family = normalize_agent_family(agent_family);
+    let sid = wake.resume_session_id.trim();
+    match family.as_str() {
         "claude" => {
-            let mut args = edit_args(agent_family, can_edit);
-            if !wake.resume_session_id.trim().is_empty() {
+            let mut args = edit_args("claude", can_edit);
+            if !sid.is_empty() {
                 args.push("--resume".to_string());
-                args.push(wake.resume_session_id.trim().to_string());
+                args.push(sid.to_string());
                 if wake.fork_session {
                     args.push("--fork-session".to_string());
                 }
             }
             args.push("-p".to_string());
             args.push(prompt_arg.to_string());
-            #[cfg(target_os = "windows")]
-            {
-                vec![
-                    ("claude.exe", args.clone()),
-                    ("claude.cmd", args.clone()),
-                    ("claude", args),
-                ]
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                vec![("claude", args)]
-            }
+            expand_platform_bins(
+                ("claude", "claude.exe", "claude.cmd"),
+                args,
+                vec![],
+                None,
+                OneshotProtocol::Plain,
+                true,
+            )
         }
         "gemini" => {
-            let mut agy_args = edit_args(agent_family, can_edit);
-            if !wake.resume_session_id.trim().is_empty() && !wake.fork_session {
+            let mut agy_args = edit_args("gemini", can_edit);
+            if !sid.is_empty() && !wake.fork_session {
                 agy_args.push("--conversation".to_string());
-                agy_args.push(wake.resume_session_id.trim().to_string());
+                agy_args.push(sid.to_string());
             }
             agy_args.push("-p".to_string());
             agy_args.push(prompt_arg.to_string());
 
             let gemini_args = vec!["-p".to_string(), prompt_arg.to_string()];
-            #[cfg(target_os = "windows")]
-            {
-                vec![
-                    ("agy.exe", agy_args.clone()),
-                    ("agy.cmd", agy_args.clone()),
-                    ("agy", agy_args),
-                    ("gemini.exe", gemini_args.clone()),
-                    ("gemini.cmd", gemini_args.clone()),
-                    ("gemini", gemini_args),
-                ]
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                vec![("agy", agy_args), ("gemini", gemini_args)]
-            }
+            let mut out = expand_platform_bins(
+                ("agy", "agy.exe", "agy.cmd"),
+                agy_args,
+                vec![],
+                None,
+                OneshotProtocol::Plain,
+                true,
+            );
+            out.extend(expand_platform_bins(
+                ("gemini", "gemini.exe", "gemini.cmd"),
+                gemini_args,
+                vec![],
+                None,
+                OneshotProtocol::Plain,
+                false,
+            ));
+            out
         }
         "codex" => {
+            // Live-tested on codex-cli 0.180.0:
+            // - `--sandbox read-only` + `--config approval_policy="never"` hard-blocks shell and node_repl writes (EPERM).
+            // - `--sandbox workspace-write` + `--config approval_policy="never"` lets Codex edit non-interactively.
+            // - Prompt is passed on stdin via `-` so multi-line prompts & long handoffs work cleanly on Windows & Unix.
+            let sandbox = if can_edit { "workspace-write" } else { "read-only" };
             let mut args = vec!["exec".to_string()];
-            if !wake.resume_session_id.trim().is_empty() && !wake.fork_session {
-                args.push("resume".to_string());
-                args.push(wake.resume_session_id.trim().to_string());
+            if !sid.is_empty() {
+                args.push("--sandbox".to_string());
+                args.push(sandbox.to_string());
+                args.push(if wake.fork_session { "fork" } else { "resume" }.to_string());
+                args.push("--json".to_string());
+                args.push("--skip-git-repo-check".to_string());
+                args.push("--config".to_string());
+                args.push(r#"approval_policy="never""#.to_string());
+                args.push("--config".to_string());
+                args.push(format!(r#"sandbox_mode="{sandbox}""#));
+                args.push(sid.to_string());
+                args.push("-".to_string());
+            } else {
+                args.push("--json".to_string());
+                args.push("--skip-git-repo-check".to_string());
+                args.push("--sandbox".to_string());
+                args.push(sandbox.to_string());
+                args.push("--config".to_string());
+                args.push(r#"approval_policy="never""#.to_string());
+                args.push("-".to_string());
             }
-            args.push(prompt_arg.to_string());
-            #[cfg(target_os = "windows")]
-            {
-                vec![
-                    ("codex.exe", args.clone()),
-                    ("codex.cmd", args.clone()),
-                    ("codex", args),
-                ]
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                vec![("codex", args)]
-            }
+            expand_platform_bins(
+                ("codex", "codex.exe", "codex.cmd"),
+                args,
+                vec![],
+                Some(prompt_arg.to_string()),
+                OneshotProtocol::Codex,
+                true,
+            )
         }
         "opencode" => {
-            let args = vec!["run".to_string(), prompt_arg.to_string()];
-            #[cfg(target_os = "windows")]
-            {
-                vec![
-                    ("opencode.exe", args.clone()),
-                    ("opencode.cmd", args.clone()),
-                    ("opencode", args),
-                ]
+            // Live-tested on OpenCode v2.5.1:
+            // - `--standalone` uses an isolated server so OPENCODE_CONFIG_CONTENT always takes effect.
+            // - Deny-by-default OPENCODE_CONFIG_CONTENT + `--agent plan` strips write/edit/shell/automation/worktree tools.
+            // - Prompt is passed on stdin (avoids Windows `opencode.cmd` multi-line arg rejection).
+            let mut args = vec![
+                "run".to_string(),
+                "--standalone".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+                "--thinking".to_string(),
+            ];
+            let extra_env = if can_edit {
+                args.push("--agent".to_string());
+                args.push("build".to_string());
+                args.push("--auto".to_string());
+                vec![]
+            } else {
+                args.push("--agent".to_string());
+                args.push("plan".to_string());
+                vec![("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG)]
+            };
+            if !sid.is_empty() {
+                args.push("--session".to_string());
+                args.push(sid.to_string());
+                if wake.fork_session {
+                    args.push("--fork".to_string());
+                }
             }
-            #[cfg(not(target_os = "windows"))]
-            {
-                vec![("opencode", args)]
+            expand_platform_bins(
+                ("opencode", "opencode.exe", "opencode.cmd"),
+                args,
+                extra_env,
+                Some(prompt_arg.to_string()),
+                OneshotProtocol::OpenCode,
+                true,
+            )
+        }
+        "cursor" => {
+            // Grok Build (formerly Cursor) CLI (`grok`) and legacy `cursor-agent`.
+            // Neither headless CLI has been live-tested for read-only enforcement yet, so
+            // `read_only_tested` stays `false` until live-verified (wakes once `allow-edits` is enabled).
+            let mut grok_args = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "streaming-json".to_string(),
+            ];
+            if !can_edit {
+                grok_args.push("--sandbox".to_string());
+                grok_args.push("read-only".to_string());
             }
+            if !sid.is_empty() && !wake.fork_session {
+                grok_args.push("-r".to_string());
+                grok_args.push(sid.to_string());
+            }
+            grok_args.push(prompt_arg.to_string());
+
+            let mut cursor_args = vec![
+                "-p".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+            ];
+            if !can_edit {
+                cursor_args.push("--mode=ask".to_string());
+            } else {
+                cursor_args.push("--force".to_string());
+            }
+            if !sid.is_empty() && !wake.fork_session {
+                cursor_args.push("--resume".to_string());
+                cursor_args.push(sid.to_string());
+            }
+            cursor_args.push(prompt_arg.to_string());
+
+            let mut out = expand_platform_bins(
+                ("grok", "grok.exe", "grok.cmd"),
+                grok_args,
+                vec![],
+                None,
+                OneshotProtocol::StreamJson,
+                false,
+            );
+            out.extend(expand_platform_bins(
+                ("cursor-agent", "cursor-agent.exe", "cursor-agent.cmd"),
+                cursor_args,
+                vec![],
+                None,
+                OneshotProtocol::StreamJson,
+                false,
+            ));
+            out
         }
         _ => vec![],
     }
@@ -1351,6 +1927,13 @@ fn looks_like_resume_error(text: &str) -> bool {
         "unknown session",
         "invalid session",
         "invalid conversation",
+        "no rollout found",
+        "rollout not found",
+        "thread/resume failed",
+        "thread not found",
+        "no thread found",
+        "unknown thread",
+        "invalid thread",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -1848,8 +2431,9 @@ async fn run_stream_turn(
     res
 }
 
-/// Runs a one-shot CLI binary (`codex`, `gemini` CLI fallback, `opencode`) in its own OS process group
-/// with the same 15-minute silence watchdog and Stop cancellation.
+/// Runs a one-shot CLI binary (`codex`, `opencode`, `grok` / `cursor-agent`, `gemini` CLI fallback)
+/// in its own OS process group with live Show work streaming, session capture, 15-minute silence
+/// watchdog, and Stop cancellation.
 async fn run_oneshot_turn(
     rt: Arc<RunnerRuntime>,
     key: &ConvKey,
@@ -1863,52 +2447,86 @@ async fn run_oneshot_turn(
     let prompt_arg = build_wake_prompt(wake, include_handoff, can_edit);
     let candidates = candidate_binaries(agent_family, wake, &prompt_arg, can_edit);
 
-    for (bin, args) in candidates {
-        // shortcut: only Claude and agy are tested to stay reading. Others wait until somebody tests their options.
-        if !can_edit && !bin.starts_with("claude") && !bin.starts_with("agy") {
-            return Err((
-                format!(
-                    "Skein cannot hold `{bin}` to reading. Allow changes on this computer with `skein runner allow-edits {}`",
-                    wake.project
-                ),
-                false,
-            ));
+    for cand in candidates {
+        let bin = cand.bin;
+        if !can_edit && !cand.read_only_tested {
+            if is_binary_installed(bin) {
+                return Err((
+                    format!(
+                        "Skein cannot hold `{bin}` to reading. Allow changes on this computer with `skein runner allow-edits {}`",
+                        wake.project
+                    ),
+                    false,
+                ));
+            }
+            continue;
         }
         let mut cmd = tokio::process::Command::new(bin);
-        // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
-        // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
+        // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
+        // `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
             .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
-            .args(&args)
-            .stdin(Stdio::null())
+            .args(&cand.args)
+            .stdin(if cand.stdin_prompt.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        for (ek, ev) in &cand.extra_env {
+            cmd.env(ek, ev);
+        }
         configure_process_group(&mut cmd);
 
         match cmd.spawn() {
             Ok(mut child) => {
                 let pid = child.id().unwrap_or(0);
                 rt.register_pgid(pid).await;
+                if let (Some(prompt_body), Some(mut stdin)) =
+                    (cand.stdin_prompt.clone(), child.stdin.take())
+                {
+                    tokio::spawn(async move {
+                        let _ = stdin.write_all(prompt_body.as_bytes()).await;
+                        let _ = stdin.flush().await;
+                        drop(stdin);
+                    });
+                }
                 let stdout = child.stdout.take().unwrap();
                 let stderr = child.stderr.take().unwrap();
                 let (act_tx, mut act_rx) = mpsc::unbounded_channel::<()>();
-                let out_buf = Arc::new(Mutex::new(String::new()));
+                let initial_sid = (!wake.resume_session_id.trim().is_empty() && !wake.fork_session)
+                    .then(|| wake.resume_session_id.trim().to_string());
+                let parse_state = Arc::new(Mutex::new(OneshotParseState::new(
+                    cand.protocol,
+                    initial_sid,
+                )));
+                let tracker = (cand.protocol != OneshotProtocol::Plain).then(|| {
+                    Arc::new(Mutex::new(ActivityTracker::new(
+                        wake.project.clone(),
+                        wake.id.clone(),
+                        dir.to_path_buf(),
+                    )))
+                });
                 let err_buf = Arc::new(Mutex::new(String::new()));
 
-                let ob = out_buf.clone();
+                let ps_out = parse_state.clone();
+                let tr_out = tracker.clone();
                 let tx1 = act_tx.clone();
                 let h_out = tokio::spawn(async move {
                     let mut lines = BufReader::new(stdout).lines();
                     while let Ok(Some(l)) = lines.next_line().await {
                         let _ = tx1.send(());
-                        let mut b = ob.lock().await;
-                        if !b.is_empty() {
-                            b.push('\n');
+                        let mut ps = ps_out.lock().await;
+                        if let Some(ref tr_arc) = tr_out {
+                            let mut tr = tr_arc.lock().await;
+                            ps.ingest_line(&l, Some(&mut tr));
+                        } else {
+                            ps.ingest_line(&l, None);
                         }
-                        b.push_str(&l);
                     }
                 });
 
@@ -1934,8 +2552,24 @@ async fn run_oneshot_turn(
                 );
 
                 let mut deadline = tokio::time::Instant::now() + inactivity;
+                let mut act_tick = tokio::time::interval(Duration::from_secs(1));
+                act_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let status_res = loop {
                     tokio::select! {
+                        _ = act_tick.tick() => {
+                            if let Some(ref tr_arc) = tracker {
+                                let (proj, wid, steps) = {
+                                    let mut tr = tr_arc.lock().await;
+                                    (tr.project.clone(), tr.wake_id.clone(), tr.take_dirty())
+                                };
+                                if !steps.is_empty() {
+                                    let _ = rt.client.post_json(
+                                        &format!("/api/v1/projects/{proj}/wakes/{wid}/activity"),
+                                        &serde_json::to_value(PostWakeActivityRequest { steps }).unwrap_or(json!({})),
+                                    ).await;
+                                }
+                            }
+                        }
                         _ = cancel_rx.changed() => {
                             if *cancel_rx.borrow() {
                                 kill_process_group(pid);
@@ -1963,12 +2597,35 @@ async fn run_oneshot_turn(
                 let _ = h_out.await;
                 let _ = h_err.await;
 
+                // Final Rule 8 flush (mark any remaining open steps done)
+                if let Some(ref tr_arc) = tracker {
+                    let (proj, wid, steps) = {
+                        let mut tr = tr_arc.lock().await;
+                        tr.mark_all_done();
+                        (tr.project.clone(), tr.wake_id.clone(), tr.take_dirty())
+                    };
+                    if !steps.is_empty() {
+                        let _ = rt
+                            .client
+                            .post_json(
+                                &format!("/api/v1/projects/{proj}/wakes/{wid}/activity"),
+                                &serde_json::to_value(PostWakeActivityRequest { steps })
+                                    .unwrap_or(json!({})),
+                            )
+                            .await;
+                    }
+                }
+
                 match status_res {
                     Err(e) => return Err(e),
                     Ok(Ok(st)) => {
-                        let out_text = out_buf.lock().await.trim().to_string();
+                        let ps = parse_state.lock().await;
+                        let out_text = ps.reply_text();
+                        let saved_sid = ps.session_id.clone();
+                        let proto_err = ps.error_msg.clone();
+                        drop(ps);
                         let err_text = err_buf.lock().await.trim().to_string();
-                        if st.success() {
+                        if st.success() && proto_err.is_none() {
                             let clip: String = out_text.chars().take(240).collect();
                             let note = if clip.is_empty() {
                                 format!("Woke `{bin}` cleanly (exit 0)")
@@ -1983,17 +2640,23 @@ async fn run_oneshot_turn(
                             return Ok(Some(WakeExecOutcome {
                                 note,
                                 board_reply: reply,
-                                tool_session_id: None,
+                                tool_session_id: saved_sid,
                                 conversation_state: "saved".to_string(),
                                 running: vec![],
                                 resume_fallback_used: false,
                             }));
                         } else {
-                            let combined = format!("{err_text}\n{out_text}");
+                            let detail = proto_err.unwrap_or_else(|| err_text.clone());
+                            let combined = format!("{detail}\n{err_text}\n{out_text}");
                             let is_res_err = !wake.resume_session_id.trim().is_empty()
                                 && looks_like_resume_error(&combined);
-                            let clip: String = err_text.chars().take(240).collect();
-                            return Err((format!("`{bin}` exited with {st}: {clip}"), is_res_err));
+                            let clip: String = detail.chars().take(240).collect();
+                            let msg = if st.success() {
+                                format!("`{bin}` returned error: {clip}")
+                            } else {
+                                format!("`{bin}` exited with {st}: {clip}")
+                            };
+                            return Err((msg, is_res_err));
                         }
                     }
                     Ok(Err(e)) => return Err((format!("failed waiting on `{bin}`: {e}"), false)),
@@ -2963,26 +3626,200 @@ mod tests {
         let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true, true);
         assert!(!s_agy_fork[0].2.contains(&"--conversation".to_string()));
 
-        // One-shot fallback args for Claude, agy, gemini CLI, and codex
+        // One-shot fallback args for Claude, agy, gemini CLI, codex, opencode, and grok/cursor
         let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", true);
-        assert_eq!(c_normal[0].1, vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "-p", "hello"]);
+        assert_eq!(c_normal[0].args, vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "-p", "hello"]);
+        assert!(c_normal[0].read_only_tested);
 
         let c_fork = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", true), "hello", true);
         assert_eq!(
-            c_fork[0].1,
+            c_fork[0].args,
             vec!["--permission-mode", "acceptEdits", "--resume", "sess-1", "--fork-session", "-p", "hello"]
         );
 
         let g_normal = candidate_binaries("gemini", &mk_wake("safe-app", "gemini", "conv-99", false), "hello", true);
-        let agy_entry = g_normal.iter().find(|(b, _)| b.starts_with("agy")).unwrap();
-        let gem_entry = g_normal.iter().find(|(b, _)| b.starts_with("gemini")).unwrap();
-        assert_eq!(agy_entry.1, vec!["--conversation", "conv-99", "-p", "hello"]);
-        assert_eq!(gem_entry.1, vec!["-p", "hello"]);
+        let agy_entry = g_normal.iter().find(|c| c.bin.starts_with("agy")).unwrap();
+        let gem_entry = g_normal.iter().find(|c| c.bin.starts_with("gemini")).unwrap();
+        assert_eq!(agy_entry.args, vec!["--conversation", "conv-99", "-p", "hello"]);
+        assert!(agy_entry.read_only_tested);
+        assert_eq!(gem_entry.args, vec!["-p", "hello"]);
+        assert!(!gem_entry.read_only_tested);
+
+        let x_fresh_ro = candidate_binaries("codex", &mk_wake("safe-app", "codex", "", false), "hello", false);
+        assert_eq!(
+            x_fresh_ro[0].args,
+            vec![
+                "exec",
+                "--json",
+                "--skip-git-repo-check",
+                "--sandbox",
+                "read-only",
+                "--config",
+                r#"approval_policy="never""#,
+                "-"
+            ]
+        );
+        assert_eq!(x_fresh_ro[0].stdin_prompt.as_deref(), Some("hello"));
+        assert_eq!(x_fresh_ro[0].protocol, OneshotProtocol::Codex);
+        assert!(x_fresh_ro[0].read_only_tested);
 
         let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello", true);
-        assert_eq!(x_normal[0].1, vec!["exec", "resume", "cx-7", "hello"]);
-        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello", true);
-        assert_eq!(x_fork[0].1, vec!["exec", "hello"]);
+        assert_eq!(
+            x_normal[0].args,
+            vec![
+                "exec",
+                "--sandbox",
+                "workspace-write",
+                "resume",
+                "--json",
+                "--skip-git-repo-check",
+                "--config",
+                r#"approval_policy="never""#,
+                "--config",
+                r#"sandbox_mode="workspace-write""#,
+                "cx-7",
+                "-"
+            ]
+        );
+        let x_fork = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", true), "hello", false);
+        assert_eq!(
+            x_fork[0].args,
+            vec![
+                "exec",
+                "--sandbox",
+                "read-only",
+                "fork",
+                "--json",
+                "--skip-git-repo-check",
+                "--config",
+                r#"approval_policy="never""#,
+                "--config",
+                r#"sandbox_mode="read-only""#,
+                "cx-7",
+                "-"
+            ]
+        );
+
+        let oc_ro = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "ses_1", true), "hello", false);
+        assert_eq!(
+            oc_ro[0].args,
+            vec![
+                "run",
+                "--standalone",
+                "--format",
+                "json",
+                "--thinking",
+                "--agent",
+                "plan",
+                "--session",
+                "ses_1",
+                "--fork"
+            ]
+        );
+        assert_eq!(oc_ro[0].stdin_prompt.as_deref(), Some("hello"));
+        assert_eq!(oc_ro[0].extra_env, vec![("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG)]);
+        assert_eq!(oc_ro[0].protocol, OneshotProtocol::OpenCode);
+        assert!(oc_ro[0].read_only_tested);
+
+        let oc_rw = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "", false), "hello", true);
+        assert_eq!(
+            oc_rw[0].args,
+            vec!["run", "--standalone", "--format", "json", "--thinking", "--agent", "build", "--auto"]
+        );
+        assert!(oc_rw[0].extra_env.is_empty());
+
+        let grok_rw = candidate_binaries("grok", &mk_wake("safe-app", "grok", "g-1", false), "hello", true);
+        let grok_entry = grok_rw.iter().find(|c| c.bin.starts_with("grok")).unwrap();
+        let cur_entry = grok_rw.iter().find(|c| c.bin.starts_with("cursor-agent")).unwrap();
+        assert_eq!(grok_entry.args, vec!["-p", "--output-format", "streaming-json", "-r", "g-1", "hello"]);
+        assert!(!grok_entry.read_only_tested);
+        assert_eq!(cur_entry.args, vec!["-p", "--output-format", "stream-json", "--force", "--resume", "g-1", "hello"]);
+        assert!(!cur_entry.read_only_tested);
+
+        let grok_ro = candidate_binaries("cursor", &mk_wake("safe-app", "cursor", "", false), "hello", false);
+        assert!(grok_ro[0].args.contains(&"--sandbox".to_string()));
+        assert!(grok_ro[0].args.contains(&"read-only".to_string()));
+        assert!(!grok_ro[0].read_only_tested);
+    }
+
+    #[test]
+    fn oneshot_parsers_extract_sessions_replies_and_show_work_without_leaking_outputs() {
+        // Codex JSONL: thread_id, commentary vs final_answer, command_execution, file_change, mcp_tool_call
+        let mut codex_ps = OneshotParseState::new(OneshotProtocol::Codex, None);
+        let mut codex_tr = ActivityTracker::new("demo".into(), "wk_c".into(), PathBuf::from("/ws/proj"));
+        for line in [
+            r#"{"type":"thread.started","thread_id":"01a2c4e6-9128-78a1-a88a-a11d6a4af01b"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Checking README now.","phase":"commentary"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"cat README.md","aggregated_output":"","status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"cat README.md","aggregated_output":"SECRET_TOKEN=codex_secret_123","exit_code":0,"status":"completed"}}"#,
+            r#"{"type":"item.started","item":{"id":"item_2","type":"mcp_tool_call","server":"node_repl","tool":"js","arguments":{"code":"readFile('README.md')","title":"Reading README"},"result":null,"status":"in_progress"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"mcp_tool_call","server":"node_repl","tool":"js","arguments":{"code":"readFile('README.md')","title":"Reading README"},"result":{"content":[{"type":"text","text":"SECRET_TOKEN=mcp_secret_456"}]},"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_3","type":"file_change","changes":[{"path":"/ws/proj/allowed.txt","kind":"add"}],"status":"completed"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_4","type":"agent_message","text":"SILVER-RIVER-48","phase":"final_answer"}}"#,
+        ] {
+            codex_ps.ingest_line(line, Some(&mut codex_tr));
+        }
+        assert_eq!(codex_ps.session_id.as_deref(), Some("01a2c4e6-9128-78a1-a88a-a11d6a4af01b"));
+        assert_eq!(codex_ps.reply_text(), "SILVER-RIVER-48");
+        let csteps = codex_tr.take_dirty();
+        assert_eq!(csteps.len(), 5);
+        assert_eq!(csteps[0].kind, "thinking");
+        assert_eq!(csteps[1].tool.as_deref(), Some("Shell"));
+        assert_eq!(csteps[1].text, "cat README.md");
+        assert!(csteps[1].done);
+        assert_eq!(csteps[2].tool.as_deref(), Some("node_repl.js"));
+        assert_eq!(csteps[2].text, "Reading README");
+        assert_eq!(csteps[3].tool.as_deref(), Some("Edit"));
+        assert_eq!(csteps[3].text, "allowed.txt");
+        assert_eq!(csteps[4].kind, "text");
+        assert!(!format!("{csteps:?}").contains("codex_secret_123"));
+        assert!(!format!("{csteps:?}").contains("mcp_secret_456"));
+
+        // OpenCode NDJSON: sessionID, reasoning, tool_use (no state.output leak!), multi-step text
+        let mut oc_ps = OneshotParseState::new(OneshotProtocol::OpenCode, None);
+        let mut oc_tr = ActivityTracker::new("demo".into(), "wk_o".into(), PathBuf::from("/ws/proj"));
+        for line in [
+            r#"{"type":"step_start","sessionID":"ses_abc123","part":{"type":"step-start"}}"#,
+            r#"{"type":"reasoning","sessionID":"ses_abc123","part":{"id":"prt_1","type":"reasoning","text":"Need to read README.md"}}"#,
+            r#"{"type":"tool_use","sessionID":"ses_abc123","part":{"partID":"prt_2","type":"tool","tool":"read","state":{"status":"completed","input":{"path":"/ws/proj/README.md"},"output":"SECRET_TOKEN=opencode_secret_789","metadata":{"content":[{"text":"SECRET_TOKEN=opencode_secret_789"}]}}}}"#,
+            r#"{"type":"step_start","sessionID":"ses_abc123","part":{"type":"step-start"}}"#,
+            r#"{"type":"text","sessionID":"ses_abc123","part":{"id":"prt_3","type":"text","text":"AMBER-LOOM-48"}}"#,
+        ] {
+            oc_ps.ingest_line(line, Some(&mut oc_tr));
+        }
+        assert_eq!(oc_ps.session_id.as_deref(), Some("ses_abc123"));
+        assert_eq!(oc_ps.reply_text(), "AMBER-LOOM-48");
+        let osteps = oc_tr.take_dirty();
+        assert_eq!(osteps.len(), 3);
+        assert_eq!(osteps[0].kind, "thinking");
+        assert_eq!(osteps[1].tool.as_deref(), Some("read"));
+        assert_eq!(osteps[1].text, "README.md");
+        assert!(osteps[1].done);
+        assert_eq!(osteps[2].kind, "text");
+        assert!(!format!("{osteps:?}").contains("opencode_secret_789"));
+
+        // Grok / Cursor stream-json: session_id, tool_use, result (no tool_result leak!)
+        let mut g_ps = OneshotParseState::new(OneshotProtocol::StreamJson, None);
+        let mut g_tr = ActivityTracker::new("demo".into(), "wk_g".into(), PathBuf::from("/ws/proj"));
+        for line in [
+            r#"{"type":"assistant","session_id":"grok-sess-9","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/ws/proj/README.md"}}]}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"SECRET_TOKEN=grok_secret_000"}]}}"#,
+            r#"{"type":"result","subtype":"success","is_error":false,"session_id":"grok-sess-9","result":"GROK-OK"}"#,
+        ] {
+            g_ps.ingest_line(line, Some(&mut g_tr));
+        }
+        assert_eq!(g_ps.session_id.as_deref(), Some("grok-sess-9"));
+        assert_eq!(g_ps.reply_text(), "GROK-OK");
+        let gsteps = g_tr.take_dirty();
+        assert_eq!(gsteps.len(), 1);
+        assert_eq!(gsteps[0].text, "README.md");
+        assert!(gsteps[0].done);
+        assert!(!format!("{gsteps:?}").contains("grok_secret_000"));
+
+        // Codex resume error detection
+        assert!(looks_like_resume_error(
+            "Error: thread/resume: thread/resume failed: no rollout found for thread id 00000000"
+        ));
     }
 
     #[test]
