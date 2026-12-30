@@ -168,3 +168,26 @@ fn a_session_waits_for_its_memory_and_nothing_else_waits() {
     let (_, waiting, secs) = run("http://127.0.0.1:1", "session-start");
     assert!(waiting == 1 && secs < 5, "{waiting} {secs}");
 }
+
+#[test]
+fn a_closed_session_ends_also_while_it_says_hello() {
+    let home = std::env::temp_dir().join(format!("skein_closed_{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("client.toml"), format!("hub_url = \"{}\"\n", slow_hub("{}"))).unwrap();
+    let mut session = Command::new(env!("CARGO_BIN_EXE_skein"))
+        .arg("mcp")
+        .env("SKEIN_HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700)); // the first hello is on its way
+    drop(session.stdin.take());
+    let ended = (0..80).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        session.try_wait().unwrap().is_some()
+    });
+    let _ = session.kill();
+    let _ = std::fs::remove_dir_all(home);
+    assert!(ended, "it would say hello for ever");
+}

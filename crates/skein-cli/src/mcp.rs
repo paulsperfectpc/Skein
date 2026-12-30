@@ -222,7 +222,8 @@ pub async fn run_mcp_server(
     }
 
     // Session closed: stop heartbeat task and mark offline immediately if we were awake on the Hub.
-    hb_stop.notify_waiters();
+    // `notify_one` also counts when the task is just talking to the Hub. `notify_waiters` would be lost then.
+    hb_stop.notify_one();
     let _ = hb_task.await;
     crate::service::forget_open_app();
     if sent_awake.load(Ordering::Relaxed) {
