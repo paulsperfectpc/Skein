@@ -5,6 +5,7 @@ mod hubs;
 mod hud;
 mod install;
 mod mcp;
+mod memory_run;
 mod runner;
 mod service;
 
@@ -25,6 +26,7 @@ use skein_core::{
 };
 
 use crate::client::SkeinClient;
+use crate::memory_run::{MemorySwitch, MemoryWith};
 
 #[derive(Parser)]
 #[command(
@@ -93,6 +95,9 @@ enum Commands {
         name: Option<String>,
         #[arg(long)]
         runner_config: Option<PathBuf>,
+        /// Also let this computer write the memory notes, with an AI tool that is installed here
+        #[arg(long)]
+        memory: bool,
     },
     /// Configure client connection to a self-hosted Skein Hub
     Connect {
@@ -671,6 +676,18 @@ enum RunnerCmd {
     },
     /// Remove the login service
     UninstallService,
+    /// Let this computer write the memory notes of the Hub, with an AI tool that is installed here.
+    /// Shows what is set without `on` or `off`
+    Memory {
+        state: Option<MemorySwitch>,
+        #[arg(long)]
+        with: Option<MemoryWith>,
+        /// Without it, a small and cheap one
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
     /// Switch the worker on, now and at every login
     On,
     /// Switch the worker off. It stays off until you switch it on
@@ -813,8 +830,16 @@ async fn main() -> Result<()> {
             code,
             name,
             runner_config,
+            memory,
         } => {
-            run_computer_login(&hub_url, &code, name, runner_config).await?;
+            let ours = runner_config.is_none();
+            let config = run_computer_login(&hub_url, &code, name, runner_config).await?;
+            if memory {
+                memory_run::set(&config, Some(MemorySwitch::On), None, None).await?;
+                if ours {
+                    service::turn_on()?;
+                }
+            }
         }
         Commands::Connect {
             hub_url,
@@ -1131,6 +1156,14 @@ async fn main() -> Result<()> {
             }
             RunnerCmd::InstallService { config, dry_run } => service::install_service(config, dry_run)?,
             RunnerCmd::UninstallService => service::uninstall_service()?,
+            RunnerCmd::Memory { state, with, model, config } => {
+                let ours = config.is_none();
+                let path = config.unwrap_or_else(runner::default_runner_config_path);
+                memory_run::set(&path, state, with, model).await?;
+                if ours && state == Some(MemorySwitch::On) {
+                    service::turn_on()?;
+                }
+            }
             RunnerCmd::On => {
                 runner::refuse_for_woken_agents()?;
                 service::turn_on()?;
@@ -1729,7 +1762,7 @@ async fn run_computer_login(
     code: &str,
     name: Option<String>,
     runner_config: Option<PathBuf>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     runner::refuse_for_woken_agents()?;
     let base = hub_url.trim().trim_end_matches('/').to_string();
     let hub_id = hubs::id_for(&base);
@@ -1789,6 +1822,7 @@ async fn run_computer_login(
     let left_behind = if old_hub.trim_end_matches('/') == base {
         Vec::new()
     } else {
+        rcfg.memory = None;
         std::mem::take(&mut rcfg.projects).into_keys().collect()
     };
     let projects_meta: Vec<skein_core::types::ComputerProjectInfo> = rcfg
@@ -1894,11 +1928,11 @@ async fn run_computer_login(
     }
     if let Err(e) = hubs::switch_to(&hub_id, false) {
         println!("Saved, but not in use yet: {e:#}. When it is done: skein hub use {base}");
-        return Ok(());
+        return Ok(rcfg_path);
     }
     if payload["is_member"] == true {
         println!("This Hub belongs to someone else, so what you type is only shared from folders you open to it.");
     }
     println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner on`.");
-    Ok(())
+    Ok(rcfg_path)
 }

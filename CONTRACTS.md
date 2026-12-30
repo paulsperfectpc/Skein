@@ -543,13 +543,13 @@ The Hub never calls a computer. A worker with memory switched on asks the Hub fo
   - The Hub waits 180 seconds for a note, then the fixed rules write it. A computer that has not asked for 60 seconds counts as gone.
 
 **What the worker has to do** (`skein-cli`):
-- Commands: `skein login <hub> <CODE> --memory` connects the computer and switches memory on. `skein runner memory on [--with ollama|claude|codex|opencode] [--model <model>]`, `skein runner memory off`, `skein runner memory` (shows what is set). Without `--with` it looks for what is installed: one tool is taken, with several it asks, without a terminal it takes the first in the order above. Not for woken agents (`refuse_for_woken_agents`).
-- Saved in `runner.toml` as `[memory] with = "claude"`, `model = "haiku"`. Only the computer decides this, never the Hub. A running worker notices the change without a restart, and works without any allowed project folder.
+- Commands: `skein login <hub> <CODE> --memory` connects the computer and switches memory on. `skein runner memory on [--with ollama|claude|codex] [--model <model>]`, `skein runner memory off`, `skein runner memory` (shows what is set). Without `--with` it looks for what is installed: one tool is taken, with several it asks, without a terminal it takes the first in the order above. Not for woken agents (`refuse_for_woken_agents`).
+- Saved in `runner.toml` as `[runner.memory] with = "claude"`, `model = "haiku"`. Another Hub does not inherit it. Only the computer decides this, never the Hub. A running worker notices the change without a restart, and works without any allowed project folder.
 - The tool is the vendor's own, unchanged program with the sign-in it already has. Skein never reads, copies or sends a sign-in or a key of such a tool.
-- `system` and `prompt` contain text from agents and files, so nobody may be able to give orders with it: start the tool without any tools, MCP servers, project files or saved session, in an empty temporary folder, with the text on standard input and not in the arguments. If a tool cannot be started like that, do not offer it.
+- `system` and `prompt` contain text from agents and files, so nobody may be able to give orders with it: start the tool without any tools, MCP servers, project files or saved session, in an empty temporary folder, with the text on standard input and not in the arguments. If a tool cannot be started like that, do not offer it. That is why OpenCode is missing: nothing documents how to run it without its tools.
 - `SKEIN_MEMORY_RUN=1` is set for the tool, and `skein hook` ends at once when it sees it. Otherwise writing a note would make a note.
 - End the tool and its children after 170 seconds. Never print or log `system`, `prompt` or the note.
-- `401` and `403`: say why and stop asking until the settings change. `404` (an older Hub): ask again after 10 minutes. No connection: wait longer each time, up to 60 seconds.
+- `401`, `403` and `404` (an older Hub): say why once and ask again after 10 minutes, or as soon as the settings change. No connection: wait longer each time, up to 60 seconds.
 
 ---
 
@@ -568,6 +568,7 @@ The Hub never calls a computer. A worker with memory switched on asks the Hub fo
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
 | `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 11-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
+| `skein runner memory [on\|off] [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes (7.6). `skein login … --memory` does it in one step |
 | `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service\|on\|off` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer, and its switch |
 | `skein hub list [--json]\|use <hub> [--force]\|remove <hub>\|agents` | Several Hubs per computer. `list --json` is what `skein-tray` reads. `use` and `runner off` answer `AGENT_WORKING` while an agent works, unless `--force` |
 | `skein tray [--at-login true\|false]` | Opens `skein-tray`, the icon next to the clock |

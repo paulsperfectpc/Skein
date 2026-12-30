@@ -19,6 +19,10 @@ pub async fn run_hook(
     runtime_override: Option<&str>,
     format_override: Option<&str>,
 ) -> Result<()> {
+    // This tool only writes a memory note. Reporting that would make the next note.
+    if std::env::var_os(crate::memory_run::NOTE_ONLY).is_some() {
+        return Ok(());
+    }
     let is_antigravity = format_override
         .map(|f| f.eq_ignore_ascii_case("antigravity"))
         .unwrap_or_else(|| {

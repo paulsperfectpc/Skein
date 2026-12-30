@@ -24,7 +24,7 @@ const WAYS = [
   {
     id: 'computer',
     label: 'My computer',
-    hint: 'With Ollama, or with Claude Code, Codex or OpenCode and the plan you already have there.',
+    hint: 'With Ollama, or with Claude Code or Codex and the plan you already have there.',
   },
   { id: 'key', label: 'An API key', hint: 'For Claude, ChatGPT, Gemini, OpenRouter, OpenCode and others. You pay them for what the notes use.' },
 ];

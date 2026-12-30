@@ -96,7 +96,7 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
 5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
 6. Save the **backup password** and the **recovery key** it shows. You see them only once.
-7. The last step gives your agents a memory: a free model on your own server, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
+7. The last step gives your agents a memory: a free model on your own server, an AI tool on one of your own computers, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
 
 **Starting over instead of updating?** Volumes belong to the name of the stack. Remove the old stack but keep its volumes, then deploy under a **new stack name**. The new Hub starts empty, and the old data is still there.
 
@@ -218,6 +218,8 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait |
 | **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. For other languages, switch on one from Ollama in Settings, Memory model, Advanced |
 
+**No server that can run a model, and no API key?** Let one of your computers write the notes: `skein runner memory on`. It uses Ollama there, or Claude Code or Codex with the plan you already have, always with a small model. Skein starts the tool without its tools and files, and never sees your sign-in. The notes count toward the limits of that plan. When the computer is off, the Hub writes simpler notes by fixed rules.
+
 > Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings → Memory & BYOM**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 
 ---
@@ -252,6 +254,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein tray` | Show the Skein icon next to the clock |
 | `skein ip-rules off` | On the server: lift access rules after locking yourself out |
 | `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
+| `skein runner memory on\|off [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes of your Hub |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 
 ---

@@ -33,6 +33,7 @@ use skein_core::types::{
 };
 
 use crate::client::SkeinClient;
+use crate::memory_run::{self, MemoryTool};
 use crate::service::{self, WorkerAgent, WorkerState};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -62,6 +63,9 @@ pub struct RunnerConfig {
     /// Rule 2 (Draft 5): warm idle retention after an answer when no background task runs (default 3600 = 1 hour).
     pub warm_idle_secs: u64,
     pub allow_gui_notify: bool,
+    /// What writes the memory notes of this Hub here. Decided on this computer only, never by the Hub.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryTool>,
     pub projects: BTreeMap<String, AllowedProjectConfig>,
 }
 
@@ -93,6 +97,7 @@ impl Default for RunnerConfig {
             inactivity_timeout_secs: 900,
             warm_idle_secs: 3600,
             allow_gui_notify: true,
+            memory: None,
             projects: BTreeMap::new(),
         }
     }
@@ -752,10 +757,10 @@ struct ActiveTurnHandle {
     cancel_tx: watch::Sender<bool>,
 }
 
-struct RunnerRuntime {
-    cfg: Arc<RunnerConfig>,
-    config_path: PathBuf,
-    client: Arc<SkeinClient>,
+pub(crate) struct RunnerRuntime {
+    pub(crate) cfg: Arc<RunnerConfig>,
+    pub(crate) config_path: PathBuf,
+    pub(crate) client: Arc<SkeinClient>,
     /// How many agents may work at the same time (`max_concurrent_wakes`).
     slots: Semaphore,
     seen_wakes: Mutex<HashSet<String>>,
@@ -830,13 +835,13 @@ impl RunnerRuntime {
             .clone()
     }
 
-    async fn register_pgid(&self, pid: u32) {
+    pub(crate) async fn register_pgid(&self, pid: u32) {
         if pid > 0 {
             self.live_pgids.lock().await.insert(pid);
         }
     }
 
-    async fn unregister_pgid(&self, pid: u32) {
+    pub(crate) async fn unregister_pgid(&self, pid: u32) {
         self.live_pgids.lock().await.remove(&pid);
     }
 
@@ -913,20 +918,20 @@ impl RunnerRuntime {
 }
 
 #[cfg(unix)]
-fn configure_process_group(cmd: &mut tokio::process::Command) {
+pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // Runs child in its own OS process group (pgid = child pid) so Stop / timeout / shutdown
     // cleanly ends the agent AND any background dev servers it started.
     cmd.process_group(0);
 }
 
 #[cfg(windows)]
-fn configure_process_group(cmd: &mut tokio::process::Command) {
+pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // CREATE_NEW_PROCESS_GROUP
     cmd.creation_flags(0x0000_0200);
 }
 
 #[cfg(unix)]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }
@@ -964,7 +969,7 @@ fn kill_process_group_sync(pid: u32) {
 }
 
 #[cfg(windows)]
-fn kill_process_group(pid: u32) {
+pub(crate) fn kill_process_group(pid: u32) {
     let _ = std::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
         .stdout(Stdio::null())
@@ -2168,6 +2173,8 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         })
     });
 
+    let notes_handle = (!once).then(|| tokio::spawn(memory_run::write_notes(rt.clone())));
+
     let all_projects: Vec<String> = cfg.projects.keys().cloned().collect();
     let mut all_agents_set = HashSet::new();
     for p in cfg.projects.values() {
@@ -2433,6 +2440,9 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
 
     reaper_handle.abort();
+    if let Some(h) = notes_handle {
+        h.abort();
+    }
     if let Some(h) = state_handle {
         h.abort();
         service::forget_worker_state();

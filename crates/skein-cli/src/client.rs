@@ -17,7 +17,8 @@ use skein_core::MIN_MAX_FILE_BYTES;
 /// Firewalls such as Cloudflare or BunkerWeb turn away callers without a name.
 pub const USER_AGENT: &str = concat!("skein/", env!("CARGO_PKG_VERSION"));
 
-/// Other requests give up after 20 seconds, which is too short for a large file.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// `TIMEOUT` is too short for a large file.
 const FILE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// What the Hub says when it does not take a file or give it out.
@@ -42,7 +43,7 @@ impl SkeinClient {
         }
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
-            .timeout(Duration::from_secs(20))
+            .timeout(TIMEOUT)
             .build()
             .unwrap_or_default();
         Self { cfg, http }
@@ -207,6 +208,15 @@ impl SkeinClient {
         path: &str,
         body: &Value,
     ) -> Result<(reqwest::StatusCode, Value)> {
+        self.post_json_within(path, body, TIMEOUT).await
+    }
+
+    pub async fn post_json_within(
+        &self,
+        path: &str,
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<(reqwest::StatusCode, Value)> {
         let base = self.cfg.hub_url.trim_end_matches('/');
         let clean_path = path.split('?').next().unwrap_or(path);
         let bytes = serde_json::to_vec(body)?;
@@ -217,6 +227,7 @@ impl SkeinClient {
             .headers(headers)
             .header("Content-Type", "application/json")
             .body(bytes)
+            .timeout(timeout)
             .send()
             .await
             .with_context(|| format!("POST {base}{path}"))?;

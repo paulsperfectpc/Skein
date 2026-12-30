@@ -3078,6 +3078,11 @@ async fn test_memory_connection(
     if let Some(c) = given(req.computer) {
         mem_cfg.computer = Some(c);
     }
+    if mem_cfg.provider == "computer" {
+        if let Some(model) = mem_cfg.computer.as_deref().and_then(|c| state.byom.computers.model_of(c)) {
+            mem_cfg.model = model;
+        }
+    }
     if let Some(e) = given(req.reasoning_effort) {
         mem_cfg.reasoning_effort = skein_core::config::normalize_reasoning_effort(&e);
     }

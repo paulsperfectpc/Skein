@@ -484,7 +484,7 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
     // A service with a broken allowlist would only fail again and again out of sight.
     let cfg = load_runner_config(&config)
         .context("set up the allowlist first: skein runner init --project <slug> --path <folder>")?;
-    if cfg.projects.is_empty() {
+    if cfg.projects.is_empty() && cfg.memory.is_none() {
         bail!("{} allows no projects yet; run `skein runner init` first", config.display());
     }
 
