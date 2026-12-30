@@ -26,12 +26,14 @@ enum Msg {
     Menu(String),
     /// A click in the settings window.
     Page(String),
+    /// Projects found under a folder chosen by the user (`Ok(Value::Null)` means cancelled).
+    Found(Result<Value, String>),
     /// Something the person asked for has ended: which button, and what went wrong.
     Done(Value, Result<String, String>),
 }
 
 /// Runs `skein` and returns what it printed.
-fn skein(args: &[&str]) -> Result<String, String> {
+fn skein<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
     let here = std::env::current_exe().map_err(|e| e.to_string())?;
     let name = format!("skein{}", std::env::consts::EXE_SUFFIX);
     let mut exe = here.with_file_name(&name);
@@ -39,7 +41,7 @@ fn skein(args: &[&str]) -> Result<String, String> {
         exe = here.canonicalize().unwrap_or(here).with_file_name(&name); // started through a link
     }
     let mut cmd = Command::new(&exe);
-    cmd.args(args).stdin(Stdio::null());
+    cmd.args(args.iter().map(AsRef::as_ref)).stdin(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no black window
     let out = cmd.output().map_err(|e| format!("{}: {e}", exe.display()))?;
@@ -52,7 +54,185 @@ fn skein(args: &[&str]) -> Result<String, String> {
 }
 
 fn skein_json(args: &[&str]) -> Value {
-    skein(args).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())).unwrap_or_else(|e| json!({ "error": e }))
+    skein(args)
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+        .unwrap_or_else(|e| json!({ "error": e }))
+}
+
+/// Encodes a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so quotes and newlines
+/// inside C# COM interop are never mangled by Windows command-line parsing.
+#[cfg(any(windows, test))]
+fn encode_utf16le_base64(script: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3f) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3f) as usize] as char } else { '=' });
+    }
+    out
+}
+
+/// Opens the system's native folder chooser without adding extra native-UI crates.
+/// Returns `Ok(None)` if the person cancelled the dialog.
+fn pick_folder() -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        // Vista+ IFileOpenDialog (modern Explorer folder picker) via PowerShell STA, hidden console,
+        // with FolderBrowserDialog fallback if COM interop is unavailable.
+        const SCRIPT: &str = r#"
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$code = @'
+using System;
+using System.Runtime.InteropServices;
+public static class SkeinFolderPicker {
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    private class FileOpenDialog {}
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IFileOpenDialog {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(); void SetFileTypeIndex(); void GetFileTypeIndex();
+        void Advise(); void Unadvise();
+        void SetOptions(uint fos);
+        void GetOptions(out uint fos);
+        void SetDefaultFolder(); void SetFolder(); void GetFolder(); void GetCurrentSelection();
+        void SetFileName(); void GetFileName();
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel(); void SetFileNameLabel();
+        void GetResult(out IShellItem item);
+    }
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IShellItem {
+        void BindToHandler(); void GetParent();
+        void GetDisplayName(uint sigdnName, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+    public static string Pick() {
+        var dialog = (IFileOpenDialog)new FileOpenDialog();
+        uint opts;
+        dialog.GetOptions(out opts);
+        dialog.SetOptions(opts | 0x20u | 0x40u); // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
+        dialog.SetTitle("Choose the folder that holds your projects");
+        int hr = dialog.Show(IntPtr.Zero);
+        if (hr != 0) return null;
+        IShellItem item;
+        dialog.GetResult(out item);
+        string path;
+        item.GetDisplayName(0x80058000u, out path); // SIGDN_FILESYSPATH
+        return path;
+    }
+}
+'@
+try {
+    Add-Type -TypeDefinition $code -Language CSharp -ErrorAction Stop | Out-Null
+    $p = [SkeinFolderPicker]::Pick()
+    if ($p) { [Console]::Write($p) }
+} catch {
+    Add-Type -AssemblyName System.Windows.Forms
+    $d = New-Object System.Windows.Forms.FolderBrowserDialog
+    $d.Description = 'Choose the folder that holds your projects'
+    $d.ShowNewFolderButton = $false
+    if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK -and $d.SelectedPath) {
+        [Console]::Write($d.SelectedPath)
+    }
+}
+"#;
+        let encoded = encode_utf16le_base64(SCRIPT);
+        let mut cmd = Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded])
+            .stdin(Stdio::null());
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Could not open the folder chooser: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                "Could not open the folder chooser.".into()
+            } else {
+                err
+            });
+        }
+        let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!picked.is_empty()).then_some(picked))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose folder with prompt "Choose the folder that holds your projects")"#,
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not open the folder chooser: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if err.contains("-128") || err.to_ascii_lowercase().contains("cancel") {
+                return Ok(None);
+            }
+            return Err(err.trim().to_string());
+        }
+        let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Ok((!picked.is_empty()).then_some(picked))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let try_cmd = |bin: &str, args: &[&str]| -> Option<Result<Option<String>, String>> {
+            match Command::new(bin).args(args).stdin(Stdio::null()).output() {
+                Ok(out) if out.status.success() => {
+                    let picked = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    Some(Ok((!picked.is_empty()).then_some(picked)))
+                }
+                Ok(out) if out.status.code() == Some(1) => Some(Ok(None)), // cancelled
+                Ok(out) => {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    Some(Err(if err.is_empty() {
+                        format!("{bin} exited with {}", out.status)
+                    } else {
+                        err
+                    }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some(Err(format!("Could not run {bin}: {e}"))),
+            }
+        };
+        if let Some(res) = try_cmd(
+            "zenity",
+            &[
+                "--file-selection",
+                "--directory",
+                "--title=Choose the folder that holds your projects",
+            ],
+        ) {
+            return res;
+        }
+        if let Some(res) = try_cmd(
+            "kdialog",
+            &[
+                "--getexistingdirectory",
+                ".",
+                "--title",
+                "Choose the folder that holds your projects",
+            ],
+        ) {
+            return res;
+        }
+        Err("No folder chooser (zenity or kdialog) was found. Type a folder path below instead.".into())
+    }
+}
+
+fn find_projects_in(folder: &str) -> Result<Value, String> {
+    let raw = skein(&["runner", "find", "--json", "--", folder])?;
+    serde_json::from_str(&raw).map_err(|e| format!("Could not read project list: {e}"))
 }
 
 fn active_hub(state: &Value) -> Option<&Value> {
@@ -164,7 +344,7 @@ fn open_settings(target: &EventLoopWindowTarget<Msg>, proxy: &EventLoopProxy<Msg
     let window = WindowBuilder::new()
         .with_title("Skein")
         .with_window_icon(win_icon)
-        .with_inner_size(tao::dpi::LogicalSize::new(620.0, 640.0))
+        .with_inner_size(tao::dpi::LogicalSize::new(620.0, 680.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(440.0, 420.0))
         .build(target)
         .ok()?;
@@ -187,21 +367,50 @@ fn open_settings(target: &EventLoopWindowTarget<Msg>, proxy: &EventLoopProxy<Msg
 }
 
 /// What a button in the window or the menu stands for. `--`: an address is never read as an option.
-fn command(ask: &Value) -> Option<Vec<&str>> {
-    let text = |k: &str| ask[k].as_str().unwrap_or_default();
+fn command(ask: &Value) -> Option<Vec<String>> {
+    let text = |k: &str| ask[k].as_str().unwrap_or_default().trim().to_string();
     let on = ask["on"] == true;
     let force = ask["force"] == true;
+    let strs = |slice: &[&str]| slice.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
     Some(match ask["do"].as_str()? {
-        "power" if on => vec!["runner", "on"],
-        "power" if force => vec!["runner", "off", "--force"],
-        "power" => vec!["runner", "off"],
-        "use" if force => vec!["hub", "use", "--force", "--", text("hub")],
-        "use" => vec!["hub", "use", "--", text("hub")],
-        "remove" => vec!["hub", "remove", "--", text("hub")],
-        "login" => vec!["login", "--", text("hub"), text("code")],
-        "edits" if on => vec!["runner", "allow-edits", "--", text("project")],
-        "edits" => vec!["runner", "allow-edits", "--off", "--", text("project")],
-        "at_login" => vec!["tray", "--at-login", if on { "true" } else { "false" }],
+        "power" if on => strs(&["runner", "on"]),
+        "power" if force => strs(&["runner", "off", "--force"]),
+        "power" => strs(&["runner", "off"]),
+        "use" if force => vec!["hub".into(), "use".into(), "--force".into(), "--".into(), text("hub")],
+        "use" => vec!["hub".into(), "use".into(), "--".into(), text("hub")],
+        "remove" => vec!["hub".into(), "remove".into(), "--".into(), text("hub")],
+        "connect" => {
+            let hub = text("hub");
+            if hub.is_empty() {
+                strs(&["login"])
+            } else {
+                vec!["login".into(), "--".into(), hub]
+            }
+        }
+        "login" => vec!["login".into(), "--".into(), text("hub"), text("code")],
+        "edits" if on => vec!["runner".into(), "allow-edits".into(), "--".into(), text("project")],
+        "edits" => vec!["runner".into(), "allow-edits".into(), "--off".into(), "--".into(), text("project")],
+        "add_projects" => {
+            let entries = ask["entries"].as_array()?;
+            if entries.is_empty() {
+                return None;
+            }
+            let mut args = strs(&["runner", "add"]);
+            if ask["create_missing"] == true {
+                args.push("--create".into());
+            }
+            for e in entries {
+                let project = e["project"].as_str().unwrap_or_default().trim();
+                let path = e["path"].as_str().unwrap_or_default().trim();
+                if project.is_empty() || path.is_empty() {
+                    return None;
+                }
+                args.push("--entry".into());
+                args.push(format!("{project}={path}"));
+            }
+            args
+        }
+        "at_login" => vec!["tray".into(), "--at-login".into(), if on { "true" } else { "false" }.into()],
         _ => return None,
     })
 }
@@ -260,6 +469,30 @@ impl App {
         });
     }
 
+    fn pick_projects(&self) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let res = match pick_folder() {
+                Ok(None) => Ok(Value::Null),
+                Ok(Some(folder)) => find_projects_in(&folder),
+                Err(e) => Err(e),
+            };
+            let _ = proxy.send_event(Msg::Found(res));
+        });
+    }
+
+    fn scan_folder(&self, folder: String) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let res = if folder.trim().is_empty() {
+                Err("Type a folder path to search.".into())
+            } else {
+                find_projects_in(folder.trim())
+            };
+            let _ = proxy.send_event(Msg::Found(res));
+        });
+    }
+
     fn open_hub(&self) {
         if let Some(url) = active_hub(&self.state).and_then(|h| h["url"].as_str()) {
             open_in_browser(url);
@@ -308,9 +541,19 @@ impl App {
                 match ask["do"].as_str() {
                     Some("ready") => self.tell_page_all(),
                     Some("open") => self.open_hub(),
+                    Some("pick_projects") => self.pick_projects(),
+                    Some("scan_folder") => {
+                        let folder = ask["folder"].as_str().unwrap_or_default().to_string();
+                        self.scan_folder(folder);
+                    }
                     _ => self.ask(ask),
                 }
             }
+            Msg::Found(res) => match res {
+                Ok(Value::Null) => self.tell_page(json!({ "found_cancelled": true })),
+                Ok(report) => self.tell_page(json!({ "found": report })),
+                Err(e) => self.tell_page(json!({ "failed": { "do": "pick_projects" }, "error": e })),
+            },
             Msg::Done(ask, result) => {
                 let _ = self.look_again.send(());
                 match result {
@@ -421,7 +664,7 @@ fn main() {
                 app.tray = on_click.take().and_then(Tray::new);
                 app.show();
                 if app.state["hubs"].as_array().is_none_or(Vec::is_empty) {
-                    app.open_settings(target, Some(json!({ "show": "add" })));
+                    app.open_settings(target, Some(json!({ "show": "connect" })));
                 }
                 if let Some((proxy, window_open, clicked)) = start.take() {
                     std::thread::spawn(move || watch(proxy, window_open, clicked));
@@ -514,14 +757,55 @@ mod tests {
     fn what_people_type_is_never_an_option() {
         for ask in [
             json!({"do": "login", "hub": "--runner-config=/x", "code": "--name"}),
+            json!({"do": "connect", "hub": "--help"}),
             json!({"do": "use", "hub": "--force"}),
             json!({"do": "remove", "hub": "--help"}),
             json!({"do": "edits", "project": "--off", "on": true}),
         ] {
             let args = command(&ask).unwrap();
-            let end = args.iter().position(|a| *a == "--").unwrap();
-            assert!(args[..end].iter().all(|a| !a.contains("help") && *a != "--off" && *a != "--force"), "{args:?}");
+            let end = args.iter().position(|a| a == "--").unwrap();
+            assert!(
+                args[..end].iter().all(|a| !a.contains("help") && a != "--off" && a != "--force"),
+                "{args:?}"
+            );
         }
         assert!(command(&json!({"do": "anything"})).is_none());
+    }
+
+    #[test]
+    fn connect_and_add_projects_build_expected_cli_args() {
+        assert_eq!(command(&json!({"do": "connect"})).unwrap(), vec!["login"]);
+        assert_eq!(
+            command(&json!({"do": "connect", "hub": "http://localhost:8787"})).unwrap(),
+            vec!["login", "--", "http://localhost:8787"]
+        );
+        assert_eq!(
+            command(&json!({
+                "do": "add_projects",
+                "create_missing": true,
+                "entries": [
+                    {"project": "garden", "path": r"C:\Users\Alex\Projects\garden"},
+                    {"project": "api", "path": r"C:\Users\Alex\Projects\api"}
+                ]
+            }))
+            .unwrap(),
+            vec![
+                "runner",
+                "add",
+                "--create",
+                "--entry",
+                r"garden=C:\Users\Alex\Projects\garden",
+                "--entry",
+                r"api=C:\Users\Alex\Projects\api"
+            ]
+        );
+        assert!(command(&json!({"do": "add_projects", "entries": []})).is_none());
+    }
+
+    #[test]
+    fn utf16le_base64_matches_powershell_encoded_command() {
+        // "hi" in UTF-16LE is [0x68, 0x00, 0x69, 0x00] -> "aABpAA=="
+        assert_eq!(encode_utf16le_base64("hi"), "aABpAA==");
+        assert_eq!(encode_utf16le_base64(""), "");
     }
 }

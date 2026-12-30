@@ -1,5 +1,6 @@
 mod browser_login;
 mod client;
+mod discover;
 mod git_sync;
 mod hooks;
 mod hubs;
@@ -10,6 +11,7 @@ mod machine;
 mod memory_run;
 mod runner;
 mod service;
+mod setup;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -88,6 +90,38 @@ enum Commands {
         /// Only set whether it opens at login
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         at_login: Option<bool>,
+    },
+    /// Connect this computer to a Hub, find project folders, start the worker, and connect AI tools
+    Setup {
+        /// Optional Hub address (skips sign-in if this computer is already connected)
+        address: Option<String>,
+        /// Optional one-time code from Settings -> Computers (for SSH or headless terminals)
+        #[arg(long)]
+        code: Option<String>,
+        /// Search this folder for projects without asking
+        #[arg(long)]
+        folder: Option<PathBuf>,
+        /// Project slugs or folder names to open from the searched folder (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        projects: Vec<String>,
+        /// Open every project found under `--folder`
+        #[arg(long)]
+        all: bool,
+        /// Create missing ticked projects on the Hub without asking
+        #[arg(long)]
+        create_missing: bool,
+        /// Sign in to the Hub only (skip project search, worker, and install)
+        #[arg(long, hide = true)]
+        login_only: bool,
+        /// Skip turning on the background worker
+        #[arg(long)]
+        no_worker: bool,
+        /// Skip connecting AI tools (`skein install`)
+        #[arg(long)]
+        no_install: bool,
+        /// Confirm prompts automatically
+        #[arg(short = 'y', long)]
+        yes: bool,
     },
     /// Connect this computer to a Skein Hub. Opens the browser, or takes a one-time code from Settings -> Computers
     Login {
@@ -715,6 +749,32 @@ enum RunnerCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Find project folders under a directory (name-only, 3 levels deep, no symlinks)
+    Find {
+        /// Root folder to search (defaults to current directory)
+        folder: Option<PathBuf>,
+        /// Emit JSON with Hub/allowlist matching (for scripts and the Skein tray icon)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open one or more local project folders for reading (non-interactive, used by setup & tray)
+    Add {
+        /// Repeatable `project=path` entries to open for reading
+        #[arg(long = "entry")]
+        entries: Vec<String>,
+        /// Single project slug (used with `--path`)
+        #[arg(long)]
+        project: Option<String>,
+        /// Single local folder path to open
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Create missing projects on the Hub first (sends name/slug only, never paths)
+        #[arg(long)]
+        create: bool,
+        /// Also switch the background worker on
+        #[arg(long)]
+        start: bool,
+    },
     Status {
         #[arg(long)]
         project: Option<String>,
@@ -860,6 +920,32 @@ async fn async_main() -> Result<()> {
             non_interactive,
         } => {
             install::run_init_wizard(provider, base_url, model, scratch_max, non_interactive)?;
+        }
+        Commands::Setup {
+            address,
+            code,
+            folder,
+            projects,
+            all,
+            create_missing,
+            login_only,
+            no_worker,
+            no_install,
+            yes,
+        } => {
+            setup::run_setup(setup::SetupOptions {
+                address,
+                code,
+                folder,
+                projects,
+                all,
+                create_missing,
+                login_only,
+                no_worker,
+                no_install,
+                yes,
+            })
+            .await?;
         }
         Commands::Login {
             hub_url,
@@ -1233,6 +1319,18 @@ async fn async_main() -> Result<()> {
                 hubs::refuse_while_working(force)?;
                 service::turn_off()?;
                 println!("The worker is off. Nobody can wake agents on this computer until you run `skein runner on`.");
+            }
+            RunnerCmd::Find { folder, json } => {
+                setup::run_runner_find(folder, json).await?;
+            }
+            RunnerCmd::Add {
+                entries,
+                project,
+                path,
+                create,
+                start,
+            } => {
+                setup::run_runner_add(entries, project, path, create, start).await?;
             }
             RunnerCmd::Status { project } => {
                 let client = SkeinClient::load();

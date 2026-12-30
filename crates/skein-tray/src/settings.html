@@ -42,12 +42,13 @@ code { font: 12.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; co
 .power p { flex: 1; }
 
 button, input { font: inherit; color: inherit; }
-button { border: 1px solid var(--border-strong); background: none; border-radius: 8px; padding: 4px 12px; white-space: nowrap; }
-button:hover { background: var(--hover); }
+button { border: 1px solid var(--border-strong); background: none; border-radius: 8px; padding: 5px 12px; white-space: nowrap; cursor: pointer; }
+button:hover:not(:disabled) { background: var(--hover); }
 button.main { background: var(--ink); color: var(--on-ink); border-color: var(--ink); font-weight: 600; }
+button.main:hover:not(:disabled) { opacity: .9; background: var(--ink); }
 button.quiet { border-color: transparent; color: var(--muted); }
 button.risky { color: var(--rose); }
-button:disabled { opacity: .5; }
+button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
 .switch { width: 44px; height: 26px; padding: 0; border-radius: 13px; position: relative; flex-shrink: 0; }
 .switch::after { content: ''; position: absolute; inset: 3px auto 3px 3px; width: 18px; border-radius: 9px; background: var(--muted); transition: transform .15s; }
@@ -59,17 +60,37 @@ li { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 
 li:first-child { border-top: 0; }
 li > .what { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
 li svg { width: 20px; height: 20px; flex-shrink: 0; }
-label.check { display: flex; gap: 8px; align-items: center; }
-input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ink); }
-#show-add { margin-top: 8px; }
-form { display: grid; grid-template-columns: 1fr 150px auto; gap: 8px; align-items: end; margin-top: 10px; }
-form label { color: var(--muted); font-size: 12.5px; }
-form input { display: block; width: 100%; margin-top: 3px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); font-size: 14px; }
-form small { grid-column: 1 / -1; }
-@media (max-width: 520px) { form { grid-template-columns: 1fr; } }
+label.check { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--ink); flex-shrink: 0; }
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+.card { margin-top: 12px; padding: 14px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--field); }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.card-head strong { font-size: 14px; overflow-wrap: anywhere; }
+.field-input { display: block; width: 100%; margin-top: 3px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--bg); font-size: 14px; }
+
+form.hub-form { display: grid; grid-template-columns: 1fr 150px auto; gap: 8px; align-items: end; margin-top: 12px; }
+form.hub-form.no-code { grid-template-columns: 1fr auto; }
+form.hub-form label { color: var(--muted); font-size: 12.5px; }
+form.hub-form input { display: block; width: 100%; margin-top: 3px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); font-size: 14px; }
+form.hub-form small { grid-column: 1 / -1; }
+form.path-form { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+form.path-form input { flex: 1; min-width: 220px; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--border-strong); background: var(--field); font-size: 14px; }
+@media (max-width: 520px) { form.hub-form, form.hub-form.no-code { grid-template-columns: 1fr; } }
+
+.picker-list { max-height: 240px; overflow-y: auto; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin: 8px 0 10px; }
+.picker-list li { padding: 8px 2px; }
+.pick-row { display: flex; align-items: flex-start; gap: 10px; width: 100%; cursor: pointer; }
+.pick-row.done { opacity: .65; cursor: default; }
+.pick-row input[type=checkbox] { margin-top: 3px; }
+.pick-meta { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.pick-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pill { font-size: 11.5px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--muted); white-space: nowrap; }
+.picker-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+
 .notice { background: var(--amber-soft); border-radius: 10px; padding: 11px 14px; margin-bottom: 22px; }
 .notice p { color: var(--text); overflow-wrap: anywhere; }
-.notice div { display: flex; gap: 8px; margin-top: 9px; }
+.notice div { display: flex; gap: 8px; margin-top: 9px; flex-wrap: wrap; }
 [hidden] { display: none !important; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
@@ -81,7 +102,7 @@ form small { grid-column: 1 / -1; }
     <strong class="from" id="computer">This computer</strong>
     <svg viewBox="0 0 132 44" aria-hidden="true">
       <path pathLength="1" d="M4 34C22 4 34 4 48 22S76 40 88 22 114 4 128 34"/>
-      <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 4 88 22 114 40 128 10"/>
+      <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 40 88 22 114 40 128 10"/>
     </svg>
     <strong id="hub">No Hub</strong>
   </div>
@@ -93,18 +114,37 @@ form small { grid-column: 1 / -1; }
 <main>
   <h2>Hubs</h2>
   <ul id="hubs"></ul>
-  <button id="show-add">Add a Hub</button>
-  <form id="add" hidden>
-    <label>Address<input id="url" type="url" required placeholder="https://skein.example.com" autocomplete="off" spellcheck="false"></label>
-    <label>One-time code<input id="code" required autocomplete="off" spellcheck="false"></label>
-    <button class="main">Connect</button>
-    <small>You get the code in Skein, on the Hub you want to add: Settings, Computers, Connect a computer.</small>
+  <div id="hub-actions" class="actions">
+    <button id="connect-hub" class="main" hidden>Connect to a Hub</button>
+    <button id="show-add">Add a Hub</button>
+    <button id="show-code" class="quiet" hidden>Use a one-time code</button>
+  </div>
+  <form id="add" class="hub-form" hidden>
+    <label>Hub address<input id="url" type="text" required placeholder="https://skein.example.com" autocomplete="off" spellcheck="false"></label>
+    <label id="code-wrap">One-time code<input id="code" autocomplete="off" spellcheck="false"></label>
+    <button id="add-submit" class="main">Connect</button>
+    <small id="add-help"></small>
+    <div style="grid-column:1 / -1;display:flex;gap:8px;flex-wrap:wrap">
+      <button type="button" id="connect-account" hidden>Pick from Skein account</button>
+      <button type="button" id="toggle-code" class="quiet"></button>
+      <button type="button" id="cancel-add" class="quiet">Cancel</button>
+    </div>
   </form>
   <h2>Agents</h2>
   <ul id="agents"></ul>
   <section id="folders-part">
     <h2>Folders open to this Hub</h2>
     <ul id="folders"></ul>
+    <div class="actions" id="folder-actions">
+      <button id="add-projects">Add projects</button>
+      <button id="toggle-path" class="quiet">Type a folder path</button>
+    </div>
+    <form id="path-form" class="path-form" hidden>
+      <input id="folder-path" type="text" aria-label="Folder path to search" placeholder="Path to the folder that holds your projects" autocomplete="off" spellcheck="false">
+      <button id="scan-path" type="submit">Find projects</button>
+      <button id="cancel-path" type="button" class="quiet">Cancel</button>
+    </form>
+    <div id="picker" class="card" role="region" aria-label="Add projects" hidden></div>
   </section>
   <h2>This computer</h2>
   <label class="check"><input type="checkbox" id="login"> Show the Skein icon after login</label>
@@ -118,14 +158,20 @@ const APPS = {
   opencode: ['OpenCode', '#b48cf2'], cursor: ['Grok Build', '#d6a84b'], windsurf: ['Windsurf', '#d77fb4'], vscode: ['VS Code', '#4aa8d8'],
 };
 let state = {}, agents = null, busy = '', asking = '';
+let addOpen = false, useCode = false, pathOpen = false;
+let picker = null; // { report, selected: Set<number>, createMissing: boolean }
 
-const ask = (what) => { busy = what.do; draw(); window.ipc.postMessage(JSON.stringify(what)); };
+const ask = (what) => {
+  busy = what.do;
+  draw(['pick_projects', 'scan_folder', 'add_projects'].includes(what.do));
+  window.ipc.postMessage(JSON.stringify(what));
+};
 
 /** Names come from other people. They are only ever set as text. */
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(props)) k in node ? (node[k] = v) : node.setAttribute(k, v);
-  node.append(...children.filter((c) => c !== null && c !== false));
+  node.append(...children.filter((c) => c !== null && c !== false && c !== undefined));
   return node;
 }
 function thread(app, awake) {
@@ -145,13 +191,13 @@ const what = (title, detail) => el('div', { className: 'what' }, title, detail &
 
 function status(hub, worker) {
   if (state.error) return ['Skein cannot be started: ' + state.error, 'trouble'];
-  if (!hub) return ['Add a Hub to let your agents work together.', 'off'];
+  if (!hub) return ['Connect to a Hub to let your agents work together.', 'off'];
   if (!worker) return ['Off. Nobody can wake agents on this computer.', 'off'];
   switch (worker.problem) {
     case null: case undefined: return [hub.folders.length ? 'On. Agents can be woken in the folders you opened.' : 'On, but no folder is open to this Hub yet.', ''];
     case 'connecting': return ['Connecting…', 'off'];
     case 'guest': return ['You joined with an invite. No agents are started on this computer.', ''];
-    case 'refused': return ['This Hub no longer accepts this computer. Add it again with a new code.', 'trouble'];
+    case 'refused': return ['This Hub no longer accepts this computer. Connect it again.', 'trouble'];
     default: return ['The Hub does not answer. Skein keeps trying.', 'trouble'];
   }
 }
@@ -173,6 +219,32 @@ function drawHubs(hubs) {
         : el('button', { disabled: busy === 'use', onclick: () => ask({ do: 'use', hub: h.url }) }, 'Switch to this Hub'),
       (!h.active || hubs.length === 1) && el('button', { className: 'quiet', onclick: () => { asking = h.url; draw(); } }, 'Sign out'));
   }));
+
+  const hasHub = hubs.length > 0;
+  const connecting = busy === 'connect' || busy === 'login';
+  $('connect-hub').hidden = hasHub;
+  $('connect-hub').disabled = connecting;
+  $('connect-hub').textContent = busy === 'connect' ? 'Waiting for browser…' : 'Connect to a Hub';
+
+  $('show-add').hidden = addOpen;
+  $('show-add').textContent = hasHub ? 'Add a Hub' : 'Connect by address';
+  $('show-add').disabled = connecting;
+
+  $('show-code').hidden = hasHub || addOpen;
+  $('show-code').disabled = connecting;
+
+  $('add').hidden = !addOpen;
+  $('add').classList.toggle('no-code', !useCode);
+  $('code-wrap').hidden = !useCode;
+  $('code').required = useCode;
+  $('add-submit').disabled = connecting;
+  $('add-submit').textContent = connecting ? 'Connecting…' : (useCode ? 'Connect' : 'Connect in browser');
+  $('add-help').textContent = useCode
+    ? 'Get a one-time code in Skein under Settings, Computers, Connect a computer.'
+    : 'Opens your browser to confirm this computer on that Hub. Leave the address empty with "Connect to a Hub" to pick from your Skein account.';
+  $('toggle-code').textContent = useCode ? 'Connect through browser instead' : 'Use a one-time code instead';
+  $('connect-account').hidden = !hasHub || useCode;
+  $('connect-account').disabled = connecting;
 }
 
 function drawAgents(hub) {
@@ -200,31 +272,173 @@ function drawAgents(hub) {
   $('agents').replaceChildren(...rows);
 }
 
+function drawPicker() {
+  const box = $('picker');
+  if (!picker) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  box.hidden = false;
+  const report = picker.report;
+  const items = report.projects || [];
+  const selectable = items.map((p, i) => ({ p, i })).filter(({ p }) => !p.already_open);
+  const adding = busy === 'add_projects';
+  const picking = busy === 'pick_projects' || busy === 'scan_folder';
+
+  const head = el('div', { className: 'card-head' },
+    el('div', {},
+      el('strong', {}, items.length ? `Projects in ${report.root}` : `No projects found in ${report.root}`),
+      el('small', {}, 'Only folders you tick are opened, read only by default.')),
+    el('button', {
+      type: 'button',
+      disabled: picking || adding,
+      onclick: () => { notice(''); ask({ do: 'pick_projects' }); },
+    }, 'Choose another folder'));
+
+  if (!items.length) {
+    box.replaceChildren(
+      head,
+      el('p', {}, 'Looked 3 levels deep for .git, package.json, Cargo.toml, pyproject.toml, go.mod, *.sln, and similar.'),
+      el('div', { className: 'picker-foot' },
+        el('button', { type: 'button', className: 'quiet', onclick: closePicker }, 'Close')));
+    return;
+  }
+
+  const extraSlot = el('div', {});
+  const openBtn = el('button', { type: 'button', className: 'main' });
+  const allBtn = selectable.length > 1 ? el('button', { type: 'button' }) : null;
+  const checkboxes = new Map();
+
+  function syncPickerControls() {
+    const selectedItems = [...picker.selected].map((i) => items[i]).filter(Boolean);
+    const missingSelected = selectedItems.filter((p) => !p.hub_match);
+    const allSelected = selectable.length > 0 && selectable.every(({ i }) => picker.selected.has(i));
+    openBtn.disabled = selectedItems.length === 0 || adding;
+    openBtn.textContent = adding
+      ? 'Opening…'
+      : selectedItems.length
+        ? `Open ${selectedItems.length} selected (read only)`
+        : 'Open selected (read only)';
+    if (allBtn) {
+      allBtn.disabled = adding;
+      allBtn.textContent = allSelected ? 'Select none' : 'Select all';
+    }
+    if (!report.is_member && missingSelected.length > 0) {
+      extraSlot.replaceChildren(el('label', { className: 'check', style: 'margin-top:6px' },
+        el('input', {
+          type: 'checkbox',
+          checked: picker.createMissing,
+          disabled: adding,
+          onchange: (e) => { picker.createMissing = e.target.checked; },
+        }),
+        `Create ${missingSelected.length} new ${missingSelected.length === 1 ? 'project' : 'projects'} on the Hub`));
+    } else if (report.is_member && missingSelected.length > 0) {
+      extraSlot.replaceChildren(el('small', { style: 'margin-top:6px' },
+        'This Hub belongs to someone else; ask its owner to add new project names on the Hub.'));
+    } else {
+      extraSlot.replaceChildren();
+    }
+  }
+
+  openBtn.onclick = () => {
+    const selectedItems = [...picker.selected].map((i) => items[i]).filter(Boolean);
+    const missingSelected = selectedItems.filter((p) => !p.hub_match);
+    ask({
+      do: 'add_projects',
+      entries: selectedItems.map((p) => ({ project: p.slug, path: p.path })),
+      create_missing: !report.is_member && picker.createMissing && missingSelected.length > 0,
+    });
+  };
+  if (allBtn) {
+    allBtn.onclick = () => {
+      const allSelected = selectable.every(({ i }) => picker.selected.has(i));
+      if (allSelected) picker.selected.clear();
+      else selectable.forEach(({ i }) => picker.selected.add(i));
+      for (const [idx, cb] of checkboxes) cb.checked = picker.selected.has(idx);
+      syncPickerControls();
+    };
+  }
+
+  const list = el('ul', { className: 'picker-list' }, ...items.map((p, idx) => {
+    const badge = p.already_open
+      ? 'Already open'
+      : p.hub_match
+        ? 'On Hub'
+        : 'New on Hub';
+    const cb = el('input', {
+      type: 'checkbox',
+      checked: p.already_open || picker.selected.has(idx),
+      disabled: p.already_open || adding,
+      onchange: (e) => {
+        if (e.target.checked) picker.selected.add(idx);
+        else picker.selected.delete(idx);
+        syncPickerControls();
+      },
+    });
+    if (!p.already_open) checkboxes.set(idx, cb);
+    return el('li', {},
+      el('label', { className: 'pick-row' + (p.already_open ? ' done' : '') },
+        cb,
+        el('div', { className: 'pick-meta' },
+          el('div', { className: 'pick-title' },
+            el('span', {}, p.slug),
+            el('small', { style: 'display:inline' }, `(${p.marker})`),
+            el('span', { className: 'pill' }, badge)),
+          el('small', {}, p.path))));
+  }));
+
+  syncPickerControls();
+
+  const foot = el('div', { className: 'picker-foot' },
+    openBtn,
+    allBtn,
+    el('button', { type: 'button', className: 'quiet', disabled: adding, onclick: closePicker }, 'Cancel'));
+
+  box.replaceChildren(
+    head,
+    list,
+    extraSlot,
+    foot,
+    el('small', { style: 'margin-top:8px' }, 'Woken agents can read new folders, not change files. You can allow edits per folder above.'));
+}
+
 function drawFolders(hub) {
   $('folders-part').hidden = !hub || hub.guest;
-  if (!hub) return;
+  if (!hub || hub.guest) return;
   const rows = hub.folders.map((f) => el('li', {},
     what(f.project, f.path),
     el('label', { className: 'check' },
       el('input', { type: 'checkbox', checked: f.can_edit, onchange: (e) => ask({ do: 'edits', project: f.project, on: e.target.checked }) }),
       'Agents may change files')));
-  rows.push(el('li', {}, el('p', {}, rows.length ? 'To open another folder, run ' : 'No agent can be woken here yet. To open a project folder, run ', el('code', {}, 'skein runner init'), ' inside it.')));
+  if (!rows.length) {
+    rows.push(el('li', {}, el('p', {}, 'No folders are open to this Hub yet. Click Add projects to choose which project folders agents may read.')));
+  }
   $('folders').replaceChildren(...rows);
+
+  const picking = busy === 'pick_projects' || busy === 'scan_folder';
+  $('add-projects').className = hub.folders.length ? '' : 'main';
+  $('add-projects').disabled = picking || busy === 'add_projects';
+  $('add-projects').textContent = picking ? 'Searching…' : 'Add projects';
+  $('toggle-path').hidden = pathOpen;
+  $('path-form').hidden = !pathOpen;
+  $('scan-path').disabled = picking;
 }
 
-function draw() {
+function draw(redrawPicker = false) {
   const hubs = state.hubs || [], hub = hubs.find((h) => h.active), worker = state.worker;
   const [text, look] = status(hub, worker);
   $('link').className = 'link ' + look;
   $('computer').textContent = (hub && hub.computer) || 'This computer';
   $('hub').textContent = hub ? hub.name : 'No Hub';
-  $('how').textContent = busy === 'power' ? 'One moment…' : text;
+  $('how').textContent = busy === 'power' ? 'One moment…' : busy === 'connect' ? 'Waiting for your browser…' : text;
   $('switch').hidden = !hub;
   $('switch').disabled = busy === 'power';
   $('switch').setAttribute('aria-checked', String(!!worker));
   drawHubs(hubs);
   drawAgents(hub);
   drawFolders(hub);
+  if (redrawPicker || !picker) drawPicker();
   $('login').checked = !!state.tray_at_login;
   $('version').textContent = state.version ? `Skein ${state.version}` : '';
 }
@@ -237,43 +451,103 @@ function notice(text, action, run) {
   if (text) scrollTo(0, 0);
 }
 
-function showAdd(on) {
-  $('add').hidden = !on;
-  $('show-add').hidden = on;
+function showAdd(on, withCode = false) {
+  addOpen = on;
+  useCode = withCode;
+  draw();
   if (on) $('url').focus();
+}
+
+function closePicker() {
+  picker = null;
+  draw();
+  $('add-projects').focus();
 }
 
 /** Everything the program has to say to this page. */
 function tell(msg) {
+  let redrawPicker = false;
   if ('state' in msg) state = msg.state || {};
   if ('agents' in msg) agents = msg.agents;
-  if (msg.show === 'add') showAdd(true);
+  if (msg.show === 'add') showAdd(true, false);
+  if (msg.show === 'connect') { addOpen = false; useCode = false; }
+  if (msg.found_cancelled) {
+    if (busy === 'pick_projects' || busy === 'scan_folder') {
+      busy = '';
+      redrawPicker = true;
+    }
+  }
+  if (msg.found) {
+    busy = '';
+    notice('');
+    pathOpen = false;
+    picker = { report: msg.found, selected: new Set(), createMissing: true };
+    draw(true);
+    const first = $('picker').querySelector('input[type=checkbox]:not(:disabled)') || $('picker').querySelector('button');
+    if (first) first.focus();
+    return;
+  }
   if (msg.done) {
     busy = '';
     notice('');
-    if (msg.done.do === 'login') { $('add').reset(); showAdd(false); }
+    if (msg.done.do === 'login' || msg.done.do === 'connect') {
+      $('add').reset();
+      addOpen = false;
+      useCode = false;
+    }
+    if (msg.done.do === 'add_projects') {
+      picker = null;
+      redrawPicker = true;
+    }
   }
   if (msg.failed) {
     busy = '';
+    redrawPicker = true;
     const working = /AGENT_WORKING: (.*?)\. Wait/.exec(msg.error);
     if (working && ['use', 'power'].includes(msg.failed.do)) {
       const stop = working[1].replace('this would stop ', '').replace(/(^|, )(\w+) on/g, (_, sep, id) => `${sep}${(APPS[id] || [id])[0]} on`);
       notice(`An agent is still working: ${stop}.`, msg.failed.do === 'use' ? 'Stop it and switch' : 'Stop it and turn off', () => ask({ ...msg.failed, force: true }));
     } else {
       notice(msg.error);
+      if (msg.failed.do === 'pick_projects') pathOpen = true;
     }
   }
-  draw();
+  draw(redrawPicker);
 }
 
 $('switch').onclick = () => ask({ do: 'power', on: !state.worker });
 $('login').onchange = (e) => ask({ do: 'at_login', on: e.target.checked });
-$('show-add').onclick = () => showAdd(true);
+$('connect-hub').onclick = () => { notice(''); ask({ do: 'connect' }); };
+$('connect-account').onclick = () => { notice(''); ask({ do: 'connect' }); };
+$('show-add').onclick = () => showAdd(true, false);
+$('show-code').onclick = () => showAdd(true, true);
+$('toggle-code').onclick = () => { useCode = !useCode; draw(); (useCode ? $('code') : $('url')).focus(); };
+$('cancel-add').onclick = () => { addOpen = false; draw(); };
 $('add').onsubmit = (e) => {
   e.preventDefault();
   notice('');
-  ask({ do: 'login', hub: $('url').value.trim(), code: $('code').value.trim() });
+  const hub = $('url').value.trim();
+  const code = $('code').value.trim();
+  if (useCode) {
+    ask({ do: 'login', hub, code });
+  } else {
+    ask({ do: 'connect', hub });
+  }
 };
+$('add-projects').onclick = () => { notice(''); ask({ do: 'pick_projects' }); };
+$('toggle-path').onclick = () => { pathOpen = true; draw(); $('folder-path').focus(); };
+$('cancel-path').onclick = () => { pathOpen = false; draw(); $('add-projects').focus(); };
+$('path-form').onsubmit = (e) => {
+  e.preventDefault();
+  notice('');
+  ask({ do: 'scan_folder', folder: $('folder-path').value.trim() });
+};
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  if (picker) { closePicker(); }
+  else if (pathOpen) { pathOpen = false; draw(); $('add-projects').focus(); }
+  else if (addOpen) { addOpen = false; draw(); }
+});
 draw();
 window.ipc.postMessage('{"do":"ready"}');
 </script>
