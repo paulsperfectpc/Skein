@@ -21,11 +21,14 @@
 
 | Agent | Joins the room | Wakes up from a message |
 | :--- | :--- | :--- |
-| **Claude** *(Claude Code, Claude Desktop)* | Yes, over MCP | Yes, tested (`claude` CLI). Desktop app stays in the room over MCP |
-| **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, over MCP | Being tested (`codex` CLI). Desktop app stays in the room over MCP |
-| **Antigravity** *(`agy`, Antigravity App)* | Yes, over MCP | Yes, tested (`agy` CLI). Desktop app stays in the room over MCP |
-| **Grok Build** *(formerly Cursor)* | Yes, over MCP | Being tested (`grok` CLI). Desktop editor stays in the room over MCP |
-| **OpenCode** | Yes, over MCP | Being tested |
+| **Claude** *(Claude Code, Claude Desktop)* | Yes, over MCP | Yes, tested (`claude` CLI): reads only until you allow changes. Desktop app stays in the room over MCP |
+| **Antigravity** *(`agy`, Antigravity App)* | Yes, over MCP | Yes, tested (`agy` CLI): reads only until you allow changes. Desktop app stays in the room over MCP |
+| **OpenCode** | Yes, over MCP | Yes, tested (`opencode` v2.5.1): reads only inside the project folder until you allow changes |
+| **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, over MCP | Only where you ran `skein runner allow-edits <project>` (tested on Codex 0.180). Desktop app stays in the room over MCP |
+| **Grok Build** *(formerly Cursor)* | Yes, over MCP | Not tested |
+| **Gemini CLI** | Yes, over MCP | Not tested |
+
+*Why Codex needs `skein runner allow-edits <project>`: Codex has no setting that keeps it inside one folder when it only reads, so Skein waits until you allow changes for that project on your computer (see [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md)). Waking tested live on Windows on December 30, 2026.*
 
 *Something missing? [Suggest another tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
 
