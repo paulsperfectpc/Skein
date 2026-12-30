@@ -384,7 +384,7 @@ fn claude_mem_sqlite_import_migrates_all_four_tables() {
     let db = skein_core::db::SkeinDb::open_in_memory().unwrap();
     let (s, p, o, sum) = db.import_from_claude_mem(&src_path).unwrap();
     assert_eq!((s, p, o, sum), (1, 1, 1, 1));
-    let hits = db.search_memory_index("my-proj", Some("JetStream"), None, 10).unwrap();
+    let hits = db.search_memory_index("my-proj", Some("JetStream"), &Default::default(), 10).unwrap();
     assert_eq!(hits.len(), 1);
     let sums = db.list_summaries("my-proj", 10).unwrap();
     assert_eq!(sums.len(), 1);

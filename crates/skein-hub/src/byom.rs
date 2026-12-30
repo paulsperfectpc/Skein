@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{debug, warn};
+use tracing::warn;
 
 use skein_core::config::{byom_provider_presets, normalize_reasoning_effort, MemoryConfig};
 use skein_core::db::SkeinDb;
@@ -71,12 +71,16 @@ impl ByomWorker {
     }
 
     pub fn should_ignore_tool(cfg: &MemoryConfig, payload: &HookEventPayload) -> bool {
-        if let Some(tool) = payload.tool_name.as_deref() {
-            if cfg
-                .ignore_tools
-                .iter()
-                .any(|t| t.eq_ignore_ascii_case(tool.trim()))
-            {
+        let tool = payload.tool_name.as_deref().unwrap_or_default().trim();
+        let ignored = |name: &str| cfg.ignore_tools.iter().any(|t| t.eq_ignore_ascii_case(name));
+        // What goes through Skein's own tools is in Skein already.
+        if ignored(tool) || tool.starts_with("mcp__skein__") || NOT_WORTH_A_NOTE.contains(&tool) {
+            return true;
+        }
+        // `ls` is a command, not a tool. In a longer command it is only one step.
+        if let Some(command) = input_text(payload, &["command", "CommandLine"]) {
+            let single = !command.contains(['&', '|', ';', '>', '\n', '`', '$']);
+            if single && command.split_whitespace().next().is_some_and(ignored) {
                 return true;
             }
         }
@@ -153,7 +157,7 @@ impl ByomWorker {
                     }
                 }
                 Err(err) => {
-                    debug!("BYOM observation call failed ({err}); falling back to deterministic extractor");
+                    warn!("the memory model did not write a note, the fixed rules do it: {err}");
                 }
             }
         }
@@ -165,11 +169,14 @@ impl ByomWorker {
     }
 
     /// Synthesizes a session's prompts & observations into a 5-part claude-mem SessionSummary.
+    /// `last_message` is what the agent said at the end of this turn, `before` the summary of the turns before.
     pub async fn synthesize_summary(
         &self,
         cfg: &MemoryConfig,
         prompts: &[UserPrompt],
         observations: &[Observation],
+        last_message: Option<&str>,
+        before: Option<&SessionSummary>,
     ) -> (ExtractedSummary, u64, u64) {
         let prompt_lines: Vec<String> = prompts
             .iter()
@@ -187,10 +194,13 @@ impl ByomWorker {
 
         let prompt = format!(
             "Synthesize this coding session into a structured 5-part summary (claude-mem format).\n\
-             User Prompts:\n{}\n\nObservations:\n{}\n\n\
+             User Prompts:\n{}\n\nObservations:\n{}\n\nLearned in earlier turns:\n{}\n\nThe agent's last message:\n{}\n\n\
+             Keep every decision together with its reason, also those from earlier turns. Leave a value empty when nothing is known, never guess.\n\
              Return strict JSON with keys: request, investigated, learned, completed, next_steps.",
             prompt_lines.join("\n"),
-            obs_lines.join("\n")
+            obs_lines.join("\n"),
+            before.map(|b| b.learned.as_str()).unwrap_or_default(),
+            last_message.unwrap_or_default()
         );
         let input_tokens = count_tokens(&prompt);
 
@@ -220,12 +230,12 @@ impl ByomWorker {
                     }
                 }
                 Err(err) => {
-                    debug!("BYOM summary call failed ({err}); falling back to deterministic summarizer");
+                    warn!("the memory model did not write a summary, the fixed rules do it: {err}");
                 }
             }
         }
 
-        let summary = deterministic_summary(prompts, observations);
+        let summary = deterministic_summary(prompts, observations, last_message, before);
         let processed = input_tokens.max(180);
         (summary, processed, 0)
     }
@@ -705,146 +715,157 @@ fn parse_json_loose<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T> {
     bail!("could not parse JSON payload")
 }
 
+/// Tools that ask, plan or list, and change nothing. claude-mem leaves out the same ones.
+const NOT_WORTH_A_NOTE: [&str; 6] =
+    ["ListMcpResourcesTool", "SlashCommand", "Skill", "TodoWrite", "AskUserQuestion", "ToolSearch"];
+
+fn input_text<'a>(payload: &'a HookEventPayload, keys: &[&str]) -> Option<&'a str> {
+    let input = payload.tool_input.as_ref()?;
+    keys.iter().find_map(|k| input.get(k)?.as_str()).map(str::trim).filter(|t| !t.is_empty())
+}
+
+fn clip(text: &str, max: usize) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(max) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
 fn deterministic_observation(
     tool: &str,
     payload: &HookEventPayload,
     output_clip: &str,
 ) -> ExtractedObservation {
-    let obs_type = if payload.is_error {
-        "bugfix"
-    } else if !payload.files_modified.is_empty() {
-        "change"
-    } else if tool.to_ascii_lowercase().contains("write")
-        || tool.to_ascii_lowercase().contains("edit")
-    {
-        "feature"
+    let files = |list: &[String]| list.join(", ");
+    let command = input_text(payload, &["command", "CommandLine"]).map(redact_sensitive);
+    let about = input_text(payload, &["description", "query", "pattern", "url", "prompt"]).map(redact_sensitive);
+    let (kind, done) = if !payload.files_modified.is_empty() {
+        ("change", format!("Changed {}", files(&payload.files_modified)))
+    } else if !payload.files_read.is_empty() {
+        ("discovery", format!("Read {}", files(&payload.files_read)))
+    } else if let Some(what) = about.as_deref().or(command.as_deref()) {
+        ("discovery", format!("{tool}: {what}"))
     } else {
-        "discovery"
+        ("discovery", format!("Used {tool}"))
     };
-
-    let target = payload
-        .files_modified
-        .first()
-        .or_else(|| payload.files_read.first())
-        .cloned()
-        .unwrap_or_else(|| tool.to_string());
-
-    let title = if payload.is_error {
-        format!("Tool failure in {tool} ({target})")
-    } else if !payload.files_modified.is_empty() {
-        format!("Modified {} via {tool}", payload.files_modified.join(", "))
-    } else {
-        format!("Executed {tool} on {target}")
-    };
+    let title = if payload.is_error { format!("Failed: {done}") } else { done };
 
     let mut facts = Vec::new();
-    if !payload.files_modified.is_empty() {
-        facts.push(format!("Modified files: {}", payload.files_modified.join(", ")));
-    }
-    if !payload.files_read.is_empty() {
-        facts.push(format!("Read files: {}", payload.files_read.join(", ")));
+    if let Some(command) = &command {
+        facts.push(format!("Command: {}", clip(command, 200)));
     }
     if let Some(first_line) = output_clip.lines().find(|l| !l.trim().is_empty()) {
-        facts.push(first_line.trim().chars().take(160).collect());
+        facts.push(clip(first_line, 160));
     }
-    let narrative = if payload.is_error {
-        format!("Encountered error running {tool}: {}", output_clip.chars().take(200).collect::<String>())
-    } else {
-        format!("Agent {} ran {tool} touching {target}.", payload.agent_name)
-    };
-    let concepts = if payload.is_error {
-        vec!["gotcha".to_string()]
-    } else {
-        vec!["how-it-works".to_string()]
-    };
-
     ExtractedObservation {
-        r#type: obs_type.to_string(),
-        title: title.chars().take(120).collect(),
+        // A step that failed is something to know, not a bug that was fixed.
+        r#type: if payload.is_error { "discovery" } else { kind }.to_string(),
+        title: clip(&title, 100),
         subtitle: Some(format!("tool={tool}")),
+        narrative: if payload.is_error { clip(output_clip, 300) } else { String::new() },
         facts,
-        narrative,
-        concepts,
+        concepts: vec![if payload.is_error { "gotcha" } else { "how-it-works" }.to_string()],
     }
 }
 
+/// Without a model: what was asked, which files, and the agent's own last words of each turn.
 fn deterministic_summary(
     prompts: &[UserPrompt],
     observations: &[Observation],
+    last_message: Option<&str>,
+    before: Option<&SessionSummary>,
 ) -> ExtractedSummary {
-    let request = prompts
-        .first()
-        .map(|p| p.prompt_text.chars().take(240).collect())
-        .unwrap_or_else(|| "Session activity recorded".to_string());
-
-    let mut files_read: Vec<String> = Vec::new();
-    let mut files_mod: Vec<String> = Vec::new();
-    let mut titles: Vec<String> = Vec::new();
-    let mut gotchas: Vec<String> = Vec::new();
-    for o in observations {
-        titles.push(o.title.clone());
-        for f in &o.files_read {
-            if !files_read.contains(f) {
-                files_read.push(f.clone());
-            }
-        }
-        for f in &o.files_modified {
-            if !files_mod.contains(f) {
-                files_mod.push(f.clone());
-            }
-        }
-        if o.obs_type == "bugfix" || o.concepts.iter().any(|c| c == "gotcha") {
-            gotchas.push(o.title.clone());
-        }
+    let mut request = prompts.first().map(|p| clip(&p.prompt_text, 240)).unwrap_or_default();
+    if let [_, .., last] = prompts {
+        request = format!("{request}\nThen: {}", clip(&last.prompt_text, 240));
     }
-
-    let investigated = if files_read.is_empty() {
-        format!("Reviewed {} tool observations.", observations.len())
-    } else {
-        format!("Inspected {}.", files_read.join(", "))
+    let files = |label: &str, of: fn(&Observation) -> &Vec<String>| {
+        let mut seen: Vec<&str> = Vec::new();
+        for file in observations.iter().flat_map(of) {
+            if !seen.contains(&file.as_str()) {
+                seen.push(file);
+            }
+        }
+        if seen.is_empty() { String::new() } else { format!("{label} {}.", seen.join(", ")) }
     };
-    let learned = if gotchas.is_empty() {
-        titles.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
-    } else {
-        gotchas.join("; ")
-    };
-    let completed = if files_mod.is_empty() {
-        format!("Logged {} prompts and {} observations.", prompts.len(), observations.len())
-    } else {
-        format!("Updated {}.", files_mod.join(", "))
-    };
-    let next_steps = "Continue from latest session checkpoint; use `mem_query` for details.".to_string();
-
+    let mut learned = before.map(|b| b.learned.clone()).unwrap_or_default();
+    match last_message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(message) if !learned.contains(message) => learned = format!("{learned}\n\n{message}"),
+        Some(_) => {}
+        None if learned.is_empty() => {
+            let failed = observations.iter().filter(|o| o.concepts.iter().any(|c| c == "gotcha"));
+            learned = failed.map(|o| o.title.as_str()).take(3).collect::<Vec<_>>().join("; ");
+        }
+        None => {}
+    }
+    // The newest words count most, so a long session loses its oldest ones here. Its notes stay.
+    let too_many = learned.chars().count().saturating_sub(3000);
     ExtractedSummary {
         request,
-        investigated,
-        learned,
-        completed,
-        next_steps,
+        investigated: files("Read", |o| &o.files_read),
+        learned: learned.chars().skip(too_many).collect::<String>().trim().to_string(),
+        completed: files("Changed", |o| &o.files_modified),
+        next_steps: String::new(),
     }
 }
 
-/// Formats Layer-1 progressive disclosure context injected on `SessionStart`.
+/// What a new session gets to read: the last session in full, the ones before in a line, and a list of notes.
+/// Everything else is opened on demand (layer 1 of the progressive disclosure).
 pub fn format_session_start_context(
     project: &str,
     summaries: &[SessionSummary],
     recent_obs: &[skein_core::types::MemorySearchItem],
 ) -> String {
-    let mut out = format!("# Skein Memory Context ({project})\n");
-    if let Some(last) = summaries.first() {
-        out.push_str(&format!(
-            "## Latest Session Summary\n- Request: {}\n- Completed: {}\n- Learned: {}\n- Next: {}\n\n",
-            last.request, last.completed, last.learned, last.next_steps
-        ));
+    if summaries.is_empty() && recent_obs.is_empty() {
+        return String::new();
     }
-    if !recent_obs.is_empty() {
-        out.push_str("## Recent Observations Index (use mem_fetch for full details)\n");
-        for item in recent_obs.iter().take(12) {
+    let at = |epoch: i64, how: &str| {
+        chrono::DateTime::from_timestamp(epoch, 0).map(|t| t.format(how).to_string()).unwrap_or_default()
+    };
+    let mut out = format!(
+        "# What Skein remembers about {project} (times in UTC)\n\
+         Before you ask or guess, look here. `mem_query` opens a note (action=fetch, observation_ids=[..]) or a session \
+         (action=fetch, summary_ids=[..]), and finds more (action=search, query, and type, file, since or until).\n"
+    );
+    if let Some((last, earlier)) = summaries.split_first() {
+        out.push_str(&format!("\n## Last session, S{}, {}\n", last.id, at(last.created_at_epoch, "%Y-%m-%d %H:%M")));
+        for (label, text, max) in [
+            ("Asked", &last.request, 500),
+            ("Looked at", &last.investigated, 300),
+            ("Learned", &last.learned, 1500),
+            ("Finished", &last.completed, 500),
+            ("Next", &last.next_steps, 300),
+        ] {
+            if !text.trim().is_empty() {
+                out.push_str(&format!("- {label}: {}\n", clip(text, max)));
+            }
+        }
+        if !earlier.is_empty() {
+            out.push_str("\n## Sessions before\n");
+        }
+        for s in earlier {
+            let result = if s.completed.trim().is_empty() { &s.learned } else { &s.completed };
             out.push_str(&format!(
-                "- #{} [{}] {} (by {}, ~{} tok)\n",
-                item.id, item.obs_type, item.title, item.agent_name, item.est_tokens
+                "- S{} {}: {} => {}\n",
+                s.id, at(s.created_at_epoch, "%Y-%m-%d"), clip(&s.request, 120), clip(result, 160)
             ));
         }
+    }
+    if !recent_obs.is_empty() {
+        out.push_str("\n## Latest notes\n");
+    }
+    let mut day = String::new();
+    for item in recent_obs {
+        let this_day = at(item.created_at_epoch, "%Y-%m-%d");
+        if this_day != day {
+            out.push_str(&format!("{this_day}\n"));
+            day = this_day;
+        }
+        out.push_str(&format!(
+            "- #{} {} {}: {} ({}, ~{} tokens)\n",
+            item.id, at(item.created_at_epoch, "%H:%M"), item.obs_type, item.title, item.agent_name, item.est_tokens
+        ));
     }
     out
 }

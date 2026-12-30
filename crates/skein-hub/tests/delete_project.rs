@@ -769,7 +769,7 @@ async fn t40_part2_prune_old_messages_preserves_tasks_plans_notes_and_frees_page
     assert_eq!(remaining.len(), 2);
     assert_eq!(hub.state.db.list_tasks("default", None, None, None).unwrap().len(), 1);
     assert_eq!(hub.state.db.list_plans("default", None).unwrap().len(), 1);
-    assert_eq!(hub.state.db.search_memory_index("default", None, None, 20).unwrap().len(), 1);
+    assert_eq!(hub.state.db.search_memory_index("default", None, &Default::default(), 20).unwrap().len(), 1);
 
     let (live_after, _, free_after) = hub.state.db.live_database_bytes().unwrap();
     assert!(free_after > 0, "pruning old messages must free SQLite pages");

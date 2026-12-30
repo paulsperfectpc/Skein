@@ -87,7 +87,7 @@ export function MemoryPage({
   async function inspectItem(item: MemorySearchResult) {
     try {
       const [tlRes, fetchRes] = await Promise.allSettled([
-        api.memoryTimeline(project, item.id, 5, 5),
+        item.kind === 'observation' ? api.memoryTimeline(project, item.id, 5, 5) : { items: [], timeline: [] },
         api.fetchMemory(project, {
           observation_ids: item.kind === 'observation' ? [item.id] : [],
           prompt_ids: item.kind === 'prompt' ? [item.id] : [],
@@ -133,6 +133,8 @@ export function MemoryPage({
           <option value="discovery">Discoveries</option>
           <option value="decision">Decisions</option>
           <option value="change">Changes</option>
+          <option value="summary">Sessions</option>
+          <option value="prompt">Prompts</option>
         </select>
         <button type="submit" class="btn btn-primary" disabled={searching}>
           {searching ? 'Searching…' : 'Search'}

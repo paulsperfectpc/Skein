@@ -524,6 +524,9 @@ pub struct HookEventPayload {
     pub device_fp: String,
     #[serde(default)]
     pub prompt_text: Option<String>,
+    /// What the agent said at the end of its turn. The reasons for a decision are often only here.
+    #[serde(default)]
+    pub last_assistant_message: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
     #[serde(default)]
@@ -557,6 +560,35 @@ pub struct MemorySearchItem {
     pub agent_name: String,
     pub est_tokens: u64,
     pub created_at_epoch: i64,
+}
+
+/// Narrows a memory search. An empty field narrows nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MemoryFilter {
+    /// One kind or several with commas: `bugfix,decision`. Also `summary` and `prompt`.
+    #[serde(default, rename = "type")]
+    pub types: String,
+    /// Part of the path of a file that was read or changed.
+    #[serde(default)]
+    pub file: String,
+    /// First and last day, like 2026-12-29, in UTC.
+    #[serde(default)]
+    pub since: String,
+    #[serde(default)]
+    pub until: String,
+}
+
+impl MemoryFilter {
+    /// First and last second of the time span.
+    pub fn span(&self) -> anyhow::Result<(i64, i64)> {
+        let day = |text: &str, open: i64, extra: i64| match text.trim() {
+            "" => Ok(open),
+            t => chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d")
+                .map(|d| d.and_time(chrono::NaiveTime::MIN).and_utc().timestamp() + extra)
+                .map_err(|_| anyhow::anyhow!("`{t}` is not a day like 2026-12-29")),
+        };
+        Ok((day(&self.since, i64::MIN, 0)?, day(&self.until, i64::MAX, 86_399)?))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

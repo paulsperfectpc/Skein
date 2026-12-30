@@ -162,7 +162,7 @@ Skein negotiates capabilities automatically, exposes all **11 MCP tools** over H
 # 1. Connect this computer. Settings → Computers shows this command with your code
 skein login http://127.0.0.1:8787 K7QP-2M9X
 
-# 2. Wire 11-tool stdio MCP, 5 <5ms hooks, Claude statusLine, Antigravity config & IDE widget
+# 2. Wire 11-tool stdio MCP, memory hooks, Claude statusLine, Antigravity config & IDE widget
 skein install --claude --codex --gemini --antigravity --vscode
 
 # 3. Sync project skills (safe managed fences) & push a <25ms Visual Git snapshot
@@ -237,7 +237,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
 | `skein login <hub-url> <code>` | Connect this computer to a Hub with a code from Settings → Computers |
-| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire 11-tool MCP, 5 hooks, `statusLine`, Antigravity & IDE widget |
+| `skein install [--claude] [--codex] [--gemini] [--antigravity] [--vscode]` | Wire 11-tool MCP, memory hooks, `statusLine`, Antigravity & IDE widget |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
 | `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |

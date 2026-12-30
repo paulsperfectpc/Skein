@@ -218,6 +218,8 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 - `GET|PATCH /api/v1/scratch/config`, `GET|POST /api/v1/projects/:p/scratch`, `GET|DELETE .../scratch/:handle`, `PATCH .../scratch/:handle/pin`
 - `GET|POST /api/v1/projects/:p/plans`, `GET .../plans/:id`, `GET .../plans/:id/toc`, `GET .../plans/:id/sections/:slug`
 - `POST /api/v1/projects/:p/memory/hooks/:event`, `GET .../memory/sessions|prompts|search|timeline|summaries`, `POST .../memory/fetch`, `GET|PATCH /api/v1/memory/config`
+  - Events: `session-start`, `user-prompt`, `post-tool`, `post-tool-failure`, `stop`, `session-end`. `stop` may carry `last_assistant_message`, the reasons for a decision are often only there. File paths are relative to the repo, so the same file has the same name on every computer.
+  - `search`: `q`, `limit`, `type` (`bugfix|feature|refactor|discovery|decision|change|summary|prompt`, several with commas), `file` (part of a path), `since` and `until` (days in UTC, `2026-12-29`; anything else is `400 ERR:BAD_DATE`). A result has `kind` `observation`, `summary` or `prompt`; prompts only come when `type` asks for them.
   - `post_tool_use`, `stop` and `session_end` answer `{"queued": true}` when a model writes the notes. A background worker writes them in order. With `provider: "deterministic"` they answer with the finished note or summary.
   - `event_id` *(optional)*: a computer that got no answer sends the event again with the same id. The Hub stores it once and answers `{"repeated": true}`.
   - `search` finds the same words and notes that mean the same. The model for that is built in. With `provider: "ollama"` and `enable_vectors` it is `embedding_model` from Ollama.

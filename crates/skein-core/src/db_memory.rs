@@ -2,10 +2,10 @@
 
 use anyhow::Result;
 use chrono::Utc;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{named_params, params, OptionalExtension};
 
-use crate::db::SkeinDb;
-use crate::types::{MemorySearchItem, Observation};
+use crate::db::{SkeinDb, NARROW};
+use crate::types::{MemoryFilter, MemorySearchItem, Observation, SessionSummary};
 
 const MAX_ATTEMPTS: i64 = 5;
 
@@ -96,24 +96,38 @@ impl SkeinDb {
         Ok(())
     }
 
+    /// The summary of one session, sealed as it is stored.
+    pub fn session_summary(&self, project: &str, session: &str) -> Result<Option<SessionSummary>> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn.query_row(
+            "SELECT id, memory_session_id, project, request, investigated, learned, completed, next_steps, created_at_epoch
+             FROM session_summaries WHERE project = ?1 AND memory_session_id = ?2",
+            params![project, session],
+            Self::row_to_summary,
+        );
+        Ok(found.optional()?)
+    }
+
     /// Notes closest in meaning, best first, each with its similarity from -1 to 1.
     // shortcut: compares with every note of the project, add an index when a project passes about 50,000 notes
     pub fn nearest_notes(
         &self,
         project: &str,
         model: &str,
-        obs_type: Option<&str>,
+        filter: &MemoryFilter,
         query: &[f32],
         limit: usize,
     ) -> Result<Vec<(MemorySearchItem, f32)>> {
         let query = unit(query);
+        let (since, until) = filter.span()?;
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT v.observation_id, v.vector FROM observation_vectors v JOIN observations o ON o.id = v.observation_id
-             WHERE v.project = ?1 AND v.model = ?2 AND (?3 = '' OR LOWER(o.type) = LOWER(?3))",
-        )?;
+             WHERE v.project = :project AND v.model = :model AND {NARROW}"
+        ))?;
         let mut near: Vec<(i64, f32)> = stmt
-            .query_map(params![project, model, obs_type.unwrap_or("")], |r| {
+            .query_map(named_params! {":project": project, ":model": model, ":types": filter.types.replace(' ', ""),
+                ":file": filter.file.trim(), ":since": since, ":until": until}, |r| {
                 let bytes = r.get_ref(1)?.as_blob()?;
                 let likeness = if bytes.len() == query.len() * 4 {
                     bytes.as_chunks::<4>().0.iter().zip(&query).map(|(b, q)| f32::from_le_bytes(*b) * q).sum()
@@ -154,16 +168,16 @@ mod tests {
         }
         let titles = |items: Vec<MemorySearchItem>| items.into_iter().map(|i| i.title).collect::<Vec<_>>();
         // "Fixed login" is newer, but the other note has two of the words.
-        let words = db.search_memory_index("p", Some("colors changed login"), None, 10).unwrap();
+        let words = db.search_memory_index("p", Some("colors changed login"), &Default::default(), 10).unwrap();
         assert_eq!(titles(words), ["Changed colors", "Fixed login"]);
 
-        let words = db.search_memory_index("p", Some("where is the login?"), None, 10).unwrap();
+        let words = db.search_memory_index("p", Some("where is the login?"), &Default::default(), 10).unwrap();
         assert_eq!(titles(words), ["Fixed login"]);
 
-        let near = db.nearest_notes("p", "m", None, &[2.0, 0.0], 1).unwrap();
+        let near = db.nearest_notes("p", "m", &Default::default(), &[2.0, 0.0], 1).unwrap();
         assert!(near[0].1 > 0.9 && near[0].1 <= 1.0, "{}", near[0].1);
         assert_eq!(titles(near.into_iter().map(|n| n.0).collect()), ["Fixed login"]);
-        assert!(db.nearest_notes("other", "m", None, &[2.0, 0.0], 5).unwrap().is_empty(), "never from another project");
+        assert!(db.nearest_notes("other", "m", &Default::default(), &[2.0, 0.0], 5).unwrap().is_empty(), "never from another project");
         assert_eq!(db.notes_without_vector("m", 5).unwrap().len(), 0);
         assert_eq!(db.notes_without_vector("new-model", 5).unwrap().len(), 3);
     }

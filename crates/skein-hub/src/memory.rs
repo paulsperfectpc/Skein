@@ -7,8 +7,9 @@ use tracing::warn;
 
 use skein_core::{
     config::MemoryConfig,
-    guardrails::redact_sensitive,
-    types::{HookEventPayload, MemorySearchItem},
+    db::search_words,
+    guardrails::{count_tokens, redact_sensitive, tidy_event},
+    types::{HookEventPayload, MemoryFilter, MemorySearchItem},
 };
 
 use crate::{byom::embedding_model, meaning, server::HubState};
@@ -27,20 +28,10 @@ fn costs_money(cfg: &MemoryConfig) -> bool {
     !is_instant(cfg) && !matches!(cfg.provider.as_str(), "ollama" | "lmstudio")
 }
 
-/// Removes secrets and cuts long texts before an event waits in the database.
-fn tidy(value: &mut Value) {
-    match value {
-        Value::String(s) => *s = redact_sensitive(s).chars().take(4000).collect(),
-        Value::Array(items) => items.iter_mut().for_each(tidy),
-        Value::Object(map) => map.values_mut().for_each(tidy),
-        _ => {}
-    }
-}
-
 impl HubState {
     pub(crate) fn queue_memory(&self, project: &str, kind: &str, payload: &HookEventPayload) -> Result<()> {
         let mut event = serde_json::to_value(payload)?;
-        tidy(&mut event);
+        tidy_event(&mut event);
         {
             let _no_rotation = self.dek_lock.read().unwrap();
             let sealed = self.seal(project, &event.to_string())?;
@@ -50,28 +41,66 @@ impl HubState {
         Ok(())
     }
 
-    /// Finds notes with the same words and notes that mean the same.
+    /// Finds notes and sessions with the same words, and notes that mean the same.
     pub(crate) async fn search_memory(
         &self,
         project: &str,
         query: Option<&str>,
-        obs_type: Option<&str>,
+        filter: &MemoryFilter,
         limit: usize,
     ) -> Result<Vec<MemorySearchItem>> {
-        let words = self.db.search_memory_index(project, query, obs_type, limit)?;
-        let Some(query) = query.map(str::trim).filter(|q| !q.is_empty()) else {
-            return Ok(words);
-        };
+        let query = query.map(str::trim).unwrap_or_default();
+        let words = self.db.search_memory_index(project, Some(query), filter, limit)?;
+        let texts = self.search_texts(project, query, filter, limit)?;
+        if query.is_empty() {
+            return Ok(merge([words, texts, Vec::new()], limit));
+        }
         let cfg = self.config.read().unwrap().memory.clone();
         let vector = tokio::time::timeout(Duration::from_secs(3), self.byom.embed_text(&cfg, query, true)).await;
-        let Ok(Some(vector)) = vector else {
-            return Ok(words);
+        let mut near = Vec::new();
+        if let Ok(Some(vector)) = vector {
+            let model = embedding_model(&cfg);
+            let enough = if model == meaning::MODEL { meaning::MIN_LIKENESS } else { MIN_LIKENESS_OLLAMA };
+            near = self.db.nearest_notes(project, model, filter, &vector, limit)?;
+            near.retain(|(_, likeness)| *likeness >= enough);
+        }
+        Ok(merge([words, texts, near.into_iter().map(|(item, _)| item).collect()], limit))
+    }
+
+    /// Summaries and prompts can be sealed with the key of the project, so the database cannot search them.
+    // shortcut: reads the newest 200, add a sealed index when somebody misses an older session
+    fn search_texts(&self, project: &str, query: &str, filter: &MemoryFilter, limit: usize) -> Result<Vec<MemorySearchItem>> {
+        let (since, until) = filter.span()?;
+        let asks = |kind: &str| filter.types.split(',').any(|t| t.trim().eq_ignore_ascii_case(kind));
+        let item = |id, kind: &str, title: &str, text: String, at| {
+            let title = title.chars().take(160).collect();
+            let found = MemorySearchItem { id, kind: kind.into(), obs_type: kind.into(), title, agent_name: String::new(),
+                est_tokens: count_tokens(&text), created_at_epoch: at };
+            (text.to_lowercase(), found)
         };
-        let model = embedding_model(&cfg);
-        let enough = if model == meaning::MODEL { meaning::MIN_LIKENESS } else { MIN_LIKENESS_OLLAMA };
-        let near = self.db.nearest_notes(project, model, obs_type, &vector, limit)?;
-        let near = near.into_iter().filter(|(_, likeness)| *likeness >= enough).map(|(item, _)| item);
-        Ok(merge(words, near.collect(), limit))
+        let mut all = Vec::new();
+        // Not in the plain list, and not with a file: a summary belongs to a session, not to a file.
+        if filter.file.trim().is_empty() && (asks("summary") || (filter.types.trim().is_empty() && !query.is_empty())) {
+            for s in self.summaries(project, 200)? {
+                let text = [&*s.request, &s.investigated, &s.learned, &s.completed, &s.next_steps].join("\n");
+                all.push(item(s.id, "summary", &s.request, text, s.created_at_epoch));
+            }
+        }
+        // Only when asked for: the best match for a question would be the question itself.
+        if asks("prompt") {
+            for p in self.prompts(project, None, 200)? {
+                all.push(item(p.id, "prompt", &p.prompt_text, p.prompt_text.clone(), p.created_at_epoch));
+            }
+        }
+        let words: Vec<String> = search_words(query).iter().map(|w| w.to_lowercase()).collect();
+        let mut found: Vec<(usize, MemorySearchItem)> = all
+            .into_iter()
+            .filter(|(_, item)| (since..=until).contains(&item.created_at_epoch))
+            .map(|(text, item)| (words.iter().filter(|w| text.contains(*w)).count(), item))
+            .filter(|(hits, _)| hits * 2 >= words.len())
+            .collect();
+        found.sort_by_key(|(hits, item)| (std::cmp::Reverse(*hits), std::cmp::Reverse(item.created_at_epoch)));
+        Ok(found.into_iter().take(limit).map(|(_, item)| item).collect())
     }
 
     /// Turns one batch of notes into numbers. Returns false when there is nothing to do or Ollama does not answer.
@@ -102,16 +131,18 @@ impl HubState {
     }
 }
 
-/// Reciprocal rank fusion: a note that both searches found comes before one that only one found.
-fn merge(words: Vec<MemorySearchItem>, near: Vec<MemorySearchItem>, limit: usize) -> Vec<MemorySearchItem> {
-    let mut found: HashMap<i64, (f32, MemorySearchItem)> = HashMap::new();
-    for list in [words, near] {
+/// Reciprocal rank fusion: what several searches found comes before what only one found.
+fn merge(lists: [Vec<MemorySearchItem>; 3], limit: usize) -> Vec<MemorySearchItem> {
+    let mut found: HashMap<(String, i64), (f32, MemorySearchItem)> = HashMap::new();
+    for list in lists {
         for (rank, item) in list.into_iter().enumerate() {
-            found.entry(item.id).or_insert((0.0, item)).0 += 1.0 / (60.0 + rank as f32);
+            found.entry((item.kind.clone(), item.id)).or_insert((0.0, item)).0 += 1.0 / (60.0 + rank as f32);
         }
     }
     let mut all: Vec<_> = found.into_values().collect();
-    all.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.id.cmp(&a.1.id)));
+    // On a tie the summary: at least half of the words are in it, a note may have only one of them.
+    let order = |item: &MemorySearchItem| (item.kind == "summary", item.created_at_epoch, item.id);
+    all.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| order(&b.1).cmp(&order(&a.1))));
     all.into_iter().take(limit).map(|(_, item)| item).collect()
 }
 
@@ -232,8 +263,18 @@ pub(crate) async fn write_summary(
     let obs = state
         .session_observations(project, &payload.session_id)
         .unwrap_or_default();
+    let last_message = payload.last_assistant_message.as_deref().map(redact_sensitive);
+    let mut before = state.db.session_summary(project, &payload.session_id)?;
+    if let Some(before) = &mut before {
+        state.open(project, crate::vault::summary_texts(before));
+        // The end of a session tells nothing that its last turn did not tell.
+        let newest = prompts.iter().map(|p| p.created_at_epoch).chain(obs.iter().map(|o| o.created_at_epoch)).max();
+        if last_message.is_none() && newest < Some(before.created_at_epoch) {
+            return Ok(json!({ "summary": before, "unchanged": true }));
+        }
+    }
     let (extracted, byom_tokens, primary_tokens) =
-        state.byom.synthesize_summary(cfg, &prompts, &obs).await;
+        state.byom.synthesize_summary(cfg, &prompts, &obs, last_message.as_deref(), before.as_ref()).await;
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
     }

@@ -34,7 +34,7 @@ use skein_core::{
     crypto,
     db::{DbError, SkeinDb},
     guardrails::{
-        build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, CircuitBreaker,
+        build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, CircuitBreaker, PRIVATE,
         GuardrailOutcome,
     },
     security::{
@@ -2532,11 +2532,12 @@ async fn handle_memory_hook(
             }
             .map_err(err_500)?;
             state.open(&project, sess.initial_prompt.as_mut());
-            let summaries = state.summaries(&project, 3).unwrap_or_default();
-            let recent_obs = state
-                .db
-                .search_memory_index(&project, None, None, 12)
-                .unwrap_or_default();
+            // As much as claude-mem: 10 sessions and 50 notes.
+            let summaries = state.summaries(&project, 10).unwrap_or_default();
+            // Without a model every step is a note. The list only has room for those that changed something.
+            let types = if crate::memory::is_instant(&mem_cfg) { "bugfix,feature,refactor,decision,change" } else { "" };
+            let filter = MemoryFilter { types: types.to_string(), ..Default::default() };
+            let recent_obs = state.db.search_memory_index(&project, None, &filter, 50).unwrap_or_default();
             let context = format_session_start_context(&project, &summaries, &recent_obs);
             let pending = drain_pending(&state, &project, &hook_agent_id);
             Ok(Json(json!({
@@ -2560,6 +2561,10 @@ async fn handle_memory_hook(
             );
             let raw_prompt = payload.prompt_text.as_deref().unwrap_or("");
             let clean_prompt = redact_sensitive(raw_prompt);
+            if clean_prompt.replace(PRIVATE, "").trim().is_empty() {
+                let pending = drain_pending(&state, &project, &hook_agent_id);
+                return Ok(Json(json!({ "skipped": true, "reason": "private", "pending_messages": pending })));
+            }
             let mut saved = {
                 let _no_rotation = state.dek_lock.read().unwrap();
                 let sealed = state.seal(&project, &clean_prompt).map_err(err_500)?;
@@ -2706,9 +2711,10 @@ async fn list_memory_prompts(
 #[derive(Deserialize)]
 struct SearchMemQuery {
     q: Option<String>,
-    #[serde(rename = "type")]
-    obs_type: Option<String>,
-    limit: Option<usize>,
+    #[serde(flatten)]
+    filter: MemoryFilter,
+    // A flattened query hands every value over as text.
+    limit: Option<String>,
 }
 
 async fn search_memory(
@@ -2719,8 +2725,12 @@ async fn search_memory(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/memory/search");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    if let Err(e) = q.filter.span() {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string(), "code": "ERR:BAD_DATE"}))));
+    }
+    let limit = q.limit.as_deref().and_then(|l| l.parse().ok()).unwrap_or(20);
     let results = state
-        .search_memory(&project, q.q.as_deref(), q.obs_type.as_deref(), q.limit.unwrap_or(20))
+        .search_memory(&project, q.q.as_deref(), &q.filter, limit)
         .await
         .map_err(err_500)?;
     Ok(Json(json!({ "results": results })))

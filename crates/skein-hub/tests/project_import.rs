@@ -576,7 +576,9 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
         .get("/api/v1/projects/atlas/memory/search?q=Gimbal")
         .await;
     assert_eq!(srch_s, StatusCode::OK);
-    assert_eq!(srch_v["results"].as_array().unwrap().len(), 1);
+    let mut kinds: Vec<&str> = srch_v["results"].as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    kinds.sort();
+    assert_eq!(kinds, ["observation", "summary"], "the note, and the session it came from");
 
     // 7b. Verify `state.memory_wake.notify_one()` caused Hub 2 to compute its own meaning vector
     //     for the imported observation (search by meaning without any model server)!
@@ -957,7 +959,7 @@ async fn foreign_data_schema_and_sanitization_hardening() {
     assert!(
         hub.state
             .db
-            .nearest_notes("foreign", "foreign-evil-model", None, &[1.0, 0.0], 5)
+            .nearest_notes("foreign", "foreign-evil-model", &Default::default(), &[1.0, 0.0], 5)
             .unwrap()
             .is_empty(),
         "foreign observation_vectors must never be imported"

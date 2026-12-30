@@ -137,7 +137,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         });
         write_json(&mcp_path, &mcp_doc)?;
         println!(
-            "Installed Claude Code MCP + 5 claude-mem hooks + live statusLine ({})",
+            "Installed Claude Code MCP, memory hooks and statusLine ({})",
             settings_path.display()
         );
     }
@@ -258,6 +258,7 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
         ("UserPromptSubmit", "user-prompt"),
         ("PreToolUse", "pre-tool"),
         ("PostToolUse", "post-tool"),
+        ("PostToolUseFailure", "post-tool-failure"),
         ("Stop", "stop"),
         ("SessionEnd", "session-end"),
     ] {
@@ -321,7 +322,8 @@ mod tests {
 
         let mut empty = json!({});
         assert!(add_claude_hooks(&mut empty, "skein") && add_claude_hooks(&mut empty, "skein"));
-        assert_eq!(empty["hooks"].as_object().unwrap().len(), 6);
+        assert_eq!(empty["hooks"].as_object().unwrap().len(), 7);
+        assert_eq!(empty["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"], "skein hook post-tool-failure --runtime claude-code");
     }
 
     #[test]

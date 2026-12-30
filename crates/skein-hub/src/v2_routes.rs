@@ -1011,7 +1011,7 @@ async fn evolve_skills(
     let latest_sum = summaries.first();
     let recent_items = state
         .db
-        .search_memory_index(&project, None, None, 12)
+        .search_memory_index(&project, None, &Default::default(), 12)
         .unwrap_or_default();
     let obs_ids: Vec<i64> = recent_items.iter().map(|i| i.id).collect();
     let (obs, _, _) = state

@@ -158,3 +158,61 @@ async fn search_by_meaning_works_without_any_model_server() {
     until("found by meaning, past a note without words", &base, "password%20reset", &old_notes[..1]).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn a_session_is_remembered_the_way_claude_mem_does_it() {
+    let dir = folder();
+    let (_hub, base) = hub_with(&dir, |_| {}).await;
+    let hook = async |event: &str, mut extra: Value| {
+        extra["session_id"] = json!("s1");
+        extra["agent_name"] = json!("C");
+        send(&base, &format!("{P}/memory/hooks/{event}"), extra).await
+    };
+    let get = async |path: &str| reqwest::get(format!("{base}{P}/memory/{path}")).await.unwrap();
+    let found = async |query: &str| -> Vec<(String, String)> {
+        let r: Value = get(&format!("search?{query}")).await.json().await.unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        r["results"].as_array().unwrap().iter().map(|n| (text(&n["kind"]), text(&n["title"]))).collect()
+    };
+    let one = |kind: &str, title: &str| vec![(kind.to_string(), title.to_string())];
+
+    assert_eq!(hook("session-start", json!({})).await["context"], "", "nothing to tell in a new project");
+    assert_eq!(hook("user-prompt", json!({"prompt_text": "<private>my cat</private>"})).await["reason"], "private");
+    hook("user-prompt", json!({"prompt_text": "Add a quantity to the cart"})).await;
+    // Not worth a note: a listing, and what goes through Skein's own tools.
+    for (tool, input) in [("Bash", json!({"command": "ls -la"})), ("mcp__skein__mem_query", json!({})), ("TodoWrite", json!({}))] {
+        assert_eq!(hook("post-tool", json!({"tool_name": tool, "tool_input": input})).await["skipped"], true, "{tool}");
+    }
+    hook("post-tool", json!({"tool_name": "Read", "files_read": ["README.md"]})).await;
+    hook("post-tool", json!({"tool_name": "Edit", "files_modified": ["src/cart.py"]})).await;
+    let command = json!({"command": "ls | python3 missing.py", "description": "Run the old script"});
+    hook("post-tool-failure", json!({"tool_name": "Bash", "is_error": true, "tool_input": command, "tool_output": "Exit code 2"})).await;
+
+    // The reason is only in the agent's last words. The end of the session comes without them and must not lose them.
+    let why = "I chose dict.get because a missing quantity is normal. <private>my dog</private>";
+    hook("stop", json!({"last_assistant_message": why})).await;
+    hook("stop", json!({"last_assistant_message": "Tests are green."})).await;
+    let end = hook("session-end", json!({})).await;
+    let summary = &end["summary"];
+    let learned = summary["learned"].as_str().unwrap();
+    assert!(learned.contains("missing quantity is normal") && learned.contains("Tests are green."), "{learned}");
+    assert!(!learned.contains("my dog"), "{learned}");
+    assert_eq!((&summary["investigated"], &summary["completed"]), (&json!("Read README.md."), &json!("Changed src/cart.py.")));
+
+    assert_eq!(found("q=missing%20quantity%20normal").await[0], one("summary", "Add a quantity to the cart")[0]);
+    assert_eq!(found("type=prompt&q=quantity").await, one("prompt", "Add a quantity to the cart"));
+    assert_eq!(found("file=cart.py").await, one("observation", "Changed src/cart.py"));
+    assert_eq!(found("type=discovery&q=missing.py").await, one("observation", "Failed: Bash: Run the old script"));
+    assert_eq!(found("type=bugfix,change").await, one("observation", "Changed src/cart.py"));
+    let today = chrono::Utc::now().date_naive();
+    assert_eq!(found(&format!("since={today}&until={today}")).await.len(), 3);
+    assert!(found("until=2020-01-01").await.is_empty() && found("until=2020-01-01&q=cart").await.is_empty());
+    assert_eq!(get("search?since=yesterday").await.status(), 400);
+
+    let context = hook("session-start", json!({})).await["context"].as_str().unwrap().to_string();
+    for part in ["missing quantity is normal", "Changed src/cart.py", "mem_query", &today.to_string()] {
+        assert!(context.contains(part), "{part} is missing in {context}");
+    }
+    assert!(!context.contains("- #1 "), "the list has no room for a file that was only read: {context}");
+    let _ = std::fs::remove_dir_all(dir);
+}

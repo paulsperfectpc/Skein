@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use skein_core::config::{hub_home_dir, ClientConfig};
-use skein_core::guardrails::redact_sensitive;
+use skein_core::guardrails::{redact_sensitive, tidy_event};
 use skein_core::security::compute_device_fingerprint;
 
 use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
@@ -81,13 +81,18 @@ pub async fn run_hook(
         .and_then(|v| v.as_str())
         .map(str::to_string);
 
-    let tool_input = raw
+    let last_message = raw["last_assistant_message"].as_str().map(redact_sensitive);
+    let mut tool_input = raw
         .get("tool_input")
         .or_else(|| raw.get("toolCall").and_then(|tc| tc.get("args")))
         .cloned();
+    if let Some(input) = &mut tool_input {
+        tidy_event(input);
+    }
     let tool_output = raw
         .get("tool_response")
         .or_else(|| raw.get("tool_output"))
+        .or_else(|| raw.get("error"))
         .map(|v| {
             let s = if let Some(st) = v.as_str() {
                 st.to_string()
@@ -103,11 +108,12 @@ pub async fn run_hook(
     if let Some(ti) = &tool_input {
         for key in ["file_path", "path", "Path", "target_file"] {
             if let Some(p) = ti.get(key).and_then(|v| v.as_str()) {
+                let p = in_repo(p, &folder);
                 let tn = tool_name.as_deref().unwrap_or("").to_ascii_lowercase();
                 if tn.contains("write") || tn.contains("edit") || tn.contains("replace") {
-                    files_modified.push(p.to_string());
+                    files_modified.push(p);
                 } else {
-                    files_read.push(p.to_string());
+                    files_read.push(p);
                 }
             }
         }
@@ -185,6 +191,7 @@ pub async fn run_hook(
         "computer": computer,
         "device_fp": compute_device_fingerprint(),
         "prompt_text": prompt_text,
+        "last_assistant_message": last_message,
         "tool_name": tool_name,
         "tool_input": tool_input,
         "tool_output": tool_output,
@@ -309,6 +316,13 @@ pub async fn run_hook(
     Ok(())
 }
 
+/// The path as it is called in the repo. It is the same on every computer, and says nothing about the home folder.
+fn in_repo(path: &str, folder: &Path) -> String {
+    let root = folder.ancestors().find(|p| p.join(".git").exists()).unwrap_or(folder);
+    let full = folder.join(path);
+    full.strip_prefix(root).map_or(path.to_string(), |p| p.to_string_lossy().replace('\\', "/"))
+}
+
 fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
     let dir = hub.join("spool");
     std::fs::create_dir_all(&dir)?;
@@ -368,6 +382,19 @@ fn atty_stdin() -> bool {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_file_has_the_same_name_on_every_computer() {
+        let home = std::env::temp_dir().join(format!("skein_repo_{}", uuid::Uuid::new_v4()));
+        let deep = home.join("game").join("src");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(home.join("game").join(".git")).unwrap();
+        assert_eq!(in_repo(&deep.join("player.gd").to_string_lossy(), &deep), "src/player.gd");
+        assert_eq!(in_repo("player.gd", &deep), "src/player.gd");
+        let outside = home.join("notes.md").to_string_lossy().to_string();
+        assert_eq!(in_repo(&outside, &deep), outside);
+        let _ = std::fs::remove_dir_all(home);
+    }
 
     #[tokio::test]
     async fn flush_spool_drops_only_2xx_400_410_413_and_keeps_transient_or_507() {

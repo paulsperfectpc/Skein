@@ -358,7 +358,10 @@ fn tool_definitions() -> Value {
                     "action": {"type": "string", "enum": ["search", "timeline", "fetch", "summaries", "prompts"]},
                     "project": {"type": "string"},
                     "query": {"type": "string"},
-                    "type": {"type": "string"},
+                    "type": {"type": "string", "description": "search: bugfix, feature, refactor, discovery, decision, change, summary or prompt, several with commas"},
+                    "file": {"type": "string", "description": "search: part of a file path"},
+                    "since": {"type": "string", "description": "search: first day, 2026-12-29"},
+                    "until": {"type": "string", "description": "search: last day, 2026-12-29"},
                     "anchor_id": {"type": "integer"},
                     "observation_ids": {"type": "array", "items": {"type": "integer"}},
                     "summary_ids": {"type": "array", "items": {"type": "integer"}},
@@ -551,11 +554,11 @@ async fn dispatch_tool(
             match action {
                 "search" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let t = args.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let text = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("");
                     client
                         .get_query(
                             &format!("/api/v1/projects/{project}/memory/search"),
-                            &[("q", q), ("type", t), ("limit", &lim.to_string())],
+                            &[("q", q), ("type", text("type")), ("file", text("file")), ("since", text("since")), ("until", text("until")), ("limit", &lim.to_string())],
                         )
                         .await?
                 }

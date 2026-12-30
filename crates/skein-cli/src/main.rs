@@ -441,8 +441,18 @@ enum MemCmd {
         query: String,
         #[arg(long)]
         project: Option<String>,
+        /// bugfix, feature, refactor, discovery, decision, change, summary or prompt, several with commas
         #[arg(long, name = "type")]
         obs_type: Option<String>,
+        /// Part of the path of a file that was read or changed
+        #[arg(long, default_value = "")]
+        file: String,
+        /// First day, like 2026-12-29
+        #[arg(long, default_value = "")]
+        since: String,
+        /// Last day, like 2026-12-29
+        #[arg(long, default_value = "")]
+        until: String,
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
@@ -1488,6 +1498,9 @@ async fn main() -> Result<()> {
                     query,
                     project,
                     obs_type,
+                    file,
+                    since,
+                    until,
                     limit,
                 } => {
                     let proj = client.resolve_project(project.as_deref());
@@ -1495,7 +1508,7 @@ async fn main() -> Result<()> {
                     let res = client
                         .get_query(
                             &format!("/api/v1/projects/{proj}/memory/search"),
-                            &[("q", &query), ("type", &t), ("limit", &limit.to_string())],
+                            &[("q", &query), ("type", &t), ("file", &file), ("since", &since), ("until", &until), ("limit", &limit.to_string())],
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);

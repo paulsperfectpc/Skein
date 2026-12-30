@@ -2116,65 +2116,36 @@ impl SkeinDb {
         &self,
         project: &str,
         query: Option<&str>,
-        obs_type: Option<&str>,
+        filter: &MemoryFilter,
         limit: usize,
     ) -> Result<Vec<MemorySearchItem>> {
+        let (since, until) = filter.span()?;
         let conn = self.conn.lock().unwrap();
-        let lim = limit.clamp(1, 100) as i64;
-        let q = query.map(str::trim).filter(|s| !s.is_empty());
-
-        let mut items = Vec::new();
-        if let Some(q_str) = q {
-            let fts_query = sanitize_fts_query(q_str);
-            if !fts_query.is_empty() {
-                let mut sql = String::from(
-                    "SELECT o.id, o.type, o.title, o.agent_name, o.narrative, o.facts, o.created_at_epoch
-                     FROM observations o
-                     JOIN observations_fts f ON o.id = f.rowid
-                     WHERE o.project = ?1 AND observations_fts MATCH ?2",
-                );
-                let mut vals: Vec<rusqlite::types::Value> =
-                    vec![project.to_string().into(), fts_query.into()];
-                if let Some(t) = obs_type.filter(|s| !s.is_empty()) {
-                    sql.push_str(" AND LOWER(o.type) = LOWER(?)");
-                    vals.push(t.to_string().into());
-                }
-                sql.push_str(" ORDER BY bm25(observations_fts), o.created_at_epoch DESC LIMIT ?");
-                vals.push(lim.into());
-                if let Ok(mut stmt) = conn.prepare(&sql) {
-                    if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(vals), Self::row_to_search_item) {
-                        items.extend(rows.filter_map(|r| r.ok()));
-                    }
-                }
+        let find = |matching: &str, from: &str, order: &str, text: &str| -> Result<Vec<MemorySearchItem>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT o.id, o.type, o.title, o.agent_name, o.narrative, o.facts, o.created_at_epoch
+                 FROM observations o {from}
+                 WHERE o.project = :project AND {matching} AND {NARROW}
+                 ORDER BY {order} o.created_at_epoch DESC, o.id DESC LIMIT :limit"
+            ))?;
+            let rows = stmt.query_map(
+                rusqlite::named_params! {":project": project, ":text": text, ":types": filter.types.replace(' ', ""),
+                    ":file": filter.file.trim(), ":since": since, ":until": until, ":limit": limit.clamp(1, 100) as i64},
+                Self::row_to_search_item,
+            )?;
+            Ok(rows.filter_map(|r| r.ok()).collect())
+        };
+        let query = query.map(str::trim).unwrap_or_default();
+        let words = sanitize_fts_query(query);
+        if !words.is_empty() {
+            let from = "JOIN observations_fts f ON o.id = f.rowid";
+            let items = find("observations_fts MATCH :text", from, "bm25(observations_fts),", &words)?;
+            if !items.is_empty() {
+                return Ok(items);
             }
-            if items.is_empty() {
-                let like = format!("%{q_str}%");
-                let mut stmt = conn.prepare(
-                    "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
-                     FROM observations WHERE project = ?1 AND (title LIKE ?2 OR narrative LIKE ?2 OR facts LIKE ?2)
-                     ORDER BY created_at_epoch DESC LIMIT ?3",
-                )?;
-                let rows = stmt.query_map(params![project, like, lim], Self::row_to_search_item)?;
-                items.extend(rows.filter_map(|r| r.ok()));
-            }
-        } else {
-            let mut sql = String::from(
-                "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
-                 FROM observations WHERE project = ?1",
-            );
-            let mut vals: Vec<rusqlite::types::Value> = vec![project.to_string().into()];
-            if let Some(t) = obs_type.filter(|s| !s.is_empty()) {
-                sql.push_str(" AND LOWER(type) = LOWER(?)");
-                vals.push(t.to_string().into());
-            }
-            sql.push_str(" ORDER BY created_at_epoch DESC LIMIT ?");
-            vals.push(lim.into());
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(vals), Self::row_to_search_item)?;
-            items.extend(rows.filter_map(|r| r.ok()));
         }
-
-        Ok(items)
+        let part = "(:text = '' OR instr(LOWER(o.title), LOWER(:text)) + instr(LOWER(o.narrative), LOWER(:text)) + instr(LOWER(o.facts), LOWER(:text)) > 0)";
+        find(part, "", "", query)
     }
 
     /// Layer-2 timeline around an anchor observation ID across all agents in the project.
@@ -3141,19 +3112,24 @@ const FILLER: [&str; 50] = [
     "we", "were", "what", "when", "where", "which", "who", "why", "will", "with", "you", "your", "me", "my", "its", "there",
 ];
 
-fn sanitize_fts_query(raw: &str) -> String {
+/// Holds for the notes that a `MemoryFilter` lets through. The table is called `o`.
+pub(crate) const NARROW: &str = "(:types = '' OR instr(',' || LOWER(:types) || ',', ',' || LOWER(o.type) || ',') > 0)
+     AND (:file = '' OR instr(LOWER(o.files_read || o.files_modified), LOWER(:file)) > 0)
+     AND o.created_at_epoch BETWEEN :since AND :until";
+
+/// The words of a question that are worth searching for.
+pub fn search_words(raw: &str) -> Vec<String> {
     let words: Vec<String> = raw
         .split_whitespace()
         .map(|word| word.chars().filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-').collect())
         .filter(|word: &String| !word.is_empty())
         .collect();
     let only_filler = words.iter().all(|w| FILLER.contains(&w.to_lowercase().as_str()));
-    words
-        .iter()
-        .filter(|w| only_filler || !FILLER.contains(&w.to_lowercase().as_str()))
-        .map(|w| format!("\"{w}\"*"))
-        .collect::<Vec<_>>()
-        .join(" OR ")
+    words.into_iter().filter(|w| only_filler || !FILLER.contains(&w.to_lowercase().as_str())).collect()
+}
+
+fn sanitize_fts_query(raw: &str) -> String {
+    search_words(raw).iter().map(|w| format!("\"{w}\"*")).collect::<Vec<_>>().join(" OR ")
 }
 
 const SQLITE_PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -3331,7 +3307,7 @@ mod tests {
                 420,
             )
             .unwrap();
-        let hits = db.search_memory_index("demo", Some("scratch"), None, 10).unwrap();
+        let hits = db.search_memory_index("demo", Some("scratch"), &Default::default(), 10).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, obs.id);
     }
@@ -3462,7 +3438,7 @@ mod tests {
             assert!(msgs[0].text.contains(canary));
 
             // FTS5 search still works natively inside SQLCipher!
-            let hits = enc.search_memory_index("demo", Some(canary), None, 10).unwrap();
+            let hits = enc.search_memory_index("demo", Some(canary), &Default::default(), 10).unwrap();
             assert!(!hits.is_empty(), "FTS5 search must work on SQLCipher DB");
         }
 

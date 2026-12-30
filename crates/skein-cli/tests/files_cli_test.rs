@@ -66,6 +66,6 @@ async fn names_and_searches_arrive_whole() {
     let (ok, out) = skein(&home, &["mem", "search", "C# & Lua"]).await;
     assert!(ok, "{out}");
     let asked = asked.await.unwrap();
-    assert!(asked.contains("q=C%23+%26+Lua&type=&limit="), "{asked}");
+    assert!(asked.contains("q=C%23+%26+Lua&type=&file=&since=&until=&limit="), "{asked}");
     let _: Value = serde_json::from_str(&out).unwrap();
 }

@@ -1653,8 +1653,10 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     if al == bl {
         return true;
     }
-    // Match repo-relative suffix cleanly (e.g. `src/player.gd` vs `/Users/.../game/src/player.gd`)
-    al.ends_with(&format!("/{bl}")) || bl.ends_with(&format!("/{al}"))
+    // Match repo-relative suffix cleanly (e.g. `src/player.gd` vs `/Users/.../game/src/player.gd`).
+    // Two relative paths are different files: `README.md` is not `docs/README.md`.
+    let full = |p: &str| p.starts_with('/') || p.as_bytes().get(1) == Some(&b':');
+    (full(&al) && al.ends_with(&format!("/{bl}"))) || (full(&bl) && bl.ends_with(&format!("/{al}")))
 }
 
 fn runner_id_for(device_fp: &str) -> String {
@@ -1710,6 +1712,13 @@ fn revoke_left_over_invites(conn: &rusqlite::Connection, user_id: &str, now: &st
 mod tests {
     use super::*;
     use crate::auth::{hash_password, verify_password};
+
+    #[test]
+    fn the_same_file_on_two_computers_overlaps() {
+        assert!(paths_overlap("src/player.gd", "/home/b/game/src/player.gd"));
+        assert!(paths_overlap("c:/game/src/player.gd", "src/player.gd"));
+        assert!(!paths_overlap("README.md", "docs/README.md"));
+    }
 
     #[test]
     fn an_open_tab_does_not_write_all_the_time() {

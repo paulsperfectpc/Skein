@@ -21,13 +21,56 @@ pub fn count_tokens(text: &str) -> u64 {
 }
 
 /// Strips `<private>...</private>` blocks and redacts common secret patterns before persistence or NATS publish.
+/// Takes out every <private> block together with the blocks inside it.
+fn strip_private(input: &str) -> String {
+    static TAG: OnceLock<Regex> = OnceLock::new();
+    let tag = TAG.get_or_init(|| Regex::new(r"(?i)<(/?)private>").unwrap());
+    let (mut out, mut kept, mut depth) = (String::new(), 0, 0);
+    let (mut start, mut end) = (0, 0);
+    for m in tag.captures_iter(input) {
+        let whole = m.get(0).unwrap();
+        if m[1].is_empty() {
+            if depth == 0 {
+                start = whole.start();
+            }
+            depth += 1;
+        } else if depth > 0 {
+            depth -= 1;
+            end = whole.end();
+            if depth == 0 {
+                out.push_str(&input[kept..start]);
+                out.push_str(PRIVATE);
+                kept = end;
+            }
+        }
+    }
+    // One block too many was opened: hide up to the last end.
+    if depth > 0 && end > start {
+        out.push_str(&input[kept..start]);
+        out.push_str(PRIVATE);
+        kept = end;
+    }
+    out + &input[kept..]
+}
+
+/// Stands where a <private> block was.
+pub const PRIVATE: &str = "[REDACTED:PRIVATE]";
+
+/// Removes secrets and private blocks from every text in an event, and cuts long texts.
+pub fn tidy_event(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => *s = redact_sensitive(s).chars().take(4000).collect(),
+        Value::Array(items) => items.iter_mut().for_each(tidy_event),
+        Value::Object(map) => map.values_mut().for_each(tidy_event),
+        _ => {}
+    }
+}
+
 pub fn redact_sensitive(input: &str) -> String {
-    static PRIVATE_RE: OnceLock<Regex> = OnceLock::new();
     static SECRET_PATTERNS: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
 
-    let private_re =
-        PRIVATE_RE.get_or_init(|| Regex::new(r"(?is)<private>.*?</private>").unwrap());
-    let mut out = private_re.replace_all(input, "[REDACTED:PRIVATE]").into_owned();
+    let mut out = strip_private(input);
 
     let patterns = SECRET_PATTERNS.get_or_init(|| {
         vec![
@@ -402,6 +445,20 @@ pub fn preview_words(text: &str, max_words: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_block_goes_with_everything_inside() {
+        for (input, want) in [
+            ("a <private>b</private> c", "a [REDACTED:PRIVATE] c"),
+            ("a <Private>b <private>c</private> d</PRIVATE> e", "a [REDACTED:PRIVATE] e"),
+            ("a <private>b <private>c</private> d", "a [REDACTED:PRIVATE] d"),
+            ("<private>x</private><private>\n</private>", "[REDACTED:PRIVATE][REDACTED:PRIVATE]"),
+            ("the <private> tag, and </private> closes it", "the [REDACTED:PRIVATE] closes it"),
+            ("only </private> or <private> alone", "only </private> or <private> alone"),
+        ] {
+            assert_eq!(redact_sensitive(input), want);
+        }
+    }
 
     #[test]
     fn private_and_secret_redaction_works() {
