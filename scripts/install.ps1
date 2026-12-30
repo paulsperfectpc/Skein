@@ -35,7 +35,10 @@
             throw "Checksum mismatch for $asset. Nothing was installed."
         }
 
-        Expand-Archive "$tmp\$asset" "$tmp\out"
+        # Avoid Expand-Archive: on Windows PowerShell 5.1 with PowerShell 7 also installed,
+        # PSModulePath can load PS 7's Microsoft.PowerShell.Archive which crashes on .NET 4.8.
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [System.IO.Compression.ZipFile]::ExtractToDirectory("$tmp\$asset", "$tmp\out")
         New-Item -ItemType Directory -Force $dir | Out-Null
         try {
             # The icon next to the clock came later than skein.exe. The DLL is only in some builds.
