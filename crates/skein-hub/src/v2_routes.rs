@@ -166,6 +166,10 @@ struct ConnectQuery {
     code: Option<String>,
 }
 
+const SPENT_CODE: &str = "**The code in this address was used already, or it is too old.** Did you get your key (`api_key`) for it yourself? \
+Then go on with that key, as the header `X-Skein-Key`. Otherwise stop here and tell the user: open the project in Skein, choose Connect an agent, \
+and paste the new prompt.";
+
 async fn get_connect_prompt(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -177,7 +181,11 @@ async fn get_connect_prompt(
         .or(q.project)
         .unwrap_or_else(|| "default".to_string());
     let base = guest::caller_base(&headers, &state);
-    let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"), q.code.as_deref());
+    let spent = q.code.as_deref().is_some_and(|c| state.db.is_spent_code(c, &project).unwrap_or(false));
+    let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"), q.code.as_deref().filter(|_| !spent));
+    if spent {
+        text = format!("{SPENT_CODE}\n\n{text}");
+    }
     if let Some(token) = guest::header_token(&headers) {
         text = guest::scope_links(&text, &project, token);
     }
@@ -2021,9 +2029,10 @@ async fn post_send(
         &state,
         &ctx,
         guest.as_ref().map(|g| &*g.0 .0),
+        &project,
         &said(&req.sender, "User"),
         &said(&req.sender_type, "human"),
-    );
+    )?;
     if let (Some(Extension(Guest(inv))), "guest") = (&guest, sender_type.as_str()) {
         sender = inv.label.clone(); // this route shows a guest's plain name
     }
@@ -2378,7 +2387,7 @@ async fn create_wake(
         ));
     }
     let (requested_by, sender_type, person) =
-        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &req.requested_by, "human");
+        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &project, &req.requested_by, "human")?;
     req.requested_by = requested_by;
     if let Some(Extension(Guest(inv))) = &guest {
         req.post_to_board &= inv.scopes.can_post_board;

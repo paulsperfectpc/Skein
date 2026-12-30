@@ -35,6 +35,12 @@ pub fn canonical_runtime(raw: &str) -> String {
     }
 }
 
+/// `claude`, `Claude Code`, `codex-cli` and so on.
+pub fn is_agent_name(name: &str) -> bool {
+    let runtime = canonical_runtime(name);
+    !name.trim().is_empty() && default_display_name(&runtime) != runtime
+}
+
 pub fn default_display_name(runtime: &str) -> String {
     match canonical_runtime(runtime).as_str() {
         "claude" => "Claude".to_string(),
@@ -612,6 +618,10 @@ pub fn build_gui_app_mcp_prompt(hub_base: &str, project: &str, app_label: &str) 
     )
 }
 
+fn claude_mcp_add(mcp_url: &str) -> String {
+    format!("claude mcp add --transport http --scope local skein \"{mcp_url}\" --header \"X-Skein-Key: {KEY_PLACEHOLDER}\"")
+}
+
 pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &str, code: Option<&str>) -> String {
     let base = hub_base.trim_end_matches('/');
     // Only what a code can look like: this text tells an agent what to do.
@@ -621,10 +631,10 @@ pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &
         format!(
             "The code works once. The answer has your own key (`api_key`), only for this project and shown only this time. \
              Send it as the header `X-Skein-Key` with every request, also with the next handshake.\n\n\
-             - Save it in the MCP settings of your tool, for this person only. Claude Code: `claude mcp add --transport http \
-             --scope local skein \"{base}/mcp?project={project}\" --header \"X-Skein-Key: {KEY_PLACEHOLDER}\"`. Others:\n\
+             - Save it in the MCP settings of your tool, for this person only. Claude Code: `{}`. Others:\n\
              ```json\n{}\n```\n\
              - Never put the key into a file that is committed (such as `.mcp.json` in the project), a message or a log.\n\n",
+            claude_mcp_add(&format!("{base}/mcp?project={project}")),
             mcp_settings(&format!("{base}/mcp?project={project}"), Some(KEY_PLACEHOLDER))
         )
     } else {
@@ -753,10 +763,12 @@ pub fn evaluate_handshake(
             "codex" => "--codex",
             _ => "--claude",
         };
-        let fix_cmd = if req.capabilities.has_skein_cli {
-            Some(format!("skein install {install_flag}"))
+        // Claude Code writes its settings itself. Naming the file too would be a second way to do the same.
+        let by_command = canon == "claude" && with_key && !req.capabilities.has_skein_cli;
+        let fix_cmd = if by_command {
+            Some(claude_mcp_add(&mcp_url))
         } else {
-            None
+            req.capabilities.has_skein_cli.then(|| format!("skein install {install_flag}"))
         };
         let cfg_hint = match canon.as_str() {
             "claude" => "~/.claude.json",
@@ -771,14 +783,16 @@ pub fn evaluate_handshake(
             severity: "required".to_string(),
             scope: "global_config".to_string(),
             requires_user_confirmation: true,
-            explanation: if req.capabilities.has_skein_cli {
+            explanation: if by_command {
+                "Ask the user, then run this command with your key. It works from the next session on.".to_string()
+            } else if req.capabilities.has_skein_cli {
                 format!("Run `skein install {install_flag}` (or point MCP at `{mcp_url}`) after confirming with the user.")
             } else {
                 format!("No local `skein` CLI detected—either wire Streamable HTTP MCP directly to `{mcp_url}` (instant!) or build `skein` CLI for local hooks.")
             },
             fix_command: fix_cmd,
-            config_path_hint: Some(cfg_hint.to_string()),
-            config_snippet: Some(snippet),
+            config_path_hint: (!by_command).then(|| cfg_hint.to_string()),
+            config_snippet: (!by_command).then_some(snippet),
             copy_paste_prompt: build_gui_app_mcp_prompt(base, project, &app_label),
         });
     }

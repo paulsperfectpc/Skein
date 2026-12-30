@@ -1204,6 +1204,35 @@ impl SkeinDb {
         })
     }
 
+    /// What the agent with this key said about itself. `None` when it is connected already, or not an agent's key.
+    pub fn unfinished_agent(&self, project: &str, device_fp: &str) -> Result<Option<HandshakeRequest>> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn
+            .query_row(
+                "SELECT d.device_name, d.agent_runtime, h.surface, h.os, h.status, h.capabilities_json
+                 FROM devices d LEFT JOIN agent_handshakes h
+                   ON h.project = ?1 AND LOWER(h.agent_name) = LOWER(d.device_name) AND LOWER(h.runtime) = LOWER(d.agent_runtime)
+                 WHERE d.device_fp = ?2",
+                params![project, device_fp],
+                |r| {
+                    let status: Option<String> = r.get(4)?;
+                    let capabilities: Option<String> = r.get(5)?;
+                    let req = HandshakeRequest {
+                        project: project.to_string(),
+                        agent_name: r.get(0)?,
+                        runtime: r.get(1)?,
+                        surface: r.get::<_, Option<String>>(2)?.unwrap_or_else(|| "app".to_string()),
+                        os: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        capabilities: capabilities.and_then(|c| serde_json::from_str(&c).ok()).unwrap_or_default(),
+                        code: None,
+                    };
+                    Ok((status, req))
+                },
+            )
+            .optional()?;
+        Ok(found.filter(|(status, _)| !status.as_deref().is_some_and(|s| s.starts_with("ready"))).map(|(_, req)| req))
+    }
+
     pub fn list_handshakes(&self, project: &str) -> Result<Vec<HandshakeRecord>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

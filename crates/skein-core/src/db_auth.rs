@@ -837,6 +837,18 @@ impl SkeinDb {
         Ok(people.into_iter().find(|p| p.id == user_id))
     }
 
+    /// Everybody with an account who can open this project.
+    pub fn names_of_people(&self, project: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT name FROM users u
+             WHERE disabled_at IS NULL AND role != 'backup'
+               AND (role = 'owner' OR EXISTS (SELECT 1 FROM project_members m WHERE m.user_id = u.id AND m.project = ?1))",
+        )?;
+        let names = stmt.query_map(params![project], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?;
+        Ok(names)
+    }
+
     pub fn list_people(&self) -> Result<Vec<PersonSummary>> {
         let users: Vec<(String, String, String, Option<String>)> = {
             let conn = self.conn.lock().unwrap();
@@ -1032,6 +1044,20 @@ impl SkeinDb {
 
     /// Atomically validates and consumes a one-time computer connect code.
     /// Returns `Ok(Ok(owner_user_id))` on success, or `Ok(Err("ERR:CODE_EXPIRED"|"ERR:CODE_INVALID"))`.
+    /// It was a code for this project, and it is used up or too old. Says nothing about codes that never existed.
+    pub fn is_spent_code(&self, raw_code: &str, project: &str) -> Result<bool> {
+        let hash = sha256_hex(normalize_code(raw_code).as_bytes());
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT used_at IS NOT NULL OR expires_at < ?3 FROM computer_codes WHERE code_hash = ?1 AND project = ?2",
+                params![hash, project, Utc::now().to_rfc3339()],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// A code only works for what it was made for: the same project, or a computer (`""`).
     pub fn consume_computer_code(&self, raw_code: &str, project: &str) -> Result<Result<String, &'static str>> {
         let norm = normalize_code(raw_code);

@@ -19,7 +19,8 @@ use std::sync::Arc;
 use skein_core::{
     auth::CidrBlock,
     config::{SecurityMode, WireTier},
-    security::constant_time_eq,
+    security::{constant_time_eq, AGENT_KEY},
+    skills::is_agent_name,
     types::*,
 };
 
@@ -284,26 +285,49 @@ pub(crate) fn may_still_wake(state: &HubState, wake: &WakeRequest) -> bool {
 }
 
 /// Who a post is from as far as the Hub knows: name, type, and `user:<id>` for a person with an
-/// account. What the client says about itself only counts for the owner's own agents and tools.
+/// account. What the client says about itself only counts for the owner's own computers and tools.
 pub(crate) fn author(
     state: &HubState,
     ctx: &IdentityContext,
     guest: Option<&InviteRecord>,
+    project: &str,
     name: &str,
     kind: &str,
-) -> (String, String, Option<String>) {
+) -> Result<(String, String, Option<String>), ApiErr> {
     if let Some(id) = ctx.user_id.strip_prefix("user:") {
         let name = state.db.get_user_record(id).ok().flatten().map_or_else(|| "User".to_string(), |u| u.name);
         let kind = if ctx.is_admin { "human" } else { "guest" };
-        return (name, kind.to_string(), Some(ctx.user_id.clone()));
+        return Ok((name, kind.to_string(), Some(ctx.user_id.clone())));
     }
+    // The key of a single agent never speaks for a person, whatever it says.
+    let kind = if ctx.device_fp.starts_with(AGENT_KEY) { "agent" } else { kind };
     match guest {
-        Some(inv) if is_link_guest(ctx) => (guest_name(ctx, name), "guest".to_string(), Some(owner_key(inv))),
+        Some(inv) if is_link_guest(ctx) => return Ok((guest_name(ctx, name), "guest".to_string(), Some(owner_key(inv)))),
         // A member's computer: its agents are agents, everything else is the member.
-        Some(_) if kind == "agent" => (name.to_string(), kind.to_string(), None),
-        Some(inv) => (inv.label.clone(), "guest".to_string(), Some(owner_key(inv))),
-        None => (name.to_string(), kind.to_string(), None),
+        Some(inv) if kind != "agent" => return Ok((inv.label.clone(), "guest".to_string(), Some(owner_key(inv)))),
+        _ => {}
     }
+    if kind == "agent" {
+        refuse_name_of_person(state, project, name)?;
+    }
+    Ok((name.to_string(), kind.to_string(), None))
+}
+
+/// An agent that calls itself like a person in the project would be believed, by people and by other agents.
+/// What agents are called anyway stays free, also when a person is called Claude.
+pub(crate) fn refuse_name_of_person(state: &HubState, project: &str, name: &str) -> Result<(), ApiErr> {
+    // Characters that nobody sees do not make another name.
+    let hidden = |c: &char| c.is_control() || matches!(*c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    let plain = |s: &str| s.chars().filter(|c| !hidden(c)).collect::<String>().trim().to_lowercase();
+    let name = plain(name);
+    if is_agent_name(&name) || !state.db.names_of_people(project).map_err(err_500)?.iter().any(|p| plain(p) == name) {
+        return Ok(());
+    }
+    Err(api_err(
+        StatusCode::FORBIDDEN,
+        "ERR:NAME_OF_PERSON",
+        "this is the name of a person in this project; write under your own name, such as Claude",
+    ))
 }
 
 /// The guest jail for people with an account: the listed routes, their projects, their rights.
@@ -679,7 +703,7 @@ pub(crate) async fn create_invite(
     out["token"] = json!(token);
     if let Some(email) = req.email.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let join_url = out["join_url"].as_str().unwrap_or("");
-        let mut inviter = author(&state, &ctx, None, req.created_by.trim(), "human").0;
+        let mut inviter = author(&state, &ctx, None, &project, req.created_by.trim(), "human")?.0;
         if inviter.is_empty() {
             inviter = "Your teammate".to_string();
         }

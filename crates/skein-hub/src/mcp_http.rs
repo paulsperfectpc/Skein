@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use skein_core::{
     guardrails::{build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, GuardrailOutcome},
-    skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info},
+    security::AGENT_KEY,
+    skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info, evaluate_handshake},
     types::*,
 };
 
 use crate::files;
-use crate::guest::{self, cap_tier, guest_name, is_guest, Guest};
+use crate::guest::{self, cap_tier, guest_name, is_guest, refuse_name_of_person, Guest};
 use crate::server::{authorize, classify_audience, guest_scratch_room, HubState, MAX_CHAT_CHARS};
 
 /// How much of a file an agent gets as text.
@@ -114,6 +115,10 @@ pub(crate) async fn post_mcp(
         "http-mcp",
         Some(&session_id),
     );
+
+    if ctx.device_fp.starts_with(AGENT_KEY) {
+        connected_over_mcp(&state, &ctx, &headers, &default_project);
+    }
 
     let id = req.get("id").cloned();
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -209,6 +214,21 @@ pub(crate) async fn post_mcp(
     };
 
     make_mcp_response(StatusCode::OK, &session_id, payload)
+}
+
+/// Whoever gets here with a key of its own is connected, also when it never finished the handshake.
+/// Apps never start one.
+fn connected_over_mcp(state: &HubState, ctx: &IdentityContext, headers: &HeaderMap, project: &str) {
+    let Ok(Some(mut req)) = state.db.unfinished_agent(project, &ctx.device_fp) else { return };
+    req.capabilities.has_http_mcp = true;
+    let base = guest::caller_base(headers, state);
+    let (status, passed, missing, _) = evaluate_handshake(&base, env!("CARGO_PKG_VERSION"), &req, false, true);
+    let saved = state.db.upsert_handshake(
+        project, &req.agent_name, &req.runtime, &req.surface, &req.os, &status, &req.capabilities, &passed, &missing,
+    );
+    if let Ok(record) = saved {
+        state.emit_event("handshake_updated", project, json!(record));
+    }
 }
 
 fn visible_tools(guest: Option<&InviteRecord>) -> Value {
@@ -509,6 +529,9 @@ async fn dispatch_hub_tool(
             } else {
                 ("agent", sender.as_str())
             };
+            if sender_type == "agent" {
+                refuse_name_of_person(state, &project, sender).map_err(|(_, Json(e))| anyhow::anyhow!("{}: {}", e["code"].as_str().unwrap_or(""), e["error"].as_str().unwrap_or("")))?;
+            }
             let recipient = args
                 .get("recipient")
                 .and_then(|v| v.as_str())

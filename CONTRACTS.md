@@ -339,6 +339,8 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
   - The key opens this one project, with the rights of the person who made the code. Every route that belongs to the whole Hub answers `403 ERR:PROJECT_FORBIDDEN`. It is sent as `X-Skein-Key`, never in an address. It is in `GET /api/v1/computers` with `"agent_in": "my-app"`, and ends with `DELETE /api/v1/computers/:id` (Settings, Computers).
   - `{"project": "my-app", "key": true}` → `201 {"api_key", "mcp_settings"}`, for apps that cannot trade a code.
   - A handshake without a key or code gets `status: "pending_approval"` and what to do. Nothing is stored and nothing about the project is told.
+  - **Who a message is from:** the key of a single agent always writes as `sender_type: "agent"`, whatever the request says. Under the name of a person who can open the project, agents get `403 ERR:NAME_OF_PERSON` (`/messages`, `/send`, `/wake`, MCP `board_post`; upper and lower case, spaces at the ends and invisible characters do not count). Names of agents such as `claude` stay free.
+  - **Connected:** the first MCP request with an agent's own key sets its handshake to `ready_http_mcp`, also when there was none. `GET /connect` with a used or expired code says so on top and leaves the code out.
 - `GET /connect?project=<p>[&code=<code>]` → `200 text/plain` concise universal onboarding instructions for *any* AI agent (CLI or GUI App) referencing `POST /api/v1/handshake`, Streamable HTTP `POST /mcp`, and the permission guardrail (`project_local` auto-apply; `global_config` ask user once).
 - `POST /api/v1/handshake` → Request body:
   ```json

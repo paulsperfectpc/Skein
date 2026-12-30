@@ -1580,7 +1580,7 @@ async fn post_message(
     // A guest cannot claim to be the human host, or dodge the breaker by changing names.
     let breaker_key = if is_guest(&ctx) { ctx.user_id.clone() } else { req.sender.clone() };
     let (sender, sender_type, person) =
-        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &req.sender, &req.sender_type);
+        guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &project, &req.sender, &req.sender_type)?;
     req.sender = sender;
     req.sender_type = sender_type;
     req.sender_agent_id = person.or(req.sender_agent_id.filter(|id| !id.starts_with("user:") && !id.starts_with("guest:")));

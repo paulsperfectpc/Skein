@@ -800,3 +800,48 @@ async fn a_code_in_the_prompt_gives_an_agent_its_own_key_for_one_project() {
     let r = h.http.post(skein["url"].as_str().unwrap()).header("X-Skein-Key", skein["headers"]["X-Skein-Key"].as_str().unwrap());
     assert_eq!(r.json(&list).send().await.unwrap().status(), 200);
 }
+
+#[tokio::test]
+async fn an_agent_that_uses_its_key_is_connected_and_a_used_code_says_so() {
+    let h = new_hub(SecurityMode::Strict).await;
+    assert_eq!(h.post("/api/v1/projects", None, json!({"slug": "garden", "name": "garden"})).await.0, 201);
+    let page = |code: &str| {
+        let url = format!("{}/connect?project=garden&code={code}", h.base);
+        async { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    let status = |name: &'static str| {
+        let h = &h;
+        async move {
+            let (_, seen) = h.get("/api/v1/projects/garden/handshakes", None).await;
+            seen["handshakes"].as_array().unwrap().iter().find(|s| s["agent_name"] == name).map(|s| s["status"].as_str().unwrap().to_string())
+        }
+    };
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    let use_mcp = |key: String| h.http.post(format!("{}/mcp?project=garden", h.base)).header("X-Skein-Key", key).json(&list).send();
+
+    let (_, made) = h.post("/api/v1/computers/code", None, json!({"project": "garden"})).await;
+    let code = made["code"].as_str().unwrap();
+    let fresh = page(code).await;
+    assert!(fresh.starts_with("# Skein") && fresh.contains(code), "{fresh}");
+    assert!(page("AAAA-AAAA").await.starts_with("# Skein"), "it does not tell whether a guessed code exists");
+
+    // It has its key and nothing else yet. One command for Claude Code, not a file as well.
+    let shake = json!({"project": "garden", "agent_name": "Bot", "runtime": "claude-code", "surface": "cli", "code": code});
+    let v: Value = h.http.post(format!("{}/api/v1/handshake", h.base)).json(&shake).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status("Bot").await.as_deref(), Some("needs_setup"), "{v}");
+    let wire = &v["handshake"]["missing"][0];
+    assert!(wire["fix_command"].as_str().unwrap().starts_with("claude mcp add "), "{wire}");
+    assert!(wire["config_path_hint"].is_null() && wire["config_snippet"].is_null(), "{wire}");
+
+    let used = page(code).await;
+    assert!(used.starts_with("**The code in this address was used already") && !used.contains(code), "{used}");
+
+    assert_eq!(use_mcp(v["api_key"].as_str().unwrap().into()).await.unwrap().status(), 200);
+    assert_eq!(status("Bot").await.as_deref(), Some("ready_http_mcp"));
+
+    // An app never does the handshake.
+    let (_, app) = h.post("/api/v1/computers/code", None, json!({"project": "garden", "key": true})).await;
+    assert_eq!(status("App in garden").await, None);
+    assert_eq!(use_mcp(app["api_key"].as_str().unwrap().into()).await.unwrap().status(), 200);
+    assert_eq!(status("App in garden").await.as_deref(), Some("ready_http_mcp"));
+}

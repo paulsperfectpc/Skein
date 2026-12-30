@@ -42,15 +42,20 @@ interface HomePageProps {
 }
 
 const PAGE = 150;
-const REACH_SHORT: Record<Reach, string> = { awake: 'awake', wakes: 'asleep', waits: 'offline' };
 const REACH_LONG: Record<Reach, string> = {
   awake: 'Awake',
   wakes: 'Asleep, wakes when you send',
-  waits: 'Offline, reads it at its next start',
+  waits: 'Not running, reads it at its next start',
 };
 
 const reachText = (a: Agent) =>
   a.reach === 'wakes' && !can('can_wake_runners') ? 'Asleep, reads it at its next start' : REACH_LONG[a.reach];
+
+/** Skein cannot see whether a program without a worker is open, only when it last called. */
+function reachShort(a: Agent): string {
+  if (a.reach === 'waits') return a.lastSeen ? `seen ${formatTimeAgo(a.lastSeen)}` : 'not here yet';
+  return a.reach === 'awake' ? 'awake' : 'asleep';
+}
 
 const names = (list: Agent[]) =>
   list.map((a) => a.name).join(', ').replace(/, ([^,]*)$/, ' and $1');
@@ -340,7 +345,7 @@ function AgentButton({
       >
         <Strand runtime={a.runtime} reach={doing ? 'awake' : a.reach} />
         <span>{a.name}</span>
-        <span class="quiet">{doing || (talk?.state === 'ready' ? 'ready' : REACH_SHORT[a.reach])}</span>
+        <span class="quiet">{doing || (talk?.state === 'ready' ? 'ready' : reachShort(a))}</span>
       </button>
       <div id={id} popover="auto" ref={menu} class="menu menu-agent" aria-label={a.name}>
         <p class="menu-note">
