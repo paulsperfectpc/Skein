@@ -753,7 +753,7 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
             .db
             .list_scratch(Some(project))?
             .into_iter()
-            .filter(|f| f.kind == "file")
+            .filter(|f| f.kind == "file" && shown(&f.created_at))
             .map(|f| {
                 json!({
                     "filename": viewer_text(&f.filename),

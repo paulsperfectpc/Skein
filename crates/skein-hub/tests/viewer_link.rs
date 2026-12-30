@@ -35,6 +35,11 @@ impl Hub {
         let (status, answer) = self.owner("POST", &format!("/{project}/messages"), body).await;
         assert!(status.is_success(), "{answer}");
     }
+    async fn share(&self, project: &str, filename: &str) {
+        let path = format!("/{project}/scratch?filename={filename}");
+        let (status, answer) = self.owner("POST", &path, json!(filename)).await;
+        assert!(status.is_success(), "{answer}");
+    }
     async fn watch(&self, token: &str) -> (StatusCode, Value) {
         let url = format!("{}/api/v1/watch/snapshot", self.base);
         let res = self.http.get(url).header("X-Skein-Watch", token).send().await.unwrap();
@@ -78,9 +83,15 @@ async fn viewers_see_the_newest_chat_and_nothing_from_before() {
     let root = TestDir::new("viewer-window");
     let hub = hub(&root).await;
     hub.say("show", "said before the stream").await;
-    let on = hub.viewer("show", json!({"enabled": true, "delay_secs": 0})).await;
+    hub.share("show", "before.png").await;
+    let on = hub.viewer("show", json!({"enabled": true, "delay_secs": 0, "show_files": true})).await;
     let token = on["token"].as_str().unwrap().to_string();
     assert!(hub.texts(&token).await.is_empty(), "nothing from before the link was switched on");
+    hub.share("show", "during.png").await;
+    hub.viewer("show", json!({"show_work": false})).await; // New settings, so the answer is made again.
+    let (_, seen) = hub.watch(&token).await;
+    let files: Vec<_> = seen["files"].as_array().unwrap().iter().map(|f| f["filename"].as_str().unwrap()).collect();
+    assert_eq!(files, ["during.png"], "the same goes for files");
 
     for n in 0..130 {
         hub.say("show", &format!("message {n}")).await;
