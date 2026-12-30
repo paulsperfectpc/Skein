@@ -807,6 +807,14 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     Ok(())
 }
 
+/// Settings for Claude Code with nothing but Skein's hooks in them.
+pub(crate) fn only_our_claude_hooks() -> Value {
+    let bin = std::env::current_exe().map_or_else(|_| "skein".to_string(), |p| p.display().to_string());
+    let mut doc = json!({});
+    add_claude_hooks(&mut doc, &quote_if_spaces(&bin));
+    doc
+}
+
 /// Adds Skein's hooks next to the ones that are there, and replaces those of an earlier install.
 /// Returns false when there is a statusLine that is not from Skein.
 fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {

@@ -1029,6 +1029,8 @@ pub(crate) struct RunnerRuntime {
     live_pgids: Mutex<HashSet<u32>>,
     /// Where the key for this Hub is. The agents started here use the same one.
     hub_dir: PathBuf,
+    /// Since when it runs. What was signed before that may have been carried out already.
+    since: i64,
     /// Why the last check-in with the Hub failed. None: it worked.
     problem: std::sync::Mutex<Option<String>>,
 }
@@ -1037,6 +1039,7 @@ impl RunnerRuntime {
     fn new(cfg: Arc<RunnerConfig>, config_path: PathBuf, hub_dir: PathBuf, client: Arc<SkeinClient>) -> Arc<Self> {
         Arc::new(Self {
             hub_dir,
+            since: Utc::now().timestamp(),
             problem: std::sync::Mutex::new(Some("connecting".into())),
             slots: Semaphore::new(cfg.max_concurrent_wakes.max(1)),
             cfg,
@@ -1275,8 +1278,15 @@ fn edit_args(agent_family: &str, can_edit: bool, project_dir: &Path) -> Vec<Stri
 }
 
 /// Somebody else's words start Claude with these as well. What the person at this computer once allowed for themselves
-/// in their own Claude settings does not count for others: commands, the web and their MCP servers are not there at all.
-const CLAUDE_FOR_OTHERS: [&str; 3] = ["--tools=Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"];
+/// in their own Claude settings does not count for others: Claude leaves those settings out and reads nothing outside
+/// the project folder, and commands, the web and MCP servers are not there at all. Checked with Claude Code 2.1.358.
+fn claude_for_others(hub_dir: &Path) -> std::result::Result<Vec<String>, String> {
+    let settings = hub_dir.join("claude-for-others.json");
+    std::fs::write(&settings, crate::install::only_our_claude_hooks().to_string()).map_err(|e| format!("could not write {}: {e}", settings.display()))?;
+    let mut args = ["--restricted", "--tools=Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"].map(str::to_string).to_vec();
+    args.push(format!("--settings={}", settings.display()));
+    Ok(args)
+}
 
 /// Keys of the worker that no agent needs.
 const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
@@ -2088,7 +2098,7 @@ async fn spawn_warm_session(
             cmd.env_remove(name);
         }
         if agent_family == "claude" && !rt.asked_here(&key) {
-            cmd.args(CLAUDE_FOR_OTHERS);
+            cmd.args(claude_for_others(&rt.hub_dir)?);
         }
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
@@ -2569,7 +2579,7 @@ async fn run_oneshot_turn(
             cmd.env_remove(name);
         }
         if agent_family == "claude" && !rt.asked_here(key) {
-            cmd.args(CLAUDE_FOR_OTHERS);
+            cmd.args(claude_for_others(&rt.hub_dir).map_err(|e| (e, false))?);
         }
         // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
         // `skein runner allow-edits` still refuses self-escalation.
@@ -3326,6 +3336,9 @@ fn sanitize_nats_token(raw: &str) -> String {
 async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
     let wake = frame.wake;
     {
+        if frame.issued_at < rt.since {
+            return; // The Hub signs it anew at the next check-in, if it still waits.
+        }
         let mut guard = rt.seen_wakes.lock().await;
         if !guard.insert(wake.id.clone()) || !guard.insert(format!("nonce:{}", frame.nonce)) {
             return;

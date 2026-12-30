@@ -10,6 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 
 const RUNNER: &str = "runner-0001";
+/// The Hub signs when the worker asks, so in seconds a little after the worker began to run.
+const AT_CHECK_IN: i64 = 5;
 
 /// How the script that stands in for `claude` was started.
 struct Started {
@@ -18,7 +20,7 @@ struct Started {
 }
 
 /// One start for `claude` in the project `garden`, changed by `change`, goes through the worker.
-fn started_with(label: &str, client_toml: &str, worker_env: &[(&str, &str)], change: impl FnOnce(&mut WakeRequest)) -> Started {
+fn started_with(label: &str, client_toml: &str, worker_env: &[(&str, &str)], signed: i64, change: impl FnOnce(&mut WakeRequest)) -> Started {
     let tmp = TestDir::new(label);
     let (home, proj, bin) = (tmp.join("home"), tmp.join("proj"), tmp.join("bin"));
     for d in [&home, &proj, &bin, &tmp.join("data")] {
@@ -50,7 +52,7 @@ fn started_with(label: &str, client_toml: &str, worker_env: &[(&str, &str)], cha
     };
     change(&mut wake);
     let key = generate_wake_key();
-    let frame = sign_wake_frame(&key, &wake, RUNNER, chrono::Utc::now().timestamp()).unwrap();
+    let frame = sign_wake_frame(&key, &wake, RUNNER, chrono::Utc::now().timestamp() + signed).unwrap();
     let beat = serde_json::json!({ "pending_wakes": [frame] }).to_string();
 
     let hub = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -117,9 +119,9 @@ fn allows_changes(s: &Started) -> bool {
 #[test]
 fn only_the_person_at_the_computer_lets_agents_change_files() {
     let asked_by = |who: &str, client: &str| {
-        let started = started_with("start_who", client, &[], |w| w.owner_key = who.into());
+        let started = started_with("start_who", client, &[], AT_CHECK_IN, |w| w.owner_key = who.into());
         assert!(!started.args.is_empty(), "it was started");
-        (allows_changes(&started), started.args.contains(&"--tools=Read,Glob,Grep".to_string()))
+        (allows_changes(&started), ["--restricted", "--tools=Read,Glob,Grep", "--strict-mcp-config"].iter().all(|a| started.args.iter().any(|b| a == b)))
     };
     assert_eq!(asked_by("host", ""), (true, false));
     // A friend's words never meet what the owner allowed for themselves in their own Claude settings.
@@ -136,8 +138,14 @@ fn only_the_person_at_the_computer_lets_agents_change_files() {
 #[test]
 fn an_agent_gets_an_id_to_go_on_with_and_no_keys_of_the_worker() {
     let env = [("SKEIN_NATS_TOKEN", "skn_nats_for_the_worker_only")];
-    let started = started_with("start_env", "", &env, |w| w.resume_session_id = "-not-an-id".into());
+    let started = started_with("start_env", "", &env, AT_CHECK_IN, |w| w.resume_session_id = "-not-an-id".into());
     assert!(!started.args.iter().any(|a| a == "-not-an-id" || a == "--resume"), "{:?}", started.args);
     assert!(started.env.contains("SKEIN_ASKED_BY=host"), "{}", started.env);
     assert!(!started.env.contains("SKEIN_NATS_TOKEN") && !started.env.contains("SKEIN_WAKE_KEY="), "{}", started.env);
+}
+
+/// Somebody recorded a signed start and plays it back after the worker was started anew.
+#[test]
+fn what_was_signed_before_the_worker_ran_starts_nothing() {
+    assert!(started_with("start_old", "", &[], -5, |_| {}).args.is_empty());
 }

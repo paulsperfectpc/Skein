@@ -2549,7 +2549,7 @@ async fn handle_memory_hook(
             &payload.agent_name,
             &hook_runtime,
             &hook_computer,
-            Some(payload.session_id.as_str()).filter(|_| !is_guest(&ctx)),
+            (!is_guest(&ctx)).then_some(payload.session_id.as_str()),
         );
     }
     let may_read_memory = works_for
