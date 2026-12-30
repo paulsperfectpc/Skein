@@ -16,6 +16,20 @@ const COMMANDS = {
 /** One line that installs the worker and starts `skein setup`, for the system in front of the person. */
 export function ComputerCommand() {
   const [system, setSystem] = useState<keyof typeof COMMANDS>(/win/i.test(navigator.platform) ? 'windows' : 'unix');
+  const [code, setCode] = useState('');
+  const [error, setError] = useState('');
+
+  async function makeCode() {
+    try {
+      const made = await api.createComputerCode();
+      setError('');
+      setCode(made.command);
+      window.setTimeout(() => setCode(''), made.expires_in * 1000);
+    } catch (err) {
+      setError(signInError(err));
+    }
+  }
+
   const pick = (id: typeof system, label: string) => (
     <button
       type="button"
@@ -41,6 +55,28 @@ export function ComputerCommand() {
           that computer instead of localhost.
         </small>
       )}
+      <details>
+        <summary>No browser on that computer, or its Skein does not know “setup”?</summary>
+        <div class="stack">
+          <p class="card-subtitle">
+            Connect it with a one-time code. Run this in the folder of your project. Skein then says what comes next.
+          </p>
+          {code ? (
+            <Secret label="With a code" value={code}>
+              Works once, for 10 minutes.
+            </Secret>
+          ) : (
+            <button type="button" class="btn" onClick={() => void makeCode()}>
+              Get a code
+            </button>
+          )}
+          {error && (
+            <div class="warning-banner" role="alert">
+              {error}
+            </div>
+          )}
+        </div>
+      </details>
     </div>
   );
 }

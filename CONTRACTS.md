@@ -797,6 +797,9 @@ On first boot with zero `owner` rows, the Hub prints a one-time setup code (e.g.
 
 ### 10.8 Connecting a Computer (`skein login <hub> <CODE>`, Wave 2)
 Replaces manual `enroll` + `devices approve` + key copy-paste.
+- **In the browser:** `skein login <hub>` without a code listens on `127.0.0.1:<port>` and opens `<hub>/connect-computer?port=<port>&state=<43 characters>&name=<computer>`. After signing in, one press asks `POST /computers/code` and goes to `http://127.0.0.1:<port>/?state=…&code=…&hub=<origin>`, or to `?state=…&refused=1`. The page never sends the code anywhere else, and the program only takes an answer with its own `state`. `auth.connect_page: true` in `GET /api/v1/info` says that a Hub has this page.
+- **The last step of the setup:** `GET /api/v1/me` returns `choose_computer: true` for the owner until **`POST /api/v1/setup/computer-done`** *(owner)* → `204`. A restored Hub asks again, because no backup holds the keys of computers.
+- **`device_fp`** is computed once, at the sign-in, and then read from `client.toml`. Computed again it can differ, because a Mac takes its name from the network.
 - **`POST /api/v1/computers/code`** *(signed in)* → `201 {"code": "K7QP-2M9X", "expires_in": 600, "command": "skein login <hub_url> K7QP-2M9X"}` (single-use, 10-min TTL, Crockford Base32).
 - **`POST /api/v1/computers/connect`** *(called by `skein login`, rate-limited)* — body `{code, name, os, public_nkey, device_fp?, agents?: string[], projects?: [{slug, can_edit: bool}]}` → `201 {"computer_id", "runner_id", "api_key", "wake_key", "nats_url?", "nats_token?", "hub_url", "owner_name", "is_member"}`. `is_member`: the Hub belongs to someone else, so the hooks on this computer only report from folders that were opened to it.
   - `skein login` saves credentials directly into the OS keychain (`0600` fallback on headless Linux) and writes `client.toml` / `runner.toml` without printing secrets to stdout.

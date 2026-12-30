@@ -493,7 +493,10 @@ export function keepConnectRequest(): void {
   if (window.location.pathname !== '/connect-computer') return;
   const request = readConnectRequest(window.location.search);
   if (request) sessionStorage.setItem(CONNECT, JSON.stringify({ request, until: Date.now() + CONNECT_MS }));
-  window.history.replaceState({}, '', '/');
+  const url = new URL(window.location.href);
+  url.pathname = '/';
+  for (const used of ['port', 'state', 'name']) url.searchParams.delete(used);
+  window.history.replaceState({}, '', url);
 }
 
 export function connectRequest(): ConnectRequest | null {
