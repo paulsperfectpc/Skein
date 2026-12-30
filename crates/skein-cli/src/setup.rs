@@ -1,0 +1,1089 @@
+//! Guided setup (`skein setup [address]`) and non-interactive project discovery/allowlist commands
+//! (`skein runner find`, `skein runner add`) shared by the terminal and the tray window.
+//!
+//! Privacy and safety rules:
+//! - Folders are chosen strictly on this computer, never from the Hub.
+//! - The Hub learns only the names of ticked projects (when creating missing ones) and whether
+//!   agents may edit them. It never receives local paths, the search root, or unticked folders.
+//! - Every newly opened folder defaults to reading only (`can_edit = false`).
+//! - Running setup again is always safe: it shows what is open already and removes nothing unasked.
+//! - Woken agents and guests cannot run setup, find, or add.
+
+use anyhow::{bail, Context, Result};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::terminal;
+use serde::Serialize;
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use skein_core::config::{expand_tilde, hub_home_dir};
+
+use crate::client::{sanitize_slug, SkeinClient};
+use crate::discover::{self, clean_path, is_forbidden_project_root, path_key, DiscoveredProject};
+use crate::hubs;
+use crate::install::{self, InstallOptions};
+use crate::runner::{self, AllowedProjectConfig, RunnerConfig};
+use crate::service;
+
+#[derive(Debug, Default, Clone)]
+pub struct SetupOptions {
+    pub address: Option<String>,
+    pub code: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub projects: Vec<String>,
+    pub all: bool,
+    pub create_missing: bool,
+    pub login_only: bool,
+    pub no_worker: bool,
+    pub no_install: bool,
+    pub yes: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FoundProjectView {
+    pub name: String,
+    pub slug: String,
+    pub path: String,
+    pub marker: String,
+    pub already_open: bool,
+    pub open_slug: Option<String>,
+    pub hub_match: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FindProjectsReport {
+    pub root: String,
+    pub hub_url: String,
+    pub is_member: bool,
+    pub hub_projects: Vec<String>,
+    pub projects: Vec<FoundProjectView>,
+}
+
+/// Refuses guests from modifying local folder allowlists or running setup on a guest invite.
+fn refuse_for_guests(client: &SkeinClient) -> Result<()> {
+    if client.invite().is_some() {
+        bail!("guests cannot open folders on this computer. Sign in with your own account or pass a Hub address.");
+    }
+    Ok(())
+}
+
+/// Fetches project slugs from the active Hub (read-only). Never sends any local paths or folder names.
+async fn fetch_hub_project_slugs(client: &SkeinClient) -> Vec<String> {
+    if client.cfg.api_key.is_none() {
+        return Vec::new();
+    }
+    let fast_http = reqwest::Client::builder()
+        .user_agent(crate::client::USER_AGENT)
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap_or_default();
+    let fast = SkeinClient {
+        cfg: client.cfg.clone(),
+        http: fast_http,
+    };
+    let Ok(res) = fast.get_json("/api/v1/projects").await else {
+        return Vec::new();
+    };
+    res["projects"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["slug"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Matches discovered folders against already-open folders in `runner.toml` and existing Hub projects
+/// (by slug/name only). Disambiguates duplicate slugs across discovered folders using parent names.
+pub fn match_discovered_projects(
+    discovered: &[DiscoveredProject],
+    existing_open: &BTreeMap<String, AllowedProjectConfig>,
+    hub_slugs: &[String],
+) -> Vec<FoundProjectView> {
+    let mut open_by_path: HashMap<String, String> = HashMap::new();
+    for (slug, entry) in existing_open {
+        open_by_path.insert(path_key(&expand_tilde(&entry.path)), slug.clone());
+    }
+
+    let hub_by_norm: HashMap<String, String> = hub_slugs
+        .iter()
+        .filter(|s| s.as_str() != "default")
+        .map(|s| (sanitize_slug(s), s.clone()))
+        .collect();
+
+    // Count duplicate default slugs among not-yet-open projects so we can disambiguate cleanly.
+    let mut slug_counts: HashMap<String, usize> = HashMap::new();
+    for p in discovered {
+        if !open_by_path.contains_key(&path_key(Path::new(&p.path))) {
+            *slug_counts.entry(p.slug.clone()).or_insert(0) += 1;
+        }
+    }
+
+    let mut used_slugs: HashSet<String> = existing_open.keys().cloned().collect();
+    let mut out = Vec::with_capacity(discovered.len());
+
+    for p in discovered {
+        let pkey = path_key(Path::new(&p.path));
+        if let Some(existing_slug) = open_by_path.get(&pkey) {
+            let hub_match = hub_by_norm.get(&sanitize_slug(existing_slug)).cloned();
+            out.push(FoundProjectView {
+                name: p.name.clone(),
+                slug: existing_slug.clone(),
+                path: p.path.clone(),
+                marker: p.marker.clone(),
+                already_open: true,
+                open_slug: Some(existing_slug.clone()),
+                hub_match,
+            });
+            continue;
+        }
+
+        let hub_match = hub_by_norm.get(&p.slug).cloned();
+        let mut slug = hub_match.clone().unwrap_or_else(|| p.slug.clone());
+
+        if slug_counts.get(&p.slug).copied().unwrap_or(0) > 1 || used_slugs.contains(&slug) {
+            if let Some(parent_name) = Path::new(&p.path)
+                .parent()
+                .and_then(|par| par.file_name())
+                .map(|n| sanitize_slug(&n.to_string_lossy()))
+                .filter(|s| !s.is_empty() && s != "default")
+            {
+                let combined = sanitize_slug(&format!("{parent_name}-{}", p.slug));
+                if !used_slugs.contains(&combined) {
+                    slug = combined;
+                }
+            }
+            if used_slugs.contains(&slug) {
+                let base = slug.clone();
+                let mut n = 2usize;
+                while used_slugs.contains(&format!("{base}-{n}")) {
+                    n += 1;
+                }
+                slug = format!("{base}-{n}");
+            }
+        }
+        used_slugs.insert(slug.clone());
+
+        out.push(FoundProjectView {
+            name: p.name.clone(),
+            slug,
+            path: p.path.clone(),
+            marker: p.marker.clone(),
+            already_open: false,
+            open_slug: None,
+            hub_match,
+        });
+    }
+    out
+}
+
+/// Inserts ticked `(slug, path)` entries into `runner.toml` with `can_edit = false` (reading only)
+/// unless the exact same `(slug, path)` already had `can_edit = true`. Never removes existing entries.
+pub fn apply_allowed_projects(
+    config_path: &Path,
+    client: &SkeinClient,
+    entries: &[(String, PathBuf)],
+    home: Option<&Path>,
+) -> Result<Vec<(String, PathBuf)>> {
+    for (slug, dir) in entries {
+        if slug.trim().is_empty() {
+            bail!("project name cannot be empty");
+        }
+        if !dir.is_dir() {
+            bail!("folder does not exist: {}", dir.display());
+        }
+        if is_forbidden_project_root(dir, home) {
+            bail!(
+                "cannot open {} as a project (choose a project folder inside it instead)",
+                dir.display()
+            );
+        }
+    }
+
+    let mut cfg = if config_path.exists() {
+        runner::load_runner_config(config_path).unwrap_or_default()
+    } else {
+        RunnerConfig {
+            hub_url: client.cfg.hub_url.clone(),
+            nats_url: client.cfg.nats_url.clone(),
+            ..RunnerConfig::default()
+        }
+    };
+
+    let detected_agents = runner::detect_installed_agents();
+    let mut added = Vec::new();
+    for (slug, dir) in entries {
+        let clean = clean_path(&dir.canonicalize().unwrap_or_else(|_| dir.clone()));
+        let dir_s = clean.display().to_string();
+        let existing_same = cfg
+            .projects
+            .get(slug)
+            .is_some_and(|p| path_key(Path::new(&p.path)) == path_key(&clean));
+        let can_edit = cfg
+            .projects
+            .get(slug)
+            .is_some_and(|p| p.can_edit && path_key(Path::new(&p.path)) == path_key(&clean));
+        let allowed_agents = cfg
+            .projects
+            .get(slug)
+            .filter(|_| existing_same)
+            .map(|p| p.allowed_agents.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| detected_agents.clone());
+
+        cfg.projects.insert(
+            slug.clone(),
+            AllowedProjectConfig {
+                path: dir_s,
+                allowed_agents,
+                can_edit,
+            },
+        );
+        added.push((slug.clone(), clean));
+    }
+
+    runner::save_runner_config(config_path, &cfg)?;
+    Ok(added)
+}
+
+/// Creates missing ticked projects on the Hub (`POST /api/v1/projects`).
+/// Sends ONLY `slug` and display `name` — NEVER any local folder path.
+async fn create_missing_projects_on_hub(
+    client: &SkeinClient,
+    items: &[(String, String)], // (slug, display_name)
+) -> Vec<(String, Result<()>)> {
+    let mut results = Vec::with_capacity(items.len());
+    for (slug, display_name) in items {
+        let name = if display_name.trim().is_empty() {
+            slug.clone()
+        } else {
+            display_name.clone()
+        };
+        let res = client
+            .post_json(
+                "/api/v1/projects",
+                &json!({ "slug": slug, "name": name }),
+            )
+            .await
+            .map(|_| ());
+        results.push((slug.clone(), res));
+    }
+    results
+}
+
+/// `skein runner find [folder] [--json]` — non-interactive discovery + Hub/allowlist matching.
+pub async fn run_runner_find(folder: Option<PathBuf>, json_out: bool) -> Result<()> {
+    runner::refuse_for_woken_agents()?;
+    let client = SkeinClient::load();
+    refuse_for_guests(&client)?;
+
+    let raw_dir = folder
+        .map(|p| expand_tilde(&p.to_string_lossy()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    if !raw_dir.is_dir() {
+        bail!("folder does not exist: {}", raw_dir.display());
+    }
+    let root = clean_path(&raw_dir.canonicalize().unwrap_or(raw_dir));
+
+    let discovered = discover::find_projects(&root);
+    let rcfg_path = runner::default_runner_config_path();
+    let existing_open = runner::load_runner_config(&rcfg_path)
+        .map(|c| c.projects)
+        .unwrap_or_default();
+    let hub_projects = fetch_hub_project_slugs(&client).await;
+    let projects = match_discovered_projects(&discovered, &existing_open, &hub_projects);
+
+    if json_out {
+        let report = FindProjectsReport {
+            root: root.display().to_string(),
+            hub_url: client.cfg.hub_url.clone(),
+            is_member: client.cfg.is_member,
+            hub_projects,
+            projects,
+        };
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+
+    if projects.is_empty() {
+        println!("No projects found under {} (searched 3 levels deep).", root.display());
+        return Ok(());
+    }
+    println!("Found {} project(s) under {}:", projects.len(), root.display());
+    for p in &projects {
+        let status = if p.already_open {
+            format!("already open as `{}`", p.open_slug.as_deref().unwrap_or(&p.slug))
+        } else if let Some(ref m) = p.hub_match {
+            format!("matches Hub project `{m}`")
+        } else {
+            "not on Hub yet".to_string()
+        };
+        println!("  - {} ({}) -> {} [{}]", p.slug, p.marker, p.path, status);
+    }
+    Ok(())
+}
+
+/// Parses a `slug=path` entry passed to `skein runner add --entry ...`.
+pub fn parse_add_entry(raw: &str) -> Result<(String, PathBuf)> {
+    let Some((left, right)) = raw.split_once('=') else {
+        bail!("expected `project=path`, got `{raw}`");
+    };
+    let slug = sanitize_slug(left.trim());
+    let path_str = right.trim();
+    if slug.is_empty() || path_str.is_empty() {
+        bail!("expected `project=path`, got `{raw}`");
+    }
+    Ok((slug, expand_tilde(path_str)))
+}
+
+/// `skein runner add` — allows one or more local folders (reading only) without interactive prompts.
+/// Used by both scripts/tests and `skein-tray`'s "Add projects" dialog.
+pub async fn run_runner_add(
+    raw_entries: Vec<String>,
+    project: Option<String>,
+    path: Option<PathBuf>,
+    create_missing: bool,
+    start_worker: bool,
+) -> Result<()> {
+    runner::refuse_for_woken_agents()?;
+    let client = SkeinClient::load();
+    refuse_for_guests(&client)?;
+
+    let mut pairs: Vec<(String, PathBuf)> = Vec::new();
+    for raw in &raw_entries {
+        pairs.push(parse_add_entry(raw)?);
+    }
+    if let Some(p) = path {
+        let dir = expand_tilde(&p.to_string_lossy());
+        let slug = project.unwrap_or_else(|| {
+            dir.file_name()
+                .map(|n| sanitize_slug(&n.to_string_lossy()))
+                .unwrap_or_else(|| "project".to_string())
+        });
+        pairs.push((sanitize_slug(&slug), dir));
+    }
+    if pairs.is_empty() {
+        bail!("pass at least one `--entry project=path` or `--path <folder>`");
+    }
+
+    let home = dirs::home_dir();
+    if create_missing && !client.cfg.is_member && client.cfg.api_key.is_some() {
+        let existing_hub: HashSet<String> = fetch_hub_project_slugs(&client)
+            .await
+            .into_iter()
+            .map(|s| sanitize_slug(&s))
+            .collect();
+        let to_create: Vec<(String, String)> = pairs
+            .iter()
+            .filter(|(slug, _)| !existing_hub.contains(&sanitize_slug(slug)))
+            .map(|(slug, dir)| {
+                let display = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slug.clone());
+                (slug.clone(), display)
+            })
+            .collect();
+        for (slug, res) in create_missing_projects_on_hub(&client, &to_create).await {
+            if let Err(e) = res {
+                eprintln!("Note: could not create `{slug}` on Hub ({e:#}); folder still allowed locally.");
+            }
+        }
+    }
+
+    let rcfg_path = runner::default_runner_config_path();
+    let added = apply_allowed_projects(&rcfg_path, &client, &pairs, home.as_deref())?;
+    for (slug, dir) in &added {
+        println!("Opened `{slug}` -> {} (read only)", dir.display());
+    }
+
+    if start_worker {
+        service::turn_on()?;
+    } else if service::is_on() {
+        // Reload runner with new folders if idle; never kill a working agent.
+        let _ = service::restart_if_on(false);
+    }
+    Ok(())
+}
+
+/// Normalizes a typed Hub address the same way as `browser_login` (`localhost`/`.local`/IP -> `http://`,
+/// otherwise `https://`) so `hubs::is_known` recognizes an address typed without a scheme.
+fn normalize_hub_address(typed: &str) -> String {
+    let typed = typed.trim().trim_end_matches('/');
+    if typed.contains("://") {
+        return typed.to_string();
+    }
+    let host = typed.split([':', '/']).next().unwrap_or_default();
+    let at_home = host == "localhost"
+        || host.ends_with(".local")
+        || host.parse::<std::net::Ipv4Addr>().is_ok();
+    format!("{}://{typed}", if at_home { "http" } else { "https" })
+}
+
+/// Ensures this computer is connected to the target Hub (or active Hub if `address` is omitted).
+/// Uses T80's `browser_login::sign_in` when no one-time code was given, and skips sign-in cleanly
+/// if this computer is already connected to the target Hub.
+async fn ensure_signed_in(opts: &SetupOptions) -> Result<()> {
+    let known_hubs = hubs::list();
+
+    if let Some(ref addr) = opts.address {
+        let trimmed = addr.trim();
+        if !trimmed.is_empty() {
+            let normalized = normalize_hub_address(trimmed);
+            if hubs::is_known(&normalized) || hubs::is_known(trimmed) {
+                let target = if hubs::is_known(&normalized) {
+                    normalized.as_str()
+                } else {
+                    trimmed
+                };
+                let active_matches = known_hubs.iter().any(|h| {
+                    h.active
+                        && h.url
+                            .trim_end_matches('/')
+                            .eq_ignore_ascii_case(target.trim_end_matches('/'))
+                });
+                if !active_matches {
+                    hubs::use_hub(target, false)?;
+                }
+                println!("Already connected to {target}.");
+                return Ok(());
+            }
+            if let Some(ref code) = opts.code {
+                crate::run_computer_login(&normalized, code, None, None).await?;
+                return Ok(());
+            }
+            let (hub_url, code) = crate::browser_login::sign_in(Some(trimmed)).await?;
+            crate::run_computer_login(&hub_url, &code, None, None).await?;
+            return Ok(());
+        }
+    }
+
+    // No explicit address passed: if already connected to an active non-guest Hub, keep using it!
+    if !opts.login_only {
+        if let Some(active) = known_hubs.iter().find(|h| h.active && !h.guest) {
+            println!(
+                "Using Hub: {} ({} project{} already open).",
+                active.url,
+                active.folders.len(),
+                if active.folders.len() == 1 { "" } else { "s" }
+            );
+            return Ok(());
+        }
+    }
+
+    // Not connected to any non-guest Hub yet (or explicitly asked to connect via `--login-only`).
+    if opts.code.is_some() {
+        bail!("pass the Hub address together with `--code`, for example: skein setup <address> --code <CODE>");
+    }
+    if !opts.login_only && io::stdin().is_terminal() {
+        println!("This computer is not connected to a Hub yet.");
+        println!("  1) A Hub of your Skein account (opens browser)");
+        println!("  2) A Hub of your own (enter its address)");
+        loop {
+            let choice = prompt_line("Choose 1 or 2 [1]: ")?;
+            match choice.as_str() {
+                "" | "1" => {
+                    let (hub_url, code) = crate::browser_login::sign_in(None).await?;
+                    crate::run_computer_login(&hub_url, &code, None, None).await?;
+                    return Ok(());
+                }
+                "2" => {
+                    let addr = prompt_line("Hub address (for example http://localhost:8787): ")?;
+                    if addr.is_empty() {
+                        bail!("cancelled: no Hub address entered");
+                    }
+                    let (hub_url, code) = crate::browser_login::sign_in(Some(&addr)).await?;
+                    crate::run_computer_login(&hub_url, &code, None, None).await?;
+                    return Ok(());
+                }
+                _ => println!("Please enter 1 or 2."),
+            }
+        }
+    }
+    let (hub_url, code) = crate::browser_login::sign_in(None).await?;
+    crate::run_computer_login(&hub_url, &code, None, None).await?;
+    Ok(())
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+fn prompt_yes_no(prompt: &str, default_yes: bool) -> Result<bool> {
+    if !io::stdin().is_terminal() {
+        return Ok(default_yes);
+    }
+    let suffix = if default_yes { "[Y/n]" } else { "[y/N]" };
+    let ans = prompt_line(&format!("{prompt} {suffix}: "))?.to_ascii_lowercase();
+    if ans.is_empty() {
+        Ok(default_yes)
+    } else {
+        Ok(ans.starts_with('y'))
+    }
+}
+
+/// Interactive folder picker: suggests common project roots that exist on this computer,
+/// plus the current working directory, and lets the user pick one or type any folder path.
+fn choose_search_folder(home: Option<&Path>) -> Result<Option<PathBuf>> {
+    let mut suggestions = discover::suggest_project_roots(home);
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_clean = clean_path(&cwd);
+        if !suggestions.iter().any(|p| path_key(p) == path_key(&cwd_clean)) {
+            suggestions.push(cwd_clean);
+        }
+    }
+
+    println!("\nWhere do your project folders live?");
+    for (idx, dir) in suggestions.iter().enumerate() {
+        println!("  {}) {}", idx + 1, dir.display());
+    }
+    println!("  0) Skip adding folders for now");
+
+    loop {
+        let raw = prompt_line("Choose a number or type a folder path [1]: ")?;
+        if raw.is_empty() {
+            return Ok(suggestions.first().cloned());
+        }
+        if raw == "0" || raw.eq_ignore_ascii_case("skip") || raw.eq_ignore_ascii_case("none") {
+            return Ok(None);
+        }
+        if let Ok(n) = raw.parse::<usize>() {
+            if n >= 1 && n <= suggestions.len() {
+                return Ok(Some(suggestions[n - 1].clone()));
+            }
+            println!("Please choose a number between 0 and {}, or type a folder path.", suggestions.len());
+            continue;
+        }
+        let expanded = expand_tilde(&raw);
+        if expanded.is_dir() {
+            return Ok(Some(clean_path(&expanded)));
+        }
+        println!("Folder not found: {}. Try again or enter 0 to skip.", expanded.display());
+    }
+}
+
+/// Parses a plain text selection like `1,3-4`, `all`, `none`, or empty into 0-based indices.
+pub fn parse_selection_input(input: &str, selectable_count: usize) -> Result<Vec<usize>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+        return Ok(Vec::new());
+    }
+    if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return Ok((0..selectable_count).collect());
+    }
+    let mut chosen = Vec::new();
+    let mut seen = HashSet::new();
+    for part in trimmed.split([',', ' ']).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let start: usize = a.trim().parse().context("invalid range start")?;
+            let end: usize = b.trim().parse().context("invalid range end")?;
+            if start == 0 || end == 0 || start > end || end > selectable_count {
+                bail!("range `{part}` is outside 1..={selectable_count}");
+            }
+            for n in start..=end {
+                if seen.insert(n - 1) {
+                    chosen.push(n - 1);
+                }
+            }
+        } else {
+            let n: usize = part.parse().with_context(|| format!("invalid number `{part}`"))?;
+            if n == 0 || n > selectable_count {
+                bail!("number `{n}` is outside 1..={selectable_count}");
+            }
+            if seen.insert(n - 1) {
+                chosen.push(n - 1);
+            }
+        }
+    }
+    Ok(chosen)
+}
+
+/// Interactive checkbox picker (`↑`/`↓`, `Space` to tick, `a` toggle all, `Enter` confirm, `Esc` cancel).
+/// Automatically falls back to numbered text selection when stdout/stdin is not a TTY or raw mode fails.
+fn pick_projects_interactive(items: &[FoundProjectView]) -> Result<Vec<usize>> {
+    let selectable: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| !p.already_open)
+        .map(|(i, _)| i)
+        .collect();
+
+    if selectable.is_empty() {
+        println!("Every project found here is already open to this Hub.");
+        return Ok(Vec::new());
+    }
+
+    if io::stdin().is_terminal() && io::stdout().is_terminal() {
+        if let Ok(picked) = run_crossterm_checklist(items, &selectable) {
+            return Ok(picked);
+        }
+    }
+
+    // Fallback: numbered text prompt (works over dumb SSH, redirected stdin, and tests).
+    println!("\nProjects found (all open as read only by default):");
+    for (idx, &item_i) in selectable.iter().enumerate() {
+        let p = &items[item_i];
+        let tag = match &p.hub_match {
+            Some(m) => format!("matches Hub project `{m}`"),
+            None => "new on Hub".to_string(),
+        };
+        println!("  {}) {} ({}) — {} [{}]", idx + 1, p.slug, p.marker, p.path, tag);
+    }
+    let already = items.len() - selectable.len();
+    if already > 0 {
+        println!("  ({already} already open — kept as-is)");
+    }
+    loop {
+        let raw = prompt_line("Pick numbers (e.g. 1,3), 'all', or Enter to skip: ")?;
+        match parse_selection_input(&raw, selectable.len()) {
+            Ok(rel) => return Ok(rel.into_iter().map(|r| selectable[r]).collect()),
+            Err(e) => println!("{e}. Try again."),
+        }
+    }
+}
+
+fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> Result<Vec<usize>> {
+    let mut checked = vec![false; selectable.len()];
+    let mut cursor = 0usize;
+
+    terminal::enable_raw_mode()?;
+    let res = (|| -> Result<Vec<usize>> {
+        let mut stdout = io::stdout();
+        let mut drawn_lines = 0usize;
+
+        loop {
+            if drawn_lines > 0 {
+                write!(stdout, "\x1b[{drawn_lines}A\r\x1b[J")?;
+            }
+            let mut lines = 0usize;
+            write!(
+                stdout,
+                "Tick the projects this Hub may use (Up/Down move, Space tick, a all, Enter confirm, Esc skip):\r\n"
+            )?;
+            lines += 1;
+
+            for (pos, &item_i) in selectable.iter().enumerate() {
+                let p = &items[item_i];
+                let arrow = if pos == cursor { ">" } else { " " };
+                let box_ch = if checked[pos] { "x" } else { " " };
+                let tag = match &p.hub_match {
+                    Some(m) => format!("on Hub: {m}"),
+                    None => "new on Hub".to_string(),
+                };
+                write!(
+                    stdout,
+                    " {arrow} [{box_ch}] {} ({}, {tag}) — {}\r\n",
+                    p.slug, p.marker, p.path
+                )?;
+                lines += 1;
+            }
+            let already = items.len() - selectable.len();
+            if already > 0 {
+                write!(stdout, "     ({already} already open — kept unchanged)\r\n")?;
+                lines += 1;
+            }
+            stdout.flush()?;
+            drawn_lines = lines;
+
+            if let Event::Key(key) = event::read()? {
+                if key.kind != KeyEventKind::Press {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        cursor = cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if cursor + 1 < selectable.len() {
+                            cursor += 1;
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        checked[cursor] = !checked[cursor];
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        let any_unchecked = checked.iter().any(|c| !*c);
+                        checked.fill(any_unchecked);
+                    }
+                    KeyCode::Enter => {
+                        let picked: Vec<usize> = selectable
+                            .iter()
+                            .enumerate()
+                            .filter(|(pos, _)| checked[*pos])
+                            .map(|(_, &item_i)| item_i)
+                            .collect();
+                        return Ok(picked);
+                    }
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        return Ok(Vec::new());
+                    }
+                    KeyCode::Char('c')
+                        if key
+                            .modifiers
+                            .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                    {
+                        return Ok(Vec::new());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })();
+    let _ = terminal::disable_raw_mode();
+    println!();
+    res
+}
+
+/// Guided setup (`skein setup [address]`):
+/// 1. Sign in (or keep current Hub if already signed in)
+/// 2. Pick a folder and find projects (name-only, 3 levels deep, no symlinks)
+/// 3. Tick projects, match with Hub by name, offer to create missing ones
+/// 4. Open ticked folders (reading only, never removing existing ones)
+/// 5. Turn the background worker on
+/// 6. Run `skein install` (asks before connecting AI tools)
+pub async fn run_setup(opts: SetupOptions) -> Result<()> {
+    runner::refuse_for_woken_agents()?;
+
+    // Step 1: Ensure signed in to a Hub
+    ensure_signed_in(&opts).await?;
+    if opts.login_only {
+        return Ok(());
+    }
+
+    let client = SkeinClient::load();
+    refuse_for_guests(&client)?;
+
+    // Show what is already open so re-running setup is always clear and safe.
+    let rcfg_path = hub_home_dir().join("runner.toml");
+    let existing_open = runner::load_runner_config(&rcfg_path)
+        .map(|c| c.projects)
+        .unwrap_or_default();
+    if !existing_open.is_empty() {
+        println!("\nAlready open to {}:", client.cfg.hub_url);
+        for (slug, entry) in &existing_open {
+            println!(
+                "  - {} -> {} ({})",
+                slug,
+                entry.path,
+                if entry.can_edit {
+                    "agents may change files"
+                } else {
+                    "read only"
+                }
+            );
+        }
+    }
+
+    // Step 2 & 3: Choose folder -> find projects -> tick -> match/create -> allow
+    let home = dirs::home_dir();
+    let search_folder = if let Some(ref f) = opts.folder {
+        let exp = expand_tilde(&f.to_string_lossy());
+        if !exp.is_dir() {
+            bail!("folder does not exist: {}", exp.display());
+        }
+        Some(clean_path(&exp))
+    } else if io::stdin().is_terminal() {
+        choose_search_folder(home.as_deref())?
+    } else {
+        None
+    };
+
+    let mut newly_opened = 0usize;
+    if let Some(root) = search_folder {
+        let discovered = discover::find_projects(&root);
+        let hub_slugs = fetch_hub_project_slugs(&client).await;
+        let views = match_discovered_projects(&discovered, &existing_open, &hub_slugs);
+
+        if views.is_empty() {
+            println!(
+                "No project folders were found under {} (looked 3 levels deep for .git, package.json, Cargo.toml, pyproject.toml, go.mod, *.sln, etc.).",
+                root.display()
+            );
+        } else {
+            let picked_indices: Vec<usize> = if opts.all {
+                views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| !p.already_open)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else if !opts.projects.is_empty() {
+                let wanted: HashSet<String> = opts.projects.iter().map(|s| sanitize_slug(s)).collect();
+                views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        !p.already_open
+                            && (wanted.contains(&sanitize_slug(&p.slug))
+                                || wanted.contains(&sanitize_slug(&p.name)))
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                pick_projects_interactive(&views)?
+            };
+
+            let picked: Vec<&FoundProjectView> = picked_indices.iter().map(|&i| &views[i]).collect();
+            if !picked.is_empty() {
+                // Offer to create any ticked projects that do not exist on the Hub yet,
+                // BEFORE opening the folders locally.
+                let existing_hub_norm: HashSet<String> =
+                    hub_slugs.iter().map(|s| sanitize_slug(s)).collect();
+                let missing: Vec<(String, String)> = picked
+                    .iter()
+                    .filter(|p| {
+                        p.hub_match.is_none()
+                            && !existing_hub_norm.contains(&sanitize_slug(&p.slug))
+                    })
+                    .map(|p| (p.slug.clone(), p.name.clone()))
+                    .collect();
+
+                if !missing.is_empty() {
+                    if client.cfg.is_member {
+                        let names: Vec<&str> = missing.iter().map(|(s, _)| s.as_str()).collect();
+                        println!(
+                            "Note: this Hub belongs to someone else, so projects cannot be created from here ({}). Ask the Hub owner to add them.",
+                            names.join(", ")
+                        );
+                    } else if client.cfg.api_key.is_some() {
+                        let names: Vec<&str> = missing.iter().map(|(s, _)| s.as_str()).collect();
+                        let should_create = opts.create_missing
+                            || opts.yes
+                            || prompt_yes_no(
+                                &format!(
+                                    "Create {} missing project(s) on the Hub ({})?",
+                                    missing.len(),
+                                    names.join(", ")
+                                ),
+                                true,
+                            )?;
+                        if should_create {
+                            for (slug, res) in create_missing_projects_on_hub(&client, &missing).await {
+                                match res {
+                                    Ok(()) => println!("  Created project `{slug}` on Hub."),
+                                    Err(e) => eprintln!("  Could not create `{slug}` on Hub: {e:#}"),
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let pairs: Vec<(String, PathBuf)> = picked
+                    .iter()
+                    .map(|p| (p.slug.clone(), PathBuf::from(&p.path)))
+                    .collect();
+                let added = apply_allowed_projects(&rcfg_path, &client, &pairs, home.as_deref())?;
+                newly_opened = added.len();
+                for (slug, dir) in &added {
+                    println!("  Opened `{slug}` -> {} (read only)", dir.display());
+                }
+                println!(
+                    "Woken agents can read these folders, not change files. Allow edits later with: `skein runner allow-edits <project>`"
+                );
+            }
+        }
+    }
+
+    // Step 4: Background worker on
+    if !opts.no_worker {
+        println!();
+        if service::is_on() {
+            if newly_opened > 0 {
+                match service::restart_if_on(false) {
+                    Ok(()) => println!("Background worker reloaded with the new projects."),
+                    Err(e) => println!("Background worker is already on (reload skipped while busy: {e:#})."),
+                }
+            } else {
+                println!("Background worker is already on.");
+            }
+        } else {
+            match service::turn_on() {
+                Ok(()) => println!("Background worker is on (and starts at every login)."),
+                Err(e) => eprintln!("Could not start the background worker automatically: {e:#}\nRun `skein runner on` or `skein runner start` manually."),
+            }
+        }
+    }
+
+    // Step 5: Connect installed AI tools (still asks before changing anything!)
+    if !opts.no_install {
+        println!();
+        install::run_install(InstallOptions {
+            yes: opts.yes,
+            ..InstallOptions::default()
+        })?;
+    }
+
+    let final_count = runner::load_runner_config(&rcfg_path)
+        .map(|c| c.projects.len())
+        .unwrap_or(0);
+    println!(
+        "\nSetup finished for {} ({} project{} open, reading only by default).",
+        client.cfg.hub_url,
+        final_count,
+        if final_count == 1 { "" } else { "s" }
+    );
+    println!("Open {} in your browser to send a message and test waking an agent.", client.cfg.hub_url);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skein_core::config::ClientConfig;
+    use skein_core::test_dir::TestDir;
+
+    #[test]
+    fn match_discovered_marks_already_open_matches_hub_and_disambiguates_dupes() {
+        let tmp = TestDir::new("setup_match");
+        let p_open = tmp.join("work/garden");
+        let p_api_1 = tmp.join("work/api");
+        let p_api_2 = tmp.join("personal/api");
+        let p_web = tmp.join("work/WebApp");
+        for p in [&p_open, &p_api_1, &p_api_2, &p_web] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+
+        let mut existing = BTreeMap::new();
+        existing.insert(
+            "my-garden".to_string(),
+            AllowedProjectConfig {
+                path: p_open.display().to_string(),
+                allowed_agents: vec!["claude".into()],
+                can_edit: true,
+            },
+        );
+
+        let discovered = vec![
+            DiscoveredProject {
+                name: "garden".into(),
+                slug: "garden".into(),
+                path: p_open.display().to_string(),
+                marker: ".git".into(),
+            },
+            DiscoveredProject {
+                name: "api".into(),
+                slug: "api".into(),
+                path: p_api_1.display().to_string(),
+                marker: "Cargo.toml".into(),
+            },
+            DiscoveredProject {
+                name: "api".into(),
+                slug: "api".into(),
+                path: p_api_2.display().to_string(),
+                marker: "go.mod".into(),
+            },
+            DiscoveredProject {
+                name: "WebApp".into(),
+                slug: "webapp".into(),
+                path: p_web.display().to_string(),
+                marker: "package.json".into(),
+            },
+        ];
+
+        let hub_slugs = vec!["default".into(), "my-garden".into(), "webapp".into()];
+        let views = match_discovered_projects(&discovered, &existing, &hub_slugs);
+
+        assert!(views[0].already_open);
+        assert_eq!(views[0].open_slug.as_deref(), Some("my-garden"));
+        assert_eq!(views[0].hub_match.as_deref(), Some("my-garden"));
+
+        assert!(!views[1].already_open);
+        assert_eq!(views[1].slug, "work-api");
+        assert_eq!(views[1].hub_match, None);
+
+        assert!(!views[2].already_open);
+        assert_eq!(views[2].slug, "personal-api");
+        assert_eq!(views[2].hub_match, None);
+
+        assert!(!views[3].already_open);
+        assert_eq!(views[3].slug, "webapp");
+        assert_eq!(views[3].hub_match.as_deref(), Some("webapp"));
+    }
+
+    #[test]
+    fn apply_allowed_projects_defaults_read_only_preserves_existing_and_refuses_home_root() {
+        let tmp = TestDir::new("setup_apply");
+        let fake_home = tmp.join("home");
+        let proj1 = fake_home.join("Projects/alpha");
+        let proj2 = fake_home.join("Projects/beta");
+        std::fs::create_dir_all(&proj1).unwrap();
+        std::fs::create_dir_all(&proj2).unwrap();
+
+        let rcfg_path = tmp.join("runner.toml");
+        let mut init_cfg = RunnerConfig::default();
+        init_cfg.projects.insert(
+            "alpha".into(),
+            AllowedProjectConfig {
+                path: clean_path(&proj1.canonicalize().unwrap()).display().to_string(),
+                allowed_agents: vec!["claude".into()],
+                can_edit: true,
+            },
+        );
+        runner::save_runner_config(&rcfg_path, &init_cfg).unwrap();
+
+        let client = SkeinClient::from_config(ClientConfig::default());
+
+        // Home folder itself must be rejected
+        assert!(apply_allowed_projects(
+            &rcfg_path,
+            &client,
+            &[("home".into(), fake_home.clone())],
+            Some(&fake_home)
+        )
+        .is_err());
+
+        // Adding beta keeps alpha untouched (including its can_edit = true) and opens beta as read only!
+        apply_allowed_projects(
+            &rcfg_path,
+            &client,
+            &[("beta".into(), proj2.clone())],
+            Some(&fake_home),
+        )
+        .unwrap();
+
+        let saved = runner::load_runner_config(&rcfg_path).unwrap();
+        assert_eq!(saved.projects.len(), 2);
+        assert!(saved.projects["alpha"].can_edit, "existing project must stay editable");
+        assert!(!saved.projects["beta"].can_edit, "new project must default to read only");
+    }
+
+    #[test]
+    fn parse_selection_input_handles_numbers_ranges_all_and_empty() {
+        assert_eq!(parse_selection_input("", 4).unwrap(), Vec::<usize>::new());
+        assert_eq!(parse_selection_input("none", 4).unwrap(), Vec::<usize>::new());
+        assert_eq!(parse_selection_input("all", 3).unwrap(), vec![0, 1, 2]);
+        assert_eq!(parse_selection_input("1,3", 4).unwrap(), vec![0, 2]);
+        assert_eq!(parse_selection_input("2-4", 4).unwrap(), vec![1, 2, 3]);
+        assert!(parse_selection_input("5", 4).is_err());
+        assert!(parse_selection_input("3-2", 4).is_err());
+    }
+
+    #[test]
+    fn parse_add_entry_handles_windows_and_unix_paths() {
+        let (s1, p1) = parse_add_entry(r"my-app=C:\Users\Alex\Projects\My App").unwrap();
+        assert_eq!(s1, "my-app");
+        assert_eq!(p1, PathBuf::from(r"C:\Users\Alex\Projects\My App"));
+
+        let (s2, p2) = parse_add_entry("api=/home/alex/code/api").unwrap();
+        assert_eq!(s2, "api");
+        assert_eq!(p2, PathBuf::from("/home/alex/code/api"));
+
+        assert!(parse_add_entry("no-equals-sign").is_err());
+    }
+
+    #[test]
+    fn guests_are_refused() {
+        let mut cfg = ClientConfig::default();
+        cfg.invite_token = Some("skn_inv_test".into());
+        let client = SkeinClient::from_config(cfg);
+        assert!(refuse_for_guests(&client).is_err());
+    }
+}
