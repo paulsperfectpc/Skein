@@ -2,9 +2,8 @@
 # A run by hand builds and keeps the files as workflow artifacts; only a tag publishes a release.
 name: release
 
+# Only by hand: releases are built on a computer with scripts/build-release-local.sh.
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
