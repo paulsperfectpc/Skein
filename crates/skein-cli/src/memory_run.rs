@@ -119,20 +119,43 @@ impl MemoryWith {
                 ROLE,
             ],
             Self::Codex => {
-                let mut args = vec!["exec", "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules"];
-                args.extend(["--sandbox", "read-only", "--color", "never", "--model", model]);
+                let mut args = vec![
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--no-subagents",
+                    "--no-read-memories",
+                    "--sandbox",
+                    "read-only",
+                    "--color",
+                    "never",
+                    "--model",
+                    model,
+                    "--web-search",
+                    "disabled",
+                    "--effort",
+                    "low",
+                ];
                 for off in [
+                    "approval_policy=\"never\"",
                     "features.shell_tool=false",
                     "features.unified_exec=false",
                     "features.view_image=false",
                     "features.apps=false",
                     "features.multi_agent=false",
                     "features.remote_plugin=false",
+                    "features.plugins=false",
                     "features.hooks=false",
                     "features.memories=false",
+                    "features.goals=false",
+                    "features.sleep_tool=false",
+                    "features.browser_use=false",
+                    "features.computer_use=false",
+                    "features.image_generation=false",
+                    "features.code_mode_host=false",
                     "skills.bundled.enabled=false",
-                    "web_search=\"disabled\"",
-                    "model_reasoning_effort=\"low\"",
                 ] {
                     args.extend(["-c", off]);
                 }
@@ -398,12 +421,19 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
                 done = None;
                 pause = LOOK_EVERY;
                 let job = &answer["job"];
-                // Switched off or changed while the Hub had nothing: then it is not written like before.
-                if let Some(id) = job["id"].as_str().filter(|_| set_here(&rt) == set) {
-                    done = Some(match write(&rt, tool, job).await {
-                        Ok(text) => json!({"id": id, "text": text}),
-                        Err(e) => json!({"id": id, "error": format!("{e:#}")}),
-                    });
+                // Switched off or changed while the Hub had nothing: tell the Hub when switching tools
+                // so a waiting test call does not hang for 180s.
+                if let Some(id) = job["id"].as_str() {
+                    done = match set_here(&rt) {
+                        Some(ref current) if Some(current) == set.as_ref() => {
+                            Some(match write(&rt, tool, job).await {
+                                Ok(text) => json!({"id": id, "text": text}),
+                                Err(e) => json!({"id": id, "error": format!("{e:#}")}),
+                            })
+                        }
+                        Some(_) => Some(json!({"id": id, "error": "memory tool changed on this computer, try again"})),
+                        None => None,
+                    };
                 }
             }
             Ok((status, answer)) if matches!(status.as_u16(), 401 | 403 | 404) => {
