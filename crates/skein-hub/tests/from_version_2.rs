@@ -120,6 +120,14 @@ async fn an_old_computer_says_that_it_has_to_be_connected_again() {
     assert!(waiting.iter().all(|w| w["status"] == "queued" && w["runner_id"] == ""), "{waiting:?}");
     hub.state.presence.write().unwrap().clear();
 
+    // Turned off, it keeps its name: a session from before computers had one is still found by it.
+    db.upsert_session("before-names", "garden", "codex", "", fp, None).unwrap();
+    let off = json!({"runner_id": runner, "name": "laptop", "os": "linux", "device_fp": fp, "projects": ["garden"], "agents": ["claude"], "status": "offline"});
+    call(&hub, Method::POST, "/api/v1/runners/heartbeat", off).await;
+    let agents = call(&hub, Method::GET, "/api/v1/projects/garden/agents", Value::Null).await;
+    let ids: Vec<_> = agents["agents"].as_array().unwrap().iter().map(|a| a["agent_id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"codex@laptop"), "{ids:?}");
+
     let (new, same_runner, _, _) = connect();
     assert_eq!(same_runner, runner);
     let handed_out = beat(runner.clone()).await["pending_wakes"][0]["wake"]["prompt"].clone();

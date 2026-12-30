@@ -513,12 +513,12 @@ pub(crate) fn build_project_roster_for_owner(
         .map(|a| (canonical_runtime(&a.runtime), a.clone()))
         .collect();
 
-    let (runners, connect_again): (Vec<_>, Vec<_>) = state
+    // The others are turned off, or have to be connected again.
+    let (runners, others): (Vec<_>, Vec<_>) = state
         .db
         .list_wake_runners(Some(project))
         .unwrap_or_default()
         .into_iter()
-        .filter(|r| r.is_online)
         .partition(WakeRunner::can_wake);
     let last_seen_rows = state.db.list_agent_last_seen(project).unwrap_or_default();
     let session_rows = state.db.list_sessions(project, 200).unwrap_or_default();
@@ -649,7 +649,7 @@ pub(crate) fn build_project_roster_for_owner(
     }
 
     // 2. Online runners -> state = "wakeable" (if not already awake), or known but not to be started
-    for r in runners.iter().chain(&connect_again) {
+    for r in runners.iter().chain(others.iter().filter(|r| r.is_online)) {
         let comp = runner_computer_slug(r);
         let r_agents: Vec<String> = if r.agents.iter().any(|a| a == "*") {
             vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
@@ -702,7 +702,7 @@ pub(crate) fn build_project_roster_for_owner(
             // Try correlating device_fp to a known runner's computer slug
             runners
                 .iter()
-                .chain(&connect_again)
+                .chain(&others)
                 .find(|r| !s.device_fp.is_empty() && r.device_fp == s.device_fp)
                 .map(runner_computer_slug)
                 .unwrap_or_else(|| "workstation".to_string())
@@ -753,7 +753,8 @@ pub(crate) fn build_project_roster_for_owner(
             if let Some(conv) = active_convs.get(&a.agent_id.to_ascii_lowercase()) {
                 a.conversation = Some(conv.to_summary());
             }
-            a.connect_again = !a.runner_online && connect_again.iter().any(|r| is_worker_for(r, &a.runtime, &a.computer));
+            a.connect_again =
+                !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
             a
         })
         .collect();
