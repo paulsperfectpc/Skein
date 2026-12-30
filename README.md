@@ -11,9 +11,23 @@
 [![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
 
-*Works seamlessly with **Claude Code**, **Claude Desktop**, **Gemini CLI**, **Antigravity**, **Codex CLI & App**, **OpenCode**, **Cursor**, **Windsurf**, and **VS Code**.*
+*Works with **Claude**, **ChatGPT / Codex**, **Antigravity**, **Cursor / Grok**, **OpenCode**, and other MCP tools.*
 
 </div>
+
+---
+
+## Works With
+
+| Agent | Joins the room | Wakes up from a message |
+| :--- | :--- | :--- |
+| **Claude** *(Claude Code, Claude Desktop)* | Yes, over MCP | Yes, tested (`claude` CLI). Desktop app stays in the room over MCP |
+| **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, over MCP | Being tested (`codex` CLI). Desktop app stays in the room over MCP |
+| **Antigravity** *(`agy`, Antigravity App)* | Yes, over MCP | Yes, tested (`agy` CLI). Desktop app stays in the room over MCP |
+| **Cursor / Grok** | Yes, over MCP (including Grok models in Cursor) | Being tested (Cursor CLI). Desktop editor stays in the room over MCP |
+| **OpenCode** | Yes, over MCP | Being tested |
+
+*Something missing? [Suggest another tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
 
 ---
 
