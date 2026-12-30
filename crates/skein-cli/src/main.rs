@@ -1,3 +1,4 @@
+mod browser_login;
 mod client;
 mod git_sync;
 mod hooks;
@@ -88,10 +89,12 @@ enum Commands {
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         at_login: Option<bool>,
     },
-    /// Connect this computer to a Skein Hub using a one-time code from Settings -> Computers
+    /// Connect this computer to a Skein Hub. Opens the browser, or takes a one-time code from Settings -> Computers
     Login {
-        hub_url: String,
-        code: String,
+        /// The address of your Hub. Without it, you pick a Hub of your Skein account
+        hub_url: Option<String>,
+        /// Not needed when this computer has a browser
+        code: Option<String>,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -866,6 +869,10 @@ async fn async_main() -> Result<()> {
             memory,
         } => {
             let ours = runner_config.is_none();
+            let (hub_url, code) = match (hub_url, code) {
+                (Some(hub), Some(code)) => (hub, code),
+                (hub, _) => browser_login::sign_in(hub.as_deref()).await?,
+            };
             let config = run_computer_login(&hub_url, &code, name, runner_config).await?;
             if memory {
                 memory_run::set(&config, Some(MemorySwitch::On), None, None).await?;
@@ -1722,7 +1729,7 @@ async fn async_main() -> Result<()> {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::write(&seed_path, &seed)?;
-            let fp = compute_device_fingerprint();
+            let fp = client.device_fp();
             let dev_name = name.unwrap_or_else(|| client.cfg.agent_name.clone());
             let res = client
                 .post_json(
@@ -1813,6 +1820,19 @@ async fn async_main() -> Result<()> {
 /// One-step Phase 2 computer connection (`skein login <hub-url> <CODE>`).
 /// Exchanges a single-use code for per-computer credentials, saves them with `0600` permissions
 /// (never printing raw keys to stdout), and leaves per-project `can_edit` strictly local.
+fn computer_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| {
+            let out = std::process::Command::new("hostname").output().ok()?;
+            String::from_utf8(out.stdout).ok()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "skein-computer".to_string())
+}
+
 async fn run_computer_login(
     hub_url: &str,
     code: &str,
@@ -1831,22 +1851,9 @@ async fn run_computer_login(
     std::fs::write(&seed_path, &seed)?;
     skein_core::auth::enforce_owner_only_perms(&seed_path);
 
-    let fp = compute_device_fingerprint();
-    let computer_name = name.unwrap_or_else(|| {
-        std::env::var("HOSTNAME")
-            .or_else(|_| std::env::var("COMPUTERNAME"))
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                std::process::Command::new("hostname")
-                    .output()
-                    .ok()
-                    .and_then(|o| String::from_utf8(o.stdout).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "skein-computer".to_string())
-            })
-    });
+    // The same as last time, or this computer would be in the list twice.
+    let fp = ClientConfig::load_from(&dir).device_fp.unwrap_or_else(compute_device_fingerprint);
+    let computer_name = name.unwrap_or_else(computer_name);
 
     // Detect locally installed agent runtimes
     let detected_agents = runner::detect_installed_agents();

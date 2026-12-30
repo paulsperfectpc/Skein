@@ -214,7 +214,7 @@ export const api = {
   signIn: (name: string, password: string) => post<{ user: UserSummary }>('/api/v1/auth/password', { name, password }),
   signInBackup: (password: string) => post<{ user: UserSummary }>('/api/v1/auth/backup', { password }),
   signOut: () => post<void>('/api/v1/auth/sign-out', {}),
-  me: () => requestJson<{ user: UserSummary; choose_memory?: boolean }>('/api/v1/me'),
+  me: () => requestJson<{ user: UserSummary; choose_memory?: boolean; choose_computer?: boolean }>('/api/v1/me'),
   startDeviceSignIn: () => post<DeviceSignIn>('/api/v1/auth/github/device', {}),
   pollDeviceSignIn: (flow: string) =>
     post<{ user?: UserSummary; status?: string }>(`/api/v1/auth/github/device/${enc(flow)}`, {}),
@@ -309,6 +309,8 @@ export const api = {
   /** The same key, already in the settings, for apps that cannot trade a code for it. */
   createAgentSettings: (project: string) =>
     post<{ mcp_settings: string }>('/api/v1/computers/code', { project, key: true }),
+  /** The last step of the setup is done or skipped. */
+  setupComputerDone: () => post<void>('/api/v1/setup/computer-done', {}),
   removeComputer: (id: string) => send<void>('DELETE', `/api/v1/computers/${enc(id)}`),
 
   // 5.2 Projects & Sprints

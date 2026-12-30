@@ -407,6 +407,7 @@ pub fn build_auth_state_info(state: &HubState, is_signed_in: bool) -> AuthStateI
         password: true,
         public_hub,
         providers,
+        connect_page: true,
     }
 }
 
@@ -420,6 +421,7 @@ pub fn auth_router() -> Router<Arc<HubState>> {
         .route("/api/v1/setup/claim", post(setup_claim))
         .route("/api/v1/setup/secrets", post(setup_secrets))
         .route("/api/v1/setup/finish", post(setup_finish))
+        .route("/api/v1/setup/computer-done", post(setup_computer_done))
         .route("/api/v1/auth/password", post(auth_password))
         .route("/api/v1/auth/backup", post(auth_backup))
         .route("/api/v1/auth/sign-out", post(auth_sign_out))
@@ -674,7 +676,13 @@ async fn setup_finish(
 
     // Whoever named another model in the environment or the config file has chosen already.
     let undecided = state.config.read().unwrap().memory.provider == "ollama";
-    state.db.update_saved_settings(|s| s.choose_memory = undecided).map_err(err_500)?;
+    state
+        .db
+        .update_saved_settings(|s| {
+            s.choose_memory = undecided;
+            s.choose_computer = true;
+        })
+        .map_err(err_500)?;
     setup_done(&state, &headers, caller.map(|c| c.0).unwrap_or_default(), user, "auth.setup_finish", json!({})).await
 }
 
@@ -935,8 +943,20 @@ async fn get_me(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     let (user, _sid) = require_signed_in_user(&state, &headers, &Method::GET)?;
-    let choose_memory = user.role == "owner" && state.db.saved_settings().choose_memory;
-    Ok(Json(json!({ "user": user, "choose_memory": choose_memory })))
+    let saved = state.db.saved_settings();
+    let owner = user.role == "owner";
+    Ok(Json(json!({
+        "user": user,
+        "choose_memory": owner && saved.choose_memory,
+        "choose_computer": owner && saved.choose_computer
+    })))
+}
+
+/// The last step of the setup is done or skipped.
+async fn setup_computer_done(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Result<StatusCode, ApiErr> {
+    require_owner_session_or_admin(&state, &headers, &Method::POST, "/api/v1/setup/computer-done", b"")?;
+    state.db.update_saved_settings(|s| s.choose_computer = false).map_err(err_500)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]

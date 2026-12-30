@@ -111,7 +111,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
   return (
     <GatePage part={step}>
       <form class="card" onSubmit={submit}>
-        <p class="card-subtitle">Step {step} of 4</p>
+        <p class="card-subtitle">Step {step} of 5</p>
         {step === 1 && (
           <>
             <div>

@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use skein_core::config::{hub_home_dir, ClientConfig};
 use skein_core::guardrails::{redact_sensitive, tidy_event};
-use skein_core::security::compute_device_fingerprint;
 
 use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
 
@@ -181,7 +180,7 @@ pub async fn run_hook(
         "agent_name": display_name,
         "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
         "computer": computer,
-        "device_fp": compute_device_fingerprint(),
+        "device_fp": client.device_fp(),
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,

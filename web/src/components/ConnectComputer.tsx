@@ -1,0 +1,205 @@
+import { useEffect, useState } from 'preact/hooks';
+import { api } from '../api';
+import { type Agent, toAgents } from '../chat';
+import type { Computer, UserSummary } from '../types';
+import { type ConnectRequest, answerAddress, forgetConnectRequest } from '../utils';
+import { GatePage, signInError } from './Gate';
+import { Secret } from './ui';
+
+const SCRIPTS = 'https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts';
+/** By its full path: a terminal that was open before the installation does not know `skein` yet. */
+const COMMANDS = {
+  unix: (hub: string) => `curl -fsSL ${SCRIPTS}/install.sh | sh && ~/.local/bin/skein setup ${hub}`,
+  windows: (hub: string) => `irm ${SCRIPTS}/install.ps1 | iex; skein setup ${hub}`,
+};
+
+/** One line that installs the worker and starts `skein setup`, for the system in front of the person. */
+export function ComputerCommand() {
+  const [system, setSystem] = useState<keyof typeof COMMANDS>(/win/i.test(navigator.platform) ? 'windows' : 'unix');
+  const pick = (id: typeof system, label: string) => (
+    <button
+      type="button"
+      class={`filter-pill ${system === id ? 'active' : ''}`}
+      aria-pressed={system === id}
+      onClick={() => setSystem(id)}
+    >
+      {label}
+    </button>
+  );
+  return (
+    <div class="stack">
+      <div class="pill-row">
+        {pick('unix', 'Mac or Linux')}
+        {pick('windows', 'Windows')}
+      </div>
+      <Secret label="Command" value={COMMANDS[system](window.location.origin)}>
+        {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein, opens this Hub in the browser, and asks for the folder with your projects.`}
+      </Secret>
+      {/^(localhost|127\.|\[::1\])/.test(window.location.hostname) && (
+        <small class="quiet">
+          This address only works on the computer that runs the Hub. For another one, open this page with the address of
+          that computer instead of localhost.
+        </small>
+      )}
+    </div>
+  );
+}
+
+/** Last step of the setup. It comes back at the next sign-in until the owner has finished or skipped it. */
+export function ComputerStep({ onDone }: { onDone: () => void }) {
+  const [computer, setComputer] = useState<Computer | null>(null);
+  const [agent, setAgent] = useState<Agent | null>(null);
+  const [error, setError] = useState('');
+  const project = computer?.projects[0]?.slug;
+
+  useEffect(() => {
+    let stopped = false;
+    const look = async () => {
+      const mine = (await api.listComputers()).computers.filter((c) => !c.agent_in);
+      const best = mine.find((c) => c.projects.length && c.online) || mine.find((c) => c.projects.length) || mine[0];
+      const slug = best?.projects[0]?.slug;
+      const roster = slug ? toAgents((await api.listProjectAgents(slug)).agents || []) : [];
+      if (stopped) return;
+      setError('');
+      setComputer(best || null);
+      setAgent(roster.find((a) => a.reach !== 'waits') || null);
+    };
+    const tick = () => void look().catch((err) => !stopped && setError(signInError(err)));
+    tick();
+    const timer = window.setInterval(tick, 3000);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  async function finish(hello?: Agent) {
+    try {
+      // A folder that was opened by hand can belong to a project the Hub has never heard of.
+      if (project && !(await api.listProjects()).projects.some((p) => p.slug === project)) {
+        await api.createProject({ slug: project, name: project });
+      }
+      await api.setupComputerDone();
+    } catch (err) {
+      return setError(signInError(err));
+    }
+    if (project) window.history.replaceState({}, '', `/?view=home&project=${encodeURIComponent(project)}`);
+    if (project && hello) {
+      sessionStorage.setItem(`skein_draft_${project}`, 'Say hello in one sentence, and tell me which folder you are in.');
+      sessionStorage.setItem(`skein_to_${project}`, hello.id);
+    }
+    onDone();
+  }
+
+  return (
+    <GatePage part="computer">
+      <section class="card stack memory-setup">
+        <div>
+          <p class="card-subtitle">Step 5 of 5</p>
+          <h1 class="card-title" tabIndex={-1} autofocus>
+            Connect your computer
+          </h1>
+          <p class="card-subtitle">
+            This Hub is the room your agents share. The worker is a small program on your computer: it wakes your agents
+            when a message comes in, and opens the project folders you pick. It calls the Hub, so no port is opened.
+          </p>
+        </div>
+        {!computer && <ComputerCommand />}
+        <ol class="connect-steps" aria-live="polite">
+          <li class={computer ? 'done' : 'now'}>
+            {computer ? `${computer.name} is connected` : 'Waiting for your computer'}
+          </li>
+          <li class={project ? 'done' : computer ? 'now' : ''}>
+            {project
+              ? `Open to your agents: ${computer!.projects.map((p) => p.slug).join(', ')}`
+              : 'Pick your projects in the terminal'}
+          </li>
+          <li class={agent ? 'now' : ''}>
+            {project && !agent ? 'No AI tool can be woken there yet. The terminal says why' : 'Wake an agent with a message'}
+          </li>
+        </ol>
+        {error && (
+          <div class="warning-banner" role="alert">
+            {error}
+          </div>
+        )}
+        {agent && (
+          <button type="button" class="btn btn-primary" onClick={() => void finish(agent)}>
+            Say hello to {agent.name}
+          </button>
+        )}
+        <div class="skip">
+          <button type="button" class="btn btn-sm btn-ghost" onClick={() => void finish()}>
+            {project ? 'Open Skein' : 'Skip for now'}
+          </button>
+          {!project && (
+            <small class="quiet">
+              Chat and memory work without it. But messages cannot wake your agents until you connect a computer under
+              Settings, Computers.
+            </small>
+          )}
+        </div>
+      </section>
+    </GatePage>
+  );
+}
+
+/** `skein setup` and `skein login` open this page. The code goes back to this computer only. */
+export function ApproveComputer({ request, user }: { request: ConnectRequest; user?: UserSummary }) {
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  async function answer(connect: boolean) {
+    setBusy(true);
+    setError('');
+    try {
+      const code = connect ? (await api.createComputerCode()).code : undefined;
+      forgetConnectRequest();
+      window.location.assign(answerAddress(request, window.location.origin, code));
+    } catch (err) {
+      setError(signInError(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <GatePage part="approve">
+      <section class="card stack memory-setup">
+        <div>
+          <h1 class="card-title" tabIndex={-1} autofocus>
+            Connect this computer?
+          </h1>
+          <p class="card-subtitle">
+            {request.name ? <strong>{request.name}</strong> : 'This computer'} wants to join{' '}
+            <strong>{window.location.host}</strong>
+            {user && (
+              <>
+                {' '}
+                as <strong>{user.name}</strong>
+              </>
+            )}
+            .
+          </p>
+        </div>
+        <p>
+          Messages can then wake AI agents there, only in the folders you open on that computer. They can read these
+          folders, and change files only if you allow it there.
+        </p>
+        <p class="card-subtitle">Did you not just start Skein on this computer yourself? Then do not connect.</p>
+        {error && (
+          <div class="warning-banner" role="alert">
+            {error}
+          </div>
+        )}
+        <div class="pill-row">
+          <button type="button" class="btn btn-primary" disabled={busy} onClick={() => void answer(true)}>
+            Connect this computer
+          </button>
+          <button type="button" class="btn" disabled={busy} onClick={() => void answer(false)}>
+            Do not connect
+          </button>
+        </div>
+      </section>
+    </GatePage>
+  );
+}

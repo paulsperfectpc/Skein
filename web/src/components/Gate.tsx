@@ -2,13 +2,22 @@ import type { ComponentChildren } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, api, forgetKey, getStoredAuth, setStoredAuth } from '../api';
 import type { AuthInfo, UserSummary } from '../types';
-import { waitText } from '../utils';
+import { type ConnectRequest, connectRequest, keepConnectRequest, waitText } from '../utils';
+import { ApproveComputer, ComputerStep } from './ConnectComputer';
 import { DeviceSignIn } from './DeviceSignIn';
 import { MemorySetup } from './MemorySetup';
 import { SetupPage } from './SetupPage';
 import { Weave } from './Weave';
 
-type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | 'only-admins' | 'choose-memory' | null;
+type Showing =
+  | { app: true; user?: UserSummary }
+  | { auth: AuthInfo }
+  | { connect: ConnectRequest; user?: UserSummary }
+  | 'key'
+  | 'only-admins'
+  | 'choose-memory'
+  | 'choose-computer'
+  | null;
 
 const onlyAdmins = (err: unknown) => err instanceof ApiError && err.code === 'ERR:HUB_PAUSED';
 
@@ -35,10 +44,14 @@ export function Gate({
     }
     const me = auth && (await api.me().catch((err) => err));
     if (onlyAdmins(me)) return setShowing('only-admins');
-    setShowing(me?.choose_memory ? 'choose-memory' : { app: true, user: me?.user });
+    const connect = connectRequest();
+    if (connect) return setShowing({ connect, user: me?.user });
+    if (me?.choose_memory) return setShowing('choose-memory');
+    setShowing(me?.choose_computer ? 'choose-computer' : { app: true, user: me?.user });
   }
 
   useEffect(() => {
+    keepConnectRequest();
     void look(false);
     const onRefused = () => void look(true);
     // Anything between here and the Hub can answer 503, so ask the Hub itself whether this person is out.
@@ -59,6 +72,7 @@ export function Gate({
   if (!showing) return null;
   if (showing === 'key') return <KeyPage />;
   if (showing === 'choose-memory') return <MemorySetup onDone={() => void look(false)} />;
+  if (showing === 'choose-computer') return <ComputerStep onDone={() => void look(false)} />;
   if (showing === 'only-admins') {
     return (
       <GatePage>
@@ -81,6 +95,7 @@ export function Gate({
       </GatePage>
     );
   }
+  if ('connect' in showing) return <ApproveComputer request={showing.connect} user={showing.user} />;
   if ('app' in showing) return <>{children(showing.user, (user) => setShowing({ app: true, user }))}</>;
   return showing.auth.state === 'setup' ? (
     <SetupPage onDone={enter} onTaken={() => look(false)} />

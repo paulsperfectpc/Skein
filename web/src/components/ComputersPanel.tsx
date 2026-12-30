@@ -3,6 +3,7 @@ import { api } from '../api';
 import { agentName } from '../chat';
 import type { Computer } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
+import { ComputerCommand } from './ConnectComputer';
 import { signInError } from './Gate';
 import { ConfirmButton, InstallSkein } from './ui';
 
@@ -113,11 +114,19 @@ export function ComputersPanel({
         <div>
           <h2 class="card-title">Connect a computer</h2>
           <p class="card-subtitle">
-            Works on Mac, Windows and Linux. The computer calls the Hub, so you do not open any port on it. It needs the{' '}
-            <code>skein</code> program: <InstallSkein />.
+            This installs the worker, the small program that wakes your agents and opens your project folders to them.
+            The computer calls the Hub, so you do not open any port on it.
           </p>
         </div>
         {connected && <div class="info-banner">{connected} is connected.</div>}
+        <ComputerCommand />
+        <div>
+          <h3>With a one-time code</h3>
+          <p class="card-subtitle">
+            For a computer without a browser, or when Skein there does not know <code>setup</code> yet.{' '}
+            <InstallSkein />.
+          </p>
+        </div>
         {code ? (
           <>
             <p>Run this on that computer, in the folder of your project:</p>
@@ -143,8 +152,8 @@ export function ComputersPanel({
             </div>
           </>
         ) : (
-          <button type="button" class="btn btn-primary" style="align-self:flex-start" onClick={() => void makeCode()}>
-            {connected ? 'Connect another one' : 'Get a command'}
+          <button type="button" class="btn" style="align-self:flex-start" onClick={() => void makeCode()}>
+            Get a code
           </button>
         )}
       </section>

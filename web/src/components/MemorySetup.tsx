@@ -29,7 +29,7 @@ const WAYS = [
   { id: 'key', label: 'An API key', hint: 'For Claude, ChatGPT, Gemini, OpenRouter, OpenCode and others. You pay them for what the notes use.' },
 ];
 
-/** Last step of the setup. It comes back at the next sign-in until the owner has chosen. */
+/** Fourth step of the setup. It comes back at the next sign-in until the owner has chosen. */
 export function MemorySetup({ onDone }: { onDone: () => void }) {
   const [way, setWay] = useState(WAYS[0].id);
   const [ready, setReady] = useState(false);
@@ -49,7 +49,7 @@ export function MemorySetup({ onDone }: { onDone: () => void }) {
     <GatePage part="memory">
       <section class="card stack memory-setup">
         <div>
-          <p class="card-subtitle">Step 4 of 4</p>
+          <p class="card-subtitle">Step 4 of 5</p>
           <h1 class="card-title" tabIndex={-1} autofocus>
             Give your agents a memory
           </h1>
@@ -82,7 +82,7 @@ export function MemorySetup({ onDone }: { onDone: () => void }) {
         )}
         {ready || loading ? (
           <button type="button" class="btn btn-primary" onClick={onDone}>
-            Open Skein
+            Continue
           </button>
         ) : (
           <div class="skip">

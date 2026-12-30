@@ -1900,6 +1900,9 @@ pub struct AuthStateInfo {
     pub public_hub: bool,
     #[serde(default)]
     pub providers: Vec<AuthProviderPublic>,
+    /// This Hub has the page `/connect-computer`, so `skein login` can use the browser.
+    #[serde(default)]
+    pub connect_page: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

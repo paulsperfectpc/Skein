@@ -684,7 +684,10 @@ impl Restore {
         ensure!(self.db.has_owner_user()?, "ERR:BACKUP_DAMAGED: Nobody in this backup owns the Hub.");
         let settings = &self.manifest.as_ref().expect("comes first").settings;
         self.db.ignore_settings_files()?;
-        self.db.update_saved_settings(|s| *s = settings.hub.clone())?;
+        self.db.update_saved_settings(|s| {
+            *s = settings.hub.clone();
+            s.choose_computer = true; // keys of computers are in no backup
+        })?;
         if let Some(memory) = &settings.memory {
             self.db.save_memory_config(memory)?;
         }

@@ -93,7 +93,13 @@ function dayLabel(at: number): string {
 
 export function HomePage(props: HomePageProps) {
   const { agents, chat, wakes, tasks, git, files, transport } = props;
-  const [picked, setPicked] = useState<string[]>([]);
+  const [picked, setPicked] = useState<string[]>(() => {
+    // Set once by the last step of the setup, for the first hello.
+    const key = `skein_to_${props.project}`;
+    const first = sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+    return first ? [first] : [];
+  });
   const [search, setSearch] = useState<string | null>(null);
   const [shown, setShown] = useState(PAGE);
   const [tasksOpen, setTasksOpen] = useState(false);

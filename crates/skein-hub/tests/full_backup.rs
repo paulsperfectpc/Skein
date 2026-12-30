@@ -135,7 +135,12 @@ async fn a_new_owner_is_asked_once_who_writes_the_memory() {
     alex.ok("POST", "/api/v1/setup/finish", json!({ "recovery_key_end": end, "name": "Alex", "password": OWNER })).await;
     assert_eq!(alex.ok("GET", "/api/v1/me", Value::Null).await["choose_memory"], true);
     alex.ok("PATCH", "/api/v1/memory/config", json!({ "provider": "deterministic" })).await;
-    assert_eq!(alex.ok("GET", "/api/v1/me", Value::Null).await["choose_memory"], false);
+    let me = alex.ok("GET", "/api/v1/me", Value::Null).await;
+    assert_eq!((&me["choose_memory"], &me["choose_computer"]), (&json!(false), &json!(true)));
+    let stranger = Browser::new(&hub);
+    assert_eq!(stranger.call("POST", "/api/v1/setup/computer-done", Value::Null).await.0, StatusCode::UNAUTHORIZED);
+    alex.ok("POST", "/api/v1/setup/computer-done", Value::Null).await;
+    assert_eq!(alex.ok("GET", "/api/v1/me", Value::Null).await["choose_computer"], false);
 }
 
 /// A Hub that has been in use: two people, two projects, one with a key of its own, files and settings.

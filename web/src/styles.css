@@ -1947,6 +1947,44 @@ label.icon-btn:focus-within {
   width: 100%;
 }
 
+.connect-steps {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  color: var(--text-muted);
+}
+
+.connect-steps li {
+  display: grid;
+  grid-template-columns: 26px 1fr;
+  gap: 10px;
+  align-items: center;
+  counter-increment: step;
+  overflow-wrap: anywhere;
+}
+
+.connect-steps li::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  height: 26px;
+  border-radius: 50%;
+  background: var(--bg-active);
+  font-size: 13px;
+}
+
+.connect-steps .now,
+.connect-steps .done {
+  color: var(--text);
+}
+
+.connect-steps .done::before {
+  content: '✓' / 'Done';
+}
+
 .skip {
   display: flex;
   flex-direction: column;

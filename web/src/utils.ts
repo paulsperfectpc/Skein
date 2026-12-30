@@ -462,6 +462,47 @@ export function tidyCode(typed: string): string {
   return plain.match(/.{1,4}/g)?.join('-') || '';
 }
 
+/** What `skein login` puts into the address of `/connect-computer`. */
+export interface ConnectRequest {
+  port: number;
+  state: string;
+  /** What the computer calls itself. Anybody can write anything into it. */
+  name: string;
+}
+
+export function readConnectRequest(search: string): ConnectRequest | null {
+  const q = new URLSearchParams(search);
+  const port = Number(q.get('port'));
+  const state = q.get('state') || '';
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || !/^[\w-]{32,128}$/.test(state)) return null;
+  return { port, state, name: (q.get('name') || '').trim().slice(0, 64) };
+}
+
+/** Always this computer, never an address from the link. Without a code the answer is no. */
+export function answerAddress(request: ConnectRequest, hub: string, code?: string): string {
+  const q = new URLSearchParams({ state: request.state, ...(code ? { code, hub } : { refused: '1' }) });
+  return `http://127.0.0.1:${request.port}/?${q}`;
+}
+
+const CONNECT = 'skein_connect';
+/** As long as the program waits. */
+const CONNECT_MS = 600_000;
+
+/** Signing in may lead through GitHub or Google and back, so the request waits in this tab. */
+export function keepConnectRequest(): void {
+  if (window.location.pathname !== '/connect-computer') return;
+  const request = readConnectRequest(window.location.search);
+  if (request) sessionStorage.setItem(CONNECT, JSON.stringify({ request, until: Date.now() + CONNECT_MS }));
+  window.history.replaceState({}, '', '/');
+}
+
+export function connectRequest(): ConnectRequest | null {
+  const { request, until } = JSON.parse(sessionStorage.getItem(CONNECT) || '{}');
+  return until > Date.now() ? request : null;
+}
+
+export const forgetConnectRequest = () => sessionStorage.removeItem(CONNECT);
+
 /** The last 6 characters of a key, without hyphens. */
 export const keyEnd = (key: string) => key.replace(/[^0-9a-z]/gi, '').slice(-6).toUpperCase();
 

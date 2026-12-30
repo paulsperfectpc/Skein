@@ -72,7 +72,12 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
 
     let http = reqwest::Client::new();
     let key = hub.state.admin_key.clone();
-    let mut worker = skein(&home, &bin, &["runner", "start", "--config", config]).env("TMPDIR", &tmp).spawn().unwrap();
+    // A Mac has another name in every network. After a restart there it is still the same computer.
+    let mut worker = skein(&home, &bin, &["runner", "start", "--config", config])
+        .env("TMPDIR", &tmp)
+        .env("HOSTNAME", "somewhere-else")
+        .spawn()
+        .unwrap();
     let ready = || async {
         let list: Value = http.get(format!("{url}/api/v1/memory/computers")).header("X-Skein-Key", &key).send().await.unwrap().json().await.unwrap();
         list["computers"].as_array().unwrap().first().cloned()
@@ -108,6 +113,9 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     assert!(read("pwd").contains("skein-note-") && read("files").is_empty(), "an empty folder of its own");
     assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0, "and it is gone afterwards");
     assert!(hub.state.db.list_prompts("garden", None, 10).unwrap().is_empty(), "a note about a note");
+
+    let computers = hub.state.db.list_computers(None).unwrap();
+    assert!(computers.len() == 1 && computers[0].online, "{computers:?}");
 
     // Switched off, it stops without a restart.
     let (ok, out) = run(&home, &bin, &["runner", "memory", "off", "--config", config]).await;

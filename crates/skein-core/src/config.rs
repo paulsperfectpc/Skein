@@ -703,6 +703,9 @@ pub struct SavedSettings {
     /// The owner of a new Hub still has to say who writes the memory.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub choose_memory: bool,
+    /// The owner of a new Hub still has to connect a computer, or say no.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub choose_computer: bool,
 }
 
 #[cfg(test)]

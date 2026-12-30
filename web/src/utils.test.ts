@@ -1,6 +1,16 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { backupContents, delayText, fileTooLarge, keyEnd, renderMarkdownSafe, tidyCode, waitText } from './utils.ts';
+import {
+  answerAddress,
+  backupContents,
+  delayText,
+  fileTooLarge,
+  keyEnd,
+  readConnectRequest,
+  renderMarkdownSafe,
+  tidyCode,
+  waitText,
+} from './utils.ts';
 
 const html = (md: string) => renderMarkdownSafe(md).replace(/\n/g, '');
 
@@ -58,4 +68,21 @@ test('what is in a backup, in words', () => {
   const some = { created_at: '', skein_version: '', people: 1, projects: 2, messages: 12345, memories: 1, files: 0, file_bytes: 0, waiting_notes: 0 };
   assert.equal(backupContents(some), '1 person, 2 projects, 12,345 messages, 1 memory and no files');
   assert.equal(backupContents({ ...some, people: 3, files: 1, file_bytes: 3 << 20 }), '3 people, 2 projects, 12,345 messages, 1 memory and 1 file (3.00 MiB)');
+});
+
+test('the code for a computer only ever goes to this computer', () => {
+  const state = 'a'.repeat(43);
+  const request = readConnectRequest(`?port=51234&state=${state}&name=%20Studio%20Mac`)!;
+  assert.deepEqual(request, { port: 51234, state, name: 'Studio Mac' });
+  assert.equal(
+    answerAddress(request, 'https://a.skein.cloud', 'K7QP-2M9X'),
+    `http://127.0.0.1:51234/?state=${state}&code=K7QP-2M9X&hub=https%3A%2F%2Fa.skein.cloud`
+  );
+  assert.equal(answerAddress(request, 'https://a.skein.cloud'), `http://127.0.0.1:51234/?state=${state}&refused=1`);
+  for (const port of ['', '80', '70000', '1.5', '51234@evil.example', '51234/x']) {
+    assert.equal(readConnectRequest(`?port=${encodeURIComponent(port)}&state=${state}`), null, port);
+  }
+  for (const bad of ['', 'short', `${state}&x`, `${'a'.repeat(40)}/../b`]) {
+    assert.equal(readConnectRequest(`?port=51234&state=${encodeURIComponent(bad)}`), null, bad);
+  }
 });
