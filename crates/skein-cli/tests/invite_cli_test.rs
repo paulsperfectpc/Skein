@@ -221,3 +221,48 @@ async fn login_to_another_hub_leaves_nothing_of_the_old_one() {
     let (out, saved) = login().await;
     assert!(!out.contains("was connected to") && saved.contains("projects.garden"), "{out} {saved}");
 }
+
+/// Most folders are not called like the project in Skein. Nobody should end up with two projects.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_with_another_name_belongs_to_the_project_it_was_set_up_for() {
+    let dir = TestDir::new("other_name");
+    let (hub, url) = start(&dir.join("hub")).await;
+    let (home, game, other) = (dir.join("home"), dir.join("my-game"), dir.join("night-garden-notes"));
+    let inside = game.join("src/plants");
+    for d in [&home, &inside, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let db = &hub.state.db;
+    let alex = db.create_owner_and_backup_users("Alex", "x", "x").unwrap();
+    db.ensure_project("night-garden", None, skein_core::config::WireTier::T1, "").unwrap();
+    let run = |folder: &Path, args: &[&str]| {
+        let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_skein"));
+        cmd.args(args).current_dir(folder).env("SKEIN_HOME", &home).env_remove("SKEIN_API_KEY").stdin(Stdio::null());
+        async move {
+            let out = cmd.output().await.unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+        }
+    };
+
+    // The computer says which project it could be, and that the AI tools come afterwards.
+    let (code, _) = db.create_computer_code(&alex.id, 600, "").unwrap();
+    let out = run(&game, &["login", &url, &code, "--name", "Laptop"]).await;
+    assert!(out.contains("`skein runner init --project night-garden`") && out.contains("`skein install`"), "{out}");
+    run(&game, &["runner", "init", "--project", "night-garden"]).await;
+
+    // From now on every way of the folder leads there, also from a folder inside it.
+    run(&inside, &["post", "from the terminal"]).await;
+    prompt(&home, "s1", &inside, "from a hook").await;
+    let said = |project: &str| db.list_messages(project, None, 0, None, 10).unwrap().len() + db.list_prompts(project, None, 10).unwrap().len();
+    assert_eq!(said("night-garden"), 2);
+    // Another folder keeps its own name, and a name typed out always counts.
+    prompt(&home, "s2", &other, "elsewhere").await;
+    run(&game, &["post", "typed out", "--project", "night-garden-notes"]).await;
+    assert_eq!((said("night-garden"), said("night-garden-notes")), (2, 2));
+    let slugs: Vec<String> = db.list_projects().unwrap().into_iter().map(|p| p.slug).filter(|s| s != "default").collect();
+    assert!(!slugs.contains(&"my-game".to_string()) && !slugs.contains(&"plants".to_string()), "{slugs:?}");
+
+    let (ok, out) = skein(&home, &["login", "http://127.0.0.1:1", "ABCD-EFGH"]).await;
+    assert!(!ok && out.contains("could not reach a Hub at http://127.0.0.1:1. Is it running"), "{out}");
+}

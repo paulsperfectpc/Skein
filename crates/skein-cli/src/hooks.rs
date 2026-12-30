@@ -49,7 +49,7 @@ pub async fn run_hook(
         .clone()
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let opened = client.cfg.is_member.then(|| crate::hubs::open_project(&hub, &folder)).flatten();
+    let opened = crate::hubs::open_project(&hub, &folder);
     // Hooks fire in every folder. What we type and do is not for somebody else's Hub, except in the
     // folders that were opened to it. Nor for any Hub once we signed out of the one this session began on.
     let signed_out = hub != hub_home_dir() && !hub.join("client.toml").exists();
@@ -61,8 +61,11 @@ pub async fn run_hook(
     }
 
     let project = opened
+        .clone()
+        .filter(|_| client.cfg.is_member)
         .or_else(|| project_override.map(str::to_string))
         .or_else(|| wake_env("SKEIN_PROJECT"))
+        .or(opened)
         .or_else(|| {
             payload_folder.as_deref().and_then(|p| {
                 p.file_name()

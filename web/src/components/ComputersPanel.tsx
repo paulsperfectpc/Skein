@@ -122,6 +122,12 @@ export function ComputersPanel({
           <>
             <p>Run this on that computer, in the folder of your project:</p>
             <pre class="prompt-box">{code.command}</pre>
+            {/\/\/(localhost|127\.|\[::1\])/.test(code.command) && (
+              <p class="quiet">
+                This address only works on the computer that runs the Hub. For another one, open this page with the
+                address of that computer instead of localhost.
+              </p>
+            )}
             <div class="pill-row">
               <button
                 type="button"
