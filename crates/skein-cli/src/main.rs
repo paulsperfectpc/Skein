@@ -10,7 +10,7 @@ mod memory_run;
 mod runner;
 mod service;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::path::PathBuf;
@@ -1890,7 +1890,13 @@ async fn run_computer_login(
             "projects": projects_meta
         }))
         .send()
-        .await?;
+        .await
+        .with_context(|| {
+            format!(
+                "could not reach a Hub at {base}. Is it running, and is that its address? \
+                 `localhost` is always the computer you type this on, so on another one use the address of the Hub's computer"
+            )
+        })?;
     let status = resp.status();
     let payload: serde_json::Value = resp.json().await.unwrap_or_else(|_| json!({}));
     if !status.is_success() {
@@ -1980,8 +1986,29 @@ async fn run_computer_login(
     if payload["is_member"] == true {
         println!("This Hub belongs to someone else, so what you type is only shared from folders you open to it.");
     }
-    println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner on`.");
+    let init = init_command(&project_slugs(&SkeinClient::from_config(ccfg)).await.unwrap_or_default());
+    println!(
+        "Next:\n  1. In the folder of each project: `{init}`. Messages may then start agents there.\n  \
+         2. `skein runner on`: starts them, now and after every login.\n  \
+         3. `skein install`: connects your AI tools to Skein. Open them again afterwards."
+    );
     Ok(rcfg_path)
+}
+
+/// Which project this folder is. Without a name it would be called like the folder, which makes a
+/// second project when the one on the Hub has another name.
+fn init_command(on_hub: &[String]) -> String {
+    let here = crate::client::detect_project_slug_from_cwd().unwrap_or_default();
+    let known: Vec<&String> = on_hub.iter().filter(|s| *s != "default").collect();
+    match known.as_slice() {
+        [] => "skein runner init".into(),
+        known if known.iter().any(|s| **s == here) => "skein runner init".into(),
+        [one] => format!("skein runner init --project {one}"),
+        known => {
+            let names: Vec<&str> = known.iter().map(|s| s.as_str()).collect();
+            format!("skein runner init --project NAME` with one of these names: `{}", names.join("`, `"))
+        }
+    }
 }
 
 fn missing_project_warning(proj: &str, known_slugs: &[String], hub_url: &str) -> Option<String> {
@@ -2001,8 +2028,18 @@ fn missing_project_warning(proj: &str, known_slugs: &[String], hub_url: &str) ->
 }
 
 async fn warn_if_project_missing_on_hub(client: &SkeinClient, proj: &str) {
-    if client.cfg.api_key.is_none() && client.invite().is_none() {
+    let Some(slugs) = project_slugs(client).await else {
         return;
+    };
+    if let Some(msg) = missing_project_warning(proj, &slugs, &client.cfg.hub_url) {
+        eprintln!("{msg}");
+    }
+}
+
+/// The projects on the Hub, if it says so quickly.
+async fn project_slugs(client: &SkeinClient) -> Option<Vec<String>> {
+    if client.cfg.api_key.is_none() && client.invite().is_none() {
+        return None;
     }
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
@@ -2013,19 +2050,9 @@ async fn warn_if_project_missing_on_hub(client: &SkeinClient, proj: &str) {
         cfg: client.cfg.clone(),
         http: fast_http,
     };
-    let Ok(res) = fast.get_json("/api/v1/projects").await else {
-        return;
-    };
-    let Some(arr) = res["projects"].as_array() else {
-        return;
-    };
-    let slugs: Vec<String> = arr
-        .iter()
-        .filter_map(|p| p["slug"].as_str().map(str::to_string))
-        .collect();
-    if let Some(msg) = missing_project_warning(proj, &slugs, &client.cfg.hub_url) {
-        eprintln!("{msg}");
-    }
+    let res = fast.get_json("/api/v1/projects").await.ok()?;
+    let list = res["projects"].as_array()?;
+    Some(list.iter().filter_map(|p| p["slug"].as_str().map(str::to_string)).collect())
 }
 
 #[cfg(test)]

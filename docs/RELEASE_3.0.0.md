@@ -38,6 +38,8 @@ irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.
 git clone https://github.com/paulsperfectpc/Skein.git && cd Skein && docker compose up -d
 ```
 
+The first start builds Skein and takes a few minutes. Then open **`http://localhost:8787`**. The page asks for a setup code, which `docker logs skein-hub` shows.
+
 After installing the CLI, follow the three lines it prints at the end:
 
 1. Start your own Hub: `skein up`

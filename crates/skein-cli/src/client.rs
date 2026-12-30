@@ -125,6 +125,11 @@ impl SkeinClient {
         if let Some(p) = wake_env("SKEIN_PROJECT") {
             return sanitize_slug(&p);
         }
+        // The folder may have another name than its project: `skein runner init --project <slug>` said so.
+        let opened = std::env::current_dir().ok().and_then(|dir| crate::hubs::open_project(&skein_core::config::hub_home_dir(), &dir));
+        if let Some(p) = opened {
+            return p;
+        }
         if let Some(p) = &self.cfg.default_project {
             if !p.trim().is_empty() {
                 return sanitize_slug(p);
