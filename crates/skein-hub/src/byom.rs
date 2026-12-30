@@ -35,16 +35,24 @@ fn default_obs_type() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub request: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub investigated: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub learned: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub completed: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known")]
     pub next_steps: String,
+}
+
+/// Small models write "None specified" where nothing should stand.
+fn known<'de, D: serde::Deserializer<'de>>(value: D) -> Result<String, D::Error> {
+    let text = String::deserialize(value)?;
+    let words: Vec<_> = text.trim().trim_end_matches('.').split_whitespace().map(str::to_ascii_lowercase).collect();
+    let nothing = words.len() <= 2 && words.first().is_some_and(|w| ["none", "n/a", "unknown"].contains(&w.as_str()));
+    Ok(if nothing { String::new() } else { text })
 }
 
 pub struct ByomWorker {
@@ -147,10 +155,8 @@ impl ByomWorker {
         let obs_lines: Vec<String> = observations
             .iter()
             .map(|o| {
-                format!(
-                    "[{}] {} (files_mod={:?}) — {}",
-                    o.obs_type, o.title, o.files_modified, o.narrative
-                )
+                let files = if o.files_modified.is_empty() { String::new() } else { format!(" (files_mod={:?})", o.files_modified) };
+                format!("[{}] {}{files} — {}", o.obs_type, o.title, o.narrative)
             })
             .collect();
 
@@ -970,6 +976,13 @@ mod tests {
             assert_eq!(say(own, false), format!("LM Studio does not answer at {own}."));
         }
         assert_eq!(say("http://192.168.1.20:1234/v1", true), "LM Studio does not answer at http://192.168.1.20:1234/v1.");
+    }
+
+    #[test]
+    fn a_summary_leaves_out_what_is_not_known() {
+        let note = json!({"request": "None of the pages open", "investigated": "None specified.", "learned": " n/a", "completed": "Unknown", "next_steps": ""});
+        let s: ExtractedSummary = serde_json::from_value(note).unwrap();
+        assert_eq!([s.request, s.investigated, s.learned, s.completed, s.next_steps], ["None of the pages open", "", "", "", ""]);
     }
 
     #[test]
