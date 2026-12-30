@@ -150,6 +150,8 @@ export interface Computer {
   projects: { slug: string; can_edit: boolean }[];
   /** Not a computer but the key of one agent, for this project. */
   agent_in?: string;
+  /** From before version 3: its agents are not started until it is connected again. */
+  connect_again?: boolean;
 }
 
 export interface DeviceSignIn {

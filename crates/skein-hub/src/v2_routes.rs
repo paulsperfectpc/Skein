@@ -501,7 +501,9 @@ pub(crate) fn build_project_roster_for_owner(
         .map(|a| (canonical_runtime(&a.runtime), a.clone()))
         .collect();
 
-    let runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
+    let mut runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
+    // No key, no wake: a worker from version 2 checks in, but nothing ever reaches it.
+    runners.retain(|r| r.wake_key_enrolled);
     let last_seen_rows = state.db.list_agent_last_seen(project).unwrap_or_default();
     let session_rows = state.db.list_sessions(project, 200).unwrap_or_default();
     let active_convs: std::collections::HashMap<String, AgentConversationRecord> = state

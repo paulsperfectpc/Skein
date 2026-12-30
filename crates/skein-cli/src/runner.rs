@@ -2869,9 +2869,9 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let wake_key = Arc::new(load_runner_key(&cfg));
     if wake_key.is_none() {
         eprintln!(
-            "[runner] WARNING: no enrolled wake signing key found for `{}` — \
-             all incoming wake frames will be refused until you run `skein runner enroll`.",
-            cfg.runner_id
+            "[runner] WARNING: this computer was connected before version 3, so no agent is started here. \
+             Connect it again: get a code in Settings -> Computers, then `skein login {} <CODE>`.",
+            cfg.hub_url
         );
     }
     let nats_token = cfg

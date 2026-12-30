@@ -363,6 +363,11 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     let db = SkeinDb::open_encrypted(&data_dir.join("skein.sqlite3"), &master_key)?;
     let state = HubState::new(cfg.clone(), db, nats)?;
     state.run_pending_deletes().await;
+    match state.seal_old_files() {
+        Ok(0) => {}
+        Ok(n) => info!("encrypted {n} stored files from an older version"),
+        Err(e) => warn!("could not look for stored files from an older version: {e:#}"),
+    }
     *state.auth.sqlcipher_active.write().unwrap() = true;
     *state.auth.nats_encrypted.write().unwrap() = nats_encrypted;
     if !state.db.has_owner_user().unwrap_or(false) {

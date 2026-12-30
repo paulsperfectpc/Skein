@@ -26,7 +26,7 @@
 5. **Access from outside** only over HTTPS, with lists for addresses, a block after failed sign-ins, and help for BunkerWeb, Caddy, Cloudflare Tunnel and others: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md).
 6. **Woken agents only read,** until the owner of the computer allows more for one folder.
 
-**Coming from version 2:** start the new version with the same volumes, and your data is encrypted once and kept. Back up the volumes before. Visitors from outside are refused without HTTPS from now on.
+**Coming from version 2:** start the new version with the same volumes, and your data is encrypted once and kept. Back up the volumes before. Visitors from outside are refused without HTTPS from now on. Then update Skein on every computer and connect it once more with a code from Settings, Computers: version 2 worked without keys, and a computer without one is refused now. One that has a key keeps writing and reading, but its agents are only started again afterwards. Ports 4222 and 8222 are closed now, nothing has to be changed for that.
 
 ## What Came in `v2.0.0`
 

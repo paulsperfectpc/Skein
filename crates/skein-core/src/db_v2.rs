@@ -1312,19 +1312,6 @@ impl SkeinDb {
         }
     }
 
-    /// Clears wake signing keys for any runner associated with a revoked device fingerprint.
-    pub fn clear_runner_wake_keys_for_device(&self, device_fp: &str) -> Result<usize> {
-        if device_fp.trim().is_empty() {
-            return Ok(0);
-        }
-        let conn = self.conn.lock().unwrap();
-        let n = conn.execute(
-            "UPDATE wake_runners SET wake_key_enc = '' WHERE device_fp = ?1",
-            params![device_fp],
-        )?;
-        Ok(n)
-    }
-
     /// Atomically claims a wake (`queued`/`dispatched` -> `running`) so two runners cannot double-execute it.
     pub fn claim_wake_request(
         &self,

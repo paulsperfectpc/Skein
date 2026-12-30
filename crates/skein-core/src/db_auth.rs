@@ -1216,7 +1216,8 @@ impl SkeinDb {
                     COALESCE(r.agents_json, '[]'),
                     COALESCE(r.projects_meta_json, '[]'),
                     COALESCE(r.projects_json, '[]'),
-                    d.device_fp, d.projects
+                    d.device_fp, d.projects,
+                    r.runner_id IS NOT NULL AND COALESCE(r.wake_key_enc, '') = ''
              FROM devices d
              LEFT JOIN wake_runners r ON r.device_fp = d.device_fp AND d.device_fp != ''
              LEFT JOIN users u ON u.id = d.owner_user_id
@@ -1261,6 +1262,7 @@ impl SkeinDb {
                     .starts_with(AGENT_KEY)
                     .then_some(r.get::<_, String>(10)?)
                     .and_then(|slugs| serde_json::from_str::<Vec<String>>(&slugs).ok()?.pop()),
+                connect_again: r.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1335,6 +1337,11 @@ impl SkeinDb {
         switch_off_runner(&tx, &fp, &now)?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// After a device was revoked another way: stops its worker, unless it was connected again since.
+    pub fn switch_off_runner(&self, device_fp: &str) -> Result<()> {
+        switch_off_runner(&self.conn.lock().unwrap(), device_fp, &Utc::now().to_rfc3339())
     }
 
     // ---------- 64 GB Storage Summary & Overflow Purge (Section 10.12) ----------
@@ -1752,6 +1759,18 @@ fn ensure_name_free(conn: &rusqlite::Connection, name: &str, own_id: &str) -> Re
 /// A removed computer gets nothing more, and what waited for it does not wait forever.
 fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) -> Result<()> {
     if device_fp.trim().is_empty() {
+        return Ok(());
+    }
+    // Connected twice, the older entry can be tidied away: the worker belongs to the newest one.
+    let newest: Option<String> = conn
+        .query_row(
+            "SELECT status FROM devices WHERE device_fp = ?1 AND status != 'pending'
+             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![device_fp],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if newest.as_deref() == Some("approved") {
         return Ok(());
     }
     conn.execute(

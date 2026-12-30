@@ -82,6 +82,9 @@ export function ComputersPanel({
                     .filter(Boolean)
                     .join(', ')}
                 </small>
+                {c.connect_again && (
+                  <small>Connect this computer again. Until then its agents are not started by messages.</small>
+                )}
                 {c.projects.map((p) => (
                   <small key={p.slug}>
                     {p.slug}: agents {p.can_edit ? 'can change files' : 'only read files'}

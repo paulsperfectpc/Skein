@@ -2009,6 +2009,9 @@ pub struct ComputerInfo {
     /// Set for the key of a single agent: the project it opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_in: Option<String>,
+    /// Connected before version 3: without a wake key its agents are never started.
+    #[serde(default)]
+    pub connect_again: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

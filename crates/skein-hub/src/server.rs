@@ -3076,7 +3076,7 @@ async fn revoke_device(
             Json(json!({"error": "device not found", "code": "ERR:NOT_FOUND"})),
         ));
     };
-    let _ = state.db.clear_runner_wake_keys_for_device(&device.device_fp);
+    state.db.switch_off_runner(&device.device_fp).map_err(err_500)?;
     state.emit_event("device", "global", serde_json::to_value(&device).unwrap_or(json!({})));
     state
         .audit(&ctx, &device.device_name, "http", "https", "device.revoke", "global", b"", 0)

@@ -6,7 +6,8 @@
 //! plans, skills, file names and wake prompts.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use tracing::warn;
 
 use skein_core::{
@@ -261,12 +262,51 @@ impl HubState {
             }
             self.open_blob(project, &mut data)?;
             seal_in_place(&dek, &mut data)?;
-            let tmp = path.with_extension("tmp");
-            std::fs::write(&tmp, &data)?;
-            std::fs::rename(&tmp, &path)?;
+            replace_file(&path, &data)?;
         }
         self.db.set_previous_project_key(project, None)
     }
+
+    /// Seals the files that version 2 stored readable. Runs before the Hub answers anybody, so no
+    /// file is deleted or replaced meanwhile. A file that fails stays readable and is tried again next time.
+    pub(crate) fn seal_old_files(&self) -> Result<usize> {
+        let mut sealed = 0;
+        for obj in self.db.list_scratch(None)? {
+            match self.seal_old_file(&obj) {
+                Ok(done) => sealed += usize::from(done),
+                Err(e) => warn!("could not encrypt the stored file {}: {e:#}", obj.handle),
+            }
+        }
+        Ok(sealed)
+    }
+
+    fn seal_old_file(&self, obj: &ScratchObject) -> Result<bool> {
+        let path = self.blob_path(&obj.handle);
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        let mut head = Vec::with_capacity(ENC_BLOB_MAGIC.len());
+        file.by_ref().take(ENC_BLOB_MAGIC.len() as u64).read_to_end(&mut head)?;
+        if head == ENC_BLOB_MAGIC {
+            return Ok(false);
+        }
+        let mut buf = vec![0; ENC_BLOB_HEAD];
+        buf.extend_from_slice(&head);
+        file.read_to_end(&mut buf)?;
+        self.seal_blob(&obj.project, &mut buf)?;
+        replace_file(&path, &buf)?;
+        Ok(true)
+    }
+}
+
+fn replace_file(path: &Path, data: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
 }
 
 pub(crate) fn summary_texts(s: &mut SessionSummary) -> [&mut String; 5] {
