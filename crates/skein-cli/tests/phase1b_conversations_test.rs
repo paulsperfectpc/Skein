@@ -227,12 +227,13 @@ for raw in sys.stdin:
     .unwrap();
     std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Start strict Hub with authenticated local NATS so wakes & Stop commands arrive immediately!
+    // A strict Hub without NATS: computers that are not the server only have the live connection over HTTP, and wakes
+    // and Stop have to arrive at once there too. The other tests have NATS.
     let nats_port = free_port();
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".into();
     cfg.hub.nats_url = format!("nats://127.0.0.1:{nats_port}");
-    cfg.hub.manage_local_nats = true;
+    cfg.hub.manage_local_nats = false;
     cfg.hub.data_dir = hub_dir.display().to_string();
     cfg.scratch.dir = Some(tmp.join("scratch").display().to_string());
     cfg.memory.provider = "deterministic".into();
@@ -240,7 +241,6 @@ for raw in sys.stdin:
     let hub = start_hub(cfg).await.expect("start hub");
     let base = format!("http://{}", hub.addr);
     let admin_key = hub.state.admin_key.clone();
-    let nats_token = hub.state.config.read().unwrap().hub.nats_token.clone().unwrap();
     let http = reqwest::Client::new();
     let project = "conv-proj";
 
@@ -291,7 +291,6 @@ for raw in sys.stdin:
              name = \"convmac\"\n\
              hub_url = \"{base}\"\n\
              nats_url = \"nats://127.0.0.1:{nats_port}\"\n\
-             nats_token = \"{nats_token}\"\n\
              wake_key_file = \"{}\"\n\
              max_concurrent_wakes = 4\n\
              inactivity_timeout_secs = 30\n\
