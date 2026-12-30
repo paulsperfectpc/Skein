@@ -39,6 +39,7 @@ export function MemoryPage({
   const [fetchedPrompts, setFetchedPrompts] = useState<UserPrompt[]>([]);
   const [fetchedSummaries, setFetchedSummaries] = useState<SessionSummary[]>([]);
   const [searching, setSearching] = useState(false);
+  const [problem, setProblem] = useState('');
 
   async function loadAll() {
     const [sessRes, promptRes, sumRes, searchRes] = await Promise.allSettled([
@@ -69,6 +70,10 @@ export function MemoryPage({
   useEffect(() => {
     void loadAll();
   }, [project, selectedSessionFilter]);
+
+  useEffect(() => {
+    if (isHost()) api.getMemoryConfig().then((cfg) => setProblem(cfg.problem || ''), () => {});
+  }, []);
 
   async function runSearch(e?: Event) {
     if (e) e.preventDefault();
@@ -169,6 +174,12 @@ export function MemoryPage({
           Choose the memory model
         </button>
       </div>
+
+      {problem && (
+        <div class="warning-banner" role="status">
+          The model did not write the last note, so Skein used its fixed rules. {problem}
+        </div>
+      )}
 
       {subTab === 'recall' && (
         <div class={searchResults.length || opened ? 'split' : ''}>

@@ -1939,6 +1939,24 @@ label.icon-btn:focus-within {
   box-shadow: 0 30px 80px -20px var(--glass-shade);
 }
 
+.memory-setup {
+  width: min(520px, 100%);
+}
+
+.memory-setup form {
+  width: 100%;
+}
+
+.skip {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  text-align: center;
+}
+
 .input-with-btn {
   position: relative;
 }

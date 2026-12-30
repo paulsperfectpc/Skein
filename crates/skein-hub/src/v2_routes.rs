@@ -3040,7 +3040,7 @@ async fn test_memory_connection(
         mem_cfg.reasoning_effort = skein_core::config::normalize_reasoning_effort(&e);
     }
     let api_key = given(req.api_key);
-    let has_key = state.db.has_model_key(&state.master_key, &mem_cfg);
+    let has_key = state.db.effective_model_key(&state.master_key, &mem_cfg).is_some();
     crate::byom::check_base_url(has_key, &saved, &mem_cfg, api_key.as_deref())
         .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
     let res = state.byom.test_connection(&mem_cfg, api_key.as_deref()).await;

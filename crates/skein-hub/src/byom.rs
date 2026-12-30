@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::warn;
 
@@ -50,6 +50,8 @@ pub struct ByomWorker {
     http: reqwest::Client,
     db: Arc<SkeinDb>,
     master_key: [u8; 32],
+    /// Why the model did not write the last note, for the owner. Gone when it writes again.
+    pub problem: RwLock<Option<String>>,
 }
 
 /// The model for search by meaning: the built-in one, or one from Ollama when that is switched on.
@@ -67,7 +69,11 @@ impl ByomWorker {
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_default();
-        Self { http, db, master_key }
+        Self { http, db, master_key, problem: RwLock::new(None) }
+    }
+
+    pub(crate) fn report(&self, problem: &str) {
+        *self.problem.write().unwrap() = Some(problem.to_string());
     }
 
     pub fn should_ignore_tool(cfg: &MemoryConfig, payload: &HookEventPayload) -> bool {
@@ -101,12 +107,12 @@ impl ByomWorker {
     }
 
     /// Distills a PostToolUse / PostToolUseFailure hook event into a structured claude-mem Observation.
-    /// Returns `(observation, byom_tokens_processed, primary_quota_tokens_used)`.
+    /// Returns `(observation, byom_tokens_processed)`.
     pub async fn extract_observation(
         &self,
         cfg: &MemoryConfig,
         payload: &HookEventPayload,
-    ) -> (ExtractedObservation, u64, u64) {
+    ) -> (ExtractedObservation, u64) {
         let tool = payload.tool_name.as_deref().unwrap_or("tool");
         let input_str = payload
             .tool_input
@@ -144,28 +150,16 @@ impl ByomWorker {
         });
 
         if cfg.provider != "deterministic" {
-            match self.call_json_provider(cfg, &prompt, &schema).await {
-                Ok(raw_json) => {
-                    let out_tokens = count_tokens(&raw_json);
-                    if let Ok(parsed) = parse_json_loose::<ExtractedObservation>(&raw_json) {
-                        let primary = if cfg.provider == "oauth_bridge" {
-                            input_tokens + out_tokens
-                        } else {
-                            0
-                        };
-                        return (parsed, input_tokens + out_tokens, primary);
-                    }
-                }
-                Err(err) => {
-                    warn!("the memory model did not write a note, the fixed rules do it: {err}");
-                }
+            match self.write_json(cfg, &prompt, &schema).await {
+                Ok((note, out_tokens)) => return (note, input_tokens + out_tokens),
+                Err(err) => warn!("the memory model did not write a note, the fixed rules do it: {err}"),
             }
         }
 
         // Deterministic Tier-0 fallback (0 LLM tokens, guarantees memory is NEVER lost!)
         let obs = deterministic_observation(tool, payload, &output_clip);
         let processed = input_tokens.max(120);
-        (obs, processed, 0)
+        (obs, processed)
     }
 
     /// Synthesizes a session's prompts & observations into a 5-part claude-mem SessionSummary.
@@ -177,7 +171,7 @@ impl ByomWorker {
         observations: &[Observation],
         last_message: Option<&str>,
         before: Option<&SessionSummary>,
-    ) -> (ExtractedSummary, u64, u64) {
+    ) -> (ExtractedSummary, u64) {
         let prompt_lines: Vec<String> = prompts
             .iter()
             .map(|p| format!("#{}: {}", p.prompt_number, p.prompt_text))
@@ -217,27 +211,15 @@ impl ByomWorker {
         });
 
         if cfg.provider != "deterministic" {
-            match self.call_json_provider(cfg, &prompt, &schema).await {
-                Ok(raw_json) => {
-                    let out_tokens = count_tokens(&raw_json);
-                    if let Ok(parsed) = parse_json_loose::<ExtractedSummary>(&raw_json) {
-                        let primary = if cfg.provider == "oauth_bridge" {
-                            input_tokens + out_tokens
-                        } else {
-                            0
-                        };
-                        return (parsed, input_tokens + out_tokens, primary);
-                    }
-                }
-                Err(err) => {
-                    warn!("the memory model did not write a summary, the fixed rules do it: {err}");
-                }
+            match self.write_json(cfg, &prompt, &schema).await {
+                Ok((summary, out_tokens)) => return (summary, input_tokens + out_tokens),
+                Err(err) => warn!("the memory model did not write a summary, the fixed rules do it: {err}"),
             }
         }
 
         let summary = deterministic_summary(prompts, observations, last_message, before);
         let processed = input_tokens.max(180);
-        (summary, processed, 0)
+        (summary, processed)
     }
 
     /// The meaning of a text as numbers. `None` when the model does not know the words or Ollama does not answer.
@@ -276,7 +258,7 @@ impl ByomWorker {
     }
 
     /// Live BYOM connectivity diagnostic (`POST /api/v1/memory/test`): lists the provider's models
-    /// with the real key, and checks that the configured model is one of them.
+    /// with the real key, checks that the configured model is one of them, and lets it write a test note.
     pub async fn test_connection(&self, cfg: &MemoryConfig, api_key: Option<&str>) -> MemoryTestResponse {
         let started = std::time::Instant::now();
         let result = self.probe(cfg, api_key).await;
@@ -303,7 +285,7 @@ impl ByomWorker {
             None => self.db.effective_model_key(&self.master_key, cfg),
         };
         if key.is_none() && requires_key(&prov) {
-            bail!("No API key for {prov}. Paste one in Settings -> Memory & BYOM, or set its environment variable on the Hub.");
+            bail!("There is no API key for {} yet.", name(&prov));
         }
         let key = key.unwrap_or_default();
         let get = |url: String| self.http.get(url).timeout(Duration::from_secs(8));
@@ -313,25 +295,25 @@ impl ByomWorker {
             "anthropic" => get(format!("{base}/v1/models?limit=1000"))
                 .header("x-api-key", &key)
                 .header("anthropic-version", "2023-06-01"),
-            "openai" | "openrouter" | "lmstudio" => with_bearer(get(format!("{}/models", openai_base(&base))), &key),
+            "openai" | "openrouter" | "opencode" | "lmstudio" => with_bearer(get(format!("{}/models", openai_base(&base))), &key),
             other => bail!("Unknown provider `{other}`."),
         };
         // without_url: some providers accept keys in the URL, and errors must never echo one.
         let resp = req.send().await.map_err(|e| {
-            anyhow::anyhow!("Could not reach {prov} at {base}: {}", e.without_url())
+            anyhow::anyhow!("{} does not answer at {base}: {}", name(&prov), e.without_url())
         })?;
         let status = resp.status();
-        if matches!(status.as_u16(), 401 | 403) || (prov == "gemini" && status.as_u16() == 400) {
-            bail!("{prov} rejected the API key (HTTP {status}).");
+        if prov == "gemini" && status.as_u16() == 400 {
+            bail!("{} rejected the API key (HTTP {status}).", name(&prov));
         }
         if !status.is_success() {
-            bail!("{prov} answered HTTP {status} at {base}.");
+            bail!("{}", refusal(&prov, &cfg.model, status));
         }
         // OpenRouter lists models without checking the key, so ask it about the key itself.
         if prov == "openrouter" {
             let who = with_bearer(get(format!("{}/key", openai_base(&base))), &key).send().await;
             if who.is_ok_and(|r| r.status().as_u16() == 401) {
-                bail!("openrouter rejected the API key (HTTP 401).");
+                bail!("OpenRouter rejected the API key (HTTP 401).");
             }
         }
         let val: Value = resp.json().await.unwrap_or_default();
@@ -352,14 +334,20 @@ impl ByomWorker {
             })
         });
         if found {
-            return Ok(format!("Connected to {prov}; model `{model}` is available."));
+            // The list says nothing about credit or about a machine that is too weak, a note does.
+            let prompt = "Write a short title for this change: the sign-in page now remembers the email address. Return strict JSON with the key: title.";
+            let schema = json!({"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]});
+            let raw = self.ask(cfg, &key, prompt, &schema).await?;
+            let note: Value = parse_json_loose(&raw)?;
+            if note["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+                bail!("{NOT_A_NOTE}");
+            }
+            return Ok(format!("{model} wrote a test note."));
         }
         let hint = if prov == "ollama" { format!(" Run `ollama pull {model}`.") } else { String::new() };
         let sample = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
-        bail!(
-            "Connected to {prov}, but model `{model}` is not available{}.{hint}",
-            if sample.is_empty() { String::new() } else { format!(" (it offers {sample}, ...)") }
-        );
+        let offers = if sample.is_empty() { String::new() } else { format!(" It offers {sample}.") };
+        bail!("{base} answers, but it does not have the model {model}.{offers}{hint}");
     }
 
     /// Refines an unpinned project skill using BYOM LLM (or deterministic fallback when Ollama is off).
@@ -462,22 +450,30 @@ impl ByomWorker {
         Some((target.id.clone(), clamp_skill_body(&new_body), reason))
     }
 
-    async fn call_json_provider(
-        &self,
-        cfg: &MemoryConfig,
-        prompt: &str,
-        schema: &Value,
-    ) -> Result<String> {
+    /// Asks the model and remembers for the owner whether that worked. Returns the answer and its tokens.
+    async fn write_json<T: for<'de> Deserialize<'de>>(&self, cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Result<(T, u64)> {
+        let raw = self.call_json_provider(cfg, prompt, schema).await?;
+        let parsed = parse_json_loose(&raw).inspect_err(|_| self.report(NOT_A_NOTE))?;
+        Ok((parsed, count_tokens(&raw)))
+    }
+
+    async fn call_json_provider(&self, cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Result<String> {
+        let key = self.db.effective_model_key(&self.master_key, cfg);
+        let answer = if key.is_none() && requires_key(&cfg.provider.to_ascii_lowercase()) {
+            Err(anyhow::anyhow!("There is no API key for {} yet.", name(&cfg.provider)))
+        } else {
+            self.ask(cfg, &key.unwrap_or_default(), prompt, schema).await
+        };
+        *self.problem.write().unwrap() = answer.as_ref().err().map(|e| e.to_string());
+        answer
+    }
+
+    async fn ask(&self, cfg: &MemoryConfig, key: &str, prompt: &str, schema: &Value) -> Result<String> {
         let prov = cfg.provider.to_ascii_lowercase();
         let base = provider_base(cfg);
-        let key = self.db.effective_model_key(&self.master_key, cfg);
-        if key.is_none() && requires_key(&prov) {
-            bail!("missing API key for {prov}");
-        }
-        let key = key.unwrap_or_default();
         let url = match prov.as_str() {
             "ollama" => format!("{base}/api/chat"),
-            "lmstudio" | "openai" | "openrouter" => format!("{}/chat/completions", openai_base(&base)),
+            "lmstudio" | "openai" | "openrouter" | "opencode" => format!("{}/chat/completions", openai_base(&base)),
             "gemini" => format!("{base}/v1beta/models/{}:generateContent", cfg.model),
             "anthropic" => format!("{base}/v1/messages"),
             other => {
@@ -487,17 +483,22 @@ impl ByomWorker {
         };
         let send = |body: Value| {
             let mut req = self.http.post(&url).json(&body);
-            if effort(cfg) != "off" {
-                req = req.timeout(Duration::from_secs(120));
+            if effort(cfg) != "off" || !requires_key(&prov) {
+                // Without a graphics card, loading the model alone can take a minute. No agent waits for this.
+                req = req.timeout(Duration::from_secs(180));
             }
             match prov.as_str() {
-                "gemini" => req = req.header("x-goog-api-key", &key),
-                "anthropic" => {
-                    req = req.header("x-api-key", &key).header("anthropic-version", "2023-06-01")
-                }
-                _ => req = with_bearer(req, &key),
+                "gemini" => req = req.header("x-goog-api-key", key),
+                "anthropic" => req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01"),
+                _ => req = with_bearer(req, key),
             }
-            async move { req.send().await.map_err(|e| e.without_url()) }
+            let (prov, base) = (name(&prov), &base);
+            async move {
+                req.send().await.map_err(|e| match e.is_timeout() {
+                    true => anyhow::anyhow!("{prov} took too long to answer."),
+                    false => anyhow::anyhow!("{prov} does not answer at {base}: {}", e.without_url()),
+                })
+            }
         };
         let mut body = provider_body(cfg, prompt, schema);
         let mut resp = send(body.clone()).await?;
@@ -505,9 +506,12 @@ impl ByomWorker {
             // Ollama refuses `think` on models that cannot think, such as qwen2.5-coder.
             body.as_object_mut().expect("body is an object").remove("think");
             resp = send(body).await?;
+        } else if url.ends_with("/chat/completions") && resp.status().as_u16() == 400 {
+            // Everybody calls this format their own, but not everybody knows every field of it.
+            resp = send(json!({ "model": body["model"], "messages": body["messages"] })).await?;
         }
         if !resp.status().is_success() {
-            bail!("{prov} status {}", resp.status());
+            bail!("{}", refusal(&prov, &cfg.model, resp.status()));
         }
         let val: Value = resp.json().await?;
         let text = match prov.as_str() {
@@ -524,6 +528,33 @@ impl ByomWorker {
         };
         text.map(str::to_string)
             .ok_or_else(|| anyhow::anyhow!("no text in the {prov} response"))
+    }
+}
+
+const NOT_A_NOTE: &str = "The model answers, but not with a note. Take another model.";
+
+fn name(prov: &str) -> &str {
+    match prov {
+        "anthropic" => "Anthropic",
+        "gemini" => "Google Gemini",
+        "ollama" => "Ollama",
+        "openai" => "OpenAI",
+        "opencode" => "OpenCode",
+        "openrouter" => "OpenRouter",
+        _ => "The server",
+    }
+}
+
+/// What the answer of a provider means for the owner of the Hub.
+fn refusal(prov: &str, model: &str, status: reqwest::StatusCode) -> String {
+    let (ollama, prov) = (prov == "ollama", name(prov));
+    match status.as_u16() {
+        401 | 403 => format!("{prov} rejected the API key (HTTP {status})."),
+        402 => format!("The credit at {prov} is used up (HTTP {status})."),
+        404 if ollama => format!("Ollama does not have {model} yet. Download it with: ollama pull {model}"),
+        404 => format!("{prov} does not know the model {model} (HTTP {status})."),
+        429 => format!("{prov} takes no more requests right now, or the credit there is used up (HTTP {status})."),
+        _ => format!("{prov} answered HTTP {status}."),
     }
 }
 
@@ -601,7 +632,7 @@ pub(crate) fn check_base_url(
         return Err("base_url must start with http:// or https://".to_string());
     }
     let same = current.provider.eq_ignore_ascii_case(&prov) && provider_base(current) == url;
-    if same || new_key.is_some() || !requires_key(&prov) || url == preset_base_url(&prov) {
+    if same || new_key.is_some() || url == preset_base_url(&prov) {
         return Ok(());
     }
     if has_key {
@@ -685,16 +716,19 @@ fn provider_body(cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Value {
         prov => {
             let mut body = json!({
                 "model": cfg.model,
-                "response_format": { "type": "json_object" },
+                "response_format": { "type": "json_schema", "json_schema": { "name": "note", "schema": schema } },
                 "messages": messages
             });
             // OpenAI's reasoning models refuse a temperature; its other models refuse an effort.
-            let reasons = ["o1", "o3", "o4", "gpt-5"].iter().any(|m| model.starts_with(m)) && !model.contains("chat");
+            let generation = model.strip_prefix("gpt-").and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok());
+            let reasons = (["o1", "o3", "o4"].iter().any(|m| model.starts_with(m)) || generation >= Some(5)) && !model.contains("chat");
             if prov != "openai" || !reasons {
                 body["temperature"] = json!(cfg.temperature);
             }
             if on && (prov != "openai" || reasons) {
                 body["reasoning_effort"] = json!(effort);
+            } else if prov == "openai" && generation >= Some(6) {
+                body["reasoning_effort"] = json!("none"); // left out, they think
             }
             body
         }
@@ -910,6 +944,9 @@ mod tests {
         assert!(mini["reasoning_effort"].is_null());
         assert!(!mini["temperature"].is_null());
         assert!(body("openai", "o4-mini", "off")["reasoning_effort"].is_null());
+        let luna = body("openai", "gpt-6-luna", "off");
+        assert_eq!(luna["reasoning_effort"], "none");
+        assert!(luna["temperature"].is_null());
         assert_eq!(body("openrouter", "google/gemini-2.5-flash", "high")["reasoning_effort"], "high");
 
         let haiku = body("anthropic", "claude-haiku-4-5", "low");

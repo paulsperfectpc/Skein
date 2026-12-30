@@ -1,0 +1,209 @@
+//! The memory model on the machine of the Hub: finds Ollama, downloads a model that fits, and uses it.
+
+use std::{collections::HashMap, sync::{Arc, OnceLock}, time::Duration};
+
+use anyhow::{bail, Result};
+use axum::{extract::State, http::{HeaderMap, Method, StatusCode}, Json};
+use futures::StreamExt;
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use skein_core::config::MemoryConfig;
+
+use crate::guest::{api_err, ApiErr};
+use crate::server::{authorize, err_500, HubState};
+
+pub(crate) const PATH: &str = "/api/v1/memory/server";
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// Name, size of the download, and the memory that a machine needs to run it next to the Hub.
+// shortcut: the memory is an estimate from the size of the models, measure it when somebody reports a full machine
+const MODELS: [(&str, u64, u64); 2] = [("qwen3:4b", 2_500_000_000, 12 * GIB), ("qwen3:1.7b", 1_400_000_000, 6 * GIB)];
+
+/// Next to the Hub, on the machine around its container, and in the container that Skein's compose file has.
+const PLACES: [&str; 3] = ["http://127.0.0.1:11434", "http://host.docker.internal:11434", "http://ollama:11434"];
+
+#[derive(Clone, Default, Serialize)]
+pub(crate) struct Download {
+    model: String,
+    completed: u64,
+    total: u64,
+    /// Downloaded, and it has written a test note.
+    done: bool,
+    error: Option<String>,
+}
+
+struct Found {
+    base_url: String,
+    models: Vec<String>,
+}
+
+async fn models_at(base_url: String) -> Option<Found> {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().ok()?;
+    let answer: Value = http.get(format!("{base_url}/api/tags")).send().await.ok()?.error_for_status().ok()?.json().await.ok()?;
+    let models = answer["models"].as_array()?.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect();
+    Some(Found { base_url, models })
+}
+
+fn total_memory() -> Option<u64> {
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches(" kB").parse::<u64>().ok()?;
+        return Some(kib * 1024);
+    }
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("powershell", &["-NoProfile", "-Command", "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory"])
+    } else {
+        ("sysctl", &["-n", "hw.memsize"])
+    };
+    let out = std::process::Command::new(program).args(args).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// The largest of our models that fits. When nobody knows the memory, the smallest one.
+fn model_for(memory: Option<u64>) -> Option<&'static (&'static str, u64, u64)> {
+    match memory {
+        Some(memory) => MODELS.iter().find(|(_, _, needs)| memory >= *needs),
+        None => MODELS.last(),
+    }
+}
+
+struct Look {
+    found: Option<Found>,
+    memory: Option<u64>,
+    /// The model to use, and what still has to be downloaded for it.
+    model: Option<(String, u64)>,
+}
+
+async fn look(state: &HubState) -> Look {
+    let current = state.config.read().unwrap().memory.clone();
+    let own = (current.provider == "ollama").then(|| current.base_url.trim().trim_end_matches('/').to_string());
+    let places = own.into_iter().chain(PLACES.map(String::from)).map(models_at);
+    let found = futures::future::join_all(places).await.into_iter().flatten().next();
+
+    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
+    let memory = tokio::task::spawn_blocking(|| *MEMORY.get_or_init(total_memory)).await.unwrap_or_default();
+
+    let there = |name: &str| found.as_ref().is_some_and(|f| f.models.iter().any(|m| m == name));
+    let installed = [current.model.as_str()].into_iter().chain(MODELS.map(|m| m.0)).find(|m| there(m));
+    let model = match installed {
+        Some(name) => Some((name.to_string(), 0)),
+        None => model_for(memory).map(|(name, size, _)| (name.to_string(), *size)),
+    };
+    Look { found, memory, model }
+}
+
+fn answer(state: &HubState, look: &Look) -> Json<Value> {
+    Json(json!({
+        "ollama": look.found.as_ref().map(|f| &f.base_url),
+        "docker": std::path::Path::new("/.dockerenv").exists(),
+        "memory_bytes": look.memory,
+        "model": look.model.as_ref().map(|m| &m.0),
+        "download_bytes": look.model.as_ref().map(|m| m.1),
+        "download": *state.model_download.read().unwrap(),
+    }))
+}
+
+pub(crate) async fn get(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Result<Json<Value>, ApiErr> {
+    authorize(&state, &headers, &Method::GET, PATH, b"", None, true)?;
+    let look = look(&state).await;
+    Ok(answer(&state, &look))
+}
+
+/// Uses the model that `get` names. It goes on when the browser is closed.
+pub(crate) async fn start(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Result<Json<Value>, ApiErr> {
+    let ctx = authorize(&state, &headers, &Method::POST, PATH, b"", None, true)?;
+    let look = look(&state).await;
+    let Some(found) = &look.found else {
+        return Err(api_err(StatusCode::CONFLICT, "ERR:NO_OLLAMA", "Ollama does not answer on this server."));
+    };
+    let Some((model, size)) = look.model.clone() else {
+        return Err(api_err(StatusCode::CONFLICT, "ERR:TOO_SMALL", "This server has too little memory for a model."));
+    };
+    {
+        let mut download = state.model_download.write().unwrap();
+        if download.as_ref().is_some_and(|d| !d.done && d.error.is_none()) {
+            drop(download);
+            return Ok(answer(&state, &look));
+        }
+        *download = Some(Download { model: model.clone(), total: size, ..Default::default() });
+    }
+    let next = MemoryConfig {
+        provider: "ollama".into(),
+        base_url: found.base_url.clone(),
+        model,
+        ..state.config.read().unwrap().memory.clone()
+    };
+    state.use_memory_config(next.clone()).map_err(err_500)?;
+    state.audit(&ctx, "hub", "http", "https", "memory.server_model", "global", next.model.as_bytes(), 0).await;
+
+    let work = state.clone();
+    tokio::spawn(async move {
+        let result = download_and_test(&work, &next, size > 0).await;
+        let error = result.err().map(|e| e.to_string());
+        if let Some(error) = &error {
+            work.byom.report(error);
+        }
+        if let Some(download) = work.model_download.write().unwrap().as_mut() {
+            download.done = error.is_none();
+            download.error = error;
+        }
+    });
+    Ok(answer(&state, &look))
+}
+
+async fn download_and_test(state: &HubState, cfg: &MemoryConfig, missing: bool) -> Result<()> {
+    if missing {
+        download(state, cfg).await?;
+    }
+    let test = state.byom.test_connection(cfg, None).await;
+    if !test.ok {
+        bail!("{}", test.detail);
+    }
+    *state.byom.problem.write().unwrap() = None;
+    Ok(())
+}
+
+async fn download(state: &HubState, cfg: &MemoryConfig) -> Result<()> {
+    // While Ollama checks a finished download, it says nothing for a while.
+    let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(300)).build()?;
+    let resp = http.post(format!("{}/api/pull", cfg.base_url)).json(&json!({ "model": cfg.model })).send().await?.error_for_status()?;
+    let mut stream = resp.bytes_stream();
+    let mut parts: HashMap<String, (u64, u64)> = HashMap::new();
+    let mut waiting = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        waiting.extend(chunk?);
+        while let Some(end) = waiting.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = waiting.drain(..=end).collect();
+            let news: Value = serde_json::from_slice(&line).unwrap_or_default();
+            if let Some(error) = news["error"].as_str() {
+                bail!("Ollama could not download the model: {error}");
+            }
+            if news["status"] == "success" {
+                return Ok(());
+            }
+            let (Some(part), Some(total)) = (news["digest"].as_str(), news["total"].as_u64()) else { continue };
+            parts.insert(part.to_string(), (news["completed"].as_u64().unwrap_or(0), total));
+            if let Some(download) = state.model_download.write().unwrap().as_mut() {
+                download.completed = parts.values().map(|p| p.0).sum();
+                download.total = parts.values().map(|p| p.1).sum();
+            }
+        }
+    }
+    bail!("The download stopped before it was complete. Try again, it goes on where it stopped.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_machine_gets_the_largest_model_that_fits() {
+        // Machines show a little less than their label says.
+        let fits = |gib: f64| model_for(Some((gib * GIB as f64) as u64)).map(|m| m.0);
+        assert_eq!(fits(15.5), Some("qwen3:4b"));
+        assert_eq!(fits(7.7), Some("qwen3:1.7b"));
+        assert_eq!(fits(3.8), None);
+        assert_eq!(model_for(None).map(|m| m.0), Some("qwen3:1.7b"));
+        assert!(total_memory().is_none_or(|m| m > GIB / 4));
+    }
+}

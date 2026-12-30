@@ -230,7 +230,6 @@ pub struct MemoryConfig {
     pub embedding_model: String,
     pub ignore_tools: Vec<String>,
     pub ignore_globs: Vec<String>,
-    pub allow_oauth_bridge: bool,
     pub daily_token_cap: u64,
 }
 
@@ -255,7 +254,6 @@ impl Default for MemoryConfig {
                 "*.key".to_string(),
                 "id_rsa*".to_string(),
             ],
-            allow_oauth_bridge: false,
             daily_token_cap: 250_000,
         }
     }
@@ -601,12 +599,13 @@ pub fn normalize_reasoning_effort(raw: &str) -> String {
     }
 }
 
-/// Recommended model presets surfaced by `GET /api/v1/memory/config` for noob-friendly in-app selection.
+/// The models that the setup and the Settings page offer. The first one is the suggestion: small and cheap,
+/// because a note is short.
 pub fn byom_provider_presets() -> serde_json::Value {
     serde_json::json!({
         "gemini": {
             "default_base_url": "https://generativelanguage.googleapis.com",
-            "models": ["gemini-2.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-pro"],
+            "models": ["gemini-2.5-flash-lite", "gemini-3.5-flash-lite"],
             "supports_effort": true,
             "requires_api_key": true
         },
@@ -624,19 +623,25 @@ pub fn byom_provider_presets() -> serde_json::Value {
         },
         "openai": {
             "default_base_url": "https://api.openai.com/v1",
-            "models": ["gpt-4o-mini", "gpt-4.1-mini", "o4-mini"],
+            "models": ["gpt-6-luna", "gpt-4o-mini"],
             "supports_effort": true,
             "requires_api_key": true
         },
         "anthropic": {
             "default_base_url": "https://api.anthropic.com",
-            "models": ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-6"],
+            "models": ["claude-haiku-5-5", "claude-sonnet-5-6"],
             "supports_effort": true,
             "requires_api_key": true
         },
         "openrouter": {
             "default_base_url": "https://openrouter.ai/api/v1",
-            "models": ["google/gemini-2.5-flash-lite", "google/gemini-2.5-flash", "openai/gpt-4o-mini"],
+            "models": ["anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "google/gemini-2.5-flash-lite", "z-ai/glm-5.3-flash"],
+            "supports_effort": true,
+            "requires_api_key": true
+        },
+        "opencode": {
+            "default_base_url": "https://opencode.ai/inference/openai/v1",
+            "models": ["glm-5.3-flash", "deepseek-v4.1-flash"],
             "supports_effort": true,
             "requires_api_key": true
         },
@@ -667,6 +672,9 @@ pub struct SavedSettings {
     pub scratch_ttl_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wire: Option<WireConfig>,
+    /// The owner of a new Hub still has to say who writes the memory.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub choose_memory: bool,
 }
 
 #[cfg(test)]

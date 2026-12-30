@@ -670,6 +670,9 @@ async fn setup_finish(
             }
         })?;
 
+    // Whoever named another model in the environment or the config file has chosen already.
+    let undecided = state.config.read().unwrap().memory.provider == "ollama";
+    state.db.update_saved_settings(|s| s.choose_memory = undecided).map_err(err_500)?;
     setup_done(&state, &headers, caller.map(|c| c.0).unwrap_or_default(), user, "auth.setup_finish", json!({})).await
 }
 
@@ -930,7 +933,8 @@ async fn get_me(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     let (user, _sid) = require_signed_in_user(&state, &headers, &Method::GET)?;
-    Ok(Json(json!({ "user": user })))
+    let choose_memory = user.role == "owner" && state.db.saved_settings().choose_memory;
+    Ok(Json(json!({ "user": user, "choose_memory": choose_memory })))
 }
 
 #[derive(Deserialize)]

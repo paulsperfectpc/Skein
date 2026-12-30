@@ -29,6 +29,14 @@ fn costs_money(cfg: &MemoryConfig) -> bool {
 }
 
 impl HubState {
+    pub(crate) fn use_memory_config(&self, next: MemoryConfig) -> Result<()> {
+        self.db.save_memory_config(&next)?;
+        self.db.update_saved_settings(|s| s.choose_memory = false)?;
+        *self.byom.problem.write().unwrap() = None;
+        self.config.write().unwrap().memory = next;
+        Ok(())
+    }
+
     pub(crate) fn queue_memory(&self, project: &str, kind: &str, payload: &HookEventPayload) -> Result<()> {
         let mut event = serde_json::to_value(payload)?;
         tidy_event(&mut event);
@@ -166,6 +174,9 @@ pub(crate) async fn run_worker(state: Arc<HubState>) {
             spent = (today, 0);
         }
         let over_limit = costs_money(&cfg) && cfg.daily_token_cap > 0 && spent.1 >= cfg.daily_token_cap;
+        if over_limit {
+            state.byom.report("Today's token limit is used up, so the fixed rules write the notes until midnight UTC.");
+        }
         if over_limit || job.waiting > MAX_WAITING {
             cfg.provider = "deterministic".to_string();
         }
@@ -206,8 +217,7 @@ pub(crate) async fn write_note(
     payload: &HookEventPayload,
     cfg: &MemoryConfig,
 ) -> Result<Value> {
-    let (extracted, byom_tokens, primary_tokens) =
-        state.byom.extract_observation(cfg, payload).await;
+    let (extracted, byom_tokens) = state.byom.extract_observation(cfg, payload).await;
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
     }
@@ -232,23 +242,22 @@ pub(crate) async fn write_note(
     }?;
     obs.narrative = extracted.narrative;
 
-    let offloaded = byom_tokens.saturating_sub(primary_tokens);
     let _ = state.db.record_savings(
         project,
         Some(&payload.agent_name),
-        primary_tokens,
         0,
         0,
-        offloaded,
+        0,
+        byom_tokens,
         0,
         0,
-        primary_tokens,
+        0,
         false,
     );
     state.sync_metrics_kv(project).await;
     state.emit_event("memory", project, json!({"kind": "observation", "record": obs}));
     state.memory_wake.notify_one(); // for the meaning of this note
-    Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": primary_tokens }))
+    Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": 0 }))
 }
 
 pub(crate) async fn write_summary(
@@ -273,7 +282,7 @@ pub(crate) async fn write_summary(
             return Ok(json!({ "summary": before, "unchanged": true }));
         }
     }
-    let (extracted, byom_tokens, primary_tokens) =
+    let (extracted, byom_tokens) =
         state.byom.synthesize_summary(cfg, &prompts, &obs, last_message.as_deref(), before.as_ref()).await;
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
@@ -292,17 +301,16 @@ pub(crate) async fn write_summary(
         )
     }?;
     state.open(project, crate::vault::summary_texts(&mut summary));
-    let offloaded = byom_tokens.saturating_sub(primary_tokens);
     let _ = state.db.record_savings(
         project,
         Some(&payload.agent_name),
-        primary_tokens,
         0,
         0,
-        offloaded,
+        0,
+        byom_tokens,
         0,
         0,
-        primary_tokens,
+        0,
         false,
     );
     state.sync_metrics_kv(project).await;
@@ -319,7 +327,7 @@ pub(crate) async fn write_summary(
     Ok(json!({
         "summary": summary,
         "byom_tokens": byom_tokens,
-        "primary_quota_tokens": primary_tokens,
+        "primary_quota_tokens": 0,
         "skills_evolved": evolved_skills.len()
     }))
 }

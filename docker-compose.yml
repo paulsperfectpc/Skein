@@ -11,7 +11,7 @@
 #   Set env vars in Portainer UI (e.g., SKEIN_MEMORY_BASE_URL, SKEIN_SCRATCH_MAX_SIZE) -> Deploy!
 #
 # Optional bundled Ollama container:
-#   SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
+#   docker compose --profile ollama up -d
 #
 # Flexible Scratch Workspace (decoupled from NATS JetStream — resize freely anytime!):
 #   Default quota is 2GiB (min 256MiB, up to any disk budget: 10GiB, 25GiB, 100GiB+).

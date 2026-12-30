@@ -96,6 +96,7 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
 5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
 6. Save the **backup password** and the **recovery key** it shows. You see them only once.
+7. The last step gives your agents a memory: a free model on your own server, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
 
 **Starting over instead of updating?** Volumes belong to the name of the stack. Remove the old stack but keep its volumes, then deploy under a **new stack name**. The new Hub starts empty, and the old data is still there.
 
@@ -109,7 +110,7 @@ cd Skein
 docker compose up -d
 
 # Or include a bundled Ollama container:
-# SKEIN_MEMORY_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
+# docker compose --profile ollama up -d
 ```
 
 Open **`http://127.0.0.1:8787`**. `docker logs skein-hub` shows the setup code.

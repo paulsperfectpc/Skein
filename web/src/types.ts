@@ -403,6 +403,7 @@ export interface MemoryConfig {
     | 'gemini'
     | 'anthropic'
     | 'openrouter'
+    | 'opencode'
     | 'deterministic'
     | string;
   base_url: string;
@@ -411,13 +412,26 @@ export interface MemoryConfig {
   embedding_model: string;
   enable_vectors: boolean;
   daily_token_cap: number;
-  allow_oauth_bridge: boolean;
+  /** Why the model did not write the last note. */
+  problem?: string | null;
   /** For each provider, whether the Hub has a key. The keys themselves are never returned. */
   api_keys_configured?: Record<string, boolean>;
   provider_presets?: Record<
     string,
     { default_base_url: string; models: string[]; supports_effort: boolean; requires_api_key: boolean }
   >;
+}
+
+/** The memory model on the machine of the Hub. */
+export interface ServerModel {
+  /** Where Ollama answers. */
+  ollama: string | null;
+  docker: boolean;
+  memory_bytes: number | null;
+  /** The model that fits this machine, and how much of it is still to be downloaded. */
+  model: string | null;
+  download_bytes: number | null;
+  download: { model: string; completed: number; total: number; done: boolean; error: string | null } | null;
 }
 
 export type ReasoningEffort = 'off' | 'low' | 'medium' | 'high';

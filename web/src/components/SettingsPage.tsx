@@ -35,6 +35,7 @@ import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
 import { ComputersPanel } from './ComputersPanel';
 import { EncryptionPanel } from './EncryptionPanel';
+import { OwnServerModel } from './MemorySetup';
 import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
@@ -97,11 +98,12 @@ const EFFORTS: ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 
 const PROVIDERS = [
   { id: 'ollama', label: 'Ollama, on this machine (recommended)' },
-  { id: 'lmstudio', label: 'LM Studio, on this machine' },
+  { id: 'lmstudio', label: 'LM Studio or another address' },
   { id: 'gemini', label: 'Google Gemini' },
   { id: 'openrouter', label: 'OpenRouter' },
   { id: 'openai', label: 'OpenAI' },
   { id: 'anthropic', label: 'Anthropic' },
+  { id: 'opencode', label: 'OpenCode' },
   { id: 'deterministic', label: 'No model, simple rules only' },
 ];
 
@@ -300,7 +302,6 @@ export function SettingsPage({
     embedding_model: 'nomic-embed-text',
     enable_vectors: false,
     daily_token_cap: 250000,
-    allow_oauth_bridge: false,
   });
   const [savedMem, setSavedMem] = useState<MemoryConfig | null>(null);
   const [apiKey, setApiKey] = useState('');
@@ -470,7 +471,7 @@ export function SettingsPage({
     setSavingMem(true);
     try {
       const { provider, base_url, model, reasoning_effort, embedding_model } = memConfig;
-      const { enable_vectors, daily_token_cap, allow_oauth_bridge } = memConfig;
+      const { enable_vectors, daily_token_cap } = memConfig;
       const updated = await api.updateMemoryConfig({
         provider,
         base_url,
@@ -479,7 +480,6 @@ export function SettingsPage({
         embedding_model,
         enable_vectors,
         daily_token_cap,
-        allow_oauth_bridge,
         api_key: key,
       });
       setMemConfig(updated);
@@ -1257,6 +1257,11 @@ skein doctor --project ${project}`;
                   your coding agents, so their quota is not touched.
                 </p>
               </div>
+              {savedMem?.problem && (
+                <div class="warning-banner" role="status">
+                  The model did not write the last note, so Skein used its fixed rules. {savedMem.problem}
+                </div>
+              )}
               <div class="form-grid">
                 <Field label="Where it runs">
                   <select
@@ -1374,18 +1379,13 @@ skein doctor --project ${project}`;
                 </div>
               )}
 
-              <details>
+              <details hidden={memConfig.provider !== 'ollama'}>
                 <summary>Advanced</summary>
                 <div class="stack" style="margin-top:12px">
-                  {memConfig.provider === 'ollama' && (
-                    <Check
-                      on={memConfig.enable_vectors}
-                      set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}
-                    >
-                      Search by meaning with a model from Ollama instead of the built-in one
-                    </Check>
-                  )}
-                  {memConfig.provider === 'ollama' && memConfig.enable_vectors && (
+                  <Check on={memConfig.enable_vectors} set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}>
+                    Search by meaning with a model from Ollama instead of the built-in one
+                  </Check>
+                  {memConfig.enable_vectors && (
                     <Field label="Model for search by meaning">
                       <input
                         class="input"
@@ -1397,13 +1397,6 @@ skein doctor --project ${project}`;
                       />
                     </Field>
                   )}
-                  <Check
-                    on={memConfig.allow_oauth_bridge}
-                    set={(v) => setMemConfig({ ...memConfig, allow_oauth_bridge: v })}
-                  >
-                    Let memory use the coding agents' own subscription.{' '}
-                    <span class="warn">This spends the quota you code with.</span>
-                  </Check>
                 </div>
               </details>
 
@@ -1424,6 +1417,20 @@ skein doctor --project ${project}`;
                 </button>
               </div>
             </form>
+
+            {memConfig.provider === 'ollama' && (
+              <section class="card stack">
+                <h2 class="card-title">Let Skein set up the model</h2>
+                <OwnServerModel
+                  onReady={() =>
+                    void api.getMemoryConfig().then((cfg) => {
+                      setMemConfig(cfg);
+                      setSavedMem(cfg);
+                    })
+                  }
+                />
+              </section>
+            )}
 
             <section class="card">
               <h2 class="card-title">Bring your claude-mem history</h2>

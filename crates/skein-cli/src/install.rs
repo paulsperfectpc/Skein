@@ -51,22 +51,22 @@ pub fn run_init_wizard(
             "3" => {
                 cfg.memory.provider = "gemini".into();
                 cfg.memory.base_url = "https://generativelanguage.googleapis.com".into();
-                cfg.memory.model = prompt_default("Gemini model", "gemini-2.5-flash-lite")?;
+                cfg.memory.model = prompt_default("Gemini model", first_model("gemini"))?;
             }
             "4" => {
                 cfg.memory.provider = "openrouter".into();
                 cfg.memory.base_url = "https://openrouter.ai/api/v1".into();
-                cfg.memory.model = prompt_default("OpenRouter model", "google/gemini-2.5-flash-lite")?;
+                cfg.memory.model = prompt_default("OpenRouter model", first_model("openrouter"))?;
             }
             "5" => {
                 cfg.memory.provider = "openai".into();
                 cfg.memory.base_url = "https://api.openai.com/v1".into();
-                cfg.memory.model = prompt_default("OpenAI model", "gpt-4o-mini")?;
+                cfg.memory.model = prompt_default("OpenAI model", first_model("openai"))?;
             }
             "6" => {
                 cfg.memory.provider = "anthropic".into();
                 cfg.memory.base_url = "https://api.anthropic.com".into();
-                cfg.memory.model = prompt_default("Anthropic model", "claude-haiku-4-5")?;
+                cfg.memory.model = prompt_default("Anthropic model", first_model("anthropic"))?;
             }
             "7" => {
                 cfg.memory.provider = "deterministic".into();
@@ -95,6 +95,11 @@ pub fn run_init_wizard(
         cfg.wire.default_tier.as_str()
     );
     Ok(())
+}
+
+fn first_model(provider: &str) -> &'static str {
+    static PRESETS: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(skein_core::config::byom_provider_presets);
+    PRESETS[provider]["models"][0].as_str().unwrap_or_default()
 }
 
 fn prompt_default(label: &str, default_val: &str) -> Result<String> {

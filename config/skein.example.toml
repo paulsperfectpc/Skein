@@ -44,7 +44,6 @@ ignore_tools = ["pwd", "ls"]
 # Never summarize files matching these globs
 ignore_globs = [".env", ".env.*", "*.pem", "*.key", "id_rsa*"]
 # Gated opt-in for interactive subscription OAuth bridges (off by default!)
-allow_oauth_bridge = false
 # For providers with an API key. After that the fixed rules write the notes until the next day (UTC), 0 = no limit
 daily_token_cap = 250000
 

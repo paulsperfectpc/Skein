@@ -610,7 +610,6 @@ def test_five_hook_memory_pipeline(
             "embedding_model": "nomic-embed-text",
             "enable_vectors": False,
             "daily_token_cap": 250000,
-            "allow_oauth_bridge": False,
         },
     )
     assert st_cfg == 200, f"memory config update failed: {st_cfg}"

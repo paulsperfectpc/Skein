@@ -70,7 +70,6 @@ num_ctx = 8192
 enable_vectors = false
 embedding_model = "nomic-embed-text"
 daily_token_cap = 250000
-allow_oauth_bridge = false
 ```
 
 ---
@@ -119,11 +118,11 @@ Make sure host Ollama is listening on the Docker bridge or `0.0.0.0:11434` (`OLL
 
 ### Option B: Run Bundled Ollama via Compose Profile
 ```sh
-SKEIN_MEMORY_BASE_URL=http://ollama:11434 \
-  docker compose -f deploy/docker-compose.yml --profile ollama up -d
-
-docker exec -it skein-ollama ollama pull qwen3:4b
+docker compose -f deploy/docker-compose.yml --profile ollama up -d
 ```
+In Portainer, add the variable `COMPOSE_PROFILES` with the value `ollama` to the stack and update it.
+
+Then open the Hub. The last step of the setup (later: **Settings → Memory → Let Skein set up the model**) finds Ollama in either option, downloads a model that fits the machine, and uses it.
 
 ---
 
@@ -136,10 +135,11 @@ There you can also paste an API key instead of setting an environment variable: 
 | Provider Key | Example `base_url` | Example `model` | Notes |
 | :--- | :--- | :--- | :--- |
 | `ollama` | `http://127.0.0.1:11434` | `qwen3:4b` | Local, free, strict JSON schema + `"think": false` |
-| `lmstudio` | `http://127.0.0.1:1234/v1` | `qwen2.5-coder-7b-instruct` | OpenAI-compatible local server |
-| `openai` | `https://api.openai.com/v1` | `gpt-4o-mini` | Set `OPENAI_API_KEY` env var |
-| `gemini` | `https://generativelanguage.googleapis.com` | `gemini-2.5-flash` | Set `GEMINI_API_KEY` env var |
-| `openrouter` | `https://openrouter.ai/api/v1` | `qwen/qwen-2.5-coder-7b-instruct` | Set `OPENROUTER_API_KEY` env var |
+| `lmstudio` | `http://127.0.0.1:1234/v1` | `qwen2.5-coder-7b-instruct` | LM Studio, or any other server that speaks the OpenAI format |
+| `openai` | `https://api.openai.com/v1` | `gpt-6-luna` | Set `OPENAI_API_KEY` env var |
+| `gemini` | `https://generativelanguage.googleapis.com` | `gemini-2.5-flash-lite` | Set `GEMINI_API_KEY` env var |
+| `openrouter` | `https://openrouter.ai/api/v1` | `anthropic/claude-haiku-5.5` | Set `OPENROUTER_API_KEY` env var |
+| `opencode` | `https://opencode.ai/inference/openai/v1` | `glm-5.3-flash` | Set `OPENCODE_API_KEY` env var |
 | `anthropic` | `https://api.anthropic.com` | `claude-haiku-5-5` | Separate pay-as-you-go API key (`ANTHROPIC_API_KEY`) |
 | `deterministic` | *(none)* | `rule-based` | Tier-0 zero-LLM heuristic extractor (0 GPU, 0 API cost) |
 

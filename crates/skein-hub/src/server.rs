@@ -61,6 +61,7 @@ pub struct HubState {
     pub nats: Option<NatsBus>,
     pub breaker: CircuitBreaker,
     pub byom: ByomWorker,
+    pub(crate) model_download: RwLock<Option<crate::server_model::Download>>,
     pub presence: RwLock<HashMap<(String, String), PresenceEntry>>,
     pub scratch_max_bytes: RwLock<u64>,
     pub(crate) transfers: Transfers,
@@ -123,6 +124,7 @@ impl HubState {
             nats,
             breaker,
             byom: ByomWorker::new(db, master_key),
+            model_download: RwLock::new(None),
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             transfers: Transfers::new(max_file_bytes),
@@ -619,6 +621,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/memory/config",
             get(get_memory_config).patch(update_memory_config),
         )
+        .route("/api/v1/memory/server", get(crate::server_model::get).post(crate::server_model::start))
         .route(
             "/api/v1/memory/import",
             post(import_claude_mem).layer(DefaultBodyLimit::max(IMPORT_MAX_BYTES)),
@@ -2796,7 +2799,7 @@ fn memory_config_json(state: &HubState) -> Value {
     let presets = skein_core::config::byom_provider_presets();
     let key_for = |provider: &str| {
         let cfg = skein_core::config::MemoryConfig { provider: provider.to_string(), ..cfg.clone() };
-        state.db.has_model_key(&state.master_key, &cfg)
+        state.db.effective_model_key(&state.master_key, &cfg).is_some()
     };
     let keys: serde_json::Map<String, Value> = presets
         .as_object()
@@ -2808,6 +2811,7 @@ fn memory_config_json(state: &HubState) -> Value {
     out["api_key_configured"] = json!(key_for(&cfg.provider));
     out["api_keys_configured"] = Value::Object(keys);
     out["provider_presets"] = presets;
+    out["problem"] = json!(*state.byom.problem.read().unwrap());
     out
 }
 
@@ -2867,19 +2871,15 @@ async fn update_memory_config(
     if let Some(v) = patch_cfg.get("daily_token_cap").and_then(|v| v.as_u64()) {
         next.daily_token_cap = v;
     }
-    if let Some(v) = flag("allow_oauth_bridge") {
-        next.allow_oauth_bridge = v;
-    }
 
     let new_key = text("api_key");
-    let has_key = state.db.has_model_key(&state.master_key, &next);
+    let has_key = state.db.effective_model_key(&state.master_key, &next).is_some();
     crate::byom::check_base_url(has_key, &current, &next, new_key.as_deref())
         .map_err(|m| api_err(StatusCode::BAD_REQUEST, "ERR:API_KEY_REQUIRED", m))?;
     if let Some(key) = &new_key {
         state.db.save_model_key(&state.master_key, &next.provider, key).map_err(err_500)?;
     }
-    state.db.save_memory_config(&next).map_err(err_500)?;
-    state.config.write().unwrap().memory = next;
+    state.use_memory_config(next).map_err(err_500)?;
 
     state.sync_metrics_kv("global").await;
     state

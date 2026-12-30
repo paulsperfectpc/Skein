@@ -131,19 +131,16 @@ impl SkeinDb {
         let provider = cfg.provider.trim().to_ascii_lowercase();
         self.model_key(master, &provider).or_else(|| {
             let usual = match provider.as_str() {
-                "gemini" => "GEMINI_API_KEY",
-                "openrouter" => "OPENROUTER_API_KEY",
-                "anthropic" => "ANTHROPIC_API_KEY",
-                _ => "OPENAI_API_KEY",
+                "gemini" => Some("GEMINI_API_KEY"),
+                "openrouter" => Some("OPENROUTER_API_KEY"),
+                "anthropic" => Some("ANTHROPIC_API_KEY"),
+                "opencode" => Some("OPENCODE_API_KEY"),
+                "openai" => Some("OPENAI_API_KEY"),
+                // Any other address must not get the key of OpenAI.
+                _ => None,
             };
-            trimmed(std::env::var(cfg.api_key_env.as_deref().unwrap_or(usual)).ok()?)
+            trimmed(std::env::var(cfg.api_key_env.as_deref().or(usual)?).ok()?)
         })
-    }
-
-    /// Whether this provider can be used, because it has a key or needs none.
-    pub fn has_model_key(&self, master: &[u8; 32], cfg: &MemoryConfig) -> bool {
-        matches!(cfg.provider.trim().to_ascii_lowercase().as_str(), "ollama" | "lmstudio" | "deterministic" | "none")
-            || self.effective_model_key(master, cfg).is_some()
     }
 
     pub fn cloudflare_token(&self, master: &[u8; 32]) -> Option<String> {

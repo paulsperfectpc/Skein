@@ -4,10 +4,11 @@ import { ApiError, api, forgetKey, getStoredAuth, setStoredAuth } from '../api';
 import type { AuthInfo, UserSummary } from '../types';
 import { waitText } from '../utils';
 import { DeviceSignIn } from './DeviceSignIn';
+import { MemorySetup } from './MemorySetup';
 import { SetupPage } from './SetupPage';
 import { Weave } from './Weave';
 
-type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | 'only-admins' | null;
+type Showing = { app: true; user?: UserSummary } | { auth: AuthInfo } | 'key' | 'only-admins' | 'choose-memory' | null;
 
 const onlyAdmins = (err: unknown) => err instanceof ApiError && err.code === 'ERR:HUB_PAUSED';
 
@@ -34,7 +35,7 @@ export function Gate({
     }
     const me = auth && (await api.me().catch((err) => err));
     if (onlyAdmins(me)) return setShowing('only-admins');
-    setShowing({ app: true, user: me?.user });
+    setShowing(me?.choose_memory ? 'choose-memory' : { app: true, user: me?.user });
   }
 
   useEffect(() => {
@@ -57,6 +58,7 @@ export function Gate({
 
   if (!showing) return null;
   if (showing === 'key') return <KeyPage />;
+  if (showing === 'choose-memory') return <MemorySetup onDone={() => void look(false)} />;
   if (showing === 'only-admins') {
     return (
       <GatePage>

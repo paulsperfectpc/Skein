@@ -460,17 +460,28 @@ async fn encryption_seals_at_rest_and_survives_rotation_restart_and_revoke() {
 
 #[tokio::test]
 async fn byom_settings_persist_and_keys_never_come_back() {
-    // Stands in for a hosted provider: accepts one key and lists one model.
-    let app = axum::Router::new().route(
-        "/v1/models",
-        axum::routing::get(|h: axum::http::HeaderMap| async move {
-            if h.get("authorization").is_some_and(|v| v == "Bearer sk-good") {
-                (axum::http::StatusCode::OK, axum::Json(json!({"data": [{"id": "gpt-4o-mini"}]})))
-            } else {
-                (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
-            }
-        }),
-    );
+    // Stands in for a hosted provider: accepts one key, lists two models, and has credit for only one of them.
+    let app = axum::Router::new()
+        .route(
+            "/v1/models",
+            axum::routing::get(|h: axum::http::HeaderMap| async move {
+                if h.get("authorization").is_some_and(|v| v == "Bearer sk-good") {
+                    (axum::http::StatusCode::OK, axum::Json(json!({"data": [{"id": "gpt-4o-mini"}, {"id": "gpt-6-luna"}]})))
+                } else {
+                    (axum::http::StatusCode::UNAUTHORIZED, axum::Json(json!({})))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                if body["model"] == "gpt-6-luna" {
+                    return (axum::http::StatusCode::PAYMENT_REQUIRED, axum::Json(json!({})));
+                }
+                let note = json!({"title": "Sign-in remembers the address"}).to_string();
+                (axum::http::StatusCode::OK, axum::Json(json!({"choices": [{"message": {"content": note}}]})))
+            }),
+        );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await });
@@ -489,10 +500,31 @@ async fn byom_settings_persist_and_keys_never_come_back() {
     let (_, t) = h.post("/api/v1/memory/test", None, json!({"api_key": "sk-bad"})).await;
     assert_eq!(t["ok"], false);
     assert!(!t.to_string().contains("sk-bad"), "{t}");
+    let (_, t) = h.post("/api/v1/memory/test", None, json!({"model": "gpt-6-luna"})).await;
+    assert_eq!(t["ok"], false, "listed, but it cannot write: {t}");
+    assert!(t["detail"].as_str().unwrap().contains("credit"), "{t}");
     let (_, t) = h.post("/api/v1/memory/test", None, json!({"model": "gpt-9"})).await;
     assert_eq!(t["ok"], false, "{t}");
     let (st, _) = h.post("/api/v1/memory/test", None, json!({"base_url": "http://127.0.0.1:9/v1"})).await;
     assert_eq!(st, 400, "the saved key must not go to a new address");
+
+    // The model fails: the fixed rules write the note, and the owner gets to know why.
+    let model = |m: &str| Some(json!({ "model": m }));
+    let hook = json!({"session_id": "s", "agent_name": "C", "tool_name": "Edit", "tool_output": "ok", "files_modified": ["a.rs"]});
+    for (name, problem) in [("gpt-6-luna", true), ("gpt-4o-mini", false)] {
+        h.call(Method::PATCH, "/api/v1/memory/config", None, model(name)).await;
+        let (st, obs) = h.post("/api/v1/projects/p/memory/hooks/post_tool_use", None, hook.clone()).await;
+        assert_eq!(st, 200, "{obs}");
+        let mut cfg = Value::Null;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cfg = h.get("/api/v1/memory/config", None).await.1;
+            if cfg["problem"].is_string() == problem {
+                break;
+            }
+        }
+        assert_eq!(cfg["problem"].as_str().is_some_and(|p| p.contains("credit")), problem, "{cfg}");
+    }
 
     let dir = h.dir.clone();
     h.hub.server_task.abort();
@@ -501,6 +533,84 @@ async fn byom_settings_persist_and_keys_never_come_back() {
     assert_eq!((&cfg["provider"], &cfg["reasoning_effort"]), (&json!("openai"), &json!("high")));
     let (_, cfg) = h.call(Method::PATCH, "/api/v1/memory/config", None, Some(json!({"api_key": ""}))).await;
     assert_eq!(cfg["api_keys_configured"]["openai"], std::env::var("OPENAI_API_KEY").is_ok_and(|k| !k.is_empty()));
+}
+
+/// Stands in for Ollama: it has no model until one is pulled, and a pull takes a moment.
+async fn fake_ollama() -> String {
+    use axum::{body::Body, extract::State, routing::{get, post}, Json, Router};
+    use std::sync::{Arc, Mutex};
+    let models = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let app = Router::new()
+        .route("/api/tags", get(|State(m): State<Arc<Mutex<Vec<Value>>>>| async move { Json(json!({"models": *m.lock().unwrap()})) }))
+        .route(
+            "/api/pull",
+            post(|State(m): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                let news = futures::stream::unfold(0u64, move |n| {
+                    let (m, name) = (m.clone(), body["model"].clone());
+                    async move {
+                        let line = match n {
+                            0 => json!({"status": "pulling manifest"}),
+                            1..=5 => json!({"status": "pulling", "digest": "sha256:a", "total": 500, "completed": n * 100}),
+                            6 => {
+                                m.lock().unwrap().push(json!({"name": name}));
+                                json!({"status": "success"})
+                            }
+                            _ => return None,
+                        };
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        Some((Ok::<_, std::io::Error>(format!("{line}\n")), n + 1))
+                    }
+                });
+                Body::from_stream(news)
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(|Json(_): Json<Value>| async { Json(json!({"message": {"content": "{\"title\": \"A note\"}"}})) }),
+        )
+        .with_state(models);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+#[tokio::test]
+async fn the_server_downloads_a_model_and_uses_it() {
+    let ollama = fake_ollama().await;
+    let h = new_hub(SecurityMode::Open).await;
+    h.hub.state.db.update_saved_settings(|s| s.choose_memory = true).unwrap();
+    h.hub.state.config.write().unwrap().memory.provider = "ollama".into();
+    h.hub.state.config.write().unwrap().memory.base_url = ollama.clone();
+
+    let (st, seen) = h.get("/api/v1/memory/server", None).await;
+    assert_eq!((st.as_u16(), &seen["ollama"]), (200, &json!(ollama)), "{seen}");
+    if seen["model"].is_null() {
+        return; // This computer has too little memory for any of the models.
+    }
+    assert!(seen["download_bytes"].as_u64().unwrap() > 0 && seen["download"].is_null(), "{seen}");
+    let (_, token) = h.invite("skein", json!({})).await;
+    assert_ne!(h.get("/api/v1/memory/server", Some(&token)).await.0, 200, "guests see nothing of it");
+    assert_ne!(h.post("/api/v1/memory/server", Some(&token), json!({})).await.0, 200);
+
+    let (st, started) = h.post("/api/v1/memory/server", None, json!({})).await;
+    assert_eq!((st.as_u16(), &started["download"]["done"]), (200, &json!(false)), "{started}");
+    let mut halfway = false;
+    let done = loop {
+        let (_, now) = h.get("/api/v1/memory/server", None).await;
+        assert!(now["download"]["error"].is_null(), "{now}");
+        halfway |= (1..500).contains(&now["download"]["completed"].as_u64().unwrap());
+        if now["download"]["done"] == true {
+            break now;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+    assert!(halfway, "the progress must be visible");
+    assert_eq!(done["download_bytes"], 0, "{done}");
+    let (_, cfg) = h.get("/api/v1/memory/config", None).await;
+    assert_eq!((&cfg["provider"], &cfg["base_url"], &cfg["model"]), (&json!("ollama"), &json!(ollama), &seen["model"]));
+    assert!(cfg["problem"].is_null(), "{cfg}");
+    assert!(!h.hub.state.db.saved_settings().choose_memory, "the owner has chosen");
 }
 
 #[tokio::test]

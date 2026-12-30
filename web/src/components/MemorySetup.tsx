@@ -1,0 +1,365 @@
+import { useEffect, useState } from 'preact/hooks';
+import { api } from '../api';
+import type { MemoryConfig, ServerModel } from '../types';
+import { formatBytes } from '../utils';
+import { GatePage, signInError } from './Gate';
+import { Secret } from './ui';
+
+/** Whether this Hub runs on a machine of its owner, which can run a model too. */
+const OWN_SERVER = true;
+
+const KEY_PROVIDERS = [
+  { id: 'anthropic', label: 'Anthropic (Claude)', keys: 'https://platform.claude.com/settings/keys' },
+  { id: 'openai', label: 'OpenAI (ChatGPT)', keys: 'https://platform.openai.com/api-keys' },
+  { id: 'gemini', label: 'Google Gemini', keys: 'https://aistudio.google.com/apikey' },
+  { id: 'openrouter', label: 'OpenRouter', keys: 'https://openrouter.ai/settings/keys' },
+  { id: 'opencode', label: 'OpenCode', keys: 'https://opencode.ai/console' },
+  { id: 'lmstudio', label: 'Another address', keys: '' },
+];
+
+const WAYS = [
+  ...(OWN_SERVER
+    ? [{ id: 'server', label: 'This server', hint: 'Free, and the notes never leave it. Skein downloads the model for you.' }]
+    : []),
+  { id: 'key', label: 'An API key', hint: 'For Claude, ChatGPT, Gemini, OpenRouter, OpenCode and others. You pay them for what the notes use.' },
+];
+
+/** Last step of the setup. It comes back at the next sign-in until the owner has chosen. */
+export function MemorySetup({ onDone }: { onDone: () => void }) {
+  const [way, setWay] = useState(WAYS[0].id);
+  const [ready, setReady] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  async function skip() {
+    try {
+      await api.updateMemoryConfig({ provider: 'deterministic' });
+      onDone();
+    } catch (err) {
+      setError(signInError(err));
+    }
+  }
+
+  return (
+    <GatePage part="memory">
+      <section class="card stack memory-setup">
+        <div>
+          <p class="card-subtitle">Step 4 of 4</p>
+          <h1 class="card-title" tabIndex={-1} autofocus>
+            Give your agents a memory
+          </h1>
+          <p class="card-subtitle">
+            While your agents work, a small AI model writes short notes. That way Claude knows tomorrow what Codex did
+            today.{WAYS.length > 1 && ' Where should this model run?'}
+          </p>
+        </div>
+        {WAYS.length > 1 && (
+          <fieldset class="plain stack" disabled={loading || ready}>
+            <legend class="visually-hidden">Where the model runs</legend>
+            {WAYS.map((w) => (
+              <label class="switch-row" key={w.id}>
+                <input type="radio" name="memory-way" checked={way === w.id} onChange={() => setWay(w.id)} />
+                <span>
+                  {w.label}
+                  <small class="quiet">{w.hint}</small>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {way === 'server' ? (
+          <OwnServerModel onLoading={setLoading} onReady={() => setReady(true)} />
+        ) : (
+          <KeyForm ready={ready} onReady={() => setReady(true)} />
+        )}
+        {error && (
+          <div class="warning-banner" role="alert">
+            {error}
+          </div>
+        )}
+        {ready || loading ? (
+          <button type="button" class="btn btn-primary" onClick={onDone}>
+            Open Skein
+          </button>
+        ) : (
+          <div class="skip">
+            <button type="button" class="btn btn-sm btn-ghost" onClick={() => void skip()}>
+              Skip for now
+            </button>
+            <small class="quiet">
+              Skein then writes simpler notes by fixed rules, without AI. You can change this in Settings, Memory.
+            </small>
+          </div>
+        )}
+      </section>
+    </GatePage>
+  );
+}
+
+/** Finds Ollama on the machine of the Hub and has it download a model. */
+export function OwnServerModel({ onLoading, onReady }: { onLoading?: (yes: boolean) => void; onReady: () => void }) {
+  const [now, setNow] = useState<ServerModel | null>(null);
+  const [started, setStarted] = useState(false);
+  const [error, setError] = useState('');
+  const download = now?.download;
+  const loading = !!download && !download.done && !download.error;
+  const done = started && !!download?.done;
+
+  useEffect(() => {
+    if (done) return;
+    let stopped = false;
+    let timer = 0;
+    const look = () =>
+      api
+        .serverModel()
+        .then((next) => {
+          if (stopped) return;
+          setNow(next);
+          setError('');
+          // Also when this page was closed during the download and opened again.
+          if (next.download && !next.download.done && !next.download.error) setStarted(true);
+        })
+        .catch((err) => !stopped && setError(signInError(err)))
+        .finally(() => {
+          if (!stopped) timer = window.setTimeout(look, 2000);
+        });
+    void look();
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
+  }, [done]);
+
+  useEffect(() => onLoading?.(loading), [loading]);
+  useEffect(() => {
+    if (done) onReady();
+  }, [done]);
+
+  async function start() {
+    setError('');
+    try {
+      setNow(await api.useServerModel());
+      setStarted(true);
+    } catch (err) {
+      setError(signInError(err));
+    }
+  }
+
+  const problem = error || (started && download?.error) || '';
+  return (
+    <div class="stack" aria-live="polite">
+      {!now && !error && <p class="card-subtitle">Looking at this server…</p>}
+      {now && !now.model && (
+        <p>
+          This server has {formatBytes(now.memory_bytes)} of memory. That is too little for a model next to Skein, so an
+          API key is the better way.
+        </p>
+      )}
+      {now?.model && !now.ollama && <InstallOllama docker={now.docker} />}
+      {now?.model && now.ollama && !loading && !done && (
+        <>
+          <p>
+            Ollama runs on this server. <strong>{now.model}</strong>{' '}
+            {now.download_bytes ? `fits it and is a download of ${formatBytes(now.download_bytes)}.` : 'is already there.'}
+          </p>
+          <button type="button" class="btn btn-primary" onClick={() => void start()}>
+            {problem ? 'Try again' : now.download_bytes ? 'Download and use it' : 'Use it'}
+          </button>
+        </>
+      )}
+      {loading && (
+        <div>
+          <div class="progress-track">
+            <div
+              class="progress-fill"
+              style={{ width: `${download.total ? (100 * download.completed) / download.total : 0}%` }}
+            />
+          </div>
+          <p class="card-subtitle">
+            {now?.download_bytes
+              ? `${formatBytes(download.completed)} of ${formatBytes(download.total)}. `
+              : `${download.model} writes a test note. The first one can take a few minutes. `}
+            You can open Skein meanwhile, the server finishes this by itself.
+          </p>
+        </div>
+      )}
+      {done && <div class="info-banner">It works. {download?.model} writes the notes from now on.</div>}
+      {problem && (
+        <div class="warning-banner" role="alert">
+          {problem}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InstallOllama({ docker }: { docker: boolean }) {
+  return (
+    <>
+      <p>
+        The model needs Ollama, a free program that runs AI models. Skein cannot install it from inside, so this one part
+        is yours. This page notices when it runs.
+      </p>
+      {docker && (
+        <>
+          <Secret label="Command" value="docker compose --profile ollama up -d">
+            Run it in the folder with Skein's docker-compose.yml.
+          </Secret>
+          <p class="card-subtitle">
+            With Portainer: add the variable <code>COMPOSE_PROFILES</code> with the value <code>ollama</code> to the
+            stack, then update the stack.
+          </p>
+        </>
+      )}
+      <p class="card-subtitle">
+        {docker ? 'Or install it next to Docker from ' : 'Get it from '}
+        <a href="https://ollama.com/download" target="_blank" rel="noreferrer">
+          ollama.com
+        </a>{' '}
+        and start it.
+        {docker && (
+          <>
+            {' '}
+            On Linux it must also{' '}
+            <a
+              href="https://github.com/paulsperfectpc/Skein/blob/main/docs/OLLAMA_SETUP.md"
+              target="_blank"
+              rel="noreferrer"
+            >
+              listen for Docker
+            </a>
+            .
+          </>
+        )}
+      </p>
+    </>
+  );
+}
+
+function KeyForm({ ready, onReady }: { ready: boolean; onReady: () => void }) {
+  const [cfg, setCfg] = useState<MemoryConfig | null>(null);
+  const [provider, setProvider] = useState(KEY_PROVIDERS[0]);
+  const [key, setKey] = useState('');
+  const [address, setAddress] = useState('');
+  const [model, setModel] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const other = provider.id === 'lmstudio';
+  const models = (!other && cfg?.provider_presets?.[provider.id]?.models) || [];
+
+  useEffect(() => {
+    api.getMemoryConfig().then(setCfg, (err) => setError(signInError(err)));
+  }, []);
+
+  async function save(e: Event) {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    const choice = {
+      provider: provider.id,
+      base_url: other ? address.trim() : cfg?.provider_presets?.[provider.id]?.default_base_url,
+      model: model.trim() || models[0],
+      reasoning_effort: 'off' as const,
+      api_key: key.trim() || undefined,
+    };
+    try {
+      const test = await api.testMemoryConnection(choice);
+      if (!test.ok) return setError(test.detail);
+      await api.updateMemoryConfig(choice);
+      setKey('');
+      onReady();
+    } catch (err) {
+      setError(signInError(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (ready) return <div class="info-banner">It works. {model.trim() || models[0]} writes the notes from now on.</div>;
+  return (
+    <form class="stack" onSubmit={save}>
+      <div class="field">
+        <label for="memory-provider">Provider</label>
+        <select
+          id="memory-provider"
+          class="select"
+          value={provider.id}
+          onChange={(e) => {
+            setProvider(KEY_PROVIDERS.find((p) => p.id === (e.target as HTMLSelectElement).value)!);
+            setKey('');
+            setModel('');
+            setError('');
+          }}
+        >
+          {KEY_PROVIDERS.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      {other && (
+        <div class="field">
+          <label for="memory-address">Address</label>
+          <input
+            id="memory-address"
+            class="input"
+            type="url"
+            placeholder="https://models.example.com/v1"
+            value={address}
+            onInput={(e) => setAddress((e.target as HTMLInputElement).value)}
+          />
+          <small class="quiet">Any server that speaks the OpenAI format, such as LM Studio or Ollama with /v1 at the end.</small>
+        </div>
+      )}
+      <div class="field">
+        <label for="memory-key">{other ? 'API key, if it needs one' : 'API key'}</label>
+        <input
+          id="memory-key"
+          class="input"
+          type="password"
+          autocomplete="off"
+          value={key}
+          onInput={(e) => setKey((e.target as HTMLInputElement).value)}
+        />
+        <small class="quiet">
+          Encrypted on the Hub and never shown again.{' '}
+          {provider.keys && (
+            <a href={provider.keys} target="_blank" rel="noreferrer">
+              Get a key
+            </a>
+          )}
+        </small>
+      </div>
+      <div class="field">
+        <label for="memory-model">Model</label>
+        <input
+          id="memory-model"
+          class="input"
+          list="memory-setup-models"
+          placeholder={models[0]}
+          value={model}
+          onInput={(e) => setModel((e.target as HTMLInputElement).value)}
+        />
+        <datalist id="memory-setup-models">
+          {models.map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        {!other && <small class="quiet">Leave it empty for {models[0]}. It is small and cheap, which is enough for notes.</small>}
+      </div>
+      {error && (
+        <div class="warning-banner" role="alert">
+          {error}
+        </div>
+      )}
+      <button
+        type="submit"
+        class="btn btn-primary"
+        disabled={busy || !cfg || (other ? !address.trim() || !model.trim() : !key.trim() && !cfg.api_keys_configured?.[provider.id])}
+      >
+        {busy ? 'Writing a test note…' : 'Test and use it'}
+      </button>
+    </form>
+  );
+}

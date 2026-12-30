@@ -111,7 +111,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
   return (
     <GatePage part={step}>
       <form class="card" onSubmit={submit}>
-        <p class="card-subtitle">Step {step} of 3</p>
+        <p class="card-subtitle">Step {step} of 4</p>
         {step === 1 && (
           <>
             <div>
@@ -210,7 +210,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
           </div>
         )}
         <button type="submit" class="btn btn-primary" disabled={busy || !ready}>
-          {busy ? 'One moment…' : step === 3 ? 'Finish setup' : 'Continue'}
+          {busy ? 'One moment…' : step === 3 ? 'Create account' : 'Continue'}
         </button>
         {step === 3 && (
           <>

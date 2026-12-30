@@ -113,8 +113,7 @@ services:
 
   # Optional local BYOM Ollama container.
   # Enable with: docker compose -f deploy/docker-compose.yml --profile ollama up -d
-  # Then set SKEIN_MEMORY_BASE_URL=http://ollama:11434 and pull a model:
-  #   docker exec -it skein-ollama ollama pull qwen3:4b
+  # The setup of the Hub finds it and downloads a model that fits.
   ollama:
     image: ollama/ollama:latest
     container_name: skein-ollama

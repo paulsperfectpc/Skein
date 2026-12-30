@@ -16,6 +16,7 @@ pub mod nats_sidecar;
 pub mod phase3;
 pub mod project_import;
 pub mod server;
+pub(crate) mod server_model;
 pub mod v2_routes;
 pub(crate) mod vault;
 

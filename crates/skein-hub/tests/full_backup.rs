@@ -126,6 +126,18 @@ fn noise(len: usize) -> Vec<u8> {
         .collect()
 }
 
+#[tokio::test]
+async fn a_new_owner_is_asked_once_who_writes_the_memory() {
+    let hub = new_hub().await;
+    hub.hub.state.config.write().unwrap().memory.provider = "ollama".into();
+    let alex = Browser::new(&hub);
+    let (end, _) = alex.claim().await;
+    alex.ok("POST", "/api/v1/setup/finish", json!({ "recovery_key_end": end, "name": "Alex", "password": OWNER })).await;
+    assert_eq!(alex.ok("GET", "/api/v1/me", Value::Null).await["choose_memory"], true);
+    alex.ok("PATCH", "/api/v1/memory/config", json!({ "provider": "deterministic" })).await;
+    assert_eq!(alex.ok("GET", "/api/v1/me", Value::Null).await["choose_memory"], false);
+}
+
 /// A Hub that has been in use: two people, two projects, one with a key of its own, files and settings.
 async fn used_hub() -> (Hub, Vec<u8>) {
     let hub = new_hub().await;
