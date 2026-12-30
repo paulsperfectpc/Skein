@@ -702,7 +702,7 @@ impl Restore {
         }
         conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
         conn.close().map_err(|(_, e)| e)?;
-        std::fs::File::open(&self.path)?.sync_all()?;
+        std::fs::OpenOptions::new().write(true).open(&self.path)?.sync_all()?;
         Ok((self.path, self.manifest.expect("comes first"), self.seen))
     }
 }

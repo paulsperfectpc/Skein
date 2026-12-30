@@ -23,7 +23,14 @@
         Invoke-WebRequest -UseBasicParsing "$url/SHA256SUMS.txt" -OutFile "$tmp\sums"
 
         $line = Get-Content "$tmp\sums" | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
-        $got = (Get-FileHash -Algorithm SHA256 "$tmp\$asset").Hash
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        $fs = [System.IO.File]::OpenRead("$tmp\$asset")
+        try {
+            $got = ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') }) -join ''
+        } finally {
+            $fs.Dispose()
+            $sha.Dispose()
+        }
         if (-not $line -or ($line -split '\s+')[0] -ne $got) {
             throw "Checksum mismatch for $asset. Nothing was installed."
         }
@@ -55,7 +62,9 @@
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
     Write-Host "Installed $(& "$dir\skein.exe" --version) to $dir\skein.exe"
-    if (Test-Path "$dir\skein-tray.exe") { Write-Host 'Show Skein next to the clock: skein tray' }
+    if (Test-Path "$dir\skein-tray.exe") {
+        Write-Host 'Show Skein next to the clock: skein tray (on Windows 11, new icons may sit behind the ^ arrow)'
+    }
     if (-not (Get-Command nats-server -ErrorAction SilentlyContinue)) {
         Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
     }

@@ -42,7 +42,11 @@ async fn names_and_searches_arrive_whole() {
     let home = dir.join("home");
     client_for(&home, &format!("http://{}", hub.addr));
 
-    let name = "C# & Lua, 100% done+ü?.txt";
+    let name = if cfg!(windows) {
+        "C# & Lua, 100% done+ü!.txt"
+    } else {
+        "C# & Lua, 100% done+ü?.txt"
+    };
     std::fs::write(dir.join(name), "notes").unwrap();
     let (ok, out) = skein(&home, &["scratch", "put", dir.join(name).to_str().unwrap(), "--pin"]).await;
     assert!(ok, "{out}");
