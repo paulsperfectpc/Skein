@@ -1,8 +1,7 @@
-# Builds the release binaries. Runs for v* tags only, or by hand, never on a normal push.
-# A run by hand builds and keeps the files as workflow artifacts; only a tag publishes a release.
+# Builds the release binaries, only when started by hand, and keeps them as workflow artifacts.
+# Releases are built on a computer with scripts/build-release-local.sh.
 name: release
 
-# Only by hand: releases are built on a computer with scripts/build-release-local.sh.
 on:
   workflow_dispatch:
 

@@ -1,6 +1,6 @@
 # Packaging
 
-The manifests here install the binaries that `.github/workflows/release.yml` builds for a `v*` tag.
+The manifests here install the binaries that `scripts/build-release-local.sh` builds for a release.
 
 Their checksum is all zeros until a release exists, so a package manager refuses them rather than
 installing something unverified. Each release attaches `skein-packaging.zip`, which holds the same
