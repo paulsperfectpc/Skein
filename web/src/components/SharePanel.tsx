@@ -25,6 +25,9 @@ const SCOPES: Array<{ id: keyof InviteScopes; label: string; on: boolean }> = [
   { id: 'can_wake_runners', label: 'Start AI agents on your computers', on: false },
 ];
 
+/** What a guest may do when nobody has chosen. */
+export const usualScopes = () => Object.fromEntries(SCOPES.map((s) => [s.id, s.on])) as unknown as InviteScopes;
+
 const EXPIRY = [
   { label: '1 hour', secs: 3600 },
   { label: '24 hours', secs: 86400 },
@@ -83,9 +86,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
   const [expiry, setExpiry] = useState(86400);
   const [maxUses, setMaxUses] = useState(1);
   const [tier, setTier] = useState<WireTier>('T1');
-  const [scopes, setScopes] = useState(
-    () => Object.fromEntries(SCOPES.map((s) => [s.id, s.on])) as unknown as InviteScopes
-  );
+  const [scopes, setScopes] = useState(usualScopes);
   const [created, setCreated] = useState<CreatedInvite | null>(null);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [busy, setBusy] = useState(false);

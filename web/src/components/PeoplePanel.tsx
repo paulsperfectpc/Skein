@@ -4,7 +4,7 @@ import { expiresIn } from '../guest';
 import type { Invite, OverviewProjectSummary, Person } from '../types';
 import { formatTimeAgo } from '../utils';
 import { signInError } from './Gate';
-import { ScopeFields } from './SharePanel';
+import { ScopeFields, usualScopes } from './SharePanel';
 import { EmailSettings } from './EmailSettings';
 import { ConfirmButton } from './ui';
 
@@ -45,6 +45,7 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
     }
   }
 
+  const others = editing ? projects.filter((x) => !editing.projects.some((y) => y.slug === x.slug)) : [];
   const nameOf = (slug: string) => projects.find((p) => p.slug === slug)?.name || slug;
   const describe = (p: Person) =>
     [
@@ -126,6 +127,25 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
                     />
                   ))}
                   {!editing.projects.length && <p class="quiet">{p.name} will not see any project.</p>}
+                  {others.length > 0 && (
+                    <select
+                      class="select"
+                      style="max-width:260px"
+                      aria-label={`Another project for ${p.name}`}
+                      value=""
+                      onChange={(e) => {
+                        const slug = (e.target as HTMLSelectElement).value;
+                        if (slug) setEditing({ ...editing, projects: [...editing.projects, { slug, scopes: usualScopes() }] });
+                      }}
+                    >
+                      <option value="">Add another project…</option>
+                      {others.map((x) => (
+                        <option key={x.slug} value={x.slug}>
+                          {x.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <div class="pill-row form-end">
                     <button type="button" class="btn" onClick={() => setEditing(null)}>
                       Cancel
