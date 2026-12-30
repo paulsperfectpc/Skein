@@ -45,6 +45,8 @@ const MAX_PASSWORD_LEN: usize = 128;
 pub(crate) const SETUP_COOKIE_TTL_SECS: i64 = 900;
 const OAUTH_FLOW_TTL_SECS: i64 = 600;
 const COMPUTER_CODE_TTL_SECS: i64 = 600;
+/// Longer, because the prompt may wait while somebody starts their agent.
+const AGENT_CODE_TTL_SECS: i64 = 1800;
 
 /// In-memory Phase 2 auth state (setup code, pending setup secrets, OAuth PKCE & GitHub Device flows).
 pub struct AuthRuntimeState {
@@ -2181,29 +2183,53 @@ fn signed_in_member(state: &HubState, headers: &HeaderMap, method: &Method) -> R
         .filter(|u| u.role == "member"))
 }
 
+/// What the code is for: a whole computer, or one agent in `project`.
+#[derive(Deserialize, Default)]
+struct CodeRequest {
+    #[serde(default)]
+    project: String,
+    /// The key itself, for apps that cannot call the Hub to trade a code for it.
+    #[serde(default)]
+    key: bool,
+}
+
 async fn create_computer_code(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), ApiErr> {
-    let owner_id = match signed_in_member(&state, &headers, &Method::POST)? {
+    let req: CodeRequest = if body.is_empty() {
+        CodeRequest::default()
+    } else {
+        serde_json::from_slice::<Option<CodeRequest>>(&body)
+            .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?
+            .unwrap_or_default()
+    };
+    let project = req.project.trim();
+    let user_id = match signed_in_member(&state, &headers, &Method::POST)? {
+        Some(member) if !project.is_empty() && !member.projects.iter().any(|p| p.slug == project) => {
+            return Err(api_err(StatusCode::FORBIDDEN, "ERR:PROJECT_FORBIDDEN", "you do not have access to this project"));
+        }
         Some(member) => member.id,
-        None => require_owner_session_or_admin(&state, &headers, &Method::POST, "/api/v1/computers/code", b"")?
+        None => require_owner_session_or_admin(&state, &headers, &Method::POST, "/api/v1/computers/code", &body)?
             .1
             .map_or_else(|| "admin".to_string(), |u| u.id),
     };
-    let (code, ttl) = state
-        .db
-        .create_computer_code(&owner_id, COMPUTER_CODE_TTL_SECS)
-        .map_err(err_500)?;
-    let base = effective_base_url(&headers, &state);
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({
-            "code": code,
-            "expires_in": ttl,
-            "command": format!("skein login {base} {code}")
-        })),
-    ))
+    // The address the person is looking at. Their agents run where they do.
+    let base = hub_base_from_headers(&headers, &state);
+    if project.is_empty() {
+        let (code, ttl) = state.db.create_computer_code(&user_id, COMPUTER_CODE_TTL_SECS, "").map_err(err_500)?;
+        let command = format!("skein login {} {code}", effective_base_url(&headers, &state));
+        return Ok((StatusCode::CREATED, Json(json!({ "code": code, "expires_in": ttl, "command": command }))));
+    }
+    if req.key {
+        let key = state.db.connect_agent(&user_id, &format!("App in {project}"), "app", project).map_err(err_500)?;
+        let settings = skein_core::skills::mcp_settings(&format!("{base}/mcp?project={project}"), Some(&key));
+        return Ok((StatusCode::CREATED, Json(json!({ "api_key": key, "mcp_settings": settings }))));
+    }
+    let (code, ttl) = state.db.create_computer_code(&user_id, AGENT_CODE_TTL_SECS, project).map_err(err_500)?;
+    let prompt = skein_core::skills::build_universal_connect_prompt(&base, project, Some(&code));
+    Ok((StatusCode::CREATED, Json(json!({ "code": code, "expires_in": ttl, "prompt": prompt }))))
 }
 
 #[derive(Deserialize)]
@@ -2222,6 +2248,28 @@ struct ConnectComputerRequest {
     projects: Vec<ComputerProjectInfo>,
 }
 
+/// Uses up a one-time code. Whoever tries codes is locked out for a while. Returns whose it was.
+pub(crate) fn redeem_code(state: &HubState, caller: &CallerInfo, code: &str, project: &str) -> Result<String, ApiErr> {
+    if let Some(retry) = state.access_shield.remaining_auto_ban(caller.ip) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"code": "ERR:RATE_LIMITED", "error": "too many invalid codes", "retry_after": retry})),
+        ));
+    }
+    match state.db.consume_computer_code(code, project).map_err(err_500)? {
+        Ok(user_id) => Ok(user_id),
+        Err("ERR:CODE_EXPIRED") => Err(api_err(
+            StatusCode::GONE,
+            "ERR:CODE_EXPIRED",
+            "this code was already used or is too old; get a new one in Skein",
+        )),
+        Err(_) => {
+            let _ = state.access_shield.record_auth_failure(caller.ip);
+            Err(api_err(StatusCode::BAD_REQUEST, "ERR:CODE_INVALID", "this code is not valid; get a new one in Skein"))
+        }
+    }
+}
+
 async fn connect_computer(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -2229,12 +2277,6 @@ async fn connect_computer(
     Json(req): Json<ConnectComputerRequest>,
 ) -> Result<(StatusCode, Json<Value>), ApiErr> {
     let caller = caller.map(|c| c.0).unwrap_or_default();
-    if let Some(retry) = state.access_shield.remaining_auto_ban(caller.ip) {
-        return Err((
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({"code": "ERR:RATE_LIMITED", "error": "too many invalid computer codes", "retry_after": retry})),
-        ));
-    }
     let name = req.name.trim();
     if name.is_empty() {
         return Err(api_err(
@@ -2243,24 +2285,7 @@ async fn connect_computer(
             "computer name is required",
         ));
     }
-    let owner_user_id = match state.db.consume_computer_code(&req.code).map_err(err_500)? {
-        Ok(uid) => uid,
-        Err("ERR:CODE_EXPIRED") => {
-            return Err(api_err(
-                StatusCode::GONE,
-                "ERR:CODE_EXPIRED",
-                "this connect code has expired or was already used; generate a new code in Skein",
-            ));
-        }
-        Err(_) => {
-            let _ = state.access_shield.record_auth_failure(caller.ip);
-            return Err(api_err(
-                StatusCode::BAD_REQUEST,
-                "ERR:CODE_INVALID",
-                "invalid computer connect code",
-            ));
-        }
-    };
+    let owner_user_id = redeem_code(&state, &caller, &req.code, "")?;
 
     let owner = state.db.get_user_summary(&owner_user_id).ok().flatten();
     let is_member = owner.as_ref().is_some_and(|u| u.role == "member");

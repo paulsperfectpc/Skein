@@ -1279,6 +1279,9 @@ pub struct HandshakeRequest {
     pub os: String,
     #[serde(default)]
     pub capabilities: HandshakeCapabilities,
+    /// The one-time code from the prompt. The agent gets a key of its own for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 fn default_project_slug() -> String {
@@ -1342,6 +1345,9 @@ pub struct HandshakeResponse {
     pub universal_prompt: String,
     pub gui_app_prompt: String,
     pub mcp_http_url: String,
+    /// Only in the answer to a code, and never again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
     pub carryover_bundle: Option<CarryoverBundle>,
 }
 
@@ -1998,6 +2004,9 @@ pub struct ComputerInfo {
     pub agents: Vec<String>,
     #[serde(default)]
     pub projects: Vec<ComputerProjectInfo>,
+    /// Set for the key of a single agent: the project it opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_in: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

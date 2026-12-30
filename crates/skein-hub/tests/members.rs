@@ -129,6 +129,20 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     assert_eq!(robin.call("DELETE", &studio_path, Value::Null).await.0, StatusCode::NOT_FOUND);
     let key = as_caller("X-Skein-Key", laptop["api_key"].as_str().unwrap().to_string());
 
+    // One agent of theirs: only in projects they are in, with the rights they have there.
+    let secret = json!({"project": "secret"});
+    assert_eq!(robin.call("POST", "/api/v1/computers/code", secret).await.0, StatusCode::FORBIDDEN);
+    let (_, made) = robin.call("POST", "/api/v1/computers/code", json!({"project": "garden", "key": true})).await;
+    let bot = as_caller("X-Skein-Key", made["api_key"].as_str().unwrap().to_string());
+    assert!(bot.get("/api/v1/projects/garden/messages?sprint=s1").await.0.is_success());
+    for path in ["/api/v1/projects/secret/messages?sprint=s1", "/api/v1/projects/garden/plans?sprint=s1", "/api/v1/projects"] {
+        assert_eq!(bot.get(path).await.0, StatusCode::FORBIDDEN, "{path}");
+    }
+    let (_, list) = robin.get("/api/v1/computers").await;
+    let row = list["computers"].as_array().unwrap().iter().find(|c| c["agent_in"] == "garden").unwrap().clone();
+    robin.call("DELETE", &format!("/api/v1/computers/{}", row["id"].as_str().unwrap()), Value::Null).await;
+    assert_eq!(bot.get("/api/v1/projects/garden/messages?sprint=s1").await.0, StatusCode::UNAUTHORIZED);
+
     // The same walls for the browser and for the computer's key.
     for (who, caller) in [("browser", &robin), ("computer", &key)] {
         assert!(caller.get("/api/v1/projects/garden/messages?sprint=s1").await.0.is_success(), "{who}");

@@ -125,7 +125,7 @@ async fn two_hubs_on_one_computer_stay_apart() {
     let guest_id = joined["user"]["id"].as_str().unwrap();
 
     let login = |hub: &skein_hub::RunningHub, url: &str, user: &str| {
-        let (code, _) = hub.state.db.create_computer_code(user, 600).unwrap();
+        let (code, _) = hub.state.db.create_computer_code(user, 600, "").unwrap();
         let (home, url) = (home.clone(), url.to_string());
         async move {
             let (ok, out) = skein(&home, &["login", &url, &code, "--name", "Laptop"]).await;
@@ -205,7 +205,7 @@ async fn login_to_another_hub_leaves_nothing_of_the_old_one() {
                [runner.projects.garden]\npath = \"/tmp/garden\"\nallowed_agents = [\"claude\"]\ncan_edit = true\n";
     std::fs::write(&file, old).unwrap();
     let login = || async {
-        let (code, _) = hub.state.db.create_computer_code(&owner.id, 600).unwrap();
+        let (code, _) = hub.state.db.create_computer_code(&owner.id, 600, "").unwrap();
         let (ok, out) = skein(&home, &["login", &url, &code, "--name", "Laptop"]).await;
         assert!(ok, "{out}");
         (out, std::fs::read_to_string(&file).unwrap() + &std::fs::read_to_string(home.join("client.toml")).unwrap())

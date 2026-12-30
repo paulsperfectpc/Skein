@@ -255,7 +255,8 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
           <div>
             <h3 class="card-title">Computers asking for access</h3>
             <p class="card-subtitle">
-              A computer appears here after <code>skein enroll</code>.
+              A computer appears here after <code>skein enroll</code>. Agents you connect from a project need no
+              approval.
             </p>
           </div>
         </div>
@@ -352,16 +353,16 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       {/* All Devices Table */}
       <section class="card">
         <div class="card-header">
-          <h3 class="card-title">Computers</h3>
+          <h3 class="card-title">Computers and agents</h3>
         </div>
         {devices.length === 0 ? (
-          <div class="empty-state">No computer has asked for a key yet.</div>
+          <div class="empty-state">Nobody has a key yet.</div>
         ) : (
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Computer</th>
+                  <th>Name</th>
                   <th>Status</th>
                   <th>Fingerprint</th>
                   <th>Projects</th>
@@ -402,7 +403,7 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
                     </td>
                     <td>
                       <div style="display:flex;gap:5px">
-                        {d.status !== 'approved' && (
+                        {d.status !== 'approved' && !d.device_fp.startsWith('agent:') && (
                           <button
                             class="btn btn-sm btn-primary"
                             type="button"

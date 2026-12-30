@@ -57,9 +57,12 @@ export function ComputersPanel({
   return (
     <>
       <section class="card">
-        <h2 class="card-title">Computers</h2>
-        <p class="card-subtitle">Agents can only be woken on these computers, in the folders allowed there.</p>
-        {computers && !computers.length && <div class="empty-state">No computer is connected yet.</div>}
+        <h2 class="card-title">Computers and agents</h2>
+        <p class="card-subtitle">
+          Agents can only be woken on these computers, in the folders allowed there. An agent you connected from a
+          project has its own key and is in the list too.
+        </p>
+        {computers && !computers.length && <div class="empty-state">Nothing is connected yet.</div>}
         <ul class="rows">
           {computers?.map((c) => (
             <li key={c.id} class="row">
@@ -69,8 +72,12 @@ export function ComputersPanel({
                   {[
                     SYSTEMS[c.os] || c.os,
                     showOwner && c.owner ? `of ${c.owner}` : '',
-                    c.agents.map((a) => agentName(a)).join(' and ') || 'no agents',
-                    c.online ? 'connected' : `last seen ${formatTimeAgo(c.last_seen_at)}`,
+                    ...(c.agent_in
+                      ? [`only in ${c.agent_in}`]
+                      : [
+                          c.agents.map((a) => agentName(a)).join(' and ') || 'no agents',
+                          c.online ? 'connected' : `last seen ${formatTimeAgo(c.last_seen_at)}`,
+                        ]),
                   ]
                     .filter(Boolean)
                     .join(', ')}

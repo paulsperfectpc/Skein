@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'preact/hooks';
+import { api } from '../api';
 import { agentName } from '../chat';
-import type { HandshakeRecord, ProjectHandshakesResponse } from '../types';
-import { buildHubOrigin, copyText, formatTimeAgo } from '../utils';
+import type { HandshakeRecord } from '../types';
+import { copyText, formatTimeAgo } from '../utils';
 import { Dialog, DialogHeader, Strand } from './ui';
 
 interface ConnectAgentModalProps {
   project: string;
   projectName: string;
   handshakes: HandshakeRecord[];
-  handshakeMeta: Omit<ProjectHandshakesResponse, 'handshakes'> | null;
   onClose: () => void;
   onRefreshHandshakes: () => Promise<void>;
   onCopyKickoff: () => Promise<void>;
@@ -18,7 +18,7 @@ interface ConnectAgentModalProps {
 const STATUS: Record<string, string> = {
   ready: 'Connected',
   ready_http_mcp: 'Connected',
-  pending_approval: 'Waiting for your approval in Settings, Security',
+  pending_approval: 'Has no key',
   needs_setup: 'Not finished',
 };
 
@@ -26,53 +26,52 @@ export function ConnectAgentModal({
   project,
   projectName,
   handshakes,
-  handshakeMeta,
   onClose,
   onRefreshHandshakes,
   onCopyKickoff,
   onNotify,
 }: ConnectAgentModalProps) {
   const [kind, setKind] = useState<'terminal' | 'app'>('terminal');
+  const [prompt, setPrompt] = useState('');
+  const [problem, setProblem] = useState('');
+  const [settings, setSettings] = useState('');
 
   useEffect(() => {
     void onRefreshHandshakes();
   }, [project]);
 
-  const origin = buildHubOrigin();
-  const connectUrl = handshakeMeta?.connect_url || `${origin}/connect?project=${encodeURIComponent(project)}`;
-  const mcpHttpUrl = handshakeMeta?.mcp_http_url || `${origin}/mcp?project=${encodeURIComponent(project)}`;
+  // The code in the prompt works once, so the next agent gets a new one.
+  const newest = handshakes.reduce((last, hs) => (hs.updated_at > last ? hs.updated_at : last), '');
+  useEffect(() => {
+    let open = true;
+    setProblem('');
+    api.createAgentPrompt(project).then(
+      (made) => open && setPrompt(made.prompt),
+      (e) => open && setProblem(e.message)
+    );
+    return () => {
+      open = false;
+    };
+  }, [project, newest]);
 
-  const universalPrompt =
-    handshakeMeta?.universal_prompt ||
-    `Integrate with my Skein hub at ${connectUrl} and sync up. Run the handshake check, auto-sync project-local AGENTS.md/skills safely inside SKEIN:MANAGED fences, ask me once before editing any global home-directory config files, and carry over all project tasks, memory, and git context.`;
-
-  const guiAppPrompt =
-    handshakeMeta?.gui_app_prompt ||
-    `Please connect to my Skein hub's built-in Streamable HTTP MCP server at ${mcpHttpUrl} (no local binary install needed!). Ask me once before updating my global app MCP config file, let me know if I need to restart the app, then run POST ${origin}/api/v1/handshake for project "${project}" so all project skills, memory, tasks & git status carry over automatically.`;
-
-  const mcpSnippet = JSON.stringify(
-    {
-      mcpServers: {
-        skein: {
-          url: mcpHttpUrl,
-        },
-      },
-    },
-    null,
-    2
-  );
+  async function makeSettings() {
+    try {
+      setSettings((await api.createAgentSettings(project)).mcp_settings);
+    } catch (e) {
+      onNotify((e as Error).message, 'error');
+    }
+  }
 
   async function copyAndToast(text: string, label: string) {
     const ok = await copyText(text);
     onNotify(ok ? `Copied ${label}` : 'Copying is blocked here. Select the text instead.', ok ? 'ok' : 'info');
   }
 
-  const prompt = kind === 'terminal' ? universalPrompt : guiAppPrompt;
   return (
     <Dialog label="Connect an agent" onClose={onClose}>
       <DialogHeader
         title="Connect an agent"
-        subtitle={`Paste this into the agent. It sets itself up for ${projectName} and asks before it changes anything outside the project.`}
+        subtitle={`The agent sets itself up for ${projectName} and asks before it changes anything outside the project.`}
         onClose={onClose}
       />
       <div class="stack">
@@ -94,36 +93,56 @@ export function ConnectAgentModal({
             In a desktop app
           </button>
         </div>
-        <pre class="prompt-box">{prompt}</pre>
-        <button
-          type="button"
-          class="btn btn-primary"
-          style="align-self:flex-start"
-          onClick={() => void copyAndToast(prompt, 'the prompt')}
-        >
-          Copy prompt
-        </button>
-
-        <details>
-          <summary>Other ways</summary>
-          <div class="stack" style="margin-top:12px">
+        {kind === 'terminal' && (
+          <>
+            {problem ? <p role="alert">{problem}</p> : <pre class="prompt-box">{prompt || 'One moment'}</pre>}
+            <p class="card-subtitle">
+              Works once, for one agent, within 30 minutes. The agent gets its own key, only for this project. For
+              the next agent, copy the prompt again.
+            </p>
             <div class="pill-row">
-              <button type="button" class="btn btn-sm" onClick={() => void copyAndToast(connectUrl, 'the link')}>
-                Copy setup link
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={!prompt || !!problem}
+                onClick={() => void copyAndToast(prompt, 'the prompt')}
+              >
+                Copy prompt
               </button>
-              <button type="button" class="btn btn-sm" onClick={() => void copyAndToast(mcpHttpUrl, 'the MCP address')}>
-                Copy MCP address
-              </button>
-              <button type="button" class="btn btn-sm" onClick={() => void copyAndToast(mcpSnippet, 'the MCP settings')}>
-                Copy MCP settings
-              </button>
-              <button type="button" class="btn btn-sm" onClick={() => void onCopyKickoff()}>
+              <button type="button" class="btn" onClick={() => void onCopyKickoff()}>
                 Copy project brief
               </button>
             </div>
-            <pre class="prompt-box">{mcpSnippet}</pre>
-          </div>
-        </details>
+          </>
+        )}
+        {kind === 'app' && !settings && (
+          <>
+            <p>
+              The app needs an MCP connection to Skein. Skein makes the settings for it, with a key only for this
+              project. Paste them where the app keeps its MCP servers, then restart it.
+            </p>
+            <button type="button" class="btn btn-primary" style="align-self:flex-start" onClick={() => void makeSettings()}>
+              Make the settings
+            </button>
+          </>
+        )}
+        {kind === 'app' && settings && (
+          <>
+            <pre class="prompt-box">{settings}</pre>
+            <p class="card-subtitle">
+              Shown only now. Treat it like a password: whoever has it can read and write in {projectName}.
+            </p>
+            <button
+              type="button"
+              class="btn btn-primary"
+              style="align-self:flex-start"
+              onClick={() => void copyAndToast(settings, 'the settings')}
+            >
+              Copy the settings
+            </button>
+          </>
+        )}
+        <p class="card-subtitle">You can remove an agent's key under Settings, Computers.</p>
 
         <section>
           <h3 class="card-title">Connected so far</h3>

@@ -578,14 +578,28 @@ pub fn merge_managed_fence(existing: &str, managed_block: &str) -> String {
 // Self-Negotiating Agent Handshake (CLI + Full GUI App)
 // =========================================================================
 
-pub fn build_universal_connect_prompt(hub_base: &str, project: &str) -> String {
+/// `code`: lets the agent in, once. Without one it needs a key already.
+pub fn build_universal_connect_prompt(hub_base: &str, project: &str, code: Option<&str>) -> String {
     let base = hub_base.trim_end_matches('/');
+    let code = code.map(|c| format!("&code={c}")).unwrap_or_default();
     format!(
-        "Integrate with my Skein hub at {base}/connect?project={project} and sync up. \
+        "Integrate with my Skein hub at {base}/connect?project={project}{code} and sync up. \
          Follow its handshake sanity check, auto-sync project-local AGENTS.md/skills, \
          ask me once before modifying any global home-directory config, and confirm when we're green!"
     )
 }
+
+/// The settings most tools understand. The key goes into a header, because addresses end up in logs.
+pub fn mcp_settings(mcp_url: &str, key: Option<&str>) -> String {
+    let mut server = serde_json::json!({ "url": mcp_url });
+    if let Some(key) = key {
+        server["headers"] = serde_json::json!({ "X-Skein-Key": key });
+    }
+    let settings = serde_json::json!({ "mcpServers": { "skein": server } });
+    serde_json::to_string_pretty(&settings).unwrap_or_default()
+}
+
+const KEY_PLACEHOLDER: &str = "<your key>";
 
 pub fn build_gui_app_mcp_prompt(hub_base: &str, project: &str, app_label: &str) -> String {
     let base = hub_base.trim_end_matches('/');
@@ -598,8 +612,24 @@ pub fn build_gui_app_mcp_prompt(hub_base: &str, project: &str, app_label: &str) 
     )
 }
 
-pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &str) -> String {
+pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &str, code: Option<&str>) -> String {
     let base = hub_base.trim_end_matches('/');
+    // Only what a code can look like: this text tells an agent what to do.
+    let code: Option<String> = code.map(|c| c.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(20).collect());
+    let code_line = code.as_ref().map(|c| format!("\"code\": \"{c}\",\n")).unwrap_or_default();
+    let key_step = if code.is_some() {
+        format!(
+            "The code works once. The answer has your own key (`api_key`), only for this project and shown only this time. \
+             Send it as the header `X-Skein-Key` with every request, also with the next handshake.\n\n\
+             - Save it in the MCP settings of your tool, for this person only. Claude Code: `claude mcp add --transport http \
+             --scope local skein \"{base}/mcp?project={project}\" --header \"X-Skein-Key: {KEY_PLACEHOLDER}\"`. Others:\n\
+             ```json\n{}\n```\n\
+             - Never put the key into a file that is committed (such as `.mcp.json` in the project), a message or a log.\n\n",
+            mcp_settings(&format!("{base}/mcp?project={project}"), Some(KEY_PLACEHOLDER))
+        )
+    } else {
+        String::new()
+    };
     format!(
         "# Skein Onboarding Handshake (v{hub_version})\n\
          Project: `{project}`\n\
@@ -609,6 +639,7 @@ pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &
          Call `POST {base}/api/v1/handshake` with JSON:\n\
          ```json\n\
          {{\n\
+         {code_line}\
            \"project\": \"{project}\",\n\
            \"agent_name\": \"<your display name, e.g. Claude-Desktop or Neon-MacBook>\",\n\
            \"runtime\": \"<claude-code|claude-desktop|antigravity-cli|antigravity-app|codex-cli|codex-app|gemini-cli|cursor|windsurf|opencode>\",\n\
@@ -624,6 +655,7 @@ pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &
            }}\n\
          }}\n\
          ```\n\n\
+         {key_step}\
          ## Step 2 — Apply Any Missing Setup Safely\n\
          - **Project-local files** (`AGENTS.md`, `.agents/skills/`, `.claude/skills/`): You may auto-sync these cleanly.\n\
          - **Global home-dir configs** (`~/.claude/settings.json`, `~/.gemini/config/mcp_config.json`, `%APPDATA%\\Claude\\claude_desktop_config.json`): ALWAYS ask the user once before editing.\n\
@@ -639,6 +671,7 @@ pub fn evaluate_handshake(
     hub_version: &str,
     req: &HandshakeRequest,
     requires_device_approval: bool,
+    with_key: bool,
 ) -> (
     String,
     Vec<HandshakeCheckPassed>,
@@ -666,15 +699,15 @@ pub fn evaluate_handshake(
     if requires_device_approval {
         missing.push(HandshakeMissingItem {
             id: "device_approval".to_string(),
-            label: "Admin Device Approval Required (Strict Mode)".to_string(),
+            label: "This agent has no key for the Hub".to_string(),
             severity: "required".to_string(),
             scope: "human_ui".to_string(),
             requires_user_confirmation: true,
-            explanation: "This Skein Hub is running in strict security mode. Approve this device in Settings -> Security & Audit.".to_string(),
-            fix_command: Some("skein enroll".to_string()),
+            explanation: "Open the project in Skein, choose Connect an agent and paste the new prompt. It has a one-time code in it.".to_string(),
+            fix_command: None,
             config_path_hint: None,
             config_snippet: None,
-            copy_paste_prompt: "Run `skein enroll` (or ask the Hub admin to approve my device in Settings -> Security & Audit) and then re-run the Skein handshake.".to_string(),
+            copy_paste_prompt: String::new(),
         });
     }
 
@@ -698,9 +731,7 @@ pub fn evaluate_handshake(
             ("codex", _) => "~/.codex/config.toml",
             _ => "~/.config/mcp_config.json",
         };
-        let snippet = format!(
-            "{{\n  \"mcpServers\": {{\n    \"skein\": {{\n      \"url\": \"{mcp_url}\"\n    }}\n  }}\n}}"
-        );
+        let snippet = mcp_settings(&mcp_url, with_key.then_some(KEY_PLACEHOLDER));
         missing.push(HandshakeMissingItem {
             id: "http_mcp_server".to_string(),
             label: "Connect Skein Streamable HTTP MCP (No CLI Required)".to_string(),
@@ -733,9 +764,7 @@ pub fn evaluate_handshake(
             "codex" => "~/.codex/skein-mcp.json",
             _ => "~/.gemini/config/mcp_config.json",
         };
-        let snippet = format!(
-            "{{\n  \"mcpServers\": {{\n    \"skein\": {{\n      \"url\": \"{mcp_url}\"\n    }}\n  }}\n}}"
-        );
+        let snippet = mcp_settings(&mcp_url, with_key.then_some(KEY_PLACEHOLDER));
         missing.push(HandshakeMissingItem {
             id: "mcp_server".to_string(),
             label: format!("Wire Skein MCP for {app_label}"),
@@ -849,7 +878,7 @@ pub fn evaluate_handshake(
 
     let next_action = match status.as_str() {
         "pending_approval" => {
-            "Waiting for Hub admin to approve this device in Settings -> Security & Audit.".to_string()
+            "You have no key for this Hub, so nothing was saved. Ask the user to open the project in Skein, choose Connect an agent, and paste the new prompt: it has a one-time code in it. If the skein program is installed, `skein login` works too (Settings, Computers).".to_string()
         }
         "needs_setup" => {
             "Apply the required setup step(s) (ask user once before editing global home-dir configs), then re-call POST /api/v1/handshake to unlock full context carryover.".to_string()
@@ -1246,9 +1275,10 @@ mod tests {
             surface: "app".to_string(),
             os: "windows".to_string(),
             capabilities: HandshakeCapabilities::default(),
+            code: None,
         };
         let (status, _passed, missing, _next) =
-            evaluate_handshake("http://127.0.0.1:8787", "0.2.0", &req, false);
+            evaluate_handshake("http://127.0.0.1:8787", "0.2.0", &req, false, true);
         assert_eq!(status, "needs_setup");
         let http_item = missing
             .iter()
