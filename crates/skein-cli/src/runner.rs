@@ -1239,16 +1239,38 @@ fn kill_process_group_sync(pid: u32) {
         .status();
 }
 
-/// Start options that hold an agent to reading, or let it change files (tested: Claude Code 2.1.358, agy 1.6.4).
-/// `agy --sandbox` does not stop file changes, and its own allow rules let `echo … > file` through, so commands are off too.
+/// Start options that hold an agent to reading, or let it change files (tested: Claude Code 2.1.358, agy 1.6.5).
+/// Note: Antigravity `agy` has `read_only_tested = false` in both stream and one-shot candidates
+/// because `search_web` cannot be disabled via CLI `--settings`, temp/config folders remain readable
+/// outside the project, and workspace `.agents/hooks.json` still runs; the hardened `--settings` below
+/// is kept as defense-in-depth when `can_edit == false`.
 fn edit_args(agent_family: &str, can_edit: bool) -> Vec<String> {
     let args: &[&str] = match (agent_family, can_edit) {
         ("claude", true) => &["--permission-mode", "acceptEdits"],
         ("claude", false) => &["--permission-mode", "default", "--disallowedTools=Write,Edit,NotebookEdit"],
-        ("gemini", false) => &["--settings", r#"{"permissions":{"deny":["write_file(*)","command(*)"]}}"#],
+        ("gemini", false) => &[
+            "--settings",
+            r#"{"agentMode":"","toolPermission":"request-review","allowNonWorkspaceAccess":false,"permissions":{"deny":["write_file(*)","command(*)","mcp(*)","read_url(*)","execute_url(*)"]}}"#,
+        ],
         _ => &[],
     };
     args.iter().map(|a| a.to_string()).collect()
+}
+
+#[derive(Debug, Clone)]
+struct StreamCandidate {
+    bin: &'static str,
+    protocol: StreamProtocol,
+    args: Vec<String>,
+    /// Only true for binaries whose read-only boundary (edits, commands, outside reads,
+    /// web search/fetch, MCP) has been live-tested and closed via CLI flags.
+    read_only_tested: bool,
+}
+
+fn read_only_refusal_message(bin: &str, project: &str) -> String {
+    format!(
+        "Skein cannot hold `{bin}` to reading. Allow changes on this computer with `skein runner allow-edits {project}`"
+    )
 }
 
 /// Builds persistent `stream-json` candidate binaries for runtimes that support warm multi-turn sessions
@@ -1258,7 +1280,7 @@ fn stream_candidate_binaries(
     resume_session_id: &str,
     fork_session: bool,
     can_edit: bool,
-) -> Vec<(&'static str, StreamProtocol, Vec<String>)> {
+) -> Vec<StreamCandidate> {
     let sid = resume_session_id.trim();
     match agent_family {
         "claude" => {
@@ -1280,22 +1302,29 @@ fn stream_candidate_binaries(
                     args.push("--fork-session".to_string());
                 }
             }
+            let mk = |bin: &'static str| StreamCandidate {
+                bin,
+                protocol: StreamProtocol::Claude,
+                args: args.clone(),
+                read_only_tested: true,
+            };
             #[cfg(target_os = "windows")]
             {
-                vec![
-                    ("claude.exe", StreamProtocol::Claude, args.clone()),
-                    ("claude.cmd", StreamProtocol::Claude, args.clone()),
-                    ("claude", StreamProtocol::Claude, args),
-                ]
+                vec![mk("claude.exe"), mk("claude.cmd"), mk("claude")]
             }
             #[cfg(not(target_os = "windows"))]
             {
-                vec![("claude", StreamProtocol::Claude, args)]
+                vec![mk("claude")]
             }
         }
         "gemini" => {
             // Antigravity `agy` supports `--input-format stream-json --output-format stream-json`
-            // and `--conversation <id>` (tested on agy 1.6.4).
+            // and `--conversation <id>` (tested on agy 1.6.5).
+            // Live-tested on agy 1.6.5: `--settings` denies write_file/command/mcp/read_url/execute_url
+            // and blocks non-temp outside reads, but `search_web` has no CLI permission rule and still
+            // runs even in `toolPermission: "strict"`, temp/Antigravity dirs stay readable outside the
+            // workspace, and project `.agents/hooks.json` executes. So `read_only_tested` is `false`
+            // (`agy` wakes only after `skein runner allow-edits <project>`).
             // Never resume into an open terminal session (`fork_session` forces fresh on non-Claude).
             let mut args = vec![
                 "--input-format".to_string(),
@@ -1308,17 +1337,19 @@ fn stream_candidate_binaries(
                 args.push("--conversation".to_string());
                 args.push(sid.to_string());
             }
+            let mk = |bin: &'static str| StreamCandidate {
+                bin,
+                protocol: StreamProtocol::Agy,
+                args: args.clone(),
+                read_only_tested: false,
+            };
             #[cfg(target_os = "windows")]
             {
-                vec![
-                    ("agy.exe", StreamProtocol::Agy, args.clone()),
-                    ("agy.cmd", StreamProtocol::Agy, args.clone()),
-                    ("agy", StreamProtocol::Agy, args),
-                ]
+                vec![mk("agy.exe"), mk("agy.cmd"), mk("agy")]
             }
             #[cfg(not(target_os = "windows"))]
             {
-                vec![("agy", StreamProtocol::Agy, args)]
+                vec![mk("agy")]
             }
         }
         _ => vec![],
@@ -1655,7 +1686,7 @@ fn candidate_binaries(
                 vec![],
                 None,
                 OneshotProtocol::Plain,
-                true,
+                false,
             );
             out.extend(expand_platform_bins(
                 ("gemini", "gemini.exe", "gemini.cmd"),
@@ -2004,7 +2035,15 @@ async fn spawn_warm_session(
 ) -> std::result::Result<Option<WarmSession>, String> {
     let can_edit = rt.can_edit(&key);
     let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit);
-    for (bin, protocol, args) in candidates {
+    for cand in candidates {
+        let bin = cand.bin;
+        let protocol = cand.protocol;
+        if !can_edit && !cand.read_only_tested {
+            if is_binary_installed(bin) {
+                return Err(read_only_refusal_message(bin, &wake.project));
+            }
+            continue;
+        }
         let mut cmd = tokio::process::Command::new(bin);
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
@@ -2013,7 +2052,7 @@ async fn spawn_warm_session(
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
             .env("SKEIN_PROJECT", &wake.project)
-            .args(&args)
+            .args(&cand.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2472,13 +2511,7 @@ async fn run_oneshot_turn(
         let bin = cand.bin;
         if !can_edit && !cand.read_only_tested {
             if is_binary_installed(bin) {
-                return Err((
-                    format!(
-                        "Skein cannot hold `{bin}` to reading. Allow changes on this computer with `skein runner allow-edits {}`",
-                        wake.project
-                    ),
-                    false,
-                ));
+                return Err((read_only_refusal_message(bin, &wake.project), false));
             }
             continue;
         }
@@ -3612,7 +3645,7 @@ mod tests {
         // Stream-json args for Claude & agy
         let s_claude = stream_candidate_binaries("claude", "sess-1", false, true);
         assert_eq!(
-            s_claude[0].2,
+            s_claude[0].args,
             vec![
                 "-p",
                 "--verbose",
@@ -3628,12 +3661,13 @@ mod tests {
                 "sess-1"
             ]
         );
+        assert!(s_claude[0].read_only_tested);
         let s_claude_fork = stream_candidate_binaries("claude", "sess-1", true, true);
-        assert!(s_claude_fork[0].2.contains(&"--fork-session".to_string()));
+        assert!(s_claude_fork[0].args.contains(&"--fork-session".to_string()));
 
         let s_agy = stream_candidate_binaries("gemini", "conv-99", false, true);
         assert_eq!(
-            s_agy[0].2,
+            s_agy[0].args,
             vec![
                 "--input-format",
                 "stream-json",
@@ -3643,9 +3677,13 @@ mod tests {
                 "conv-99"
             ]
         );
+        assert!(
+            !s_agy[0].read_only_tested,
+            "agy cannot close search_web / outside temp reads / workspace hooks via CLI settings"
+        );
         // Non-Claude with fork_session=true omits --conversation (fresh conversation!)
         let s_agy_fork = stream_candidate_binaries("gemini", "conv-99", true, true);
-        assert!(!s_agy_fork[0].2.contains(&"--conversation".to_string()));
+        assert!(!s_agy_fork[0].args.contains(&"--conversation".to_string()));
 
         // One-shot fallback args for Claude, agy, gemini CLI, codex, opencode, and grok/cursor
         let c_normal = candidate_binaries("claude", &mk_wake("safe-app", "claude", "sess-1", false), "hello", true);
@@ -3662,7 +3700,7 @@ mod tests {
         let agy_entry = g_normal.iter().find(|c| c.bin.starts_with("agy")).unwrap();
         let gem_entry = g_normal.iter().find(|c| c.bin.starts_with("gemini")).unwrap();
         assert_eq!(agy_entry.args, vec!["--conversation", "conv-99", "-p", "hello"]);
-        assert!(agy_entry.read_only_tested);
+        assert!(!agy_entry.read_only_tested);
         assert_eq!(gem_entry.args, vec!["-p", "hello"]);
         assert!(!gem_entry.read_only_tested);
 
@@ -3924,13 +3962,64 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(!rt.can_edit(&key("game", "host")), "no settings file, no changes");
 
-        let claude = &stream_candidate_binaries("claude", "", false, false)[0].2;
-        assert!(claude.contains(&"--disallowedTools=Write,Edit,NotebookEdit".to_string()));
-        let agy = &stream_candidate_binaries("gemini", "", false, false)[0].2;
-        assert!(agy.iter().any(|a| a.contains("write_file(*)") && a.contains("command(*)")));
+        let claude = &stream_candidate_binaries("claude", "", false, false)[0];
+        assert!(claude.read_only_tested);
+        assert!(claude.args.contains(&"--disallowedTools=Write,Edit,NotebookEdit".to_string()));
+        let agy = &stream_candidate_binaries("gemini", "", false, false)[0];
+        assert!(!agy.read_only_tested);
+        assert!(agy
+            .args
+            .iter()
+            .any(|a| a.contains("write_file(*)") && a.contains("command(*)") && a.contains("mcp(*)")));
         let wake = mk_wake("game", "claude", "", false);
         assert!(build_wake_prompt(&wake, false, false).contains("skein runner allow-edits game"));
         assert!(!build_wake_prompt(&wake, false, true).contains("allow-edits"));
+        assert!(read_only_refusal_message("agy", "game").contains("skein runner allow-edits game"));
+    }
+
+    #[tokio::test]
+    async fn stream_session_refuses_agy_without_allow_edits() {
+        let dir = std::env::temp_dir().join(format!("skein_agy_gate_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("runner.toml");
+        run_runner_init(
+            Some(file.clone()),
+            "safe-app".into(),
+            Some(dir.clone()),
+            vec!["gemini".into()],
+            None,
+        )
+        .unwrap();
+        let cfg = Arc::new(load_runner_config(&file).unwrap());
+        let rt = RunnerRuntime::new(cfg, file.clone(), hub_home_dir(), Arc::new(SkeinClient::load()));
+        let key = ConvKey {
+            project: "safe-app".into(),
+            agent_id: "gemini@win".into(),
+            owner_key: "host".into(),
+        };
+        let wake = mk_wake("safe-app", "gemini", "", false);
+        let res = spawn_warm_session(
+            rt,
+            key,
+            "conv-1".into(),
+            &dir,
+            "gemini",
+            &wake,
+            "",
+            false,
+        )
+        .await;
+        let agy_present = stream_candidate_binaries("gemini", "", false, false)
+            .iter()
+            .any(|c| is_binary_installed(c.bin));
+        if agy_present {
+            let err = res.err().expect("installed agy must be refused when can_edit is false");
+            assert!(err.contains("Skein cannot hold"), "{err}");
+            assert!(err.contains("skein runner allow-edits safe-app"), "{err}");
+        } else {
+            assert!(res.unwrap().is_none(), "uninstalled agy must not spawn");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
