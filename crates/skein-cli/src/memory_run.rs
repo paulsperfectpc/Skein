@@ -518,6 +518,10 @@ fn read(with: MemoryWith, ok: bool, stdout: &[u8], stderr: &[u8]) -> std::result
         return Ok(said);
     }
     let err = String::from_utf8_lossy(stderr);
+    // It does not know one of the locks above. Then it writes nothing, and is never started with fewer.
+    if ["unexpected argument", "unknown option"].iter().any(|e| err.contains(e)) {
+        return Err("this version is too old for Skein. Update it, then try again".to_string());
+    }
     let last = [said.as_str(), err.as_ref()].iter().find_map(|t| t.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string));
     Err(last.unwrap_or_else(|| "it wrote nothing".to_string()).chars().take(200).collect())
 }
@@ -568,6 +572,24 @@ mod tests {
             }
         });
         url
+    }
+
+    /// Whoever changes this list has to try it: ask the tool which tools it has, and let it read a file.
+    #[test]
+    fn a_tool_that_writes_notes_can_do_nothing_else() {
+        let claude = r#"-p --model haiku --tools  --strict-mcp-config --setting-sources  --settings {"disableAllHooks":true} --disable-slash-commands --no-session-persistence --no-chrome --output-format json --system-prompt"#;
+        assert_eq!(MemoryWith::Claude.arguments("haiku").join(" "), format!("{claude} {ROLE}"));
+        let codex = "exec --skip-git-repo-check --ephemeral --ignore-user-config --ignore-rules --no-subagents --no-read-memories \
+            --sandbox read-only --color never --model m --web-search disabled --effort low -c approval_policy=\"never\" \
+            -c features.shell_tool=false -c features.unified_exec=false -c features.view_image=false -c features.apps=false \
+            -c features.multi_agent=false -c features.remote_plugin=false -c features.plugins=false -c features.hooks=false \
+            -c features.memories=false -c features.goals=false -c features.sleep_tool=false -c features.browser_use=false \
+            -c features.computer_use=false -c features.image_generation=false -c features.code_mode_host=false \
+            -c skills.bundled.enabled=false -";
+        assert_eq!(MemoryWith::Codex.arguments("m").join(" "), codex);
+
+        let old = b"error: unexpected argument '--no-subagents' found\n\nFor more information, try '--help'.\n";
+        assert!(read(MemoryWith::Codex, false, b"", old).unwrap_err().contains("too old"));
     }
 
     #[tokio::test]
