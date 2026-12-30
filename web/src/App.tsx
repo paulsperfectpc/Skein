@@ -33,7 +33,6 @@ import type {
   PlanMeta,
   Project,
   ProjectAgent,
-  ProjectHandshakesResponse,
   ProjectSection,
   ProjectSkill,
   ScratchConfig,
@@ -133,10 +132,6 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
   const [skills, setSkills] = useState<ProjectSkill[]>([]);
   const [git, setGit] = useState<GitOverview | null>(null);
   const [handshakes, setHandshakes] = useState<HandshakeRecord[]>([]);
-  const [handshakeMeta, setHandshakeMeta] = useState<Omit<
-    ProjectHandshakesResponse,
-    'handshakes'
-  > | null>(null);
   const [wakes, setWakes] = useState<WakeRequest[]>([]);
   /** Steps of agents at work, by wake. */
   const [work, setWork] = useState<Map<string, WorkStep[]>>(new Map());
@@ -220,12 +215,6 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     try {
       const res = await api.listHandshakes(project);
       setHandshakes(res.handshakes || []);
-      setHandshakeMeta({
-        mcp_http_url: res.mcp_http_url,
-        connect_url: res.connect_url,
-        universal_prompt: res.universal_prompt,
-        gui_app_prompt: res.gui_app_prompt,
-      });
     } catch {
       // ignore on v1 fallback
     }
@@ -343,12 +332,6 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     if (gitRes.status === 'fulfilled') setGit(gitRes.value);
     if (hsRes.status === 'fulfilled') {
       setHandshakes(hsRes.value.handshakes || []);
-      setHandshakeMeta({
-        mcp_http_url: hsRes.value.mcp_http_url,
-        connect_url: hsRes.value.connect_url,
-        universal_prompt: hsRes.value.universal_prompt,
-        gui_app_prompt: hsRes.value.gui_app_prompt,
-      });
     }
     if (wakeRes.status === 'fulfilled') setWakes(wakeRes.value.wakes || []);
     if (ovRes.status === 'fulfilled') setOverview(ovRes.value);
@@ -985,7 +968,6 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
           project={project}
           projectName={projectName}
           handshakes={handshakes}
-          handshakeMeta={handshakeMeta}
           onClose={() => setShowConnectModal(false)}
           onRefreshHandshakes={refreshHandshakes}
           onCopyKickoff={handleCopyKickoff}

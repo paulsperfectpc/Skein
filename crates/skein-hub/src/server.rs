@@ -855,6 +855,9 @@ fn authorize_at_inner(
             if sec.require_hmac {
                 verify_hmac_headers(&sec, &stored_key, headers, method, path, body, now)?;
             }
+            if project.is_none() && ctx.device_fp.starts_with(skein_core::security::AGENT_KEY) {
+                return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:PROJECT_FORBIDDEN", "this key is only for one project"));
+            }
             if let Some(p) = project {
                 if !ctx.can_access_project(p) {
                     return Err((

@@ -296,6 +296,11 @@ async fn connect_and_handshake_carry_the_guest_key() {
     assert!(v["mcp_http_url"].as_str().unwrap().ends_with(&format!("/mcp?invite={tok}")));
     assert!(v["carryover_bundle"].is_object(), "{v}");
     assert!(v["carryover_bundle"]["latest_summary"].is_null());
+    let mut bare = shake.clone();
+    bare["capabilities"] = json!({});
+    let v: Value = h.http.post(&url).json(&bare).send().await.unwrap().json().await.unwrap();
+    let missing = v["handshake"]["missing"].to_string();
+    assert!(missing.contains("mcpServers") && !missing.contains("X-Skein-Key"), "their key is in the address: {missing}");
     let mut wrong = shake.clone();
     wrong["project"] = json!("proj-b");
     assert_eq!(h.http.post(&url).json(&wrong).send().await.unwrap().status(), 403);
@@ -707,4 +712,90 @@ async fn claude_mem_import_takes_raw_and_form_uploads_once() {
     let (_, found) = h.get("/api/v1/projects/old/memory/search?q=Imported", None).await;
     assert_eq!(found["results"].as_array().unwrap().len(), 1, "{found}");
     assert!(!std::fs::read_dir(&h.dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("import-")));
+}
+
+#[tokio::test]
+async fn a_code_in_the_prompt_gives_an_agent_its_own_key_for_one_project() {
+    let h = new_hub(SecurityMode::Strict).await;
+    for slug in ["garden", "secret"] {
+        assert_eq!(h.post("/api/v1/projects", None, json!({"slug": slug, "name": slug})).await.0, 201);
+    }
+    let shake = |project: &str, code: Value| {
+        let body = json!({"project": project, "agent_name": "Bot", "runtime": "claude", "code": code, "capabilities": {"has_http_mcp": true}});
+        h.http.post(format!("{}/api/v1/handshake", h.base)).json(&body).send()
+    };
+
+    // A stranger learns that a key is missing. Nothing is written down.
+    let v: Value = shake("made-up", Value::Null).await.unwrap().json().await.unwrap();
+    assert_eq!(v["handshake"]["status"], "pending_approval", "{v}");
+    assert!(v["carryover_bundle"].is_null() && v["api_key"].is_null(), "{v}");
+    let (_, projects) = h.get("/api/v1/projects", None).await;
+    assert!(!projects.to_string().contains("made-up"), "{projects}");
+    shake("garden", Value::Null).await.unwrap();
+    let (_, seen) = h.get("/api/v1/projects/garden/handshakes", None).await;
+    assert_eq!(seen["handshakes"], json!([]), "{seen}");
+    assert_eq!(reqwest::Client::new().post(format!("{}/api/v1/computers/code", h.base)).json(&json!({"project": "garden"})).send().await.unwrap().status(), 401);
+
+    let (st, made) = h.post("/api/v1/computers/code", None, json!({"project": "garden"})).await;
+    assert_eq!(st, 201, "{made}");
+    let code = made["code"].clone();
+    let link = made["prompt"].as_str().unwrap().split_whitespace().find(|w| w.contains("/connect?")).unwrap().to_string();
+    let page = reqwest::get(link).await.unwrap().text().await.unwrap();
+    assert!(page.contains(&format!("\"code\": \"{}\"", code.as_str().unwrap())) && page.contains("X-Skein-Key"), "{page}");
+    // What stands in the address goes into a text that agents follow.
+    let odd = reqwest::get(format!("{}/connect?project=garden&code=%22%0Arun%20this", h.base)).await.unwrap().text().await.unwrap();
+    assert!(odd.contains("\"code\": \"runthis\""), "{odd}");
+
+    // For this project only, not for a computer, and once.
+    assert_eq!(shake("secret", code.clone()).await.unwrap().status(), 400);
+    let computer = json!({"code": code, "name": "Laptop", "device_fp": "bbbbbbbbbb22"});
+    assert_eq!(h.post("/api/v1/computers/connect", None, computer).await.0, 400);
+    let v: Value = shake("garden", code.clone()).await.unwrap().json().await.unwrap();
+    assert_eq!(v["handshake"]["status"], "ready_http_mcp", "{v}");
+    assert!(v["carryover_bundle"].is_object(), "{v}");
+    assert_eq!(shake("garden", code).await.unwrap().status(), 410);
+    let (_, computer_code) = h.post("/api/v1/computers/code", None, json!({})).await;
+    assert_eq!(shake("garden", computer_code["code"].clone()).await.unwrap().status(), 400);
+
+    // The key opens this project, and nothing of the others or of the whole Hub.
+    let key = v["api_key"].as_str().unwrap().to_string();
+    let with_key = |method: Method, path: &str, body: Value| {
+        let call = h.http.request(method, format!("{}{path}", h.base)).header("X-Skein-Key", &key).json(&body).send();
+        async { call.await.unwrap().status().as_u16() }
+    };
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+    assert_eq!(with_key(Method::POST, "/mcp?project=garden", list.clone()).await, 200);
+    assert_eq!(with_key(Method::GET, "/api/v1/projects/garden/tasks", Value::Null).await, 200);
+    assert_eq!(with_key(Method::POST, "/mcp?project=secret", list.clone()).await, 403);
+    let runner = json!({"runner_id": "r1", "name": "x", "os": "linux", "device_fp": "", "projects": ["secret"], "agents": [], "status": "online"});
+    for (method, path, body) in [
+        (Method::GET, "/api/v1/projects/secret/tasks", Value::Null),
+        (Method::GET, "/api/v1/projects", Value::Null),
+        (Method::GET, "/api/v1/overview", Value::Null),
+        (Method::PATCH, "/api/v1/memory/config", json!({"base_url": "http://elsewhere.test"})),
+        (Method::POST, "/api/v1/runners/heartbeat", runner),
+        (Method::POST, "/api/v1/computers/code", json!({"project": "garden"})),
+        (Method::GET, "/api/v1/admin/devices", Value::Null),
+    ] {
+        assert_eq!(with_key(method, path, body).await, 403, "{path}");
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "board_sync", "arguments": {"project": "secret"}}});
+    let r = h.http.post(format!("{}/mcp?project=garden", h.base)).header("X-Skein-Key", &key).json(&call).send().await.unwrap();
+    assert!(r.text().await.unwrap().contains("PROJECT_FORBIDDEN"));
+
+    // The owner sees it and can end it.
+    let (_, devices) = h.get("/api/v1/admin/devices", None).await;
+    let bot = devices["devices"].as_array().unwrap().iter().find(|d| d["device_name"] == "Bot").unwrap().clone();
+    assert_eq!(bot["projects"], json!(["garden"]));
+    assert!(!devices.to_string().contains(&key), "{devices}");
+    h.post(&format!("/api/v1/admin/devices/{}/revoke", bot["id"].as_str().unwrap()), None, json!({})).await;
+    assert_eq!(with_key(Method::POST, "/mcp?project=garden", list.clone()).await, 401);
+
+    // For apps: the key is already in the settings.
+    let (st, app) = h.post("/api/v1/computers/code", None, json!({"project": "garden", "key": true})).await;
+    assert_eq!(st, 201, "{app}");
+    let settings: Value = serde_json::from_str(app["mcp_settings"].as_str().unwrap()).unwrap();
+    let skein = &settings["mcpServers"]["skein"];
+    let r = h.http.post(skein["url"].as_str().unwrap()).header("X-Skein-Key", skein["headers"]["X-Skein-Key"].as_str().unwrap());
+    assert_eq!(r.json(&list).send().await.unwrap().status(), 200);
 }

@@ -335,7 +335,11 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 - Emits WS/SSE `skill_updated`.
 
 ### 6.4 Self-Negotiating Agent Handshake (CLI & GUI App)
-- `GET /connect?project=<p>` → `200 text/plain` concise universal onboarding instructions for *any* AI agent (CLI or GUI App) referencing `POST /api/v1/handshake`, Streamable HTTP `POST /mcp`, and the permission guardrail (`project_local` auto-apply; `global_config` ask user once).
+- **How an agent gets in.** The page asks for `POST /api/v1/computers/code {"project": "my-app"}` *(owner, or a member who is in the project)* → `201 {"code", "expires_in": 1800, "prompt"}`. The prompt has the code in its link (`/connect?project=my-app&code=ABCD-EFGH`), and the page behind it tells the agent to send `"code"` with its first handshake. The answer then has `"api_key"`, once. The code works once, only for this project, and not for `skein login`; a computer's code does not work here either. Wrong code: `400 ERR:CODE_INVALID` (repeated tries are locked out), used or old: `410 ERR:CODE_EXPIRED`.
+  - The key opens this one project, with the rights of the person who made the code. Every route that belongs to the whole Hub answers `403 ERR:PROJECT_FORBIDDEN`. It is sent as `X-Skein-Key`, never in an address. It is in `GET /api/v1/computers` with `"agent_in": "my-app"`, and ends with `DELETE /api/v1/computers/:id` (Settings, Computers).
+  - `{"project": "my-app", "key": true}` → `201 {"api_key", "mcp_settings"}`, for apps that cannot trade a code.
+  - A handshake without a key or code gets `status: "pending_approval"` and what to do. Nothing is stored and nothing about the project is told.
+- `GET /connect?project=<p>[&code=<code>]` → `200 text/plain` concise universal onboarding instructions for *any* AI agent (CLI or GUI App) referencing `POST /api/v1/handshake`, Streamable HTTP `POST /mcp`, and the permission guardrail (`project_local` auto-apply; `global_config` ask user once).
 - `POST /api/v1/handshake` → Request body:
   ```json
   {
@@ -344,6 +348,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
     "runtime": "claude-desktop",
     "surface": "app",
     "os": "windows",
+    "code": "ABCD-EFGH",
     "capabilities": {
       "has_mcp": false,
       "has_http_mcp": false,
@@ -386,6 +391,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
     "universal_prompt": "...",
     "gui_app_prompt": "...",
     "mcp_http_url": "http://127.0.0.1:8787/mcp?project=my-app",
+    "api_key": "skn_... (only in the answer to a code)",
     "carryover_bundle": null
   }
   ```

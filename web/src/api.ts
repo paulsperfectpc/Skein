@@ -302,6 +302,12 @@ export const api = {
   listComputers: () => requestJson<{ computers: Computer[] }>('/api/v1/computers'),
   createComputerCode: () =>
     post<{ code: string; expires_in: number; command: string }>('/api/v1/computers/code', {}),
+  /** A prompt with a one-time code in it: the agent that reads it gets its own key for this project. */
+  createAgentPrompt: (project: string) =>
+    post<{ prompt: string; expires_in: number }>('/api/v1/computers/code', { project }),
+  /** The same key, already in the settings, for apps that cannot trade a code for it. */
+  createAgentSettings: (project: string) =>
+    post<{ mcp_settings: string }>('/api/v1/computers/code', { project, key: true }),
   removeComputer: (id: string) => send<void>('DELETE', `/api/v1/computers/${enc(id)}`),
 
   // 5.2 Projects & Sprints

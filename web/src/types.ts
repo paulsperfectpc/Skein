@@ -148,6 +148,8 @@ export interface Computer {
   last_seen_at: string;
   agents: string[];
   projects: { slug: string; can_edit: boolean }[];
+  /** Not a computer but the key of one agent, for this project. */
+  agent_in?: string;
 }
 
 export interface DeviceSignIn {

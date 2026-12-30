@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::auth::{generate_computer_code, generate_session_token, normalize_code};
 use crate::crypto::{open_text, seal_text};
 use crate::db::SkeinDb;
-use crate::security::{generate_api_key, sha256_hex};
+use crate::security::{generate_api_key, sha256_hex, AGENT_KEY};
 use crate::types::*;
 
 const SESSION_TTL_DAYS: i64 = 30;
@@ -86,7 +86,8 @@ impl SkeinDb {
                 owner_user_id TEXT NOT NULL,
                 expires_at    TEXT NOT NULL,
                 used_at       TEXT,
-                created_at    TEXT NOT NULL
+                created_at    TEXT NOT NULL,
+                project       TEXT NOT NULL DEFAULT ''
             );
 
             -- Whoever joined still knows the token, so removing a person must also end their invite.
@@ -134,6 +135,10 @@ impl SkeinDb {
         );
         let _ = conn.execute(
             "ALTER TABLE devices ADD COLUMN os TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE computer_codes ADD COLUMN project TEXT NOT NULL DEFAULT ''",
             [],
         );
         Ok(())
@@ -720,18 +725,25 @@ impl SkeinDb {
 
     /// The person behind a computer's key, if that person is a `member`.
     pub fn member_by_api_key(&self, api_key: &str) -> Result<Option<UserSummary>> {
-        let id: Option<String> = self
+        let found: Option<(String, String)> = self
             .conn
             .lock()
             .unwrap()
             .query_row(
-                "SELECT u.id FROM devices d JOIN users u ON u.id = d.owner_user_id
+                "SELECT u.id, d.projects FROM devices d JOIN users u ON u.id = d.owner_user_id
                  WHERE d.api_key_hash = ?1 AND d.status = 'approved' AND u.role = 'member'",
                 params![sha256_hex(api_key.as_bytes())],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        id.map_or(Ok(None), |id| self.get_user_summary(&id))
+        let Some((id, projects)) = found else { return Ok(None) };
+        let projects: Vec<String> = serde_json::from_str(&projects).unwrap_or_default();
+        let mut user = self.get_user_summary(&id)?;
+        // The key of a single agent opens one project, not all of its person.
+        if let Some(user) = user.as_mut().filter(|_| !projects.iter().any(|p| p == "*")) {
+            user.projects.retain(|p| projects.contains(&p.slug));
+        }
+        Ok(user)
     }
 
     pub fn is_api_key_approved(&self, api_key: &str) -> Result<bool> {
@@ -1000,24 +1012,28 @@ impl SkeinDb {
 
     // ---------- Computer Connect Codes & Computers ----------
 
-    pub fn create_computer_code(&self, owner_user_id: &str, ttl_secs: i64) -> Result<(String, i64)> {
+    /// With a project, the code is for one agent in it. Without (`""`), it is for a whole computer.
+    pub fn create_computer_code(&self, owner_user_id: &str, ttl_secs: i64, project: &str) -> Result<(String, i64)> {
         let code = generate_computer_code();
         let hash = sha256_hex(normalize_code(&code).as_bytes());
         let id = format!("cc_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let now = Utc::now();
         let exp = (now + Duration::seconds(ttl_secs)).to_rfc3339();
         let conn = self.conn.lock().unwrap();
+        // The page makes one whenever it shows the prompt. A day later nobody asks why it stopped working.
+        conn.execute("DELETE FROM computer_codes WHERE expires_at < ?1", params![(now - Duration::days(1)).to_rfc3339()])?;
         conn.execute(
-            "INSERT INTO computer_codes (id, code_hash, owner_user_id, expires_at, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, hash, owner_user_id, exp, now.to_rfc3339()],
+            "INSERT INTO computer_codes (id, code_hash, owner_user_id, expires_at, created_at, project)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, hash, owner_user_id, exp, now.to_rfc3339(), project],
         )?;
         Ok((code, ttl_secs))
     }
 
     /// Atomically validates and consumes a one-time computer connect code.
     /// Returns `Ok(Ok(owner_user_id))` on success, or `Ok(Err("ERR:CODE_EXPIRED"|"ERR:CODE_INVALID"))`.
-    pub fn consume_computer_code(&self, raw_code: &str) -> Result<Result<String, &'static str>> {
+    /// A code only works for what it was made for: the same project, or a computer (`""`).
+    pub fn consume_computer_code(&self, raw_code: &str, project: &str) -> Result<Result<String, &'static str>> {
         let norm = normalize_code(raw_code);
         if norm.is_empty() {
             return Ok(Err("ERR:CODE_INVALID"));
@@ -1028,8 +1044,8 @@ impl SkeinDb {
         let tx = conn.transaction()?;
         let row: Option<(String, String, String, Option<String>)> = tx
             .query_row(
-                "SELECT id, owner_user_id, expires_at, used_at FROM computer_codes WHERE code_hash = ?1",
-                params![hash],
+                "SELECT id, owner_user_id, expires_at, used_at FROM computer_codes WHERE code_hash = ?1 AND project = ?2",
+                params![hash, project],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
@@ -1051,6 +1067,30 @@ impl SkeinDb {
         )?;
         tx.commit()?;
         Ok(Ok(owner_user_id))
+    }
+
+    /// A key for one agent in one project, and for nothing that belongs to the whole Hub (`authorize`). The owner can end it under Settings, Security.
+    pub fn connect_agent(&self, owner_user_id: &str, name: &str, runtime: &str, project: &str) -> Result<String> {
+        let (api_key, prefix, hash) = generate_api_key();
+        let id = format!("dev_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO devices (id, device_name, agent_runtime, device_fp, public_nkey, api_key_prefix, api_key_hash,
+                                  api_key_enc, status, projects, wire_tier, allow_t3, owner_user_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, '', ?5, ?6, ?7, 'approved', ?8, 'T3', 1, ?9, ?10, ?10)",
+            params![
+                id,
+                name,
+                runtime,
+                format!("{AGENT_KEY}{id}"),
+                prefix,
+                hash,
+                api_key,
+                serde_json::to_string(&[project])?,
+                owner_user_id,
+                Utc::now().to_rfc3339()
+            ],
+        )?;
+        Ok(api_key)
     }
 
     /// Creates an immediately-approved computer device + runner wake key in one atomic step (`skein login`).
@@ -1149,7 +1189,8 @@ impl SkeinDb {
                     r.last_heartbeat,
                     COALESCE(r.agents_json, '[]'),
                     COALESCE(r.projects_meta_json, '[]'),
-                    COALESCE(r.projects_json, '[]')
+                    COALESCE(r.projects_json, '[]'),
+                    d.device_fp, d.projects
              FROM devices d
              LEFT JOIN wake_runners r ON r.device_fp = d.device_fp AND d.device_fp != ''
              LEFT JOIN users u ON u.id = d.owner_user_id
@@ -1189,6 +1230,11 @@ impl SkeinDb {
                 last_seen_at: last_hb,
                 agents,
                 projects,
+                agent_in: r
+                    .get::<_, String>(9)?
+                    .starts_with(AGENT_KEY)
+                    .then_some(r.get::<_, String>(10)?)
+                    .and_then(|slugs| serde_json::from_str::<Vec<String>>(&slugs).ok()?.pop()),
             })
         })?;
         let mut out = Vec::new();
@@ -1790,9 +1836,10 @@ mod tests {
         assert_eq!(db.unlink_user_identity(&member.id, "github").unwrap(), Ok(true));
 
         // Computer code single-use + connect + revoke
-        let (code, _) = db.create_computer_code(&owner.id, 600).unwrap();
-        assert_eq!(db.consume_computer_code(&code).unwrap(), Ok(owner.id.clone()));
-        assert_eq!(db.consume_computer_code(&code).unwrap(), Err("ERR:CODE_EXPIRED"));
+        let (code, _) = db.create_computer_code(&owner.id, 600, "").unwrap();
+        assert_eq!(db.consume_computer_code(&code, "garden").unwrap(), Err("ERR:CODE_INVALID"));
+        assert_eq!(db.consume_computer_code(&code, "").unwrap(), Ok(owner.id.clone()));
+        assert_eq!(db.consume_computer_code(&code, "").unwrap(), Err("ERR:CODE_EXPIRED"));
 
         let master = crate::crypto::generate_dek();
         let (dev_id, runner_id, api_key, wake_key) = db

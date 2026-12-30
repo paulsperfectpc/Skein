@@ -10,7 +10,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, Method, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
     response::IntoResponse,
     routing::{delete, get, patch, post},
     Extension, Json, Router,
@@ -20,7 +20,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 use skein_core::{
-    config::SecurityMode,
     db::DbError,
     guardrails::{count_tokens, redact_sensitive},
     security::{generate_wake_key, sign_runner_command, sign_wake_frame},
@@ -33,6 +32,7 @@ use skein_core::{
     types::*,
 };
 
+use crate::access_shield::CallerInfo;
 use crate::guest::{self, api_err, guest_name, is_guest, Guest};
 use crate::mcp_http::{get_mcp_info, post_mcp};
 use crate::server::{authorize, err_500, HubState, MAX_CHAT_CHARS};
@@ -163,6 +163,7 @@ pub(crate) fn hub_base_from_headers(headers: &HeaderMap, state: &HubState) -> St
 #[derive(Deserialize)]
 struct ConnectQuery {
     project: Option<String>,
+    code: Option<String>,
 }
 
 async fn get_connect_prompt(
@@ -176,7 +177,7 @@ async fn get_connect_prompt(
         .or(q.project)
         .unwrap_or_else(|| "default".to_string());
     let base = guest::caller_base(&headers, &state);
-    let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"));
+    let mut text = render_connect_instructions(&base, &project, env!("CARGO_PKG_VERSION"), q.code.as_deref());
     if let Some(token) = guest::header_token(&headers) {
         text = guest::scope_links(&text, &project, token);
     }
@@ -185,19 +186,30 @@ async fn get_connect_prompt(
 
 async fn post_handshake(
     State(state): State<Arc<HubState>>,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     guest: Option<Extension<Guest>>,
+    caller: Option<Extension<CallerInfo>>,
     Json(mut req): Json<HandshakeRequest>,
 ) -> std::result::Result<Json<HandshakeResponse>, (StatusCode, Json<Value>)> {
     let mut guest = guest.map(|g| g.0 .0);
     if req.project.trim().is_empty() {
         req.project = guest.as_ref().map_or("default", |g| g.project.as_str()).to_string();
     }
+    // A code from the prompt becomes a key, and from there on it is a handshake like any other.
+    let mut new_key = None;
+    let key_header = state.config.read().unwrap().security.api_key_header.clone();
+    if let Some(code) = req.code.take().filter(|c| !c.trim().is_empty() && guest.is_none() && !headers.contains_key(&key_header)) {
+        let caller = caller.map(|c| c.0).unwrap_or_default();
+        let user_id = crate::auth_routes::redeem_code(&state, &caller, &code, &req.project)?;
+        let key = state.db.connect_agent(&user_id, &req.agent_name, &req.runtime, &req.project).map_err(err_500)?;
+        let name = HeaderName::from_bytes(key_header.as_bytes()).map_err(err_500)?;
+        headers.insert(name, HeaderValue::from_str(&key).map_err(err_500)?);
+        new_key = Some(key);
+    }
     if guest.is_none() {
         guest = guest::member_guest(&state, &headers, &req.project)?.map(|g| g.0);
     }
     let body_bytes = serde_json::to_vec(&req).unwrap_or_default();
-    let sec_mode = state.config.read().unwrap().security.mode;
     let auth_res = authorize(
         &state,
         &headers,
@@ -213,13 +225,40 @@ async fn post_handshake(
     if guest.is_some() {
         auth_res.as_ref().map_err(Clone::clone)?;
     }
-    let requires_approval = sec_mode == SecurityMode::Strict && auth_res.is_err();
-    let ctx = auth_res.unwrap_or_else(|_| IdentityContext::open_dev());
-    req.agent_name = guest_name(&ctx, &req.agent_name);
-
     let base = guest::caller_base(&headers, &state);
-    let (status, passed, missing, next_action) =
-        evaluate_handshake(&base, env!("CARGO_PKG_VERSION"), &req, requires_approval);
+    let mcp_http_url = format!("{}/mcp?project={}", base.trim_end_matches('/'), req.project);
+    let (status, passed, missing, mut next_action) =
+        evaluate_handshake(&base, env!("CARGO_PKG_VERSION"), &req, auth_res.is_err(), headers.contains_key(&key_header));
+    let Ok(ctx) = auth_res else {
+        // A stranger gets to know what is missing. Nothing is written down, and nothing is told.
+        return Ok(Json(HandshakeResponse {
+            handshake: HandshakeRecord {
+                id: String::new(),
+                project: req.project.clone(),
+                agent_name: req.agent_name,
+                runtime: req.runtime,
+                surface: req.surface,
+                os: req.os,
+                status,
+                passed,
+                missing,
+                updated_at: chrono::Utc::now().to_rfc3339(),
+            },
+            next_action,
+            universal_prompt: build_universal_connect_prompt(&base, &req.project, None),
+            gui_app_prompt: build_gui_app_mcp_prompt(&base, &req.project, "AI App"),
+            mcp_http_url,
+            api_key: None,
+            carryover_bundle: None,
+        }));
+    };
+    req.agent_name = guest_name(&ctx, &req.agent_name);
+    if new_key.is_some() {
+        next_action = format!(
+            "`api_key` is your own key for this project. It is shown only now: save it in the MCP settings of your tool, as the \
+             header X-Skein-Key, and never in a file that is committed. Send it with every request. {next_action}"
+        );
+    }
 
     let record = state
         .db
@@ -344,13 +383,13 @@ async fn post_handshake(
         )
         .await;
 
-    let mcp_http_url = format!("{}/mcp?project={}", base.trim_end_matches('/'), req.project);
     let mut resp = HandshakeResponse {
         handshake: record,
         next_action,
-        universal_prompt: build_universal_connect_prompt(&base, &req.project),
+        universal_prompt: build_universal_connect_prompt(&base, &req.project, None),
         gui_app_prompt: build_gui_app_mcp_prompt(&base, &req.project, "AI App"),
         mcp_http_url,
+        api_key: new_key,
         carryover_bundle: None,
     };
     if let Some(token) = guest::header_token(&headers) {
@@ -375,7 +414,7 @@ async fn list_handshakes(
         "handshakes": list,
         "connect_url": format!("{b}/connect?project={project}"),
         "mcp_http_url": format!("{b}/mcp?project={project}"),
-        "universal_prompt": build_universal_connect_prompt(&base, &project),
+        "universal_prompt": build_universal_connect_prompt(&base, &project, None),
         "gui_app_prompt": build_gui_app_mcp_prompt(&base, &project, "Claude Desktop / Antigravity / Cursor / Codex")
     })))
 }

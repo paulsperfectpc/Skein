@@ -266,6 +266,9 @@ pub fn generate_user_nkey() -> Result<(String, String)> {
     Ok((kp.public_key(), kp.seed()?))
 }
 
+/// How the fingerprint of an agent's own key starts. A computer's is a hash.
+pub const AGENT_KEY: &str = "agent:";
+
 /// Generates a random API key with `skn_` prefix, returning `(plaintext_key, key_prefix, sha256_hash)`.
 pub fn generate_api_key() -> (String, String, String) {
     let mut raw = [0u8; 24];
