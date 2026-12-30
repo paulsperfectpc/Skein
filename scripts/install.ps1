@@ -40,13 +40,69 @@
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [System.IO.Compression.ZipFile]::ExtractToDirectory("$tmp\$asset", "$tmp\out")
         New-Item -ItemType Directory -Force $dir | Out-Null
+
+        # The icon next to the clock came later than skein.exe. The DLL is only in some builds.
+        $files = 'skein.exe', 'skein-tray.exe', 'WebView2Loader.dll'
+        $updatedRunning = $false
+        foreach ($file in $files) {
+            Get-ChildItem -LiteralPath $dir -Filter "$file.old*" -ErrorAction SilentlyContinue |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
+            if (Get-ChildItem -LiteralPath $dir -Filter "$file.old*" -ErrorAction SilentlyContinue) {
+                $updatedRunning = $true
+            }
+        }
+
+        $staged = @()
+        $moved = @()
         try {
-            # The icon next to the clock came later than skein.exe. The DLL is only in some builds.
-            foreach ($file in 'skein.exe', 'skein-tray.exe', 'WebView2Loader.dll') {
-                if (Test-Path "$tmp\out\$file") { Copy-Item -Force "$tmp\out\$file" "$dir\$file" }
+            # Stage all files onto the target volume first so a failed copy never leaves a missing binary.
+            foreach ($file in $files) {
+                $src = Join-Path "$tmp\out" $file
+                if (-not (Test-Path -LiteralPath $src)) { continue }
+                $dst = Join-Path $dir $file
+                $new = "$dst.new"
+                Copy-Item -LiteralPath $src -Destination $new -Force
+                $staged += @{ New = $new; Dst = $dst }
+            }
+
+            # Windows lets you rename a running .exe/.dll even when overwriting it is blocked.
+            # Move existing files to .old first, swap the staged files in, and roll everything back on error.
+            foreach ($item in $staged) {
+                if (Test-Path -LiteralPath $item.Dst) {
+                    $old = "$($item.Dst).old"
+                    if (Test-Path -LiteralPath $old) {
+                        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+                    }
+                    if (Test-Path -LiteralPath $old) {
+                        $old = "$($item.Dst).old.$([guid]::NewGuid().ToString('N').Substring(0,6))"
+                    }
+                    Move-Item -LiteralPath $item.Dst -Destination $old -Force
+                    $moved += @{ Dst = $item.Dst; Old = $old }
+                }
+                Move-Item -LiteralPath $item.New -Destination $item.Dst -Force
             }
         } catch {
-            throw "Could not replace $dir\$file. If Skein is running, quit it (right-click its icon next to the clock, or run 'skein runner off') and try again."
+            $err = $_
+            for ($i = $moved.Count - 1; $i -ge 0; $i--) {
+                $m = $moved[$i]
+                if (Test-Path -LiteralPath $m.Old) {
+                    Remove-Item -LiteralPath $m.Dst -Force -ErrorAction SilentlyContinue
+                    Move-Item -LiteralPath $m.Old -Destination $m.Dst -Force -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($file in $files) {
+                Remove-Item -LiteralPath (Join-Path $dir "$file.new") -Force -ErrorAction SilentlyContinue
+            }
+            throw "Could not update Skein in $dir ($($err.Exception.Message)). Your previous files were left in place."
+        }
+
+        # Delete .old files now when possible; a locked .old means that binary is still running.
+        foreach ($m in $moved) {
+            try {
+                Remove-Item -LiteralPath $m.Old -Force -ErrorAction Stop
+            } catch {
+                $updatedRunning = $true
+            }
         }
     } finally {
         Remove-Item -Recurse -Force $tmp
@@ -65,6 +121,9 @@
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
     Write-Host "Installed $(& "$dir\skein.exe" --version) to $dir\skein.exe"
+    if ($updatedRunning) {
+        Write-Host 'Restart the worker (skein runner off; skein runner on) and quit and reopen the tray icon to use the new version.'
+    }
     if (Test-Path "$dir\skein-tray.exe") {
         Write-Host 'Show Skein next to the clock: skein tray (on Windows 11, new icons may sit behind the ^ arrow)'
     }
