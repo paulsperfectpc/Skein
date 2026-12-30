@@ -572,6 +572,39 @@ for raw in sys.stdin:
     // 3. Rule 4: Two quick messages to `gemini@convmac` (`agy`) run strictly
     //    in order (one writer at a time) on one warm `agy` conversation!
     // ---------------------------------------------------------------------
+    // `agy` cannot be held to reading, so it only starts where changes are allowed. That counts from the
+    // next message on, without a restart of the worker.
+    let refused = http
+        .post(format!("{base}/api/v1/projects/{project}/send"))
+        .header("X-Skein-Key", &admin_key)
+        .json(&json!({"targets": ["gemini@convmac"], "sender": "Paul", "text": "MSG-REFUSED"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(refused.status().is_success());
+    let mut why = String::new();
+    for _ in 0..50 {
+        let wakes: Value = http
+            .get(format!("{base}/api/v1/projects/{project}/wakes?limit=30"))
+            .header("X-Skein-Key", &admin_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let failed = wakes["wakes"].as_array().unwrap().iter().find(|w| w["target_agent"] == "gemini" && w["status"] == "failed");
+        if let Some(w) = failed {
+            why = w["result_note"].as_str().unwrap_or_default().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(why.contains("allow-edits"), "{why}");
+    assert!(!agy_trace.exists(), "agy was started although it may only read");
+    let read_only_cfg = std::fs::read_to_string(&runner_cfg).unwrap();
+    std::fs::write(&runner_cfg, format!("{read_only_cfg}can_edit = true\n")).unwrap();
+
     let (r1, r2) = tokio::join!(
         http.post(format!("{base}/api/v1/projects/{project}/send"))
             .header("X-Skein-Key", &admin_key)
@@ -604,6 +637,7 @@ for raw in sys.stdin:
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(agy_ordered, "Rule 4: two quick messages must execute strictly in FIFO order!");
+    std::fs::write(&runner_cfg, read_only_cfg).unwrap();
 
     // ---------------------------------------------------------------------
     // 4. Rule 3 + Hub config `conversation_idle_hours` + "Start fresh" (`/conversation/end`)
