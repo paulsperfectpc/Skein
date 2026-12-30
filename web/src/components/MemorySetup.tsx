@@ -3,7 +3,7 @@ import { api } from '../api';
 import type { MemoryComputer, MemoryConfig, ServerModel } from '../types';
 import { formatBytes } from '../utils';
 import { GatePage, signInError } from './Gate';
-import { Secret } from './ui';
+import { InstallSkein, Secret } from './ui';
 
 /** Whether this Hub runs on a machine of its owner, which can run a model too. */
 const OWN_SERVER = true;
@@ -273,14 +273,7 @@ export function ComputerModel({ onReady }: { onReady: () => void }) {
           )}
           <p class="card-subtitle">
             Is it connected already? Then <code>skein runner memory on</code> is enough. Skein is not on it yet?{' '}
-            <a
-              href="https://github.com/paulsperfectpc/Skein#option-c-install-the-binary"
-              target="_blank"
-              rel="noreferrer"
-            >
-              Install it first
-            </a>
-            .
+            <InstallSkein />.
           </p>
         </>
       )}
