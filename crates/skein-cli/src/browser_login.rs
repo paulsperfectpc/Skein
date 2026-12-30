@@ -61,7 +61,8 @@ fn with_scheme(typed: &str) -> String {
 }
 
 async fn check(hub: &str) -> Result<()> {
-    let http = reqwest::Client::builder().user_agent(crate::client::USER_AGENT).timeout(Duration::from_secs(20)).build()?;
+    // A Hub that was asleep takes a while to start.
+    let http = reqwest::Client::builder().user_agent(crate::client::USER_AGENT).timeout(Duration::from_secs(60)).build()?;
     let info: serde_json::Value = async { http.get(format!("{hub}/api/v1/info")).send().await?.error_for_status()?.json().await }
         .await
         .with_context(|| {
