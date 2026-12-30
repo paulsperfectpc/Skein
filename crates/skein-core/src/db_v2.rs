@@ -473,6 +473,7 @@ impl SkeinDb {
                 preferred_tier: WireTier::parse_str(&tier_s).unwrap_or(WireTier::T1),
                 presence_status: "offline".to_string(),
                 runner_online: false,
+                connect_again: false,
                 added_at: r.get(6)?,
             })
         })?;
@@ -556,6 +557,7 @@ impl SkeinDb {
                 preferred_tier: tier,
                 presence_status: "offline".to_string(),
                 runner_online: false,
+                connect_again: false,
                 added_at: now,
             });
         Ok((agent, added_skills))

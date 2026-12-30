@@ -11,6 +11,8 @@ export interface Agent {
   runtime: string;
   computer: string;
   reach: Reach;
+  /** Its computer has to be connected again before a message starts anything there. */
+  connectAgain?: boolean;
   configured: boolean;
   /** Milliseconds, 0 when it was never seen. */
   lastSeen: number;
@@ -62,6 +64,7 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     runtime: runtimeOf(a.runtime),
     computer: a.computer,
     reach: REACH[a.state],
+    connectAgain: a.connect_again,
     configured: a.configured && a.enabled,
     lastSeen: Date.parse(a.last_seen_at || '') || 0,
     conversation: a.conversation,
@@ -170,7 +173,11 @@ export function wakeLines(
     const line = (doing: 'waking up' | 'working' | 'failed', text = `${name} is ${doing}`) => [
       { id: w.id, agent, runtime: runtimeOf(agent), name, doing, text },
     ];
-    const talk = agents.find((a) => a.id === agent)?.conversation?.state;
+    const known = agents.find((a) => a.id === agent);
+    if (w.status === 'queued' && !w.runner_id && known?.connectAgain) {
+      return line('failed', `${name} cannot start. Connect its computer again in Settings, Computers.`);
+    }
+    const talk = known?.conversation?.state;
     if (talk === 'working') return line('working');
     if (w.status === 'failed' || w.status === 'rejected') {
       if (updated < lastChat) return [];

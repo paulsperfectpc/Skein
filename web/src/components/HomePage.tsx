@@ -49,10 +49,15 @@ const REACH_LONG: Record<Reach, string> = {
 };
 
 const reachText = (a: Agent) =>
-  a.reach === 'wakes' && !can('can_wake_runners') ? 'Asleep, reads it at its next start' : REACH_LONG[a.reach];
+  a.connectAgain && a.reach === 'waits'
+    ? 'Cannot start. Connect its computer again in Settings, Computers'
+    : a.reach === 'wakes' && !can('can_wake_runners')
+      ? 'Asleep, reads it at its next start'
+      : REACH_LONG[a.reach];
 
 /** Skein cannot see whether a program without a worker is open, only when it last called. */
 function reachShort(a: Agent): string {
+  if (a.reach === 'waits' && a.connectAgain) return 'connect again';
   if (a.reach === 'waits') return a.lastSeen ? `seen ${formatTimeAgo(a.lastSeen)}` : 'not here yet';
   return a.reach === 'awake' ? 'awake' : 'asleep';
 }
@@ -130,7 +135,7 @@ export function HomePage(props: HomePageProps) {
   const lines = wakeLines(wakes, chat, agents);
 
   // Only agents that belong here or can be reached. Past ones are listed in the project settings.
-  const active = agents.filter((a) => a.configured || a.reach !== 'waits');
+  const active = agents.filter((a) => a.configured || a.connectAgain || a.reach !== 'waits');
   const targets = active.filter((a) => picked.includes(a.id));
 
   const scroller = useRef<HTMLDivElement>(null);

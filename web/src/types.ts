@@ -712,6 +712,8 @@ export interface ProjectAgent {
   computer: string;
   configured: boolean;
   state: 'awake' | 'wakeable' | 'offline';
+  /** Its computer is from before version 3: nothing starts there until it is connected again. */
+  connect_again?: boolean;
   last_seen_at?: string;
   conversation?: Conversation | null;
   runtime: AgentRuntime;

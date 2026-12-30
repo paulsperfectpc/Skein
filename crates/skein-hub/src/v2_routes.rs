@@ -462,6 +462,18 @@ fn epoch_to_rfc3339(epoch: i64) -> Option<String> {
     chrono::DateTime::<chrono::Utc>::from_timestamp(epoch, 0).map(|dt| dt.to_rfc3339())
 }
 
+/// Whether this worker is for the agent. An empty computer means any.
+fn is_worker_for(r: &WakeRunner, runtime: &str, computer: &str) -> bool {
+    let runtime = canonical_runtime(runtime);
+    (computer.is_empty() || runner_computer_slug(r) == computer)
+        && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == runtime)
+}
+
+/// The worker that can start this agent now.
+pub(crate) fn worker_for<'a>(runners: &'a [WakeRunner], runtime: &str, computer: &str) -> Option<&'a WakeRunner> {
+    runners.iter().find(|r| r.can_wake() && is_worker_for(r, runtime, computer))
+}
+
 fn runner_computer_slug(runner: &WakeRunner) -> String {
     let base = runner.name.trim().strip_suffix("-Runner").unwrap_or(runner.name.trim());
     let s = slugify(base);
@@ -501,9 +513,13 @@ pub(crate) fn build_project_roster_for_owner(
         .map(|a| (canonical_runtime(&a.runtime), a.clone()))
         .collect();
 
-    let mut runners = state.db.list_wake_runners(Some(project)).unwrap_or_default();
-    // No key, no wake: a worker from version 2 checks in, but nothing ever reaches it.
-    runners.retain(|r| r.wake_key_enrolled);
+    let (runners, connect_again): (Vec<_>, Vec<_>) = state
+        .db
+        .list_wake_runners(Some(project))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.is_online)
+        .partition(WakeRunner::can_wake);
     let last_seen_rows = state.db.list_agent_last_seen(project).unwrap_or_default();
     let session_rows = state.db.list_sessions(project, 200).unwrap_or_default();
     let active_convs: std::collections::HashMap<String, AgentConversationRecord> = state
@@ -555,6 +571,7 @@ pub(crate) fn build_project_roster_for_owner(
                 .unwrap_or(skein_core::config::WireTier::T1),
             presence_status: "offline".to_string(),
             runner_online: false,
+            connect_again: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
         });
 
@@ -631,8 +648,8 @@ pub(crate) fn build_project_roster_for_owner(
         );
     }
 
-    // 2. Online runners -> state = "wakeable" (if not already awake)
-    for r in runners.iter().filter(|r| r.is_online) {
+    // 2. Online runners -> state = "wakeable" (if not already awake), or known but not to be started
+    for r in runners.iter().chain(&connect_again) {
         let comp = runner_computer_slug(r);
         let r_agents: Vec<String> = if r.agents.iter().any(|a| a == "*") {
             vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
@@ -641,7 +658,7 @@ pub(crate) fn build_project_roster_for_owner(
         };
         for rt in r_agents {
             let aid = build_agent_id(&rt, &comp);
-            upsert_entry(aid, rt, comp.clone(), None, None, None, false, Some(r));
+            upsert_entry(aid, rt, comp.clone(), None, None, None, false, Some(r).filter(|r| r.can_wake()));
         }
     }
 
@@ -685,6 +702,7 @@ pub(crate) fn build_project_roster_for_owner(
             // Try correlating device_fp to a known runner's computer slug
             runners
                 .iter()
+                .chain(&connect_again)
                 .find(|r| !s.device_fp.is_empty() && r.device_fp == s.device_fp)
                 .map(runner_computer_slug)
                 .unwrap_or_else(|| "workstation".to_string())
@@ -735,6 +753,7 @@ pub(crate) fn build_project_roster_for_owner(
             if let Some(conv) = active_convs.get(&a.agent_id.to_ascii_lowercase()) {
                 a.conversation = Some(conv.to_summary());
             }
+            a.connect_again = !a.runner_online && connect_again.iter().any(|r| is_worker_for(r, &a.runtime, &a.computer));
             a
         })
         .collect();
@@ -1618,17 +1637,8 @@ async fn stop_agent_conversation_route(
         .or_else(|| {
             let (rt, comp) = parse_agent_id(&agent_id)
                 .unwrap_or_else(|| (canonical_runtime(&agent_id), String::new()));
-            state
-                .db
-                .list_wake_runners(Some(&project))
-                .unwrap_or_default()
-                .into_iter()
-                .find(|r| {
-                    r.is_online
-                        && (comp.is_empty() || runner_computer_slug(r) == comp)
-                        && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == rt)
-                })
-                .map(|r| r.runner_id)
+            let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
+            worker_for(&runners, &rt, &comp).map(|r| r.runner_id.clone())
         })
         .unwrap_or_default();
     let conv_id = conv.as_ref().map(|c| c.id.clone());
@@ -2104,6 +2114,7 @@ async fn post_send(
                         preferred_tier: skein_core::config::WireTier::T1,
                         presence_status: "offline".to_string(),
                         runner_online: false,
+                        connect_again: false,
                         added_at: String::new(),
                     });
                 }
@@ -2187,19 +2198,13 @@ async fn post_send(
         let matched_runner = target
             .runner_id
             .as_deref()
-            .and_then(|rid| runners.iter().find(|r| r.is_online && r.runner_id == rid))
-            .or_else(|| {
-                let rt = canonical_runtime(&target.runtime);
-                runners.iter().find(|r| {
-                    r.is_online
-                        && (target.computer.is_empty() || runner_computer_slug(r) == target.computer)
-                        && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == rt)
-                })
-            });
+            .and_then(|rid| runners.iter().find(|r| r.can_wake() && r.runner_id == rid))
+            .or_else(|| worker_for(&runners, &target.runtime, &target.computer));
 
         if target.state == "awake" {
             // Deliver to live session; if unacked within 20s and wakeable, background task falls back to wake.
-            let fallback_epoch = if can_wake && matched_runner.is_some() {
+            // Not wakeable before it is connected again: then the message waits, and the page says why.
+            let fallback_epoch = if can_wake && (matched_runner.is_some() || target.connect_again) {
                 Some(now + 20)
             } else {
                 None
@@ -2445,7 +2450,7 @@ async fn create_wake(
     let mut any_matched = false;
     if is_all {
         let mut dispatched_ids = std::collections::HashSet::new();
-        for runner in runners.iter().filter(|r| r.is_online) {
+        for runner in runners.iter().filter(|r| r.can_wake()) {
             let comp = runner_computer_slug(runner);
             let agents: Vec<String> = if runner.agents.iter().any(|a| a == "*") {
                 vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
@@ -2515,17 +2520,7 @@ async fn create_wake(
             Some((rt, comp)) => (rt.clone(), Some(comp.clone())),
             None => (canonical_runtime(&req.target_agent), None),
         };
-        let matched_runner = runners.iter().find(|r| {
-            r.is_online
-                && target_comp
-                    .as_deref()
-                    .is_none_or(|c| runner_computer_slug(r) == c)
-                && r.agents.iter().any(|a| {
-                    a == "*"
-                        || a.eq_ignore_ascii_case(&req.target_agent)
-                        || canonical_runtime(a) == target_rt
-                })
-        });
+        let matched_runner = worker_for(&runners, &target_rt, target_comp.as_deref().unwrap_or_default());
         any_matched = matched_runner.is_some();
         let target_aid = if parsed.is_some() {
             req.target_agent.clone()

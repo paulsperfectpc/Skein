@@ -119,6 +119,12 @@ test('wake lines show only the latest state, and forget wakes that never reporte
   const lines = (...w: WakeRequest[]) => wakeLines(w, [], [], now).map((l) => l.text);
   assert.deepEqual(lines(wake({ status: 'running' })), ['Claude is working']);
   assert.deepEqual(lines(wake({ status: 'queued', runner_id: '' })), []);
+  // From before version 3: it would wait for ever, so the chat says what to do.
+  const old = toAgents([agent({ agent_id: 'claude', state: 'offline', connect_again: true })]);
+  assert.deepEqual(
+    wakeLines([wake({ status: 'queued', runner_id: '' })], [], old, now).map((l) => [l.doing, l.text]),
+    [['failed', 'Claude cannot start. Connect its computer again in Settings, Computers.']]
+  );
   assert.deepEqual(lines(wake({ status: 'running', updated_at: '2026-12-27T11:00:00Z' })), []);
   assert.deepEqual(lines(wake({ status: 'failed', result_note: 'not allowed' })), ['Claude did not answer: not allowed']);
   assert.deepEqual(lines(wake({ status: 'failed', result_note: 'Stopped by user' })), []);

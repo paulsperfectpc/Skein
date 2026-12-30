@@ -808,6 +808,9 @@ pub struct ProjectAgent {
     pub presence_status: String,
     #[serde(default)]
     pub runner_online: bool,
+    /// Its computer checks in, but has to be connected again before a message starts anything there.
+    #[serde(default)]
+    pub connect_again: bool,
     pub added_at: String,
 }
 
@@ -1400,6 +1403,14 @@ pub struct WakeRunner {
     pub wake_key_enrolled: bool,
     pub last_heartbeat: String,
     pub created_at: String,
+}
+
+impl WakeRunner {
+    /// The one place that decides whether a message can start an agent there. A worker from
+    /// version 2 checks in as well, but without its key nothing that is sent to it ever starts.
+    pub fn can_wake(&self) -> bool {
+        self.is_online && self.wake_key_enrolled
+    }
 }
 
 /// Cryptographically authenticated wake delivery envelope sent over NATS and HTTP pickup alike.

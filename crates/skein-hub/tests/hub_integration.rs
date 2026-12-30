@@ -673,6 +673,8 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
         .await
         .unwrap();
     assert_eq!(hb["runner"]["is_online"], true);
+    let key = http.post(format!("{base}/api/v1/admin/runners/runner-win11/key")).json(&json!({ "name": "Paul-Desktop" }));
+    assert!(key.send().await.unwrap().status().is_success());
 
     let wake_resp: Value = http
         .post(format!("{base}/api/v1/projects/alpha/wake"))
