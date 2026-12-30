@@ -205,9 +205,13 @@ pub async fn run_hook(
     });
 
     let path = format!("/api/v1/projects/{project}/memory/hooks/{event}");
+    // At the start the agent gets its memory. A Hub that is just starting itself is worth a wait, one that cannot be
+    // reached is not.
+    let patience = Duration::from_millis(if event.contains("start") { 25_000 } else { 1800 });
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
-        .timeout(Duration::from_millis(1800))
+        .connect_timeout(Duration::from_millis(1800))
+        .timeout(patience)
         .build()
         .unwrap_or_default();
     let fast_client = SkeinClient {

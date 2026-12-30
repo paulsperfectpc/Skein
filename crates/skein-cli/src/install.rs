@@ -202,7 +202,7 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
                 "SessionStart": [{
                     "type": "command",
                     "command": format!("{bin_path} hook session-start --runtime antigravity --format antigravity"),
-                    "timeout": 5
+                    "timeout": 30
                 }],
                 "PreToolUse": [{
                     "matcher": "*",

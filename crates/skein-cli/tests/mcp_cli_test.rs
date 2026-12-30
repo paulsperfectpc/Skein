@@ -119,3 +119,52 @@ fn a_woken_agent_reports_to_the_project_it_was_woken_for() {
     assert!(seen.starts_with("POST /api/v1/projects/the-right-one/memory/hooks/stop"), "{seen}");
     assert!(seen.contains("claude@test-mac"), "{seen}");
 }
+
+/// A Hub that needs three seconds for its answer, because it is just starting.
+fn slow_hub(answer: &'static str) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let mut conn = conn.unwrap();
+            std::thread::spawn(move || {
+                let _ = std::io::Read::read(&mut conn, &mut [0; 65536]);
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+            });
+        }
+    });
+    url
+}
+
+#[test]
+fn a_session_waits_for_its_memory_and_nothing_else_waits() {
+    let url = slow_hub(r#"{"context":"Yesterday Codex fixed the login."}"#);
+    let run = |hub: &str, event: &str| {
+        let home = std::env::temp_dir().join(format!("skein_slow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("client.toml"), format!("hub_url = \"{hub}\"\n")).unwrap();
+        let begun = std::time::Instant::now();
+        let mut hook = Command::new(env!("CARGO_BIN_EXE_skein"))
+            .args(["hook", event, "--project", "p"])
+            .env("SKEIN_HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(hook.stdin.take().unwrap(), r#"{{"session_id":"s","cwd":"/work"}}"#).unwrap();
+        let out = String::from_utf8(hook.wait_with_output().unwrap().stdout).unwrap();
+        let waiting = home.join("spool").read_dir().map_or(0, |d| d.count());
+        let _ = std::fs::remove_dir_all(home);
+        (out, waiting, begun.elapsed().as_secs())
+    };
+    let (out, waiting, _) = run(&url, "session-start");
+    assert!(out.contains("Yesterday Codex fixed the login."), "{out}");
+    assert_eq!(waiting, 0);
+    let (_, waiting, secs) = run(&url, "post-tool");
+    assert_eq!(waiting, 1, "sent later");
+    assert!(secs < 5, "{secs}");
+    // Nobody is there at all.
+    let (_, waiting, secs) = run("http://127.0.0.1:1", "session-start");
+    assert!(waiting == 1 && secs < 5, "{waiting} {secs}");
+}

@@ -208,26 +208,30 @@ impl SkeinClient {
         path: &str,
         body: &Value,
     ) -> Result<(reqwest::StatusCode, Value)> {
-        self.post_json_within(path, body, TIMEOUT).await
+        self.post_json_within(path, body, None).await
     }
 
+    /// `None` keeps the time limit of this client. Hooks have a short one, so that no agent waits for a slow Hub.
     pub async fn post_json_within(
         &self,
         path: &str,
         body: &Value,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Result<(reqwest::StatusCode, Value)> {
         let base = self.cfg.hub_url.trim_end_matches('/');
         let clean_path = path.split('?').next().unwrap_or(path);
         let bytes = serde_json::to_vec(body)?;
         let headers = self.auth_headers("POST", clean_path, &bytes);
-        let resp = self
+        let mut req = self
             .http
             .post(format!("{base}{path}"))
             .headers(headers)
             .header("Content-Type", "application/json")
-            .body(bytes)
-            .timeout(timeout)
+            .body(bytes);
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
+        let resp = req
             .send()
             .await
             .with_context(|| format!("POST {base}{path}"))?;

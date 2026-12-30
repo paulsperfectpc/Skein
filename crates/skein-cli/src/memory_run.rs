@@ -393,7 +393,7 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
             continue;
         };
         let body = json!({"runner_id": rt.cfg.runner_id, "name": rt.cfg.name, "model": tool.to_string(), "about": tool.about, "done": done});
-        match rt.client.post_json_within("/api/v1/memory/computers/work", &body, ANSWER_WITHIN).await {
+        match rt.client.post_json_within("/api/v1/memory/computers/work", &body, Some(ANSWER_WITHIN)).await {
             Ok((status, answer)) if status.is_success() => {
                 done = None;
                 pause = LOOK_EVERY;
