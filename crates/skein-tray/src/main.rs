@@ -65,7 +65,7 @@ fn app_name(id: &str) -> &str {
         "gemini" => "Gemini",
         "codex" => "Codex",
         "opencode" => "OpenCode",
-        "cursor" => "Cursor",
+        "cursor" => "Grok Build",
         "windsurf" => "Windsurf",
         "vscode" => "VS Code",
         other => other,

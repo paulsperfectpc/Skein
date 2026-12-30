@@ -1,7 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::io::{self, Write};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use skein_core::config::{default_config_path, SkeinConfig};
 
@@ -115,15 +115,552 @@ fn prompt_default(label: &str, default_val: &str) -> Result<String> {
     }
 }
 
-/// Auto-wires thin `skein mcp`, lifecycle hooks, Claude `statusLine`, and native Antigravity configs.
-pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, vscode: bool) -> Result<()> {
+#[derive(Debug, Default, Clone)]
+pub struct InstallOptions {
+    pub claude: bool,
+    pub claude_desktop: bool,
+    pub codex: bool,
+    pub opencode: bool,
+    pub cursor: bool,
+    pub gemini: bool,
+    pub antigravity: bool,
+    pub vscode: bool,
+    pub yes: bool,
+    pub url: Option<String>,
+    pub key: Option<String>,
+}
+
+impl InstallOptions {
+    fn any_explicit_target(&self) -> bool {
+        self.claude
+            || self.claude_desktop
+            || self.codex
+            || self.opencode
+            || self.cursor
+            || self.gemini
+            || self.antigravity
+            || self.vscode
+    }
+}
+
+#[derive(Debug, Clone)]
+enum McpTarget {
+    Stdio { bin_path: String, runtime: &'static str },
+    Http { url: String, key: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetectedApp {
+    ClaudeCode,
+    ClaudeDesktop,
+    Codex,
+    OpenCode,
+    CursorGrok,
+    Antigravity,
+    GeminiCli,
+}
+
+impl DetectedApp {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Codex => "Codex (CLI & Desktop App)",
+            Self::OpenCode => "OpenCode",
+            Self::CursorGrok => "Grok Build (formerly Cursor)",
+            Self::Antigravity => "Antigravity (CLI & Desktop App)",
+            Self::GeminiCli => "Gemini CLI",
+        }
+    }
+
+    fn flag(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "--claude",
+            Self::ClaudeDesktop => "--claude-desktop",
+            Self::Codex => "--codex",
+            Self::OpenCode => "--opencode",
+            Self::CursorGrok => "--cursor",
+            Self::Antigravity => "--antigravity",
+            Self::GeminiCli => "--gemini",
+        }
+    }
+}
+
+fn quote_if_spaces(path: &str) -> String {
+    if path.contains(' ') {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    }
+}
+
+fn codex_home_dir(home: &Path) -> PathBuf {
+    std::env::var("CODEX_HOME")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+}
+
+fn claude_desktop_config_path(home: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let trimmed = appdata.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Claude")
+                    .join("claude_desktop_config.json");
+            }
+        }
+        home.join("AppData")
+            .join("Roaming")
+            .join("Claude")
+            .join("claude_desktop_config.json")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        home.join("Library")
+            .join("Application Support")
+            .join("Claude")
+            .join("claude_desktop_config.json")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed)
+                    .join("Claude")
+                    .join("claude_desktop_config.json");
+            }
+        }
+        home.join(".config")
+            .join("Claude")
+            .join("claude_desktop_config.json")
+    }
+}
+
+fn opencode_config_path(home: &Path) -> PathBuf {
+    home.join(".config").join("opencode").join("opencode.json")
+}
+
+fn binary_on_paths(dirs: &[PathBuf], names: &[&str]) -> bool {
+    let exts: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
+    names.iter().any(|bin| {
+        dirs.iter()
+            .any(|d| exts.iter().any(|ext| d.join(format!("{bin}{ext}")).is_file()))
+    })
+}
+
+fn detect_installed_apps_in(
+    home: &Path,
+    path_dirs: &[PathBuf],
+    appdata: Option<&Path>,
+    localappdata: Option<&Path>,
+) -> Vec<DetectedApp> {
+    let mut found = Vec::new();
+
+    if binary_on_paths(path_dirs, &["claude"])
+        || home.join(".claude").is_dir()
+        || home.join(".claude.json").is_file()
+    {
+        found.push(DetectedApp::ClaudeCode);
+    }
+
+    let claude_desktop_dir = if cfg!(windows) {
+        appdata
+            .map(|a| a.join("Claude"))
+            .unwrap_or_else(|| home.join("AppData").join("Roaming").join("Claude"))
+    } else {
+        claude_desktop_config_path(home)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+    let claude_app_present = claude_desktop_dir.is_dir()
+        || (cfg!(target_os = "macos") && Path::new("/Applications/Claude.app").exists());
+    if claude_app_present {
+        found.push(DetectedApp::ClaudeDesktop);
+    }
+
+    if binary_on_paths(path_dirs, &["codex"]) || codex_home_dir(home).is_dir() {
+        found.push(DetectedApp::Codex);
+    }
+
+    if binary_on_paths(path_dirs, &["opencode"])
+        || home.join(".config").join("opencode").is_dir()
+    {
+        found.push(DetectedApp::OpenCode);
+    }
+
+    let cursor_appdata = cfg!(windows) && appdata.is_some_and(|a| a.join("Cursor").is_dir());
+    let cursor_mac = cfg!(target_os = "macos")
+        && (Path::new("/Applications/Cursor.app").exists()
+            || Path::new("/Applications/Grok Build.app").exists());
+    if binary_on_paths(path_dirs, &["grok", "cursor-agent", "cursor", "grok-build"])
+        || home.join(".cursor").is_dir()
+        || home.join(".grok").is_dir()
+        || cursor_appdata
+        || cursor_mac
+    {
+        found.push(DetectedApp::CursorGrok);
+    }
+
+    let agy_local = cfg!(windows) && localappdata.is_some_and(|a| a.join("Antigravity").is_dir());
+    if binary_on_paths(path_dirs, &["agy"])
+        || home.join(".gemini").join("config").is_dir()
+        || agy_local
+    {
+        found.push(DetectedApp::Antigravity);
+    }
+
+    if binary_on_paths(path_dirs, &["gemini"])
+        || home.join(".gemini").join("settings.json").is_file()
+    {
+        found.push(DetectedApp::GeminiCli);
+    }
+
+    found
+}
+
+fn target_for(opts: &InstallOptions, bin_path: &str, runtime: &'static str) -> McpTarget {
+    if let Some(ref url) = opts.url {
+        McpTarget::Http {
+            url: url.trim().to_string(),
+            key: opts
+                .key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    } else {
+        McpTarget::Stdio {
+            bin_path: bin_path.to_string(),
+            runtime,
+        }
+    }
+}
+
+fn json_mcp_entry(target: &McpTarget) -> Value {
+    match target {
+        McpTarget::Stdio { bin_path, runtime } => json!({
+            "command": bin_path,
+            "args": ["mcp", "--runtime", runtime]
+        }),
+        McpTarget::Http { url, key } => {
+            let mut server = json!({ "url": url });
+            if let Some(k) = key {
+                server["headers"] = json!({ "X-Skein-Key": k });
+            }
+            server
+        }
+    }
+}
+
+fn opencode_mcp_entry(target: &McpTarget) -> Value {
+    match target {
+        McpTarget::Stdio { bin_path, runtime } => json!({
+            "type": "local",
+            "command": [bin_path, "mcp", "--runtime", runtime]
+        }),
+        McpTarget::Http { url, key } => {
+            let mut server = json!({
+                "type": "remote",
+                "url": url
+            });
+            if let Some(k) = key {
+                server["headers"] = json!({ "X-Skein-Key": k });
+            }
+            server
+        }
+    }
+}
+
+fn toml_string(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+fn render_toml_skein_section(target: &McpTarget) -> String {
+    match target {
+        McpTarget::Stdio { bin_path, runtime } => format!(
+            "[mcp_servers.skein]\ncommand = {}\nargs = [\"mcp\", \"--runtime\", {}]\n",
+            toml_string(bin_path),
+            toml_string(runtime)
+        ),
+        McpTarget::Http { url, key } => {
+            let mut out = format!("[mcp_servers.skein]\nurl = {}\n", toml_string(url));
+            if let Some(k) = key {
+                out.push_str(&format!(
+                    "http_headers = {{ \"X-Skein-Key\" = {} }}\n",
+                    toml_string(k)
+                ));
+            }
+            out
+        }
+    }
+}
+
+/// Safely merges `[mcp_servers.skein]` into a TOML config file (e.g. `~/.codex/config.toml` or `~/.grok/config.toml`).
+/// Refuses to overwrite invalid TOML, and preserves all existing user tables, settings, and comments.
+fn merge_toml_mcp_server(path: &Path, target: &McpTarget) -> Result<()> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let clean = existing.trim_start_matches('\u{feff}');
+    let parsed: toml::Table = if clean.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(clean)
+            .with_context(|| format!("{} is not valid TOML, so Skein did not change it", path.display()))?
+    };
+
+    let section = render_toml_skein_section(target);
+    let has_existing_skein = parsed
+        .get("mcp_servers")
+        .and_then(|v| v.as_table())
+        .is_some_and(|t| t.contains_key("skein"));
+
+    let updated = if clean.trim().is_empty() {
+        section
+    } else if !has_existing_skein {
+        let mut out = clean.to_string();
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&section);
+        out
+    } else if let Some(replaced) = replace_toml_section(clean, "[mcp_servers.skein]", &section) {
+        replaced
+    } else {
+        // Fallback when user wrote inline dotted keys like `mcp_servers.skein.command = ...`
+        let mut tbl = parsed;
+        let mcp = tbl
+            .entry("mcp_servers".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        let Some(mcp_tbl) = mcp.as_table_mut() else {
+            bail!(
+                "`mcp_servers` in {} is not a table, so Skein did not change it",
+                path.display()
+            );
+        };
+        let mut skein_tbl = toml::Table::new();
+        match target {
+            McpTarget::Stdio { bin_path, runtime } => {
+                skein_tbl.insert("command".into(), toml::Value::String(bin_path.clone()));
+                skein_tbl.insert(
+                    "args".into(),
+                    toml::Value::Array(vec![
+                        toml::Value::String("mcp".into()),
+                        toml::Value::String("--runtime".into()),
+                        toml::Value::String((*runtime).into()),
+                    ]),
+                );
+            }
+            McpTarget::Http { url, key } => {
+                skein_tbl.insert("url".into(), toml::Value::String(url.clone()));
+                if let Some(k) = key {
+                    let mut hdrs = toml::Table::new();
+                    hdrs.insert("X-Skein-Key".into(), toml::Value::String(k.clone()));
+                    skein_tbl.insert("http_headers".into(), toml::Value::Table(hdrs));
+                }
+            }
+        }
+        mcp_tbl.insert("skein".into(), toml::Value::Table(skein_tbl));
+        toml::to_string_pretty(&tbl)?
+    };
+
+    // Always validate final TOML before touching disk!
+    let _: toml::Table = toml::from_str(&updated)
+        .with_context(|| format!("internal error producing TOML for {}", path.display()))?;
+
+    if let Some(p) = path.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(path, updated)?;
+    Ok(())
+}
+
+/// Replaces a top-level `[header]` section (including sub-tables like `[mcp_servers.skein.http_headers]`)
+/// up to the next unrelated `[...]` table header, preserving all surrounding comments and formatting.
+fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<String> {
+    let prefix = header.strip_suffix(']')?;
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| l.trim() == header)?;
+    let mut end = start + 1;
+    while end < lines.len() {
+        let t = lines[end].trim();
+        if t.starts_with('[') && !t.starts_with("[[") {
+            let is_subtable = t.starts_with(&format!("{prefix}."));
+            if !is_subtable {
+                break;
+            }
+        } else if t.starts_with("[[") {
+            break;
+        }
+        end += 1;
+    }
+    let mut out = String::new();
+    for line in &lines[..start] {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(replacement);
+    if end < lines.len() {
+        if !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        for line in &lines[end..] {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    Some(out)
+}
+
+fn merge_mcp_servers_json(path: &Path, entry: Value) -> Result<()> {
+    let mut doc = read_json_or_obj(path)?;
+    if !doc["mcpServers"].is_object() {
+        doc["mcpServers"] = json!({});
+    }
+    doc["mcpServers"]["skein"] = entry;
+    write_json(path, &doc)
+}
+
+fn merge_opencode_json(path: &Path, entry: Value) -> Result<()> {
+    let mut doc = read_json_or_obj(path)?;
+    if doc.get("$schema").is_none() {
+        doc["$schema"] = json!("https://opencode.ai/config.json");
+    }
+    if !doc["mcp"].is_object() {
+        doc["mcp"] = json!({});
+    }
+    if !doc["mcp"]["servers"].is_object() {
+        doc["mcp"]["servers"] = json!({});
+    }
+    doc["mcp"]["servers"]["skein"] = entry;
+    write_json(path, &doc)
+}
+
+fn install_antigravity_global(home: &Path, bin_path: &str, target: &McpTarget) -> Result<(PathBuf, PathBuf)> {
+    let config_dir = home.join(".gemini").join("config");
+    let agy_mcp = config_dir.join("mcp_config.json");
+    merge_mcp_servers_json(&agy_mcp, json_mcp_entry(target))?;
+
+    let hooks_path = config_dir.join("hooks.json");
+    let mut hdoc = read_json_or_obj(&hooks_path)?;
+    let cmd_bin = quote_if_spaces(bin_path);
+    hdoc["skein-memory-and-git"] = json!({
+        "enabled": true,
+        "SessionStart": [{
+            "type": "command",
+            "command": format!("{cmd_bin} hook session-start --runtime antigravity --format antigravity"),
+            "timeout": 30
+        }],
+        "PreToolUse": [{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": format!("{cmd_bin} hook pre-tool --runtime antigravity --format antigravity"),
+                "timeout": 5
+            }]
+        }],
+        "PostToolUse": [{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": format!("{cmd_bin} hook post-tool --runtime antigravity --format antigravity"),
+                "timeout": 5
+            }]
+        }],
+        "Stop": [{
+            "type": "command",
+            "command": format!("{cmd_bin} hook stop --runtime antigravity --format antigravity"),
+            "timeout": 5
+        }]
+    });
+    write_json(&hooks_path, &hdoc)?;
+    Ok((agy_mcp, hooks_path))
+}
+
+/// Auto-wires Skein MCP, lifecycle hooks, Claude `statusLine`, and global Antigravity / Codex /
+/// OpenCode / Grok Build (Cursor) / Claude Desktop configs. Never replaces user settings.
+pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     let bin_path = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "skein".to_string());
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
 
-    if claude {
+    if !opts.any_explicit_target() {
+        let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let appdata = std::env::var("APPDATA")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        let localappdata = std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|s| PathBuf::from(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        let detected = detect_installed_apps_in(
+            &home,
+            &path_dirs,
+            appdata.as_deref(),
+            localappdata.as_deref(),
+        );
+        if detected.is_empty() {
+            println!("No supported AI tools were detected automatically.");
+            println!("Pass a specific target: --claude, --claude-desktop, --codex, --opencode, --cursor (or --grok), --antigravity, --gemini, or --vscode.");
+            return Ok(());
+        }
+        println!("Found these AI tools on this computer:");
+        for app in &detected {
+            println!("  - {} ({})", app.label(), app.flag());
+        }
+        if !opts.yes {
+            if !io::stdin().is_terminal() {
+                println!(
+                    "Run `skein install --yes` to connect all of them, or pass specific flags (for example: `skein install {}`).",
+                    detected[0].flag()
+                );
+                return Ok(());
+            }
+            print!("Connect these to Skein? Existing settings are kept. [Y/n]: ");
+            io::stdout().flush()?;
+            let mut reply = String::new();
+            io::stdin().read_line(&mut reply)?;
+            if reply.trim().to_ascii_lowercase().starts_with('n') {
+                println!("Cancelled. Nothing was changed.");
+                return Ok(());
+            }
+        }
+        for app in detected {
+            match app {
+                DetectedApp::ClaudeCode => opts.claude = true,
+                DetectedApp::ClaudeDesktop => opts.claude_desktop = true,
+                DetectedApp::Codex => opts.codex = true,
+                DetectedApp::OpenCode => opts.opencode = true,
+                DetectedApp::CursorGrok => opts.cursor = true,
+                DetectedApp::Antigravity => opts.antigravity = true,
+                DetectedApp::GeminiCli => opts.gemini = true,
+            }
+        }
+    }
+
+    if opts.claude {
         let settings_path = home.join(".claude").join("settings.json");
         let mut doc = read_json_or_obj(&settings_path)?;
         if !add_claude_hooks(&mut doc, &bin_path) {
@@ -132,120 +669,84 @@ pub fn run_install(claude: bool, codex: bool, gemini: bool, antigravity: bool, v
         write_json(&settings_path, &doc)?;
 
         let mcp_path = home.join(".claude.json");
-        let mut mcp_doc = read_json_or_obj(&mcp_path)?;
-        if !mcp_doc["mcpServers"].is_object() {
-            mcp_doc["mcpServers"] = json!({});
-        }
-        mcp_doc["mcpServers"]["skein"] = json!({
-            "command": bin_path,
-            "args": ["mcp", "--runtime", "claude-code"]
-        });
-        write_json(&mcp_path, &mcp_doc)?;
+        let target = target_for(&opts, &bin_path, "claude-code");
+        merge_mcp_servers_json(&mcp_path, json_mcp_entry(&target))?;
         println!(
-            "Installed Claude Code MCP, memory hooks and statusLine ({})",
+            "Connected Claude Code MCP ({}) + memory hooks ({})",
+            mcp_path.display(),
             settings_path.display()
         );
     }
 
-    if codex {
-        let codex_mcp = home.join(".codex").join("skein-mcp.json");
-        write_json(
-            &codex_mcp,
-            &json!({
-                "mcpServers": {
-                    "skein": {
-                        "command": bin_path,
-                        "args": ["mcp", "--runtime", "codex"]
-                    }
-                }
-            }),
-        )?;
+    if opts.claude_desktop {
+        // Claude Desktop's JSON config only supports local stdio MCP servers (`command`/`args`).
+        let cd_path = claude_desktop_config_path(&home);
+        let target = McpTarget::Stdio {
+            bin_path: bin_path.clone(),
+            runtime: "claude-desktop",
+        };
+        merge_mcp_servers_json(&cd_path, json_mcp_entry(&target))?;
         println!(
-            "Wrote Codex MCP snippet to {} (and run `skein top --compact` in a split pane for the live HUD)",
-            codex_mcp.display()
+            "Connected Claude Desktop MCP ({}). Restart Claude Desktop to load Skein.",
+            cd_path.display()
         );
     }
 
-    if gemini {
-        let gem_path = home.join(".gemini").join("settings.json");
-        let mut doc = read_json_or_obj(&gem_path)?;
-        if !doc["mcpServers"].is_object() {
-            doc["mcpServers"] = json!({});
-        }
-        doc["mcpServers"]["skein"] = json!({
-            "command": bin_path,
-            "args": ["mcp", "--runtime", "gemini"]
-        });
-        write_json(&gem_path, &doc)?;
-        println!("Installed Gemini CLI MCP server in {}", gem_path.display());
-    }
-
-    if antigravity {
-        // 1. Global Antigravity MCP config (`~/.gemini/config/mcp_config.json`)
-        let agy_mcp = home.join(".gemini").join("config").join("mcp_config.json");
-        let mut doc = read_json_or_obj(&agy_mcp)?;
-        if !doc["mcpServers"].is_object() {
-            doc["mcpServers"] = json!({});
-        }
-        doc["mcpServers"]["skein"] = json!({
-            "command": bin_path,
-            "args": ["mcp", "--runtime", "antigravity"]
-        });
-        write_json(&agy_mcp, &doc)?;
-
-        // 2. Workspace Antigravity lifecycle hooks (`.agents/hooks.json` with camelCase protojson contract!)
-        if let Ok(cwd) = std::env::current_dir() {
-            let hooks_path = cwd.join(".agents").join("hooks.json");
-            let mut hdoc = read_json_or_obj(&hooks_path)?;
-            hdoc["skein-memory-and-git"] = json!({
-                "enabled": true,
-                "SessionStart": [{
-                    "type": "command",
-                    "command": format!("{bin_path} hook session-start --runtime antigravity --format antigravity"),
-                    "timeout": 30
-                }],
-                "PreToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": format!("{bin_path} hook pre-tool --runtime antigravity --format antigravity"),
-                        "timeout": 5
-                    }]
-                }],
-                "PostToolUse": [{
-                    "matcher": "*",
-                    "hooks": [{
-                        "type": "command",
-                        "command": format!("{bin_path} hook post-tool --runtime antigravity --format antigravity"),
-                        "timeout": 5
-                    }]
-                }],
-                "Stop": [{
-                    "type": "command",
-                    "command": format!("{bin_path} hook stop --runtime antigravity --format antigravity"),
-                    "timeout": 5
-                }]
-            });
-            write_json(&hooks_path, &hdoc)?;
-            println!(
-                "Installed Antigravity MCP ({}) + workspace hooks ({})",
-                agy_mcp.display(),
-                hooks_path.display()
-            );
-        } else {
-            println!("Installed Antigravity MCP server in {}", agy_mcp.display());
-        }
-    }
-
-    if vscode {
+    if opts.codex {
+        let codex_cfg = codex_home_dir(&home).join("config.toml");
+        let target = target_for(&opts, &bin_path, "codex");
+        merge_toml_mcp_server(&codex_cfg, &target)?;
         println!(
-            "VS Code / Cursor / Antigravity status-bar widget source lives in `ide/vscode-skein`.\n\
+            "Connected Codex CLI & Codex Desktop App ({}).",
+            codex_cfg.display()
+        );
+    }
+
+    if opts.opencode {
+        let oc_cfg = opencode_config_path(&home);
+        let target = target_for(&opts, &bin_path, "opencode");
+        merge_opencode_json(&oc_cfg, opencode_mcp_entry(&target))?;
+        println!("Connected OpenCode MCP ({}).", oc_cfg.display());
+    }
+
+    if opts.cursor {
+        let cursor_mcp = home.join(".cursor").join("mcp.json");
+        let target = target_for(&opts, &bin_path, "cursor");
+        merge_mcp_servers_json(&cursor_mcp, json_mcp_entry(&target))?;
+        println!(
+            "Connected Grok Build (formerly Cursor) MCP ({}).",
+            cursor_mcp.display()
+        );
+        let grok_dir = home.join(".grok");
+        if grok_dir.is_dir() {
+            let grok_cfg = grok_dir.join("config.toml");
+            merge_toml_mcp_server(&grok_cfg, &target)?;
+            println!("Connected Grok CLI MCP ({}).", grok_cfg.display());
+        }
+    }
+
+    if opts.gemini {
+        let gem_path = home.join(".gemini").join("settings.json");
+        let target = target_for(&opts, &bin_path, "gemini");
+        merge_mcp_servers_json(&gem_path, json_mcp_entry(&target))?;
+        println!("Connected Gemini CLI MCP ({}).", gem_path.display());
+    }
+
+    if opts.antigravity {
+        let target = target_for(&opts, &bin_path, "antigravity");
+        let (agy_mcp, hooks_path) = install_antigravity_global(&home, &bin_path, &target)?;
+        println!(
+            "Connected Antigravity MCP ({}) + global hooks ({}).",
+            agy_mcp.display(),
+            hooks_path.display()
+        );
+    }
+
+    if opts.vscode {
+        println!(
+            "VS Code / Grok Build (formerly Cursor) / Antigravity status-bar widget source lives in `ide/vscode-skein`.\n\
              Build & install with: `cd ide/vscode-skein && npm install && npm run build`"
         );
-    }
-
-    if !claude && !codex && !gemini && !antigravity && !vscode {
-        println!("Specify at least one target: --claude, --codex, --gemini, --antigravity, or --vscode");
     }
 
     Ok(())
@@ -286,7 +787,7 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
 }
 
 /// A file that is there but cannot be read stays as it is. Starting empty would delete what is in it.
-fn read_json_or_obj(path: &PathBuf) -> Result<Value> {
+fn read_json_or_obj(path: &Path) -> Result<Value> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
@@ -301,7 +802,7 @@ fn read_json_or_obj(path: &PathBuf) -> Result<Value> {
     Ok(doc)
 }
 
-fn write_json(path: &PathBuf, doc: &Value) -> Result<()> {
+fn write_json(path: &Path, doc: &Value) -> Result<()> {
     if let Some(p) = path.parent() {
         std::fs::create_dir_all(p)?;
     }
@@ -340,5 +841,125 @@ mod tests {
             assert_eq!(read_json_or_obj(&path).is_ok(), fine, "{text}");
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn codex_config_toml_merges_preserving_comments_and_refuses_invalid_toml() {
+        let dir = std::env::temp_dir().join(format!("skein_codex_toml_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let orig = "# Keep my comment\n[tui]\nstatus_line = [\"model\"]\n\n[mcp_servers.other]\ncommand = \"echo\"\nargs = [\"hi\"]\n";
+        std::fs::write(&path, orig).unwrap();
+
+        merge_toml_mcp_server(
+            &path,
+            &McpTarget::Stdio {
+                bin_path: r"C:\Tools\skein.exe".into(),
+                runtime: "codex",
+            },
+        )
+        .unwrap();
+        let text1 = std::fs::read_to_string(&path).unwrap();
+        assert!(text1.contains("# Keep my comment"));
+        let tbl1: toml::Table = toml::from_str(&text1).unwrap();
+        assert_eq!(tbl1["tui"]["status_line"][0].as_str(), Some("model"));
+        assert_eq!(tbl1["mcp_servers"]["other"]["command"].as_str(), Some("echo"));
+        assert_eq!(tbl1["mcp_servers"]["skein"]["command"].as_str(), Some(r"C:\Tools\skein.exe"));
+
+        // Second merge updates skein to HTTP with X-Skein-Key header without losing other sections
+        merge_toml_mcp_server(
+            &path,
+            &McpTarget::Http {
+                url: "https://hub.example/mcp?project=demo".into(),
+                key: Some("sk_test_123".into()),
+            },
+        )
+        .unwrap();
+        let text2 = std::fs::read_to_string(&path).unwrap();
+        assert!(text2.contains("# Keep my comment"));
+        let tbl2: toml::Table = toml::from_str(&text2).unwrap();
+        assert_eq!(tbl2["mcp_servers"]["other"]["command"].as_str(), Some("echo"));
+        assert_eq!(tbl2["mcp_servers"]["skein"]["url"].as_str(), Some("https://hub.example/mcp?project=demo"));
+        assert_eq!(tbl2["mcp_servers"]["skein"]["http_headers"]["X-Skein-Key"].as_str(), Some("sk_test_123"));
+        assert!(tbl2["mcp_servers"]["skein"].get("command").is_none());
+
+        // Broken TOML must NEVER be overwritten!
+        std::fs::write(&path, "[broken\nfoo = ").unwrap();
+        assert!(merge_toml_mcp_server(
+            &path,
+            &McpTarget::Stdio { bin_path: "skein".into(), runtime: "codex" }
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken\nfoo = ");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_cursor_and_antigravity_merge_preserving_user_entries() {
+        let dir = std::env::temp_dir().join(format!("skein_install_all_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // OpenCode v2 preserves existing `claude-mem` server
+        let oc = opencode_config_path(&dir);
+        std::fs::create_dir_all(oc.parent().unwrap()).unwrap();
+        std::fs::write(
+            &oc,
+            r#"{"$schema":"https://opencode.ai/config.json","mcp":{"servers":{"claude-mem":{"type":"local","command":["cm"]}}}}"#,
+        )
+        .unwrap();
+        merge_opencode_json(
+            &oc,
+            opencode_mcp_entry(&McpTarget::Stdio {
+                bin_path: "/usr/local/bin/skein".into(),
+                runtime: "opencode",
+            }),
+        )
+        .unwrap();
+        let oc_doc: Value = serde_json::from_str(&std::fs::read_to_string(&oc).unwrap()).unwrap();
+        assert_eq!(oc_doc["mcp"]["servers"]["claude-mem"]["type"], "local");
+        assert_eq!(oc_doc["mcp"]["servers"]["skein"]["type"], "local");
+        assert_eq!(
+            oc_doc["mcp"]["servers"]["skein"]["command"],
+            json!(["/usr/local/bin/skein", "mcp", "--runtime", "opencode"])
+        );
+
+        // Antigravity installs into global ~/.gemini/config/{mcp_config,hooks}.json preserving user hooks & servers
+        let agy_dir = dir.join(".gemini").join("config");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        std::fs::write(agy_dir.join("mcp_config.json"), r#"{"mcpServers":{"mine":{"command":"x"}}}"#).unwrap();
+        std::fs::write(agy_dir.join("hooks.json"), r#"{"my-lint":{"enabled":true}}"#).unwrap();
+        let (mcp_p, hooks_p) = install_antigravity_global(
+            &dir,
+            r"C:\Program Files\Skein\skein.exe",
+            &McpTarget::Stdio {
+                bin_path: r"C:\Program Files\Skein\skein.exe".into(),
+                runtime: "antigravity",
+            },
+        )
+        .unwrap();
+        let amcp: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_p).unwrap()).unwrap();
+        assert_eq!(amcp["mcpServers"]["mine"]["command"], "x");
+        assert_eq!(amcp["mcpServers"]["skein"]["args"], json!(["mcp", "--runtime", "antigravity"]));
+        let ahooks: Value = serde_json::from_str(&std::fs::read_to_string(&hooks_p).unwrap()).unwrap();
+        assert_eq!(ahooks["my-lint"]["enabled"], true);
+        assert!(ahooks["skein-memory-and-git"]["SessionStart"][0]["command"]
+            .as_str()
+            .unwrap()
+            .starts_with(r#""C:\Program Files\Skein\skein.exe" hook session-start"#));
+
+        // Detection finds only tools present in isolated home/bin
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        std::fs::write(bin_dir.join(format!("opencode{ext}")), b"").unwrap();
+        let found = detect_installed_apps_in(&dir, &[bin_dir], None, None);
+        assert!(found.contains(&DetectedApp::OpenCode));
+        assert!(found.contains(&DetectedApp::Antigravity));
+        assert!(!found.contains(&DetectedApp::ClaudeCode));
+        assert!(!found.contains(&DetectedApp::CursorGrok));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

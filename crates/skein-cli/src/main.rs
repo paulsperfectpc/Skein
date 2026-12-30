@@ -120,18 +120,33 @@ enum Commands {
         #[command(subcommand)]
         action: InviteCmd,
     },
-    /// Auto-wire thin MCP server, lifecycle hooks, Antigravity configs & Claude statusLine
+    /// Auto-wire Skein MCP & hooks into Claude, Codex, OpenCode, Grok Build (Cursor), Antigravity, and Gemini
     Install {
         #[arg(long)]
         claude: bool,
         #[arg(long)]
+        claude_desktop: bool,
+        #[arg(long)]
         codex: bool,
+        #[arg(long)]
+        opencode: bool,
+        #[arg(long, alias = "grok")]
+        cursor: bool,
         #[arg(long)]
         gemini: bool,
         #[arg(long)]
         antigravity: bool,
         #[arg(long)]
         vscode: bool,
+        /// Connect all detected apps without prompting
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Wire direct Streamable HTTP MCP URL (`/mcp?project=...`) instead of `skein mcp`
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional `X-Skein-Key` header value when using `--url`
+        #[arg(long)]
+        key: Option<String>,
     },
     /// Self-negotiating onboarding sanity check against Skein Hub (`POST /api/v1/handshake`)
     Doctor {
@@ -961,12 +976,30 @@ async fn async_main() -> Result<()> {
         }
         Commands::Install {
             claude,
+            claude_desktop,
             codex,
+            opencode,
+            cursor,
             gemini,
             antigravity,
             vscode,
+            yes,
+            url,
+            key,
         } => {
-            install::run_install(claude, codex, gemini, antigravity, vscode)?;
+            install::run_install(install::InstallOptions {
+                claude,
+                claude_desktop,
+                codex,
+                opencode,
+                cursor,
+                gemini,
+                antigravity,
+                vscode,
+                yes,
+                url,
+                key,
+            })?;
         }
         Commands::Doctor {
             project,

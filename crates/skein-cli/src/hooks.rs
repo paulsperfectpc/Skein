@@ -19,10 +19,6 @@ pub async fn run_hook(
     runtime_override: Option<&str>,
     format_override: Option<&str>,
 ) -> Result<()> {
-    // This tool only writes a memory note. Reporting that would make the next note.
-    if std::env::var_os(crate::memory_run::NOTE_ONLY).is_some() {
-        return Ok(());
-    }
     let is_antigravity = format_override
         .map(|f| f.eq_ignore_ascii_case("antigravity"))
         .unwrap_or_else(|| {
@@ -30,6 +26,13 @@ pub async fn run_hook(
                 .map(|r| r.to_ascii_lowercase().contains("antigravity"))
                 .unwrap_or(false)
         });
+    // This tool only writes a memory note. Reporting that would make the next note.
+    if std::env::var_os(crate::memory_run::NOTE_ONLY).is_some() {
+        if is_antigravity {
+            println!("{{}}");
+        }
+        return Ok(());
+    }
 
     // Read stdin JSON (Claude Code / Codex / Antigravity camelCase protojson) without hanging if empty
     let mut stdin_buf = String::new();
@@ -156,26 +159,7 @@ pub async fn run_hook(
                     .map(|s| format!("Overlap warning: {s}"))
                     .collect();
                 if !lines.is_empty() {
-                    if is_antigravity {
-                        println!(
-                            "{}",
-                            json!({
-                                "hookSpecificOutput": {
-                                    "additionalContext": lines.join("\n")
-                                }
-                            })
-                        );
-                    } else {
-                        println!(
-                            "{}",
-                            json!({
-                                "hookSpecificOutput": {
-                                    "hookEventName": "PreToolUse",
-                                    "additionalContext": lines.join("\n")
-                                }
-                            })
-                        );
-                    }
+                    println!("{}", format_pre_tool_overlap(is_antigravity, &lines));
                     return Ok(());
                 }
             }
@@ -380,6 +364,25 @@ pub(crate) async fn flush_spool(client: &SkeinClient, hub: &Path) -> Result<()> 
     Ok(())
 }
 
+/// Formats a non-blocking PreToolUse overlap warning.
+/// Antigravity strictly parses PreToolUse stdout with protojson (`decision`/`reason`) and rejects
+/// Claude's `hookSpecificOutput` wrapper.
+fn format_pre_tool_overlap(is_antigravity: bool, lines: &[String]) -> Value {
+    if is_antigravity {
+        json!({
+            "decision": "allow",
+            "reason": lines.join("\n")
+        })
+    } else {
+        json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "additionalContext": lines.join("\n")
+            }
+        })
+    }
+}
+
 fn atty_stdin() -> bool {
     // Check if stdin is a TTY using crossterm
     use crossterm::tty::IsTty;
@@ -390,6 +393,19 @@ fn atty_stdin() -> bool {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn antigravity_pre_tool_uses_valid_protojson_without_hook_specific_output() {
+        let lines = vec!["Overlap warning: claude@mac edited app.rs 2m ago".to_string()];
+        let agy = format_pre_tool_overlap(true, &lines);
+        assert_eq!(agy["decision"], "allow");
+        assert!(agy["reason"].as_str().unwrap().contains("app.rs"));
+        assert!(agy.get("hookSpecificOutput").is_none());
+
+        let claude = format_pre_tool_overlap(false, &lines);
+        assert_eq!(claude["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+        assert!(claude["hookSpecificOutput"]["additionalContext"].as_str().unwrap().contains("app.rs"));
+    }
 
     #[test]
     fn a_file_has_the_same_name_on_every_computer() {

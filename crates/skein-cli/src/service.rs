@@ -478,14 +478,64 @@ pub fn set_tray_at_login(on: bool) -> Result<()> {
     Ok(std::fs::write(&file, text)?)
 }
 
-/// Shows the icon, and lets go of it: closing this terminal must not close the icon.
+/// Shows the icon, and lets go of it: closing this terminal must not close the icon,
+/// and piped commands like `skein login ... | Out-Null` on Windows must not wait on it.
 pub fn open_tray() -> Result<()> {
     use std::process::Stdio;
     let mut cmd = Command::new(tray_exe()?);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd.spawn()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+        cmd.creation_flags(0x0000_0208);
+        spawn_without_inheriting_std_handles(&mut cmd)
+    }
+    #[cfg(not(windows))]
+    {
+        cmd.spawn()?;
+        Ok(())
+    }
+}
+
+/// On Windows, `CreateProcessW` with redirected stdio passes `bInheritHandles = TRUE`, so any
+/// inheritable parent pipe (such as PowerShell's `| Out-Null`) would otherwise be inherited by the
+/// long-lived tray process. Temporarily clear `HANDLE_FLAG_INHERIT` on our own standard handles
+/// around `spawn()` and restore them immediately after.
+#[cfg(windows)]
+fn spawn_without_inheriting_std_handles(cmd: &mut Command) -> Result<()> {
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const STD_HANDLES: [u32; 3] = [0xFFFF_FFF6, 0xFFFF_FFF5, 0xFFFF_FFF4]; // stdin, stdout, stderr
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn GetHandleInformation(h_object: isize, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: isize, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    let mut saved: Vec<(isize, u32)> = Vec::new();
+    for id in STD_HANDLES {
+        unsafe {
+            let h = GetStdHandle(id);
+            if h != 0 && h != -1 {
+                let mut flags: u32 = 0;
+                if GetHandleInformation(h, &mut flags) != 0
+                    && (flags & HANDLE_FLAG_INHERIT) != 0
+                    && SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0) != 0
+                {
+                    saved.push((h, flags));
+                }
+            }
+        }
+    }
+    let spawned = cmd.spawn();
+    for (h, flags) in saved {
+        unsafe {
+            let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, flags & HANDLE_FLAG_INHERIT);
+        }
+    }
+    spawned?;
     Ok(())
 }
 
