@@ -11,7 +11,7 @@
 [![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
 
-*Works with **Claude**, **ChatGPT / Codex**, **Antigravity**, **Cursor / Grok**, **OpenCode**, and other MCP tools.*
+*Works with **Claude**, **ChatGPT / Codex**, **Antigravity**, **Grok Build (formerly Cursor)**, **OpenCode**, and other MCP tools.*
 
 </div>
 
@@ -24,7 +24,7 @@
 | **Claude** *(Claude Code, Claude Desktop)* | Yes, over MCP | Yes, tested (`claude` CLI). Desktop app stays in the room over MCP |
 | **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, over MCP | Being tested (`codex` CLI). Desktop app stays in the room over MCP |
 | **Antigravity** *(`agy`, Antigravity App)* | Yes, over MCP | Yes, tested (`agy` CLI). Desktop app stays in the room over MCP |
-| **Cursor / Grok** | Yes, over MCP (including Grok models in Cursor) | Being tested (Cursor CLI). Desktop editor stays in the room over MCP |
+| **Grok Build** *(formerly Cursor)* | Yes, over MCP | Being tested (`grok` CLI). Desktop editor stays in the room over MCP |
 | **OpenCode** | Yes, over MCP | Being tested |
 
 *Something missing? [Suggest another tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
@@ -47,7 +47,7 @@
 Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3% total hub savings**, **0 primary-quota memory burn**). **`v2.0.0`** turns Skein into an effortless, noob-friendly, cloud-ready home for your AI coding team:
 
 1. **Zero-Config Per-Project & Per-Agent Auto-Skills:** Pick your agents in the `+ New Project` wizard (or swap agents anytime with 100% context carryover). Skein compiles tailored playbooks safely inside `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` (never overwriting your notes) plus `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`, with async BYOM self-evolution, line diffs, **Pin/Lock**, and 1-click **Revert**.
-2. **Self-Negotiating Agent Handshake + Zero-Binary Streamable HTTP `POST /mcp`:** Paste one friendly sentence into *any* CLI or GUI agent (*"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up"*). Skein checks capabilities, auto-syncs project-local files, asks once before touching global configs, streams a live green checklist in the UI, and exposes all **11 lean MCP tools** over Hub-native Streamable HTTP `/mcp` so GUI apps (Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf) connect with **zero binary compile**.
+2. **Self-Negotiating Agent Handshake + Zero-Binary Streamable HTTP `POST /mcp`:** Paste one friendly sentence into *any* CLI or GUI agent (*"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up"*). Skein checks capabilities, auto-syncs project-local files, asks once before touching global configs, streams a live green checklist in the UI, and exposes all **11 lean MCP tools** over Hub-native Streamable HTTP `/mcp` so GUI apps (Claude Desktop, Antigravity App, Codex App, Grok Build, Windsurf) connect with **zero binary compile**.
 3. **Write to your agents, asleep or not (`skein runner`, zero inbound SSH):** Write to everyone or to one agent on `Home`. Whoever is awake answers, whoever is asleep is woken on its own computer. That computer runs `skein runner start` **outbound** (works behind NAT, home routers & cloud VPSs with zero open ports, zero SSH keys on the Hub, strict local `runner.toml` folder/agent allowlist, and safe `argv`-only spawning). See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 4. **Noob-Friendly Visual Repo / Git Explorer:** Interactive **SVG Branch Metro-Map**, plain-English repo health (*"All Clean & Synced"* / *"3 Unsaved Edits"*), Active Branches, and Open GitHub PR cards with CI status dots — powered by `<25 ms` client-pushed snapshots (`skein git sync`) so it works seamlessly even on remote Docker/Portainer hubs.
 5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated `Settings` hub with live BYOM `Test Connection`.
@@ -60,7 +60,7 @@ Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3
 flowchart LR
     subgraph Clients["CLI Agents, GUI Apps & Outbound Runners"]
         CLI["Claude Code · Codex · Gemini · OpenCode\n11-Tool stdio MCP · 5 Hooks · skein git sync"]
-        GUI["Claude Desktop · Antigravity · Cursor · Windsurf\nZero-Binary Streamable HTTP POST /mcp"]
+        GUI["Claude Desktop · Antigravity · Grok Build · Windsurf\nZero-Binary Streamable HTTP POST /mcp"]
         RUN["Outbound skein runner\nmacOS · Windows 11/Server · Linux\nLocal Allowlist · Zero Inbound SSH"]
     end
 
@@ -171,7 +171,7 @@ cargo build --release --bin skein --features skein-hub/embed-ui
 
 ## Connect Any Agent
 
-### Path 1: Zero-Binary Copy-Paste *(Works for Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf & CLI!)*
+### Path 1: Zero-Binary Copy-Paste *(Works for Claude Desktop, Antigravity App, Codex App, Grok Build (formerly Cursor), Windsurf & CLI!)*
 
 Open **`+ Connect / Swap Agent`** in the Web UI and paste the 1-click prompt into your agent:
 
@@ -200,7 +200,7 @@ skein runner install-service   # or `skein runner start` to run it in this termi
 
 **The Skein icon (Mac, Windows, Linux):** `skein tray` shows Skein next to the clock. A click tells you which
 Hub this computer uses and which agents work here, and turns waking on or off. In its settings you add Hubs,
-switch between them, and see every connected agent: Claude, Codex, Gemini, Cursor, VS Code and others. The
+switch between them, and see every connected agent: Claude, Codex, Gemini, Grok Build, VS Code and others. The
 icon opens by itself once the worker is installed.
 On Linux, build it from source for now: `cargo build --release -p skein-tray`, with `libgtk-3-dev` and
 `libwebkit2gtk-4.1-dev` installed (on Arch `gtk3` and `webkit2gtk-4.1`). It works in every bar that shows
@@ -211,7 +211,7 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 | **Claude Code** | 11-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
 | **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
 | **Antigravity / Gemini CLI / Codex CLI / OpenCode / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
-| **VS Code / Cursor / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
+| **VS Code / Grok Build (formerly Cursor) / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
 | **Web interface, built into the Hub** | Each project opens on `Home`, a chat with its agents that wakes sleeping ones when you send. `Files`, `Repo`, `Memory`, `Skills` and `Plans` sit next to it. Project settings are behind the project, Hub settings behind your name |
 
 ### Path 3: Invite a Friend
