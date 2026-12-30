@@ -778,8 +778,11 @@ async fn list_project_agents(
     let path = format!("/api/v1/projects/{project}/agents");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let owner_key = owner_key_from_guest(guest.as_ref());
-    let enriched = build_project_roster_for_owner(&state, &project, &owner_key);
-    Ok(Json(json!({ "agents": enriched })))
+    let mut answer = json!({ "agents": build_project_roster_for_owner(&state, &project, &owner_key) });
+    if guest.is_some() {
+        guest::hide_sessions(&mut answer);
+    }
+    Ok(Json(answer))
 }
 
 async fn replace_project_agents(
@@ -1385,7 +1388,7 @@ pub(crate) fn accept_heartbeat(
         }
         req.projects.retain(|p| mine(p));
         req.projects_meta.retain(|p| mine(&p.slug));
-        req.name = guest::worker_name(state, &user, &req.projects, &req.name)?;
+        req.name = guest::worker_name(state, &user, &req.name)?;
     }
     // Never let a runner heartbeat carry or trigger work for deleted projects.
     req.projects
@@ -1423,9 +1426,19 @@ pub(crate) fn accept_heartbeat(
         allowed
     });
     let commands = state.db.drain_runner_commands(&runner.runner_id).unwrap_or_default();
-    let wakes = wakes.iter().filter_map(|w| sign_wake_frame(&key, w, &runner.runner_id, now).ok()).collect();
+    let wakes = wakes.into_iter().filter_map(|w| sign_wake_frame(&key, &wake_for(state, w, &runner), &runner.runner_id, now).ok()).collect();
     let commands = commands.iter().filter_map(|c| sign_runner_command(&key, c, &runner.runner_id, now).ok()).collect();
     Ok((runner, wakes, commands))
+}
+
+/// The wake as its computer gets it. To a member's computer goes only what that person may see as well.
+fn wake_for(state: &HubState, mut wake: WakeRequest, runner: &WakeRunner) -> WakeRequest {
+    let member = state.db.member_of_computer(&runner.device_fp);
+    if !wake.handoff_context.is_empty() && !matches!(member, Ok(None)) {
+        let member = member.ok().flatten().unwrap_or_default();
+        wake.handoff_context = build_conversation_handoff(state, &wake.project, &[&wake.owner_key, &member]);
+    }
+    wake
 }
 
 /// Enqueues a signed control command (`stop` / `close_warm`) for a runner and publishes it over NATS if connected.
@@ -1462,13 +1475,12 @@ pub(crate) async fn dispatch_runner_command(
 
 /// Builds a concise decrypted handoff block (latest session summary if allowed + last 20 chat messages)
 /// for new conversations starting after 8h expiry, "Start fresh", open-terminal fallback, or missing session.
-pub(crate) fn build_conversation_handoff(
-    state: &HubState,
-    project: &str,
-    allow_memory_summary: bool,
-) -> String {
+/// What an agent is told that starts without its old conversation: as much as all of these `people` may see.
+fn build_conversation_handoff(state: &HubState, project: &str, people: &[&str]) -> String {
+    let scopes: Vec<_> = people.iter().filter(|who| **who != "host").map(|who| guest::person(state, project, who).map(|p| p.scopes)).collect();
+    let may = |right: guest::ScopeCheck| scopes.iter().all(|s| s.as_ref().is_some_and(right));
     let mut parts = Vec::new();
-    if allow_memory_summary {
+    if may(|s| s.can_read_memory) {
         if let Ok(sums) = state.summaries(project, 1) {
             if let Some(s) = sums.first() {
                 let mut lines = Vec::new();
@@ -1490,7 +1502,7 @@ pub(crate) fn build_conversation_handoff(
             }
         }
     }
-    if let Ok(mut msgs) = state.db.recent_chat_messages_for_handoff(project, 20) {
+    if let Some(mut msgs) = may(|s| s.can_read_board).then(|| state.db.recent_chat_messages_for_handoff(project, 20).ok()).flatten() {
         state.open(project, msgs.iter_mut().map(|(_, t)| t));
         if !msgs.is_empty() {
             let formatted: Vec<String> = msgs
@@ -1814,7 +1826,6 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     explicit_resume: &str,
     resume_mode: WakeResumeMode,
     owner_key: &str,
-    allow_memory_summary: bool,
     runner_opt: Option<&WakeRunner>,
 ) -> anyhow::Result<WakeRequest> {
     let canon_rt = canonical_runtime(target_runtime);
@@ -1896,7 +1907,7 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
             if canon_rt == "claude" {
                 let sid = lookup_resume();
                 let should_fork = !sid.is_empty();
-                (sid, should_fork, false)
+                (sid, should_fork, !should_fork)
             } else {
                 // Non-Claude runtimes lack `--fork-session`: start a fresh conversation with handoff
                 // rather than writing into a transcript that is still open in a terminal.
@@ -1909,7 +1920,7 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     // runner discovers the saved session was deleted on disk per Rule 6, it can retry immediately
     // with the handoff without another round-trip!).
     let handoff_context = if needs_handoff || !resume_session_id.is_empty() {
-        build_conversation_handoff(state, project, allow_memory_summary)
+        build_conversation_handoff(state, project, &[owner])
     } else {
         String::new()
     };
@@ -1937,7 +1948,7 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
             Ok(Some(wake_key)) => {
                 let now = chrono::Utc::now().timestamp();
-                if let Ok(frame) = sign_wake_frame(&wake_key, &wake, &runner.runner_id, now) {
+                if let Ok(frame) = sign_wake_frame(&wake_key, &wake_for(state, wake.clone(), runner), &runner.runner_id, now) {
                     if let Some(nats) = &state.nats {
                         let _ = nats.publish_wake_request(&frame).await;
                     }
@@ -2034,7 +2045,6 @@ async fn post_send(
     }
 
     let can_wake = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_wake_runners);
-    let allow_memory = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_read_memory);
     let owner_key = owner_key_from_guest(guest.as_ref());
     let said = |v: &Option<String>, default: &str| {
         v.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(default).to_string()
@@ -2146,6 +2156,7 @@ async fn post_send(
     let wire_cfg = state.config.read().unwrap().wire.clone();
     let _ = state.db.ensure_project(&project, None, wire_cfg.default_tier, "");
     let tok = count_tokens(&cleaned);
+    let request_id = guest::request_id(guest.as_ref().map(|g| &*g.0 .0), &project, req.request_id.as_deref());
 
     let (created, mut msg) = state
         .store_message(&project, &cleaned, |text| {
@@ -2168,7 +2179,7 @@ async fn post_send(
                 tok,
                 0,
                 req.reply_to,
-                req.request_id.as_deref(),
+                request_id.as_deref(),
             )
         })
         .await
@@ -2250,7 +2261,6 @@ async fn post_send(
                 "",
                 resume_mode,
                 &owner_key,
-                allow_memory,
                 matched_runner,
             )
             .await
@@ -2291,7 +2301,6 @@ async fn post_send(
                     "",
                     resume_mode,
                     &owner_key,
-                    allow_memory,
                     None,
                 )
                 .await
@@ -2354,15 +2363,16 @@ async fn get_agent_inbox(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Query(q): Query<InboxQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/inbox");
     let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let own = guest::own_inbox(&state, &headers, &ctx, &project, &q.agent_id)?;
+    let own = guest::own_inbox(&state, &headers, &ctx, &q.agent_id)?;
     let aid = own.clone().unwrap_or_else(|| guest_name(&ctx, &q.agent_id));
     let mut items = state
         .db
-        .drain_agent_inbox(&project, &aid, q.ack && own.is_some())
+        .drain_agent_inbox(&project, &aid, &owner_key_from_guest(guest.as_ref()), q.ack && own.is_some())
         .map_err(err_500)?;
     state.open(&project, items.iter_mut().map(|d| &mut d.text));
     Ok(Json(json!({ "deliveries": items })))
@@ -2376,7 +2386,7 @@ async fn ack_delivery(
     let path = format!("/api/v1/projects/{project}/deliveries/{id}/ack");
     let ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
     let agent = state.db.delivery_agent(&project, &id).map_err(err_500)?.unwrap_or_default();
-    let own = !is_guest(&ctx) || guest::own_inbox(&state, &headers, &ctx, &project, &agent)?.as_ref() == Some(&agent);
+    let own = guest::own_inbox(&state, &headers, &ctx, &agent)?.as_ref() == Some(&agent);
     let acked = own && state.db.ack_delivery(&project, &id).map_err(err_500)?;
     if acked {
         state.emit_event("delivery_updated", &project, json!({"id": id, "status": "acked"}));
@@ -2453,7 +2463,6 @@ async fn create_wake(
     // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
     let caller_is_guest = is_guest(&ctx);
     let owner_key = owner_key_from_guest(guest.as_ref());
-    let allow_memory = guest.as_ref().is_none_or(|g| g.0 .0.scopes.can_read_memory);
     let mut wakes: Vec<WakeRequest> = Vec::new();
     let mut any_matched = false;
     if is_all {
@@ -2487,7 +2496,6 @@ async fn create_wake(
                         if caller_is_guest { "" } else { &req.resume_session_id },
                         mode,
                         &owner_key,
-                        allow_memory,
                         Some(runner),
                     )
                     .await
@@ -2515,7 +2523,6 @@ async fn create_wake(
                 if caller_is_guest { "" } else { &req.resume_session_id },
                 mode,
                 &owner_key,
-                allow_memory,
                 None,
             )
             .await
@@ -2555,7 +2562,6 @@ async fn create_wake(
             if caller_is_guest { "" } else { &req.resume_session_id },
             mode,
             &owner_key,
-            allow_memory,
             matched_runner,
         )
         .await

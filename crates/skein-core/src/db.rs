@@ -2047,6 +2047,16 @@ impl SkeinDb {
         .map_err(Into::into)
     }
 
+    /// The computer on which an agent's session was started, if there is one with this id.
+    pub fn session_device(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT device_fp FROM sessions WHERE content_session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()?)
+    }
+
     pub fn complete_session(&self, session_id: &str) -> Result<()> {
         let now = Utc::now().timestamp();
         let conn = self.conn.lock().unwrap();

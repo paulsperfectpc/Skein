@@ -20,7 +20,7 @@ use skein_core::{
     auth::CidrBlock,
     config::{SecurityMode, WireTier},
     security::{constant_time_eq, AGENT_KEY},
-    skills::{build_agent_id, is_agent_name, parse_agent_id, slugify},
+    skills::{build_agent_id, canonical_runtime, is_agent_name, parse_agent_id, slugify},
     types::*,
 };
 
@@ -59,7 +59,7 @@ pub(crate) fn scope_denied(what: &str) -> ApiErr {
     )
 }
 
-type ScopeCheck = fn(&InviteScopes) -> bool;
+pub(crate) type ScopeCheck = fn(&InviteScopes) -> bool;
 
 enum Rule {
     /// Static UI and health check: no data, so no token check.
@@ -275,22 +275,40 @@ pub(crate) fn may_still_wake(state: &HubState, wake: &WakeRequest) -> bool {
 
 /// What an invited person may do right now, if starting agents is part of it. `None` for everybody else.
 pub(crate) fn wake_rights(state: &HubState, project: &str, owner_key: &str) -> Option<InviteScopes> {
-    let scopes = match owner_key.split_once(':')? {
-        ("user", id) => state.db.get_project_member_scopes(project, id).ok().flatten(),
-        ("guest", id) => state
-            .db
-            .get_project_invite(project, id)
-            .ok()
-            .flatten()
-            .filter(|i| i.status == "active")
-            .map(|i| i.scopes),
+    person(state, project, owner_key).map(|p| p.scopes).filter(|s| s.can_wake_runners)
+}
+
+/// An invited person by their `owner_key`, with the rights they have right now.
+pub(crate) fn person(state: &HubState, project: &str, owner_key: &str) -> Option<InviteRecord> {
+    match owner_key.split_once(':')? {
+        ("user", id) => member_invite(&state.db.get_user_summary(id).ok()??, project),
+        ("guest", id) => state.db.get_project_invite(project, id).ok()?.filter(|i| i.status == "active"),
         _ => None,
-    };
-    scopes.filter(|s| s.can_wake_runners)
+    }
 }
 
 /// Set by agents that a worker started: for whom. They may do no more than that person.
-pub(crate) const FOR_HEADER: &str = "x-skein-for";
+const FOR_HEADER: &str = "x-skein-for";
+
+fn said_for(headers: &HeaderMap) -> Option<&str> {
+    headers.get(FOR_HEADER).map(|v| v.to_str().unwrap_or("nobody"))
+}
+
+/// What a wake calls the person whose key this is.
+pub(crate) fn own_key(ctx: &IdentityContext) -> &str {
+    if is_guest(ctx) { &ctx.user_id } else { "host" }
+}
+
+/// For whom else than the person whose key it has an agent says it works. `self` comes from a terminal, and
+/// programs from before 3.0.2 say nothing.
+pub(crate) fn works_for(own_key: &str, said: Option<&str>) -> Option<String> {
+    said.map(str::trim).filter(|who| !["", "self", own_key].contains(who)).map(str::to_string)
+}
+
+/// Whether this agent was started for somebody else. Then it does not stand for the one people have open.
+pub(crate) fn is_borrowed(ctx: &IdentityContext, headers: &HeaderMap) -> bool {
+    works_for(own_key(ctx), said_for(headers)).is_some()
+}
 
 /// The workers of an account.
 fn own_workers(state: &HubState, user: &UserSummary) -> Result<Vec<String>, ApiErr> {
@@ -298,29 +316,18 @@ fn own_workers(state: &HubState, user: &UserSummary) -> Result<Vec<String>, ApiE
     Ok(own.into_iter().map(|c| c.runner_id).collect())
 }
 
-/// Whether a computer of somebody else has this name in the project. One that was removed does not count.
-fn is_taken(state: &HubState, project: &str, own: &[String], computer: &str) -> Result<bool, ApiErr> {
-    let there = state.db.list_wake_runners(Some(project)).map_err(err_500)?;
+/// Whether a computer of somebody else has this name, also one that works in no project yet or in another one.
+/// One that was removed does not count.
+fn is_taken(state: &HubState, own: &[String], computer: &str) -> Result<bool, ApiErr> {
+    let there = state.db.list_wake_runners(None).map_err(err_500)?;
     Ok(there.iter().any(|r| r.wake_key_enrolled && r.computer() == computer && !own.contains(&r.runner_id)))
 }
 
 /// A name belongs to the computer that had it first, and the owner's always keep theirs. The other person's
 /// computer gets that person's name as well: `Studio (Robin)`, in the ids of its agents `studio-robin`.
-pub(crate) fn worker_name(
-    state: &HubState,
-    user: &UserSummary,
-    projects: &[String],
-    name: &str,
-) -> Result<String, ApiErr> {
+pub(crate) fn worker_name(state: &HubState, user: &UserSummary, name: &str) -> Result<String, ApiErr> {
     let own = own_workers(state, user)?;
-    let taken = |name: &str| -> Result<bool, ApiErr> {
-        for p in projects {
-            if is_taken(state, p, &own, &slugify(name))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    };
+    let taken = |name: &str| is_taken(state, &own, &slugify(name));
     let name = name.trim().trim_end_matches("-Runner");
     let named = format!("{name} ({})", user.name);
     Ok(match (taken(name)?, taken(&named)?) {
@@ -330,30 +337,22 @@ pub(crate) fn worker_name(
     })
 }
 
-/// The name under which an invited person's computer is known in this project, so that nobody speaks for an agent
-/// on somebody else's.
-fn computer_of(
-    state: &HubState,
-    headers: &HeaderMap,
-    ctx: &IdentityContext,
-    project: &str,
-    computer: &str,
-) -> Result<String, ApiErr> {
+/// The name under which an invited person's computer is known, so that nobody speaks for an agent on somebody else's.
+fn computer_of(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext, computer: &str) -> Result<String, ApiErr> {
     let Some((user, _)) = member(state, headers) else {
         // A link has no worker of its own.
         let whose = if is_link_guest(ctx) { format!("{computer} {}", ctx.user_id) } else { computer.to_string() };
         return Ok(slugify(&whose));
     };
-    if computer.is_empty() {
-        return Ok(slugify(&user.name));
-    }
+    // Without one it is the person, who may be called like a computer.
+    let computer = &if computer.is_empty() { slugify(&user.name) } else { computer.to_string() };
     let own = own_workers(state, &user)?;
     let named = slugify(&format!("{computer} {}", user.name));
     let renamed = state.db.list_wake_runners(None).map_err(err_500)?.iter().any(|r| own.contains(&r.runner_id) && r.computer() == named);
-    if !renamed && !is_taken(state, project, &own, computer)? {
+    if !renamed && !is_taken(state, &own, computer)? {
         return Ok(computer.to_string());
     }
-    if is_taken(state, project, &own, &named)? {
+    if is_taken(state, &own, &named)? {
         return Ok(slugify(&format!("{computer} {}", user.id)));
     }
     Ok(named)
@@ -364,17 +363,16 @@ pub(crate) fn own_inbox(
     state: &HubState,
     headers: &HeaderMap,
     ctx: &IdentityContext,
-    project: &str,
     agent: &str,
 ) -> Result<Option<String>, ApiErr> {
-    if headers.get(FOR_HEADER).is_some_and(|who| who != "host") {
+    if is_borrowed(ctx, headers) {
         return Ok(None);
     }
     let id = guest_name(ctx, agent);
     let Some((runtime, computer)) = parse_agent_id(&id) else {
         return Ok(Some(id));
     };
-    Ok(Some(own_agent(state, headers, ctx, project, &runtime, id, computer)?.0))
+    Ok(Some(own_agent(state, headers, ctx, &runtime, id, computer)?.0))
 }
 
 /// The id and the computer of an agent, as an invited person may use them.
@@ -382,7 +380,6 @@ pub(crate) fn own_agent(
     state: &HubState,
     headers: &HeaderMap,
     ctx: &IdentityContext,
-    project: &str,
     runtime: &str,
     agent_id: String,
     computer: String,
@@ -393,10 +390,10 @@ pub(crate) fn own_agent(
     let named = parse_agent_id(&agent_id).map(|(_, c)| c);
     if is_link_guest(ctx) && named.is_some() {
         // Its id carries the mark of the link already.
-        return Ok((agent_id, computer_of(state, headers, ctx, project, &computer)?));
+        return Ok((agent_id, computer_of(state, headers, ctx, &computer)?));
     }
     for c in [Some(&computer), named.as_ref()].into_iter().flatten() {
-        let known_as = computer_of(state, headers, ctx, project, c)?;
+        let known_as = computer_of(state, headers, ctx, c)?;
         if known_as != *c {
             return Ok((build_agent_id(runtime, &known_as), known_as));
         }
@@ -454,6 +451,7 @@ pub(crate) fn refuse_name_of_person(state: &HubState, project: &str, name: &str)
 
 /// The guest jail for people with an account: the listed routes, their projects, their rights.
 async fn admit_member(
+    state: &HubState,
     user: UserSummary,
     by_key: bool,
     rule: Rule,
@@ -494,7 +492,7 @@ async fn admit_member(
             owner_only().into_response()
         };
     };
-    let Some(inv) = member_invite(&user, &project) else {
+    let Some(mut inv) = member_invite(&user, &project) else {
         return project_forbidden().into_response();
     };
     let worker_route = by_key
@@ -504,6 +502,18 @@ async fn admit_member(
             "memory/hooks/{event}" => inv.scopes.can_read_memory,
             _ => false,
         });
+    let works_for = works_for(&owner_key(&inv), said_for(&parts.headers)).filter(|_| by_key && !worker_route);
+    match works_for.as_deref() {
+        None => {}
+        // The owner asked. That lends their rights to nobody, and starts nothing in the name of this person.
+        Some("host") => inv.scopes.can_wake_runners = false,
+        Some(who) => {
+            let Some(who) = person(state, &project, who) else {
+                return scope_denied("this action").into_response();
+            };
+            inv = InviteRecord { scopes: inv.scopes.both(&who.scopes), ..who };
+        }
+    }
     let export = method == "GET" && route == "/api/v1/projects/{project}/export";
     match rule {
         Rule::HostOnly if !worker_route && !export => return owner_only().into_response(),
@@ -514,25 +524,34 @@ async fn admit_member(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// An agent on the owner's computer uses the owner's key. When it works for somebody else, that person's rights count.
-async fn admit_woken_agent(state: &HubState, rule: Rule, req: Request, next: Next) -> Response {
-    let who = req.headers().get(FOR_HEADER).and_then(|v| v.to_str().ok()).unwrap_or("host").to_string();
-    let Rule::Scope(allowed) = rule else {
+/// An agent on the owner's computer uses the owner's key. When it works for somebody else, it is that person as far as
+/// the Hub is concerned: their rights count, and what it starts, they started.
+async fn admit_woken_agent(state: &HubState, rule: Rule, route: &str, req: Request, next: Next) -> Response {
+    let Some(who) = works_for("host", said_for(req.headers())) else {
         return next.run(req).await;
     };
-    if who == "host" {
-        return next.run(req).await;
-    }
     let (mut parts, body) = req.into_parts();
+    // What the computer itself reports about its work. Who may see it is decided there.
+    let reports = parts.method == "POST"
+        && matches!(
+            route.strip_prefix("/api/v1/projects/{project}/"),
+            Some("memory/hooks/{event}" | "git/snapshot" | "presence/heartbeat")
+        );
+    if reports || (parts.method == "GET" && route == "/api/v1/info") {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
     let project = RawPathParams::from_request_parts(&mut parts, &())
         .await
         .ok()
         .and_then(|p| p.iter().find(|(k, _)| *k == "project").map(|(_, v)| v.to_string()))
         .unwrap_or_default();
-    if !wake_rights(state, &project, &who).is_some_and(|rights| allowed(&rights)) {
-        return scope_denied("this action").into_response();
+    match (rule, person(state, &project, &who)) {
+        (Rule::Scope(allowed), Some(inv)) if inv.scopes.can_wake_runners && allowed(&inv.scopes) => {
+            parts.extensions.insert(Guest(Arc::new(inv)));
+            next.run(Request::from_parts(parts, body)).await
+        }
+        _ => scope_denied("this action").into_response(),
     }
-    next.run(Request::from_parts(parts, body)).await
 }
 
 /// Marks a name a guest chose, so a guest cannot post as the host or as one of the host's agents.
@@ -545,6 +564,63 @@ pub(crate) fn guest_name(ctx: &IdentityContext, name: &str) -> String {
     format!("{name}{mark}")
 }
 
+/// A caller's own id for a message, so that sending it again does not post it twice. It counts for one person in one
+/// project: nobody sees, or takes the place of, what somebody else or the Hub itself sent under the same id.
+pub(crate) fn request_id(guest: Option<&InviteRecord>, project: &str, id: Option<&str>) -> Option<String> {
+    let id = id.map(str::trim).filter(|id| !id.is_empty())?;
+    let who = guest.map_or_else(|| "host".to_string(), owner_key);
+    Some(format!("{who}/{project}/{id}"))
+}
+
+/// The agent that a post from a computer names as its sender. An invited person's computer only has its own.
+pub(crate) fn own_sender(
+    state: &HubState,
+    headers: &HeaderMap,
+    ctx: &IdentityContext,
+    agent: &str,
+) -> Result<String, ApiErr> {
+    let (runtime, computer) = parse_agent_id(agent).unwrap_or_else(|| (canonical_runtime(agent), String::new()));
+    Ok(own_agent(state, headers, ctx, &runtime, agent.to_string(), computer)?.0)
+}
+
+/// Whether a post may count as the answer to this wake: from an agent that works for whoever asked, and from an
+/// invited person only when their own computer got it.
+pub(crate) fn may_answer(
+    state: &HubState,
+    headers: &HeaderMap,
+    ctx: &IdentityContext,
+    project: &str,
+    wake_id: &str,
+) -> Result<bool, ApiErr> {
+    let works_for = works_for(own_key(ctx), said_for(headers));
+    if !is_guest(ctx) && works_for.is_none() {
+        return Ok(true);
+    }
+    let Some(wake) = state.db.get_wake_request(project, wake_id).map_err(err_500)? else {
+        return Ok(false);
+    };
+    if works_for.is_some_and(|who| who != wake.owner_key) {
+        return Ok(false);
+    }
+    let Some((user, _)) = member(state, headers) else {
+        return Ok(!is_guest(ctx));
+    };
+    Ok(!wake.runner_id.is_empty() && own_workers(state, &user)?.contains(&wake.runner_id))
+}
+
+/// Takes the session ids out of what an invited person gets to see about agents.
+pub(crate) fn hide_sessions(data: &mut Value) {
+    match data {
+        Value::Object(fields) => {
+            fields.remove("session_id");
+            fields.remove("last_session_id");
+            fields.values_mut().for_each(hide_sessions);
+        }
+        Value::Array(list) => list.iter_mut().for_each(hide_sessions),
+        _ => {}
+    }
+}
+
 /// A wake as this caller may see it; `None` is the owner. The memory it starts with and the session it goes on
 /// with are for the owner, and in the signed frame for the computer that runs it. The fields stay, but empty.
 pub(crate) fn visible_wake(guest: Option<&InviteRecord>, mut wake: WakeRequest) -> WakeRequest {
@@ -554,8 +630,9 @@ pub(crate) fn visible_wake(guest: Option<&InviteRecord>, mut wake: WakeRequest) 
     if !inv.scopes.can_read_board && wake.owner_key != owner_key(inv) {
         wake.prompt.clear();
     }
-    if wake.result_note.starts_with("Spawning ") {
-        wake.result_note.clear(); // Workers before 3.0.2 named the folder here.
+    // Workers before 3.0.2 named the folder in these.
+    if ["Spawning ", "allowlisted project path "].iter().any(|start| wake.result_note.starts_with(*start)) {
+        wake.result_note.clear();
     }
     wake
 }
@@ -587,9 +664,9 @@ pub(crate) async fn authorize_with_scope(
             Some(t) => t,
             None => {
                 if let Some((user, by_key)) = member(&state, req.headers()) {
-                    return admit_member(user, by_key, rule, &route, req, next).await;
+                    return admit_member(&state, user, by_key, rule, &route, req, next).await;
                 }
-                return admit_woken_agent(&state, rule, req, next).await;
+                return admit_woken_agent(&state, rule, &route, req, next).await;
             }
         },
     };
@@ -740,6 +817,9 @@ pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>
         // An empty one makes the page load the list again.
         ev.data = serde_json::from_value::<WakeRequest>(ev.data.take())
             .map_or_else(|_| json!({}), |wake| json!(visible_wake(Some(inv), wake)));
+    }
+    if matches!(ev.event_type.as_str(), "presence" | "agents_updated") {
+        hide_sessions(&mut ev.data);
     }
     Relay::Send(ev)
 }

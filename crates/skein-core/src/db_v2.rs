@@ -1603,16 +1603,16 @@ impl SkeinDb {
         Ok(is_wake_for(&wake, &runner, member.as_ref()))
     }
 
-    /// For whom else than the owner this agent is working right now.
-    pub fn working_for(&self, project: &str, agent_id: &str) -> Result<Option<String>> {
+    /// For whom else than the person it belongs to this agent is working right now.
+    pub fn working_for(&self, project: &str, agent_id: &str, own_key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
             .lock()
             .unwrap()
             .query_row(
                 "SELECT owner_key FROM wake_requests
-                 WHERE project = ?1 AND LOWER(target_agent_id) = LOWER(?2) AND status = 'running' AND owner_key != 'host' LIMIT 1",
-                params![project, agent_id],
+                 WHERE project = ?1 AND LOWER(target_agent_id) = LOWER(?2) AND status = 'running' AND owner_key != ?3 LIMIT 1",
+                params![project, agent_id, own_key],
                 |r| r.get(0),
             )
             .optional()?)
@@ -1626,6 +1626,11 @@ impl SkeinDb {
             params![project, agent_id, owner_key, session_id],
         )?;
         Ok(())
+    }
+
+    /// The member a computer belongs to, as `user:<id>`. `None`: it is the owner's.
+    pub fn member_of_computer(&self, device_fp: &str) -> Result<Option<String>> {
+        Ok(member_of_device(&self.conn.lock().unwrap(), device_fp)?.map(|(who, _)| who))
     }
 
     pub fn pending_wakes_for_runner(&self, runner: &WakeRunner) -> Result<Vec<WakeRequest>> {
@@ -1770,21 +1775,24 @@ impl SkeinDb {
     }
 
     /// Finds the owner's most recent session ID for `(project, agent_id)` (falling back to runtime if legacy sessions lack `agent_id`).
-    /// What an agent did for somebody else is not the owner's session.
+    /// What an agent did for somebody else is not the owner's session, nor is one on a member's computer.
     pub fn latest_session_id_for_agent(
         &self,
         project: &str,
         agent_id: &str,
         runtime: &str,
     ) -> Result<Option<String>> {
+        const NOT_THE_OWNERS: &str = "SELECT tool_session_id FROM agent_conversations WHERE owner_key != 'host'
+             UNION SELECT s.content_session_id FROM sessions s JOIN devices d ON d.device_fp = s.device_fp
+             JOIN users u ON u.id = d.owner_user_id WHERE s.device_fp != '' AND u.role = 'member'";
         let conn = self.conn.lock().unwrap();
         if !agent_id.trim().is_empty() {
             if let Some(sid) = conn
                 .query_row(
-                    "SELECT last_session_id FROM agent_last_seen
+                    &format!("SELECT last_session_id FROM agent_last_seen
                      WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND last_session_id != ''
-                       AND last_session_id NOT IN (SELECT tool_session_id FROM agent_conversations WHERE owner_key != 'host')
-                     ORDER BY last_seen_epoch DESC LIMIT 1",
+                       AND last_session_id NOT IN ({NOT_THE_OWNERS})
+                     ORDER BY last_seen_epoch DESC LIMIT 1"),
                     params![project, agent_id],
                     |r| r.get::<_, String>(0),
                 )
@@ -1794,10 +1802,9 @@ impl SkeinDb {
             }
             if let Some(sid) = conn
                 .query_row(
-                    "SELECT content_session_id FROM sessions
-                     WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2)
-                       AND content_session_id NOT IN (SELECT tool_session_id FROM agent_conversations WHERE owner_key != 'host')
-                     ORDER BY started_at_epoch DESC LIMIT 1",
+                    &format!("SELECT content_session_id FROM sessions
+                     WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND content_session_id NOT IN ({NOT_THE_OWNERS})
+                     ORDER BY started_at_epoch DESC LIMIT 1"),
                     params![project, agent_id],
                     |r| r.get::<_, String>(0),
                 )
@@ -1808,10 +1815,11 @@ impl SkeinDb {
         }
         let canon = canonical_runtime(runtime);
         // Only for sessions from before agents had a name. Any other belongs to another agent.
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT content_session_id, agent_runtime FROM sessions
-             WHERE project = ?1 AND agent_id = '' ORDER BY started_at_epoch DESC LIMIT 50",
-        )?;
+             WHERE project = ?1 AND agent_id = '' AND content_session_id NOT IN ({NOT_THE_OWNERS})
+             ORDER BY started_at_epoch DESC LIMIT 50",
+        ))?;
         let rows = stmt.query_map(params![project], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -1858,10 +1866,13 @@ impl SkeinDb {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for (sender, said) in rows.flatten() {
-            if !agent_id.is_empty() && !said.is_empty() && said.eq_ignore_ascii_case(agent_id) {
-                return Ok(true);
-            }
-            if canonical_runtime(&sender) == target_canon {
+            // Whoever says which agent it is counts as that one, not as every agent of its kind: Claude on another
+            // computer posts something, and the answer that is waited for would be lost.
+            let same = match (crate::skills::parse_agent_id(agent_id), crate::skills::parse_agent_id(&said)) {
+                (Some(asked), Some(said)) => asked == said,
+                _ => canonical_runtime(&sender) == target_canon,
+            };
+            if same {
                 return Ok(true);
             }
         }
@@ -1974,10 +1985,13 @@ impl SkeinDb {
     /// including unqualified runtime deliveries like `codex` when `codex@studio-mac` connects (Bug F).
     /// When `mark_acked = true`, marks them `acked`, binds unqualified deliveries to `agent_id`,
     /// and cancels any waiting queued/dispatched wake so it won't fire redundantly later.
+    /// `asks` is `host`, or the invited person whose agent this is: a message to a kind of agent that names no
+    /// computer is only for their agents when it is from them, like the wake that waits with it (`is_wake_for`).
     pub fn drain_agent_inbox(
         &self,
         project: &str,
         agent_id: &str,
+        asks: &str,
         mark_acked: bool,
     ) -> Result<Vec<DeliveryRecord>> {
         let conn = self.conn.lock().unwrap();
@@ -1991,10 +2005,11 @@ impl SkeinDb {
                AND d.status IN ('delivered', 'queued')
                AND (LOWER(d.agent_id) = LOWER(?2)
                     OR (INSTR(d.agent_id, '@') = 0 AND LOWER(d.agent_id) = LOWER(?3)))
+               AND (?4 = 'host' OR d.owner_key = ?4 OR LOWER(d.agent_id) != LOWER(?3))
              ORDER BY d.message_id ASC LIMIT 20",
         )?;
         let items: Vec<DeliveryRecord> = stmt
-            .query_map(params![project, agent_id, rt], |r| {
+            .query_map(params![project, agent_id, rt, asks], |r| {
                 let att_s: String = r.get(8)?;
                 Ok(DeliveryRecord {
                     id: r.get(0)?,

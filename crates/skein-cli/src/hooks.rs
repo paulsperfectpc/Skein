@@ -7,7 +7,7 @@ use std::time::Duration;
 use skein_core::config::{hub_home_dir, ClientConfig};
 use skein_core::guardrails::{redact_sensitive, tidy_event};
 
-use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
+use crate::client::{asked_by, detect_project_slug_from_cwd, wake_env, SkeinClient};
 
 /// Executes a non-blocking, claude-mem-compatible lifecycle hook (<5ms local path,
 /// tight timeout, automatic offline disk spool + replay on reconnect, Antigravity protojson support,
@@ -181,8 +181,7 @@ pub async fn run_hook(
         "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
         "computer": computer,
         "device_fp": client.device_fp(),
-        // A worker from before 3.0.2 that is still running does not say it, then the Hub looks itself.
-        "asked_by": wake_env("SKEIN_ASKED_BY").or_else(|| wake_env("SKEIN_RUNNER_CHILD").is_none().then(|| "host".to_string())),
+        "asked_by": asked_by(),
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,

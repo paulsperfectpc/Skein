@@ -175,10 +175,10 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
                 // non-Claude tools start fresh, and guest messages always start fresh.
                 // Who asked is what the Hub noted when the message came in, never what the message says about itself.
-                let (resume_mode, allow_mem) = if dlv.owner_key == "host" {
-                    (crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal, true)
-                } else if let Some(rights) = crate::guest::wake_rights(&state, &dlv.project, &dlv.owner_key) {
-                    (crate::v2_routes::WakeResumeMode::Fresh, rights.can_read_memory)
+                let resume_mode = if dlv.owner_key == "host" {
+                    crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal
+                } else if crate::guest::wake_rights(&state, &dlv.project, &dlv.owner_key).is_some() {
+                    crate::v2_routes::WakeResumeMode::Fresh
                 } else {
                     let _ = state.db.drop_delivery_fallback(&dlv.id);
                     continue;
@@ -194,7 +194,6 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     "",
                     resume_mode,
                     &dlv.owner_key,
-                    allow_mem,
                     matched,
                 )
                 .await

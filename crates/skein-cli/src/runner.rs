@@ -421,10 +421,7 @@ pub fn validate_wake_against_allowlist(
     };
     let dir = PathBuf::from(&entry.path);
     if !dir.is_dir() {
-        return Err(format!(
-            "allowlisted project path '{}' does not exist on this workstation",
-            dir.display()
-        ));
+        return Err("the folder that was opened for this project is no longer on this computer".to_string());
     }
 
     let requested = if wake.target_agent.eq_ignore_ascii_case("all") {

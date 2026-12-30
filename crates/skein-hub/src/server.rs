@@ -1583,7 +1583,18 @@ async fn post_message(
         guest::author(&state, &ctx, guest.as_ref().map(|g| &*g.0 .0), &project, &req.sender, &req.sender_type)?;
     req.sender = sender;
     req.sender_type = sender_type;
-    req.sender_agent_id = person.or(req.sender_agent_id.filter(|id| !id.starts_with("user:") && !id.starts_with("guest:")));
+    let said = req.sender_agent_id.filter(|id| !id.starts_with("user:") && !id.starts_with("guest:"));
+    req.sender_agent_id = match (person, said) {
+        (Some(person), _) => Some(person),
+        (None, Some(agent)) => Some(guest::own_sender(&state, &headers, &ctx, &agent)?),
+        (None, None) => None,
+    };
+    if let Some(wake) = &req.wake_id {
+        if !guest::may_answer(&state, &headers, &ctx, &project, wake)? {
+            req.wake_id = None;
+        }
+    }
+    req.request_id = guest::request_id(guest.as_ref().map(|g| &*g.0 .0), &project, req.request_id.as_deref());
 
     // Circuit breaker for agent traffic
     if req.sender_type != "human" {
@@ -1790,6 +1801,7 @@ async fn sync_snapshot(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
     Query(q): Query<SyncQuery>,
 ) -> std::result::Result<Json<SyncSnapshot>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/sync");
@@ -1797,9 +1809,11 @@ async fn sync_snapshot(
     let agent = q.agent.as_deref().map(|a| guest_name(&ctx, a));
     let sprint = q.sprint.unwrap_or_else(|| "s1".to_string());
     let after = q.after.unwrap_or(0);
-    let inbox = q.agent.as_deref().map(|a| guest::own_inbox(&state, &headers, &ctx, &project, a)).transpose()?.flatten();
+    let inbox = q.agent.as_deref().map(|a| guest::own_inbox(&state, &headers, &ctx, a)).transpose()?.flatten();
+    let inv = guest.as_ref().map(|g| &*g.0 .0);
     if let Some(ref ag) = inbox {
-        let _ = state.db.drain_agent_inbox(&project, ag, true);
+        let asks = inv.map_or_else(|| "host".to_string(), guest::owner_key);
+        let _ = state.db.drain_agent_inbox(&project, ag, &asks, true);
     }
     let tasks = state
         .db
@@ -1809,7 +1823,7 @@ async fn sync_snapshot(
         .message_index(&project, Some(&sprint), after, agent.as_deref(), 50)
         .map_err(err_500)?;
     let cursor = state.db.max_message_id(&project).unwrap_or(0);
-    let presence = current_presence_for_project(&state, &project);
+    let presence = current_presence_for_project(&state, &project, inv);
 
     let snap_json = serde_json::to_string(&(&tasks, &unread_index)).unwrap_or_default();
     let tokens_actual = count_tokens(&snap_json);
@@ -1973,12 +1987,14 @@ async fn update_task(
 
 // ---------- Presence ----------
 
-fn current_presence_for_project(state: &HubState, project: &str) -> Vec<PresenceEntry> {
+/// `guest` is whoever gets to see it: which session an agent has open is not for invited people.
+pub(crate) fn current_presence_for_project(state: &HubState, project: &str, guest: Option<&InviteRecord>) -> Vec<PresenceEntry> {
     let now = Utc::now().timestamp();
     let map = state.presence.read().unwrap();
     map.values()
         .filter(|e| e.project == project && now - e.last_seen_epoch <= 45)
         .cloned()
+        .map(|e| PresenceEntry { session_id: e.session_id.filter(|_| guest.is_none()), ..e })
         .collect()
 }
 
@@ -1986,10 +2002,12 @@ async fn list_presence(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
 ) -> std::result::Result<Json<Value>, ApiErr> {
     let path = format!("/api/v1/projects/{project}/presence");
     authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    Ok(Json(json!({ "agents": current_presence_for_project(&state, &project) })))
+    let inv = guest.as_ref().map(|g| &*g.0 .0);
+    Ok(Json(json!({ "agents": current_presence_for_project(&state, &project, inv) })))
 }
 
 async fn post_heartbeat(
@@ -2018,7 +2036,13 @@ async fn post_heartbeat(
         .map(skein_core::skills::slugify)
         .or_else(|| parsed_id.as_ref().map(|(_, c)| c.clone()))
         .unwrap_or_default();
-    let (agent_id, computer) = guest::own_agent(&state, &headers, &ctx, &project, &runtime, agent_id, computer)?;
+    let (agent_id, computer) = guest::own_agent(&state, &headers, &ctx, &runtime, agent_id, computer)?;
+    if guest::is_borrowed(&ctx, &headers) {
+        // The one that people have open would seem to be awake, and their messages would wait for it.
+        return Ok(Json(json!({ "agent_id": agent_id, "status": "ignored" })));
+    }
+    // The next message to an agent goes on with its last session. A friend's program never names one here.
+    let session_id = req.session_id.filter(|_| !is_guest(&ctx));
     let display_name = req
         .display_name
         .as_deref()
@@ -2039,7 +2063,7 @@ async fn post_heartbeat(
             &display_name,
             &runtime,
             &computer,
-            req.session_id.as_deref(),
+            session_id.as_deref(),
         );
         state.emit_event("agents_updated", &project, json!({"agent_id": agent_id, "state": "offline"}));
         return Ok(Json(json!({ "agent_id": agent_id, "status": "offline" })));
@@ -2054,7 +2078,7 @@ async fn post_heartbeat(
         model: req.model,
         runtime: runtime.clone(),
         computer: computer.clone(),
-        session_id: req.session_id.clone(),
+        session_id,
         current_task: req.current_task,
         wire_tier: req.wire_tier,
         device_fp: ctx.device_fp,
@@ -2501,16 +2525,23 @@ async fn handle_memory_hook(
     // The next message to an agent continues its last session, so only its own computer says which one that is, and
     // only when it did not work for somebody else.
     let (hook_agent_id, hook_computer) =
-        guest::own_agent(&state, &headers, &ctx, &project, &hook_runtime, hook_agent_id, hook_computer)?;
-    let works_for = match payload.asked_by.as_deref() {
-        _ if guest::is_guest(&ctx) => None,
-        Some("host") => None,
-        Some(who) => {
-            let _ = state.db.set_conversation_session(&project, &hook_agent_id, who, &payload.session_id);
-            Some(who.to_string())
+        guest::own_agent(&state, &headers, &ctx, &hook_runtime, hook_agent_id, hook_computer)?;
+    // A session belongs to the computer it was started on. An invited person's computer does not write into another's:
+    // its summary is what other agents begin with. Programs try a refusal again and again, so it is no error.
+    if guest::is_guest(&ctx) {
+        let started_on = state.db.session_device(&payload.session_id).map_err(err_500)?;
+        if started_on.is_some_and(|fp| fp != ctx.device_fp) {
+            return Ok(Json(json!({ "ignored": true, "reason": "session_of_another_computer", "pending_messages": [] })));
         }
-        None => state.db.working_for(&project, &hook_agent_id).map_err(err_500)?,
+    }
+    let own_key = guest::own_key(&ctx);
+    let works_for = match payload.asked_by.as_deref() {
+        None => state.db.working_for(&project, &hook_agent_id, own_key).map_err(err_500)?,
+        said => guest::works_for(own_key, said),
     };
+    if let (Some(who), true) = (&works_for, payload.asked_by.is_some()) {
+        let _ = state.db.set_conversation_session(&project, &hook_agent_id, who, &payload.session_id);
+    }
     if works_for.is_none() {
         let _ = state.db.touch_agent_last_seen(
             &project,
@@ -2518,17 +2549,17 @@ async fn handle_memory_hook(
             &payload.agent_name,
             &hook_runtime,
             &hook_computer,
-            Some(&payload.session_id),
+            Some(payload.session_id.as_str()).filter(|_| !is_guest(&ctx)),
         );
     }
     let may_read_memory = works_for
         .as_deref()
-        .is_none_or(|who| guest::wake_rights(&state, &project, who).is_some_and(|rights| rights.can_read_memory));
+        .is_none_or(|who| who == "host" || guest::wake_rights(&state, &project, who).is_some_and(|rights| rights.can_read_memory));
     let drain_pending = |st: &HubState, proj: &str, aid: &str| -> Vec<DeliveryRecord> {
         if works_for.is_some() {
             return Vec::new(); // These wait for the owner's own session.
         }
-        let mut items = st.db.drain_agent_inbox(proj, aid, true).unwrap_or_default();
+        let mut items = st.db.drain_agent_inbox(proj, aid, own_key, true).unwrap_or_default();
         st.open(proj, items.iter_mut().map(|d| &mut d.text));
         items
     };

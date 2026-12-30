@@ -152,7 +152,7 @@ impl SkeinClient {
             }
         }
         // An agent that was started for somebody else gets no more from the Hub than that person.
-        if let Some(who) = wake_env("SKEIN_ASKED_BY").and_then(|w| HeaderValue::from_str(&w).ok()) {
+        if let Some(who) = asked_by().and_then(|w| HeaderValue::from_str(&w).ok()) {
             map.insert(HeaderName::from_static("x-skein-for"), who);
         }
         // The host's own key must never travel to a Hub we are only a guest on.
@@ -464,6 +464,12 @@ impl SkeinClient {
 }
 
 /// What the runner told an agent it started: its project and its name.
+/// For whom this program works. A worker from before 3.0.2 that is still running does not say it to the agents it
+/// starts, then the Hub looks itself.
+pub fn asked_by() -> Option<String> {
+    wake_env("SKEIN_ASKED_BY").or_else(|| wake_env("SKEIN_RUNNER_CHILD").is_none().then(|| "self".to_string()))
+}
+
 pub fn wake_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.trim().is_empty())
 }

@@ -1725,6 +1725,23 @@ pub struct InviteScopes {
     pub can_wake_runners: bool,
 }
 
+impl InviteScopes {
+    /// What both of them may do.
+    pub fn both(&self, other: &Self) -> Self {
+        Self {
+            can_read_board: self.can_read_board && other.can_read_board,
+            can_post_board: self.can_post_board && other.can_post_board,
+            can_claim_tasks: self.can_claim_tasks && other.can_claim_tasks,
+            can_use_scratch: self.can_use_scratch && other.can_use_scratch,
+            can_view_skills: self.can_view_skills && other.can_view_skills,
+            can_view_git: self.can_view_git && other.can_view_git,
+            can_read_plans: self.can_read_plans && other.can_read_plans,
+            can_read_memory: self.can_read_memory && other.can_read_memory,
+            can_wake_runners: self.can_wake_runners && other.can_wake_runners,
+        }
+    }
+}
+
 impl Default for InviteScopes {
     fn default() -> Self {
         Self {
