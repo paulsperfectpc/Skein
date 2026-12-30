@@ -1327,8 +1327,7 @@ mod tests {
 
     #[test]
     fn handshake_install_hints_match_t49_targets() {
-        let mut caps = HandshakeCapabilities::default();
-        caps.has_skein_cli = true;
+        let caps = HandshakeCapabilities { has_skein_cli: true, ..Default::default() };
         for (rt, expected_flag, expected_cfg, expected_hook_cfg) in [
             ("codex", "skein install --codex", "~/.codex/config.toml", None),
             ("opencode", "skein install --opencode", "~/.config/opencode/opencode.json", None),
