@@ -2708,6 +2708,7 @@ async fn run_outbound_runner_ws(
         .replacen("http://", "ws://", 1);
     let ws_url = format!("{ws_base}/api/v1/runners/ws");
     let mut backoff_secs = 1u64;
+    let mut told = false;
 
     loop {
         let mut req = match ws_url.as_str().into_client_request() {
@@ -2716,17 +2717,20 @@ async fn run_outbound_runner_ws(
         };
         // Firewalls in front of a Hub turn away clients without a name.
         req.headers_mut().insert("user-agent", tokio_tungstenite::tungstenite::http::HeaderValue::from_static(crate::client::USER_AGENT));
-        if let Some(ref k) = client.cfg.api_key {
-            if let Ok(hv) = k.trim().parse() {
-                req.headers_mut().insert("x-skein-key", hv);
-            }
-        }
-        if let Ok(hv) = device_fp.parse() {
-            req.headers_mut().insert("x-device-fp", hv);
-        }
+        req.headers_mut().extend(client.auth_headers("GET", "/api/v1/runners/ws", b""));
 
         // The heartbeat over HTTP reports a Hub that does not answer.
-        if let Ok((ws_stream, _)) = tokio_tungstenite::connect_async(req).await {
+        let connected = tokio_tungstenite::connect_async(req).await;
+        if let Err(tokio_tungstenite::tungstenite::Error::Http(answer)) = &connected {
+            if !std::mem::replace(&mut told, true) {
+                eprintln!(
+                    "[runner] No live connection to the Hub ({}). Agents are woken at the next check-in instead, which can take a while.",
+                    answer.status()
+                );
+            }
+        }
+        if let Ok((ws_stream, _)) = connected {
+            told = false;
             println!(
                 "[runner] Connected outbound via WebSocket ({ws_url}) — instant wake push active (0 inbound ports!)"
             );

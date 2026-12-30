@@ -133,7 +133,7 @@ impl SkeinClient {
         detect_project_slug_from_cwd().unwrap_or_else(|| "default".to_string())
     }
 
-    fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> HeaderMap {
+    pub fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> HeaderMap {
         let mut map = HeaderMap::new();
         if let Some(fp) = &self.cfg.device_fp {
             if let Ok(v) = HeaderValue::from_str(fp) {

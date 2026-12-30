@@ -128,6 +128,7 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn skein runner");
 
