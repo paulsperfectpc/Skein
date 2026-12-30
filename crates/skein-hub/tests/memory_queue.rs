@@ -6,7 +6,7 @@ use skein_core::config::{MemoryConfig, SecurityMode, SkeinConfig};
 use skein_hub::{start_hub, RunningHub};
 use std::{
     path::{Path, PathBuf},
-    sync::{atomic::{AtomicUsize, Ordering}, Arc},
+    sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -16,12 +16,18 @@ struct Model {
     /// How often it was asked to write a note.
     notes: AtomicUsize,
     delay: Duration,
+    /// What it was asked for summaries.
+    summaries: Mutex<Vec<String>>,
 }
 
 /// Stands in for Ollama. It knows two meanings: signing in, and everything else.
 async fn model(delay_ms: u64) -> (String, Arc<Model>) {
-    let model = Arc::new(Model { notes: AtomicUsize::new(0), delay: Duration::from_millis(delay_ms) });
+    let model = Arc::new(Model { notes: AtomicUsize::new(0), delay: Duration::from_millis(delay_ms), summaries: Mutex::default() });
     async fn chat(State(m): State<Arc<Model>>, Json(q): Json<Value>) -> Json<Value> {
+        let asked = q["messages"][1]["content"].as_str().unwrap_or_default();
+        if asked.starts_with("Synthesize") {
+            m.summaries.lock().unwrap().push(asked.to_string());
+        }
         let q = q.to_string();
         m.notes.fetch_add(q.contains("Tool: Edit") as usize, Ordering::SeqCst);
         tokio::time::sleep(m.delay).await;
@@ -214,5 +220,38 @@ async fn a_session_is_remembered_the_way_claude_mem_does_it() {
         assert!(context.contains(part), "{part} is missing in {context}");
     }
     assert!(!context.contains("- #1 "), "the list has no room for a file that was only read: {context}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn what_the_agent_said_waits_for_a_slow_model() {
+    let (url, model) = model(600).await;
+    let dir = folder();
+    let (_hub, base) = hub(&dir, &url).await;
+    let hook = async |event: &str, session: &str, mut extra: Value| {
+        extra["session_id"] = json!(session);
+        extra["agent_name"] = json!("C");
+        send(&base, &format!("{P}/memory/hooks/{event}"), extra).await
+    };
+    // The model is busy with the first note, so everything else waits.
+    hook("post-tool", "s1", step("Fixed login", "e1")).await;
+    for said in ["I chose A because B is slow.", "Tests are green."] {
+        hook("stop", "s1", json!({"last_assistant_message": said})).await;
+    }
+    hook("session-end", "s1", json!({})).await;
+    // The newest words count most when there are too many.
+    for said in ["Too old.".to_string(), "x".repeat(3990), "The end.".to_string()] {
+        hook("stop", "s2", json!({"last_assistant_message": said})).await;
+    }
+    for _ in 0..100 {
+        if model.summaries.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let asked = model.summaries.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "one summary for each session");
+    assert!(asked[0].contains("I chose A because B is slow.\n\nTests are green.\n"), "{}", asked[0]);
+    assert!(asked[1].contains("xx\n\nThe end.\n") && !asked[1].contains("Too old."), "{}", asked[1]);
     let _ = std::fs::remove_dir_all(dir);
 }

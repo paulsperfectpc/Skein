@@ -49,6 +49,18 @@ impl SkeinDb {
         Ok(())
     }
 
+    /// The summary of this session that no model has written yet.
+    pub fn waiting_summary(&self, project: &str, session_id: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                "SELECT payload FROM memory_jobs WHERE project = ?1 AND session_id = ?2 AND kind = 'summary' ORDER BY id DESC LIMIT 1",
+                params![project, session_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn next_memory_job(&self) -> Result<Option<MemoryJob>> {
         let conn = self.conn.lock().unwrap();
         Ok(conn

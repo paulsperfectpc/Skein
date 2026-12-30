@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use skein_core::config::ClientConfig;
-use skein_hub::{byom::sample_request, server_model::{self, MODELS}};
+use skein_hub::{byom::{sample_request, MAX_ANSWER_TOKENS}, server_model::{self, MODELS}};
 
 use crate::machine::Machine;
 use crate::runner::{
@@ -352,7 +352,7 @@ async fn time_a_note(model: &str) -> Result<u64> {
 async fn ollama_note(model: &str, system: &str, prompt: &str, schema: &Value) -> Result<Value> {
     let body = json!({
         "model": model, "stream": false, "think": false, "format": schema,
-        "options": {"temperature": 0.1, "num_ctx": 8192},
+        "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": MAX_ANSWER_TOKENS},
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
     });
     ollama("/api/chat", Some(body), WRITE_WITHIN).await

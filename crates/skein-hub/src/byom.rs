@@ -576,7 +576,8 @@ pub fn sample_request() -> (&'static str, String, Value) {
     let lines: String = (1..60).map(|n| format!("ok {n} - page {n} of the shop answers after signing in ({} ms)\n", n * 7 % 90)).collect();
     let step = json!({
         "session_id": "sample", "tool_name": "Bash", "tool_output": lines,
-        "tool_input": {"run": uuid::Uuid::new_v4().to_string(), "command": "npm test", "description": lines}
+        // Another text each time, and that at the start: Ollama remembers what it has read, and would look twice as fast.
+        "tool_input": {"command": format!("RUN={} npm test", uuid::Uuid::new_v4()), "description": lines}
     });
     let (prompt, schema) = observation_request(&serde_json::from_value(step).expect("a valid event"));
     (SYSTEM_PROMPT, prompt, schema)
@@ -676,6 +677,9 @@ pub(crate) fn check_base_url(
     Ok(())
 }
 
+/// Small models sometimes never stop. Nothing that is asked of them is longer than this.
+pub const MAX_ANSWER_TOKENS: u32 = 1500;
+
 /// Builds the request body, including how each provider spells the reasoning effort.
 fn provider_body(cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Value {
     let effort = effort(cfg);
@@ -702,6 +706,9 @@ fn provider_body(cfg: &MemoryConfig, prompt: &str, schema: &Value) -> Value {
             });
             if on || cfg.disable_thinking {
                 body["think"] = json!(on);
+            }
+            if !on {
+                body["options"]["num_predict"] = json!(MAX_ANSWER_TOKENS);
             }
             body
         }

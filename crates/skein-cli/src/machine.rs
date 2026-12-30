@@ -14,6 +14,7 @@ pub struct Machine {
 
 enum Graphics {
     /// Works with the memory of the computer, like in every Mac with an Apple processor.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     BuiltIn,
     Card(String, u64),
 }

@@ -24,6 +24,9 @@ pub(crate) fn is_instant(cfg: &MemoryConfig) -> bool {
     matches!(cfg.provider.as_str(), "deterministic" | "none")
 }
 
+/// As long as one message of an agent may be. The newest words stay.
+const MAX_SAID_CHARS: usize = 4000;
+
 fn costs_money(cfg: &MemoryConfig) -> bool {
     let free = match cfg.provider.as_str() {
         // Any other tool there uses up the plan of its owner.
@@ -47,6 +50,17 @@ impl HubState {
         tidy_event(&mut event);
         {
             let _no_rotation = self.dek_lock.read().unwrap();
+            if kind == "summary" {
+                // The new job takes the place of the one that still waits, so it also takes over what the agent said.
+                if let Some(mut waiting) = self.db.waiting_summary(project, &payload.session_id)? {
+                    self.open(project, [&mut waiting]);
+                    let earlier: Value = serde_json::from_str(&waiting).unwrap_or_default();
+                    let said = [&earlier, &event].map(|e| e["last_assistant_message"].as_str().unwrap_or_default().trim().to_string());
+                    let said = said.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
+                    let too_many = said.chars().count().saturating_sub(MAX_SAID_CHARS);
+                    event["last_assistant_message"] = json!(said.chars().skip(too_many).collect::<String>());
+                }
+            }
             let sealed = self.seal(project, &event.to_string())?;
             self.db.queue_memory_job(project, &payload.session_id, kind, &sealed)?;
         }
