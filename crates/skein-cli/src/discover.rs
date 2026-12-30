@@ -248,12 +248,24 @@ pub fn suggest_project_roots(home: Option<&Path>) -> Vec<PathBuf> {
     ];
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for rel in CANDIDATES {
-        let p = home.join(rel);
+    let mut consider = |p: PathBuf| {
         if p.is_dir() {
             let key = path_key(&p);
             if seen.insert(key) {
                 out.push(clean_path(&p));
+            }
+        }
+    };
+    for rel in CANDIDATES {
+        consider(home.join(rel));
+    }
+    // Windows 11 with OneDrive Known Folder Move redirects Documents under %OneDrive%.
+    #[cfg(windows)]
+    if let Some(onedrive) = std::env::var_os("OneDrive").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(onedrive);
+        if base.starts_with(home) {
+            for rel in ["Documents/GitHub", "Documents/Projects", "Documents/Code", "Projects"] {
+                consider(base.join(rel));
             }
         }
     }

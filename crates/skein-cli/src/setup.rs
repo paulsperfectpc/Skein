@@ -329,13 +329,28 @@ pub async fn run_runner_find(folder: Option<PathBuf>, json_out: bool) -> Result<
     Ok(())
 }
 
+/// Removes a single pair of matching surrounding quotes (e.g. from Windows Explorer "Copy as path"
+/// or drag-and-drop into a terminal).
+fn strip_matching_quotes(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')
+        {
+            return trimmed[1..trimmed.len() - 1].trim();
+        }
+    }
+    trimmed
+}
+
 /// Parses a `slug=path` entry passed to `skein runner add --entry ...`.
 pub fn parse_add_entry(raw: &str) -> Result<(String, PathBuf)> {
     let Some((left, right)) = raw.split_once('=') else {
         bail!("expected `project=path`, got `{raw}`");
     };
     let slug = sanitize_slug(left.trim());
-    let path_str = right.trim();
+    let path_str = strip_matching_quotes(right);
     if slug.is_empty() || path_str.is_empty() {
         bail!("expected `project=path`, got `{raw}`");
     }
@@ -532,7 +547,7 @@ fn choose_search_folder(home: Option<&Path>) -> Result<Option<PathBuf>> {
             println!("Please choose a number between 0 and {}, or type a folder path.", suggestions.len());
             continue;
         }
-        let expanded = expand_tilde(&raw);
+        let expanded = expand_tilde(strip_matching_quotes(&raw));
         if expanded.is_dir() {
             return Ok(Some(clean_path(&expanded)));
         }
@@ -1050,6 +1065,13 @@ mod tests {
         let (s2, p2) = parse_add_entry("api=/home/alex/code/api").unwrap();
         assert_eq!(s2, "api");
         assert_eq!(p2, PathBuf::from("/home/alex/code/api"));
+
+        // Windows Explorer "Copy as path" wraps paths in double quotes.
+        let (s3, p3) = parse_add_entry(r#"quoted="C:\Users\Alex\My Projects\demo""#).unwrap();
+        assert_eq!(s3, "quoted");
+        assert_eq!(p3, PathBuf::from(r"C:\Users\Alex\My Projects\demo"));
+        assert_eq!(strip_matching_quotes(r#" "C:\Users\Alex\Projects" "#), r"C:\Users\Alex\Projects");
+        assert_eq!(strip_matching_quotes(r"C:\Users\Alex\Projects"), r"C:\Users\Alex\Projects");
 
         assert!(parse_add_entry("no-equals-sign").is_err());
     }

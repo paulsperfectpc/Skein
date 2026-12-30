@@ -60,7 +60,7 @@
         Set-ItemProperty 'HKCU:\Environment' Path $new -Type ExpandString
         # Setting any variable this way tells open programs that the environment changed.
         [Environment]::SetEnvironmentVariable('SKEIN_PATH_REFRESH', $null, 'User')
-        Write-Host "Added $dir to your PATH. Terminals that are already open need a restart."
+        Write-Host "Added $dir to your PATH (other already-open terminals need a restart)."
     }
     if (($env:Path -split ';') -notcontains $dir) { $env:Path += ";$dir" }
 
@@ -72,6 +72,10 @@
         Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
     }
     Write-Host 'Start your own Hub: skein up'
-    Write-Host 'Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)'
-    Write-Host 'Then connect your AI tools: skein install'
+    if ((& "$dir\skein.exe" --help | Out-String) -match '(?m)^\s+setup\b') {
+        Write-Host 'Or connect to one: skein setup'
+    } else {
+        Write-Host 'Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)'
+        Write-Host 'Then connect your AI tools: skein install'
+    }
 }
