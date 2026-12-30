@@ -503,6 +503,8 @@ pub struct Restore {
     manifest: Option<Manifest>,
     keys: Option<HashMap<String, [u8; 32]>>,
     file: Option<(ScratchObject, usize, Vec<u8>)>,
+    /// How much room the files took so far.
+    stored: u64,
     seen: Totals,
     end: Option<Totals>,
 }
@@ -530,6 +532,7 @@ impl Restore {
             manifest: None,
             keys: None,
             file: None,
+            stored: 0,
             seen: Totals::default(),
             end: None,
         })
@@ -553,14 +556,15 @@ impl Restore {
                 MANIFEST => {
                     let manifest: Manifest = serde_json::from_slice(&data).context(NEWER)?;
                     ensure!(manifest.largest_file <= self.room.max_file, "ERR:BACKUP_NO_ROOM: {}", file_too_large(Some(manifest.largest_file), self.room.max_file));
-                    let room = manifest.settings.hub.scratch_max_bytes.unwrap_or(0).max(self.room.all_files);
+                    self.manifest = Some(manifest);
+                    let room = self.files_room();
+                    let manifest = self.manifest.as_ref().expect("just set");
                     ensure!(
                         manifest.file_bytes <= room,
                         "ERR:BACKUP_NO_ROOM: The files in this backup need {}, and this Hub has room for {}.",
                         crate::config::format_bytes_human(manifest.file_bytes),
                         crate::config::format_bytes_human(room)
                     );
-                    self.manifest = Some(manifest);
                 }
                 ROW => self.rows(&data)?,
                 FILE => {
@@ -662,6 +666,11 @@ impl Restore {
         Ok(())
     }
 
+    fn files_room(&self) -> u64 {
+        let wanted = self.manifest.as_ref().and_then(|m| m.settings.hub.scratch_max_bytes);
+        wanted.unwrap_or(0).max(self.room.all_files)
+    }
+
     /// Seals and stores the current file once all of it is there.
     fn close_file(&mut self, store: &mut impl FnMut(&ScratchObject, &[u8]) -> Result<()>) -> Result<()> {
         if self.file.as_ref().is_none_or(|(_, packed, buf)| buf.len() < ENC_BLOB_HEAD + packed) {
@@ -671,6 +680,9 @@ impl Restore {
         let key = self.key(&obj.project)?.unwrap_or_else(|| crate::crypto::derive_hub_file_key(&self.master_key));
         crate::crypto::seal_in_place(&key, &mut buf)?;
         obj.stored_bytes = buf.len() as u64;
+        self.stored += obj.stored_bytes;
+        let room = self.files_room();
+        ensure!(self.stored <= room, "ERR:BACKUP_NO_ROOM: The files in this backup need more than the {} this Hub has room for.", crate::config::format_bytes_human(room));
         store(&obj, &buf)?;
         self.db.upsert_scratch_meta(&obj)?;
         self.seen.files += 1;
@@ -678,11 +690,16 @@ impl Restore {
     }
 
     /// Closes the finished database. `backup_hash` is the new password of the emergency sign-in.
-    pub fn finish(mut self, backup_hash: &str) -> Result<(PathBuf, Manifest, Totals)> {
+    /// Memory settings that `known_address` refuses are not taken over: the notes follow fixed rules until the owner chose.
+    pub fn finish(mut self, backup_hash: &str, known_address: impl Fn(&MemoryConfig) -> bool) -> Result<(PathBuf, Manifest, Totals)> {
         ensure!(self.end.is_some(), "ERR:BACKUP_DAMAGED: This backup is not complete.");
         let _ = self.key("")?; // also when no row needed them
         ensure!(self.db.has_owner_user()?, "ERR:BACKUP_DAMAGED: Nobody in this backup owns the Hub.");
-        let settings = &self.manifest.as_ref().expect("comes first").settings;
+        let settings = &mut self.manifest.as_mut().expect("comes first").settings;
+        if settings.memory.as_ref().is_some_and(|m| !known_address(m)) {
+            settings.memory = Some(MemoryConfig { provider: "deterministic".into(), ..Default::default() });
+            settings.hub.choose_memory = true;
+        }
         self.db.ignore_settings_files()?;
         self.db.update_saved_settings(|s| *s = settings.hub.clone())?;
         if let Some(memory) = &settings.memory {
@@ -876,7 +893,7 @@ mod tests {
                 Ok(())
             })?;
         }
-        let (path, ..) = restore.finish("NEW-BACKUP-HASH")?;
+        let (path, ..) = restore.finish("NEW-BACKUP-HASH", |_| true)?;
         Ok((SkeinDb::open_encrypted(&path, &NEW)?, stored))
     }
 
@@ -1031,7 +1048,7 @@ mod tests {
         let mut restore = Restore::new(PASSWORD, &home.join("restore.sqlite3"), &NEW, FILES).unwrap();
         restore.feed(&write(&old), |_, _| Ok(())).unwrap();
         assert!(!hub.has_owner_user().unwrap(), "nothing changes before the end");
-        let (path, _, totals) = restore.finish("hash").unwrap();
+        let (path, _, totals) = restore.finish("hash", |_| true).unwrap();
         assert_eq!(totals.files, 2);
         hub.replace_with(&path, &NEW).unwrap();
         assert!(hub.has_owner_user().unwrap());
@@ -1247,5 +1264,50 @@ mod tests {
         assert_eq!(s, 1);
         assert!(!db.is_project_deleted("revive-cm").unwrap());
         assert!(db.project_exists("revive-cm").unwrap());
+    }
+
+    /// The start of a backup says how much room its files need. What follows has to fit as well.
+    #[test]
+    fn a_restore_takes_no_more_files_than_it_announced() {
+        let room = Room { max_file: 1_000_000, all_files: 1_000_000 };
+        let (mut sealer, mut file) = Sealer::new("a long password").unwrap();
+        // Announced: no files at all.
+        file.extend(sealer.manifest(&Manifest::default()).unwrap());
+        let packed = vec![7u8; 200_000];
+        let mut totals = Totals::default();
+        for n in 0..20 {
+            let object = ScratchObject {
+                handle: format!("#o{n:08x}"),
+                project: "p".into(),
+                filename: "a".into(),
+                sha256: String::new(),
+                raw_bytes: 1,
+                stored_bytes: 1,
+                task_id: None,
+                uploader: String::new(),
+                kind: "file".into(),
+                pinned: false,
+                ttl_secs: 0,
+                expires_at_epoch: 0,
+                created_at: String::new(),
+            };
+            file.extend(sealer.file(&object, packed.len()).unwrap());
+            file.extend(sealer.file_data(&packed).unwrap());
+            totals.files += 1;
+        }
+        file.extend(sealer.end(&totals).unwrap());
+
+        let dir = TestDir::made("room");
+        let mut restore = Restore::new("a long password", &dir.join("new.sqlite3"), &[2; 32], room).unwrap();
+        let mut stored = 0usize;
+        let taken = restore.feed(&file, |_, sealed| {
+            stored += sealed.len();
+            Ok(())
+        });
+        assert!(
+            taken.is_err(),
+            "the backup announced 0 bytes of files, the Hub has room for {} bytes, and the restore stored {stored} bytes",
+            room.all_files
+        );
     }
 }

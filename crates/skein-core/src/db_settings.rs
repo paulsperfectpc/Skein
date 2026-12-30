@@ -76,12 +76,14 @@ impl SkeinDb {
         self.set_setting(HUB, Some(&saved))
     }
 
+    /// Without `api_key_env`: which variable holds a key is for the config file of this machine to say. Settings can
+    /// come from the backup of another Hub.
     pub fn memory_config(&self) -> Option<MemoryConfig> {
-        self.setting(MEMORY)
+        self.setting::<MemoryConfig>(MEMORY).map(|cfg| MemoryConfig { api_key_env: None, ..cfg })
     }
 
     pub fn save_memory_config(&self, cfg: &MemoryConfig) -> Result<()> {
-        self.set_setting(MEMORY, Some(cfg))
+        self.set_setting(MEMORY, Some(&MemoryConfig { api_key_env: None, ..cfg.clone() }))
     }
 
     /// The access rules. The public address can also come from `SKEIN_PUBLIC_URL`.

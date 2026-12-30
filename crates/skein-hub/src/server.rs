@@ -98,7 +98,7 @@ impl HubState {
         let db = Arc::new(db);
         let access_policy = db.access_policy();
         if let Some(saved) = db.memory_config() {
-            cfg.memory = saved;
+            cfg.memory = skein_core::config::MemoryConfig { api_key_env: cfg.memory.api_key_env.take(), ..saved };
         }
         let saved = db.saved_settings();
         if let Some(idle_h) = saved.conversation_idle_hours {

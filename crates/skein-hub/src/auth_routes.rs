@@ -2402,7 +2402,9 @@ async fn connect_computer(
             "nats_token": nats_token,
             "hub_url": hub_url,
             "owner_name": owner_name,
-            "is_member": is_member
+            "is_member": is_member,
+            // What a wake calls this person, so that the computer knows whose words may change its files.
+            "owner_key": if is_member { format!("user:{owner_user_id}") } else { "host".to_string() }
         })),
     ))
 }

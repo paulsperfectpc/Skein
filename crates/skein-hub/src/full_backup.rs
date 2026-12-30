@@ -408,7 +408,7 @@ async fn finish_now(state: Arc<HubState>, headers: HeaderMap, caller: CallerInfo
 /// The files first, the database last: until it is there, the Hub is as empty as before.
 fn put_in_place(state: &HubState, mut job: Job, backup_password: &str, recovery_key: &str) -> Result<(Manifest, Totals)> {
     let restore = job.restore.take().context("this restore is over")?;
-    let (database, manifest, totals) = restore.finish(&hash_password(backup_password)?)?;
+    let (database, manifest, totals) = restore.finish(&hash_password(backup_password)?, crate::byom::is_known_address)?;
     for file in std::fs::read_dir(&job.files)? {
         let file = file?;
         std::fs::rename(file.path(), state.scratch_dir.join(file.file_name()))?;
@@ -422,7 +422,7 @@ fn put_in_place(state: &HubState, mut job: Job, backup_password: &str, recovery_
 fn use_settings(state: &HubState, settings: &Settings) {
     let mut cfg = state.config.write().unwrap();
     if let Some(memory) = &settings.memory {
-        cfg.memory = memory.clone();
+        cfg.memory = skein_core::config::MemoryConfig { api_key_env: cfg.memory.api_key_env.take(), ..memory.clone() };
     }
     if let Some(wire) = &settings.hub.wire {
         cfg.wire = wire.clone();

@@ -1473,7 +1473,7 @@ pub struct WakeRequest {
     pub fork_session: bool,
     #[serde(default)]
     pub conversation_id: String,
-    #[serde(default = "default_owner_host")]
+    #[serde(default)]
     pub owner_key: String,
     #[serde(default)]
     pub handoff_context: String,

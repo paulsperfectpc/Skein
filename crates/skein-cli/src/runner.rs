@@ -391,6 +391,10 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
         "Agents you wake in `{project}` can {} files in {dir}. Counts from the next message.",
         if off { "read, but not change," } else { "now change" }
     );
+    let client = skein_core::config::ClientConfig::load_or_default();
+    if !off && client.belongs_to().is_none() {
+        println!("This Hub does not know yet that this computer is yours. Get a new code under Settings, Computers and run `skein login` once more.");
+    }
     Ok(())
 }
 
@@ -1072,10 +1076,15 @@ impl RunnerRuntime {
         }
     }
 
+    /// Whether the person this computer belongs to asked. On a guest's computer that is the guest, not the Hub's owner.
+    fn asked_here(&self, key: &ConvKey) -> bool {
+        self.client.cfg.belongs_to() == Some(key.owner_key.as_str())
+    }
+
     /// Read from disk for every message, so `allow-edits --off` also counts for a program that is already open.
-    /// Guests can never make an agent change files on this computer.
+    /// Nobody else can ever make an agent change files on this computer.
     fn can_edit(&self, key: &ConvKey) -> bool {
-        key.owner_key == "host"
+        self.asked_here(key)
             && load_runner_config(&self.config_path)
                 .is_ok_and(|c| c.projects.get(&key.project).is_some_and(|p| p.can_edit))
     }
@@ -1267,6 +1276,13 @@ fn edit_args(agent_family: &str, can_edit: bool, project_dir: &Path) -> Vec<Stri
         _ => vec![],
     }
 }
+
+/// Somebody else's words start Claude with these as well. What the person at this computer once allowed for themselves
+/// in their own Claude settings does not count for others: commands, the web and their MCP servers are not there at all.
+const CLAUDE_FOR_OTHERS: [&str; 3] = ["--tools=Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"];
+
+/// Keys of the worker that no agent needs.
+const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
 
 fn claude_read_only_env(can_edit: bool) -> Vec<(&'static str, &'static str)> {
     if can_edit {
@@ -2071,6 +2087,12 @@ async fn spawn_warm_session(
             continue;
         }
         let mut cmd = tokio::process::Command::new(bin);
+        for name in NOT_FOR_AGENTS {
+            cmd.env_remove(name);
+        }
+        if agent_family == "claude" && !rt.asked_here(&key) {
+            cmd.args(CLAUDE_FOR_OTHERS);
+        }
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -2546,6 +2568,12 @@ async fn run_oneshot_turn(
             continue;
         }
         let mut cmd = tokio::process::Command::new(bin);
+        for name in NOT_FOR_AGENTS {
+            cmd.env_remove(name);
+        }
+        if agent_family == "claude" && !rt.asked_here(key) {
+            cmd.args(CLAUDE_FOR_OTHERS);
+        }
         // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
         // `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -3337,8 +3365,9 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
             } else {
                 build_agent_id(&agent_family, &computer)
             };
+            // Who does not say so is not the owner.
             let owner_key = if wake.owner_key.trim().is_empty() {
-                "host".to_string()
+                "nobody".to_string()
             } else {
                 wake.owner_key.clone()
             };
