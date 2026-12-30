@@ -115,7 +115,7 @@ form small { grid-column: 1 / -1; }
 const $ = (id) => document.getElementById(id);
 const APPS = {
   claude: ['Claude', '#e08a6b'], gemini: ['Gemini', '#5b8def'], codex: ['Codex', '#3fb58f'],
-  opencode: ['OpenCode', '#b48cf2'], cursor: ['Cursor', '#d6a84b'], windsurf: ['Windsurf', '#d77fb4'], vscode: ['VS Code', '#4aa8d8'],
+  opencode: ['OpenCode', '#b48cf2'], cursor: ['Grok Build', '#d6a84b'], windsurf: ['Windsurf', '#d77fb4'], vscode: ['VS Code', '#4aa8d8'],
 };
 let state = {}, agents = null, busy = '', asking = '';
 
@@ -196,7 +196,7 @@ function drawAgents(hub) {
   const rows = [...local, ...others];
   const silent = hub && agents && agents.error;
   if (silent) rows.push(el('li', {}, el('p', {}, 'Agents on other computers are missing, because the Hub did not answer.')));
-  if (!rows.length) rows.push(el('li', {}, el('p', {}, 'No agents are connected. Claude, Codex, Gemini, Cursor and VS Code show up here while they are connected to Skein.')));
+  if (!rows.length) rows.push(el('li', {}, el('p', {}, 'No agents are connected. Claude, Codex, Gemini, Grok Build and VS Code show up here while they are connected to Skein.')));
   $('agents').replaceChildren(...rows);
 }
 

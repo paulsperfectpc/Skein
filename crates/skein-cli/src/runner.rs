@@ -2003,6 +2003,7 @@ fn looks_like_resume_error(text: &str) -> bool {
         "unknown conversation",
         "unknown session",
         "invalid session",
+        "requires a valid session",
         "invalid conversation",
         "no rollout found",
         "rollout not found",
@@ -3971,6 +3972,11 @@ mod tests {
         assert_eq!(gsteps[0].text, "README.md");
         assert!(gsteps[0].done);
         assert!(!format!("{gsteps:?}").contains("grok_secret_000"));
+
+        // Claude Code 2.1.358, resumed with an id it did not make itself
+        assert!(looks_like_resume_error(
+            "--resume requires a valid session ID or session title when used with --print"
+        ));
 
         // Codex resume error detection
         assert!(looks_like_resume_error(
