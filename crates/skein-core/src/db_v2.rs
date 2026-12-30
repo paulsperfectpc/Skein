@@ -1414,7 +1414,11 @@ impl SkeinDb {
         let mut stmt = conn.prepare(
             "SELECT runner_id, name, os, device_fp, projects_json, agents_json,
                     transport, status, last_heartbeat, created_at, wake_key_enc
-             FROM wake_runners ORDER BY last_heartbeat DESC",
+             FROM wake_runners r
+             -- For an agent on any computer the owner's own come first.
+             ORDER BY EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id = d.owner_user_id
+                             WHERE d.device_fp = r.device_fp AND d.device_fp != '' AND u.role = 'member'),
+                      last_heartbeat DESC",
         )?;
         let cutoff = Utc::now() - Duration::seconds(75);
         let rows = stmt.query_map([], |r| {
@@ -1496,6 +1500,10 @@ impl SkeinDb {
         owner_key: &str,
         handoff_context: &str,
     ) -> Result<WakeRequest> {
+        let req = &CreateWakeRequest {
+            resume_session_id: crate::security::session_id_for_command(&req.resume_session_id).to_string(),
+            ..req.clone()
+        };
         let _ = self.ensure_project(project, None, WireTier::T1, "")?;
         let now = Utc::now().to_rfc3339();
         let id = format!("wk_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -1526,7 +1534,7 @@ impl SkeinDb {
                     matched_runner_id,
                     req.requested_by,
                     req.prompt,
-                    crate::security::session_id_for_command(&req.resume_session_id),
+                    req.resume_session_id,
                     if req.fork_session { 1 } else { 0 },
                     conversation_id,
                     owner,
@@ -1583,6 +1591,43 @@ impl SkeinDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
+    /// Whether this worker may take the wake, now that it says it did.
+    pub fn may_take_wake(&self, project: &str, wake_id: &str, runner_id: &str) -> Result<bool> {
+        let Some(wake) = self.get_wake_request(project, wake_id)? else {
+            return Ok(true); // The caller says that there is no such wake.
+        };
+        let Some(runner) = self.list_wake_runners(Some(project))?.into_iter().find(|r| r.runner_id == runner_id) else {
+            return Ok(false);
+        };
+        let member = member_of_device(&self.conn.lock().unwrap(), &runner.device_fp)?;
+        Ok(is_wake_for(&wake, &runner, member.as_ref()))
+    }
+
+    /// For whom else than the owner this agent is working right now.
+    pub fn working_for(&self, project: &str, agent_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT owner_key FROM wake_requests
+                 WHERE project = ?1 AND LOWER(target_agent_id) = LOWER(?2) AND status = 'running' AND owner_key != 'host' LIMIT 1",
+                params![project, agent_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Notes which session belongs to an open conversation as soon as it starts.
+    pub fn set_conversation_session(&self, project: &str, agent_id: &str, owner_key: &str, session_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE agent_conversations SET tool_session_id = ?4
+             WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND owner_key = ?3 AND state != 'ended'",
+            params![project, agent_id, owner_key, session_id],
+        )?;
+        Ok(())
+    }
+
     pub fn pending_wakes_for_runner(&self, runner: &WakeRunner) -> Result<Vec<WakeRequest>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1594,15 +1639,7 @@ impl SkeinDb {
                AND (runner_id = '' OR runner_id = ?1)
              ORDER BY created_at ASC",
         )?;
-        // What others wrote before a member connected this computer was not meant for it.
-        let member: Option<(String, String)> = conn
-            .query_row(
-                "SELECT 'user:' || u.id, d.created_at FROM devices d JOIN users u ON u.id = d.owner_user_id
-                 WHERE d.device_fp = ?1 AND d.device_fp != '' AND d.status = 'approved' AND u.role = 'member'",
-                params![runner.device_fp],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
+        let member = member_of_device(&conn, &runner.device_fp)?;
         let rows = stmt.query_map(params![runner.runner_id], row_to_wake)?;
         let mut matched = Vec::new();
         let mut seen_conv_keys: HashSet<(String, String, String)> = HashSet::new();
@@ -1614,9 +1651,7 @@ impl SkeinDb {
             if !proj_ok {
                 continue;
             }
-            if member.as_ref().is_some_and(|(owner, since)| {
-                w.runner_id.is_empty() && w.owner_key != *owner && w.created_at < *since
-            }) {
+            if !is_wake_for(&w, runner, member.as_ref()) {
                 continue;
             }
             // Rule 4: One writer at a time per (project, agent, owner). If this conversation
@@ -1734,7 +1769,8 @@ impl SkeinDb {
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
 
-    /// Finds the most recent session ID for `(project, agent_id)` (falling back to runtime if legacy sessions lack `agent_id`).
+    /// Finds the owner's most recent session ID for `(project, agent_id)` (falling back to runtime if legacy sessions lack `agent_id`).
+    /// What an agent did for somebody else is not the owner's session.
     pub fn latest_session_id_for_agent(
         &self,
         project: &str,
@@ -1747,6 +1783,7 @@ impl SkeinDb {
                 .query_row(
                     "SELECT last_session_id FROM agent_last_seen
                      WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2) AND last_session_id != ''
+                       AND last_session_id NOT IN (SELECT tool_session_id FROM agent_conversations WHERE owner_key != 'host')
                      ORDER BY last_seen_epoch DESC LIMIT 1",
                     params![project, agent_id],
                     |r| r.get::<_, String>(0),
@@ -1759,6 +1796,7 @@ impl SkeinDb {
                 .query_row(
                     "SELECT content_session_id FROM sessions
                      WHERE project = ?1 AND LOWER(agent_id) = LOWER(?2)
+                       AND content_session_id NOT IN (SELECT tool_session_id FROM agent_conversations WHERE owner_key != 'host')
                      ORDER BY started_at_epoch DESC LIMIT 1",
                     params![project, agent_id],
                     |r| r.get::<_, String>(0),
@@ -1889,6 +1927,19 @@ impl SkeinDb {
             })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn delivery_agent(&self, project: &str, delivery_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT agent_id FROM message_deliveries WHERE project = ?1 AND id = ?2",
+                params![project, delivery_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn ack_delivery(&self, project: &str, delivery_id: &str) -> Result<bool> {
@@ -2224,7 +2275,6 @@ impl SkeinDb {
         Ok((created, true, prev_end_reason))
     }
 
-    #[allow(clippy::too_many_arguments)]
     /// Whether this conversation runs on that worker.
     pub fn runner_has_conversation(&self, project: &str, conversation_id: &str, runner_id: &str) -> Result<bool> {
         Ok(self.conn.lock().unwrap().query_row(
@@ -2235,6 +2285,7 @@ impl SkeinDb {
         )?)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_conversation_state(
         &self,
         project: &str,
@@ -3665,6 +3716,31 @@ fn row_to_skill(r: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectSkill> {
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
     })
+}
+
+/// `user:<id>` and since when, if the computer belongs to a member.
+fn member_of_device(conn: &rusqlite::Connection, device_fp: &str) -> Result<Option<(String, String)>> {
+    Ok(conn
+        .query_row(
+            "SELECT 'user:' || u.id, d.created_at FROM devices d JOIN users u ON u.id = d.owner_user_id
+             WHERE d.device_fp = ?1 AND d.device_fp != '' AND d.status = 'approved' AND u.role = 'member'",
+            params![device_fp],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// A wake that waits for a computer is for the one it names. A member's computer also takes no other person's
+/// wake that names none, nor one from before it was connected.
+fn is_wake_for(w: &WakeRequest, runner: &WakeRunner, member: Option<&(String, String)>) -> bool {
+    if !w.runner_id.is_empty() {
+        return w.runner_id == runner.runner_id;
+    }
+    let named = crate::skills::parse_agent_id(&w.target_agent_id).map(|(_, computer)| computer);
+    if named.as_ref().is_some_and(|c| *c != runner.computer()) {
+        return false;
+    }
+    member.is_none_or(|(owner, since)| w.owner_key == *owner || (named.is_some() && w.created_at >= *since))
 }
 
 fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {

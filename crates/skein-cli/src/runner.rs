@@ -2077,6 +2077,7 @@ async fn spawn_warm_session(
             .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_ASKED_BY", &key.owner_key)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&cand.args)
             .stdin(Stdio::piped())
@@ -2551,6 +2552,7 @@ async fn run_oneshot_turn(
             .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_ASKED_BY", &key.owner_key)
             .env("SKEIN_PROJECT", &wake.project)
             .args(&cand.args)
             .stdin(if cand.stdin_prompt.is_some() {
@@ -3368,7 +3370,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
                     &serde_json::to_value(UpdateWakeStatusRequest {
                         runner_id: rt.cfg.runner_id.clone(),
                         status: "running".to_string(),
-                        result_note: format!("Spawning {agent_family} in {}", dir.display()),
+                        result_note: format!("Starting {agent_family}"),
                         stdout_reply: None,
                         tool_session_id: None,
                         conversation_state: Some("working".to_string()),

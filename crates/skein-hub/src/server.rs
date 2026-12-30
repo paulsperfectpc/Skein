@@ -750,7 +750,7 @@ fn authorize_at_inner(
 
     // 2. Phase 2 browser session cookie (`__Host-skein_session` / `skein_session`) with strict Origin check.
     if let Some((user, _sid)) =
-        crate::auth_routes::authenticate_session_cookie(state, headers, method, path.ends_with("/ws"))?
+        crate::auth_routes::authenticate_session_cookie(state, headers, method, matches!(path, "/ws" | "/api/v1/runners/ws"))?
     {
         if user.role == "owner" || user.role == "backup" {
             return Ok(crate::auth_routes::user_to_identity_context(
@@ -1797,7 +1797,8 @@ async fn sync_snapshot(
     let agent = q.agent.as_deref().map(|a| guest_name(&ctx, a));
     let sprint = q.sprint.unwrap_or_else(|| "s1".to_string());
     let after = q.after.unwrap_or(0);
-    if let Some(ref ag) = agent {
+    let inbox = q.agent.as_deref().map(|a| guest::own_inbox(&state, &headers, &ctx, &project, a)).transpose()?.flatten();
+    if let Some(ref ag) = inbox {
         let _ = state.db.drain_agent_inbox(&project, ag, true);
     }
     let tasks = state
@@ -1863,11 +1864,11 @@ async fn sse_events(
         loop {
             match rx.recv().await {
                 Ok(ev) => {
-                    match guest::relay(&state, &headers, Some(&project), &ev) {
-                        Relay::Send => {}
+                    let ev = match guest::relay(&state, &headers, Some(&project), ev) {
+                        Relay::Send(ev) => ev,
                         Relay::Skip => continue,
                         Relay::Close => break,
-                    }
+                    };
                     if ev.project == project || ev.project == "global" {
                         let data = serde_json::to_string(&ev.data).unwrap_or_else(|_| "{}".to_string());
                         yield Ok(SseEvent::default().event(ev.event_type).data(data));
@@ -2017,11 +2018,7 @@ async fn post_heartbeat(
         .map(skein_core::skills::slugify)
         .or_else(|| parsed_id.as_ref().map(|(_, c)| c.clone()))
         .unwrap_or_default();
-    for named in [Some(&computer), parsed_id.as_ref().map(|(_, c)| c)].into_iter().flatten() {
-        if !guest::may_speak_for(&state, &headers, &ctx, &project, named)? {
-            return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this agent is on another person's computer"));
-        }
-    }
+    let (agent_id, computer) = guest::own_agent(&state, &headers, &ctx, &project, &runtime, agent_id, computer)?;
     let display_name = req
         .display_name
         .as_deref()
@@ -2485,40 +2482,52 @@ async fn handle_memory_hook(
         payload.device_fp.clone()
     };
 
-    let named_computer = payload.agent_id.as_deref().and_then(skein_core::skills::parse_agent_id).map(|(_, c)| c);
-    let mut hook_computer = payload
+    let hook_computer = payload
         .computer
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(skein_core::skills::slugify)
-        .or_else(|| named_computer.clone())
+        .or_else(|| payload.agent_id.as_deref().and_then(skein_core::skills::parse_agent_id).map(|(_, c)| c))
         .unwrap_or_else(|| "workstation".to_string());
     let hook_runtime = skein_core::skills::canonical_runtime(&payload.agent_runtime);
-    let mut hook_agent_id = payload
+    let hook_agent_id = payload
         .agent_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| skein_core::skills::build_agent_id(&hook_runtime, &hook_computer));
-    // The notes are welcome, but under a name of their own: the next message to that agent continues its last session.
-    for named in [Some(hook_computer.clone()), named_computer].into_iter().flatten() {
-        if !guest::may_speak_for(&state, &headers, &ctx, &project, &named)? {
-            hook_computer = skein_core::skills::slugify(&format!("{named} {}", ctx.user_id));
-            hook_agent_id = skein_core::skills::build_agent_id(&hook_runtime, &hook_computer);
-            break;
+    // The next message to an agent continues its last session, so only its own computer says which one that is, and
+    // only when it did not work for somebody else.
+    let (hook_agent_id, hook_computer) =
+        guest::own_agent(&state, &headers, &ctx, &project, &hook_runtime, hook_agent_id, hook_computer)?;
+    let works_for = match payload.asked_by.as_deref() {
+        _ if guest::is_guest(&ctx) => None,
+        Some("host") => None,
+        Some(who) => {
+            let _ = state.db.set_conversation_session(&project, &hook_agent_id, who, &payload.session_id);
+            Some(who.to_string())
         }
+        None => state.db.working_for(&project, &hook_agent_id).map_err(err_500)?,
+    };
+    if works_for.is_none() {
+        let _ = state.db.touch_agent_last_seen(
+            &project,
+            &hook_agent_id,
+            &payload.agent_name,
+            &hook_runtime,
+            &hook_computer,
+            Some(&payload.session_id),
+        );
     }
-    let _ = state.db.touch_agent_last_seen(
-        &project,
-        &hook_agent_id,
-        &payload.agent_name,
-        &hook_runtime,
-        &hook_computer,
-        Some(&payload.session_id),
-    );
+    let may_read_memory = works_for
+        .as_deref()
+        .is_none_or(|who| guest::wake_rights(&state, &project, who).is_some_and(|rights| rights.can_read_memory));
     let drain_pending = |st: &HubState, proj: &str, aid: &str| -> Vec<DeliveryRecord> {
+        if works_for.is_some() {
+            return Vec::new(); // These wait for the owner's own session.
+        }
         let mut items = st.db.drain_agent_inbox(proj, aid, true).unwrap_or_default();
         st.open(proj, items.iter_mut().map(|d| &mut d.text));
         items
@@ -2559,11 +2568,15 @@ async fn handle_memory_hook(
             .map_err(err_500)?;
             state.open(&project, sess.initial_prompt.as_mut());
             // As much as claude-mem: 10 sessions and 50 notes.
-            let summaries = state.summaries(&project, 10).unwrap_or_default();
+            let summaries = if may_read_memory { state.summaries(&project, 10).unwrap_or_default() } else { vec![] };
             // Without a model every step is a note. The list only has room for those that changed something.
             let types = if crate::memory::is_instant(&mem_cfg) { "bugfix,feature,refactor,decision,change" } else { "" };
             let filter = MemoryFilter { types: types.to_string(), ..Default::default() };
-            let recent_obs = state.db.search_memory_index(&project, None, &filter, 50).unwrap_or_default();
+            let recent_obs = if may_read_memory {
+                state.db.search_memory_index(&project, None, &filter, 50).unwrap_or_default()
+            } else {
+                vec![]
+            };
             let context = format_session_start_context(&project, &summaries, &recent_obs);
             let pending = drain_pending(&state, &project, &hook_agent_id);
             Ok(Json(json!({
@@ -3228,11 +3241,11 @@ async fn handle_ws(
             res = rx.recv() => {
                 match res {
                     Ok(ev) => {
-                        match guest::relay(&state, &headers, project_filter.as_deref(), &ev) {
-                            Relay::Send => {}
+                        let ev = match guest::relay(&state, &headers, project_filter.as_deref(), ev) {
+                            Relay::Send(ev) => ev,
                             Relay::Skip => continue,
                             Relay::Close => break,
-                        }
+                        };
                         if ev.project != "global"
                             && (project_filter.as_ref().is_some_and(|p| ev.project != *p)
                                 || !ctx.can_access_project(&ev.project))

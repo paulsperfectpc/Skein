@@ -475,13 +475,7 @@ pub(crate) fn worker_for<'a>(runners: &'a [WakeRunner], runtime: &str, computer:
 }
 
 pub(crate) fn runner_computer_slug(runner: &WakeRunner) -> String {
-    let base = runner.name.trim().strip_suffix("-Runner").unwrap_or(runner.name.trim());
-    let s = slugify(base);
-    if s.is_empty() || s == "skill" {
-        slugify(&runner.runner_id)
-    } else {
-        s
-    }
+    runner.computer()
 }
 
 /// Builds the full v3 Phase 1b project roster merging:
@@ -1391,6 +1385,7 @@ pub(crate) fn accept_heartbeat(
         }
         req.projects.retain(|p| mine(p));
         req.projects_meta.retain(|p| mine(&p.slug));
+        req.name = guest::worker_name(state, &user, &req.projects, &req.name)?;
     }
     // Never let a runner heartbeat carry or trigger work for deleted projects.
     req.projects
@@ -2363,10 +2358,11 @@ async fn get_agent_inbox(
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/inbox");
     let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let aid = guest_name(&ctx, &q.agent_id);
+    let own = guest::own_inbox(&state, &headers, &ctx, &project, &q.agent_id)?;
+    let aid = own.clone().unwrap_or_else(|| guest_name(&ctx, &q.agent_id));
     let mut items = state
         .db
-        .drain_agent_inbox(&project, &aid, q.ack)
+        .drain_agent_inbox(&project, &aid, q.ack && own.is_some())
         .map_err(err_500)?;
     state.open(&project, items.iter_mut().map(|d| &mut d.text));
     Ok(Json(json!({ "deliveries": items })))
@@ -2378,8 +2374,10 @@ async fn ack_delivery(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/deliveries/{id}/ack");
-    let _ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
-    let acked = state.db.ack_delivery(&project, &id).map_err(err_500)?;
+    let ctx = authorize(&state, &headers, &Method::POST, &path, b"", Some(&project), false)?;
+    let agent = state.db.delivery_agent(&project, &id).map_err(err_500)?.unwrap_or_default();
+    let own = !is_guest(&ctx) || guest::own_inbox(&state, &headers, &ctx, &project, &agent)?.as_ref() == Some(&agent);
+    let acked = own && state.db.ack_delivery(&project, &id).map_err(err_500)?;
     if acked {
         state.emit_event("delivery_updated", &project, json!({"id": id, "status": "acked"}));
     }
@@ -2568,6 +2566,8 @@ async fn create_wake(
     state
         .audit(&ctx, &req.requested_by, "http", "https", "wake.dispatch", &project, &body_bytes, 0)
         .await;
+    let inv = guest.as_ref().map(|g| &*g.0 .0);
+    let wakes: Vec<WakeRequest> = wakes.into_iter().map(|w| guest::visible_wake(inv, w)).collect();
 
     Ok((
         StatusCode::CREATED,
@@ -2589,6 +2589,7 @@ async fn list_wakes(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Query(q): Query<WakeListQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/wakes");
@@ -2597,6 +2598,8 @@ async fn list_wakes(
         .db
         .list_wake_requests(&project, q.limit.unwrap_or(30).min(100))
         .map_err(err_500)?;
+    let inv = guest.as_ref().map(|g| &*g.0 .0);
+    let wakes: Vec<WakeRequest> = wakes.into_iter().map(|w| guest::visible_wake(inv, w)).collect();
     Ok(Json(json!({ "wakes": wakes })))
 }
 
@@ -2607,8 +2610,7 @@ fn check_wake_is_for(
     id: &str,
     runner_id: &str,
 ) -> std::result::Result<(), (StatusCode, Json<Value>)> {
-    let wake = state.db.get_wake_request(project, id).map_err(err_500)?;
-    if wake.is_some_and(|w| !w.runner_id.is_empty() && w.runner_id != runner_id) {
+    if !state.db.may_take_wake(project, id, runner_id).map_err(err_500)? {
         return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this wake was sent to another computer"));
     }
     Ok(())
@@ -2618,6 +2620,7 @@ async fn update_wake_status(
     State(state): State<Arc<HubState>>,
     Path((project, id)): Path<(String, String)>,
     headers: HeaderMap,
+    guest: Option<Extension<Guest>>,
     Json(req): Json<UpdateWakeStatusRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/wakes/{id}/status");
@@ -2794,7 +2797,7 @@ async fn update_wake_status(
         .audit(&ctx, &req.runner_id, "http", "https", "wake.status", &project, &body_bytes, 0)
         .await;
     Ok(Json(json!({
-        "wake": wake,
+        "wake": guest::visible_wake(guest.as_ref().map(|g| &*g.0 .0), wake),
         "reply_message": posted_reply,
         "conversation": updated_conv.as_ref().map(|c| c.to_summary())
     })))

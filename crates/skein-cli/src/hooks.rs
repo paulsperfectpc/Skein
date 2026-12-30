@@ -181,6 +181,8 @@ pub async fn run_hook(
         "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
         "computer": computer,
         "device_fp": client.device_fp(),
+        // A worker from before 3.0.2 that is still running does not say it, then the Hub looks itself.
+        "asked_by": wake_env("SKEIN_ASKED_BY").or_else(|| wake_env("SKEIN_RUNNER_CHILD").is_none().then(|| "host".to_string())),
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,

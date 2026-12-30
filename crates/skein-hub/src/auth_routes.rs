@@ -2331,6 +2331,11 @@ async fn connect_computer(
             "this computer is already connected by someone else; they have to remove it first",
         ));
     }
+    let projects: Vec<String> = req.projects.iter().map(|p| p.slug.clone()).collect();
+    let name = &match owner.as_ref().filter(|_| is_member) {
+        Some(user) => crate::guest::worker_name(&state, user, &projects, name)?,
+        None => name.to_string(),
+    };
     let owner_name = owner.map_or_else(|| "Owner".to_string(), |u| u.name);
     let (computer_id, runner_id, api_key, wake_key) = state
         .db

@@ -522,6 +522,9 @@ pub struct HookEventPayload {
     pub computer: Option<String>,
     #[serde(default)]
     pub device_fp: String,
+    /// For whom a worker started this agent. `host` in the owner's own terminal, nothing from workers before 3.0.2.
+    #[serde(default)]
+    pub asked_by: Option<String>,
     #[serde(default)]
     pub prompt_text: Option<String>,
     /// What the agent said at the end of its turn. The reasons for a decision are often only here.
@@ -1410,6 +1413,16 @@ impl WakeRunner {
     /// version 2 checks in as well, but without its key nothing that is sent to it ever starts.
     pub fn can_wake(&self) -> bool {
         self.is_online && self.wake_key_enrolled
+    }
+
+    /// The computer in the ids of its agents: `studio` in `claude@studio`.
+    pub fn computer(&self) -> String {
+        let s = crate::skills::slugify(self.name.trim().trim_end_matches("-Runner"));
+        if s.is_empty() || s == "skill" {
+            crate::skills::slugify(&self.runner_id)
+        } else {
+            s
+        }
     }
 }
 

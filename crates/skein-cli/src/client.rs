@@ -151,6 +151,10 @@ impl SkeinClient {
                 map.insert(HeaderName::from_static("x-device-fp"), v);
             }
         }
+        // An agent that was started for somebody else gets no more from the Hub than that person.
+        if let Some(who) = wake_env("SKEIN_ASKED_BY").and_then(|w| HeaderValue::from_str(&w).ok()) {
+            map.insert(HeaderName::from_static("x-skein-for"), who);
+        }
         // The host's own key must never travel to a Hub we are only a guest on.
         if let Some(token) = self.invite() {
             if let Ok(v) = HeaderValue::from_str(token) {

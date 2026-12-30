@@ -171,6 +171,7 @@ pub(crate) async fn post_mcp(
             }
             let result = dispatch_hub_tool(
                 &state,
+                &headers,
                 &ctx,
                 guest.as_deref(),
                 &default_project,
@@ -462,6 +463,7 @@ pub fn tool_definitions() -> Value {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_hub_tool(
     state: &Arc<HubState>,
+    headers: &HeaderMap,
     ctx: &IdentityContext,
     guest: Option<&InviteRecord>,
     default_project: &str,
@@ -487,7 +489,9 @@ async fn dispatch_hub_tool(
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
-            let _ = state.db.drain_agent_inbox(&project, agent, true);
+            if let Ok(Some(own)) = guest::own_inbox(state, headers, ctx, &project, agent) {
+                let _ = state.db.drain_agent_inbox(&project, &own, true);
+            }
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
                 .message_index(&project, Some(&sprint), after, Some(agent), 50)?;
@@ -524,11 +528,9 @@ async fn dispatch_hub_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required argument `text`"))?;
             let sender = &guest_name(ctx, args.get("sender").and_then(|v| v.as_str()).unwrap_or(default_agent));
-            let (sender_type, breaker_key) = if is_guest(ctx) {
-                ("guest", ctx.user_id.as_str())
-            } else {
-                ("agent", sender.as_str())
-            };
+            // The agents on a member's computer are agents, but count together.
+            let sender_type = if is_guest(ctx) && ctx.device_id.is_none() { "guest" } else { "agent" };
+            let breaker_key = if is_guest(ctx) { ctx.user_id.as_str() } else { sender.as_str() };
             if sender_type == "agent" {
                 refuse_name_of_person(state, &project, sender).map_err(|(_, Json(e))| anyhow::anyhow!("{}: {}", e["code"].as_str().unwrap_or(""), e["error"].as_str().unwrap_or("")))?;
             }

@@ -2963,7 +2963,8 @@ impl SkeinDb {
             // A member's computer opens what its person may open, whatever its own row says.
             let member = self.member_by_api_key(api_key)?;
             let ctx = IdentityContext {
-                user_id: name,
+                // The person's id, not the computer's name: only so do the limits for invited people count here too.
+                user_id: member.as_ref().map_or(name, |u| format!("user:{}", u.id)),
                 device_id: Some(id),
                 device_fp: stored_fp,
                 key_fp: key_prefix,

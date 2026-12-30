@@ -171,22 +171,116 @@ async fn a_waiting_message_starts_nothing_once_the_right_is_gone() {
     assert!(inbox.contains("please start") && !inbox.contains("owner_key"), "it can still be read: {inbox}");
 }
 
+/// A name belongs to the computer that had it first, and the owner's always keep theirs.
 #[tokio::test]
-async fn a_member_speaks_only_for_their_own_computers() {
-    let w = world("who_asked_presence", 1).await;
-    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
-    let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
-    for who in [&laptop, &w.robin] {
-        assert_eq!(w.hello(who, "claude@studio", "studio").await, StatusCode::FORBIDDEN);
-        assert_eq!(w.hello(who, "claude@studio", "laptop").await, StatusCode::FORBIDDEN);
-        assert_eq!(w.hello(who, "claude@laptop", "studio").await, StatusCode::FORBIDDEN);
-        assert_eq!(w.hello(who, "claude@laptop", "laptop").await, StatusCode::OK);
-        assert_eq!(w.hello(who, "claude@tablet", "tablet").await, StatusCode::OK, "no worker there, nobody else's");
+async fn a_computer_with_a_taken_name_is_known_by_its_person_too() {
+    let w = world("who_asked_names", 1).await;
+    let (studio, studio_runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let (laptop, laptop_runner) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let known = |who: String| w.hub.state.db.list_wake_runners(Some("garden")).unwrap().into_iter().find(|r| r.runner_id == who).unwrap().computer();
+    let awake = || async {
+        let list = w.owner.get("/api/v1/projects/garden/agents").await.1;
+        list["agents"].as_array().unwrap().iter().filter(|a| a["state"] == "awake").map(|a| a["agent_id"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+
+    // Said to be on the owner's computer, it is not.
+    for (agent, computer) in [("claude@studio", "studio"), ("claude@studio", "laptop"), ("claude@laptop", "Studio")] {
+        assert_eq!(w.hello(&laptop, agent, computer).await, StatusCode::OK);
+        assert_eq!(awake().await, ["claude@studio-robin"], "{agent} {computer}");
     }
+    assert_eq!(w.hello(&laptop, "claude", "").await, StatusCode::OK);
+    assert_eq!(awake().await, ["claude@robin", "claude@studio-robin"], "nor on any computer");
+    assert_eq!(w.hello(&laptop, "claude@laptop", "laptop").await, StatusCode::OK);
     assert_eq!(w.hello(&studio, "claude@studio", "studio").await, StatusCode::OK);
-    // Two people whose computers have the same name both go on working.
-    let (twin, _) = w.computer(&w.robin, "Studio", "cccccccccc33").await;
+    assert_eq!(awake().await, ["claude@laptop", "claude@robin", "claude@studio", "claude@studio-robin"]);
+
+    // A worker that says it is called Studio does not get what is meant for the owner's.
+    let beat = json!({"runner_id": laptop_runner, "name": "Studio", "os": "macos", "device_fp": "bbbbbbbbbb22",
+        "projects": ["garden"], "agents": ["*"], "transport": "http", "status": "online"});
+    assert!(laptop.call("POST", "/api/v1/runners/heartbeat", beat).await.0.is_success());
+    assert_eq!((known(studio_runner.clone()), known(laptop_runner)), ("studio".into(), "studio-robin".into()));
+    let ask = json!({"target_agent": "claude@studio", "prompt": "Go on", "sprint": "s1", "requested_by": "Alex"});
+    assert_eq!(w.owner.call("POST", "/api/v1/projects/garden/wake", ask).await.1["wake"]["runner_id"], studio_runner);
+
+    // Honest people with the same name both go on working, each with their own messages.
+    let (twin, twin_runner) = w.computer(&w.robin, "Studio", "cccccccccc33").await;
+    assert_ne!(known(twin_runner), "studio");
     assert_eq!(w.hello(&twin, "claude@studio", "studio").await, StatusCode::OK);
+    let body = json!({"text": "for Robin's", "sprint": "s1", "targets": ["claude@studio-robin"]});
+    assert!(w.owner.call("POST", "/api/v1/projects/garden/send", body).await.0.is_success());
+    let inbox = twin.get("/api/v1/projects/garden/inbox?agent_id=claude@studio").await.1;
+    assert_eq!(inbox["deliveries"][0]["text"], "for Robin's", "{inbox}");
+}
+
+/// The owner's computer is off. What waits for it is not worked on by a friend's.
+#[tokio::test]
+async fn a_message_waits_for_the_computer_it_names() {
+    let w = world("who_asked_waiting", 1).await;
+    let (laptop, laptop_runner) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let ask = |agent: &str| json!({"target_agent": agent, "prompt": "Go on", "sprint": "s1", "requested_by": "Alex"});
+    let named = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("claude@studio")).await.1["wake"].clone();
+    let any = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("codex")).await.1["wake"].clone();
+    let beat = |runner: &str, name: &str, fp: &str| json!({"runner_id": runner, "name": name, "os": "macos", "device_fp": fp,
+        "projects": ["garden"], "agents": ["*"], "transport": "http", "status": "online"});
+    let given = laptop.call("POST", "/api/v1/runners/heartbeat", beat(&laptop_runner, "Laptop", "bbbbbbbbbb22")).await.1;
+    assert_eq!(given["pending_wakes"], json!([]), "neither the owner's for Studio nor the one for any computer");
+    for wake in [&named, &any] {
+        let path = format!("/api/v1/projects/garden/wakes/{}/status", wake["id"].as_str().unwrap());
+        let take = json!({"runner_id": laptop_runner, "status": "running", "result_note": ""});
+        assert_eq!(laptop.call("POST", &path, take).await.0, StatusCode::FORBIDDEN);
+    }
+    let (studio, runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let given = studio.call("POST", "/api/v1/runners/heartbeat", beat(&runner, "Studio", "aaaaaaaaaa11")).await.1;
+    let ids: Vec<_> = given["pending_wakes"].as_array().unwrap().iter().map(|f| f["wake"]["id"].clone()).collect();
+    assert_eq!(ids, [named["id"].clone(), any["id"].clone()]);
+}
+
+/// Robin's words start an agent on the owner's computer, with the owner's key. It stays Robin's conversation.
+#[tokio::test]
+async fn an_agent_that_works_for_a_friend_gets_what_the_friend_may_see() {
+    for says_for_whom in [true, false] {
+        let w = world("who_asked_works_for", 1).await;
+        let mut less = all_scopes();
+        less["can_read_memory"] = json!(false);
+        let body = json!({"projects": [{"slug": "garden", "scopes": less}]});
+        assert!(w.owner.call("PATCH", &format!("/api/v1/people/{}", w.robin_id), body).await.0.is_success());
+        let (studio, runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+        let hooks = "/api/v1/projects/garden/memory/hooks";
+        let hook = |session: &str, who: Value| json!({"session_id": session, "agent_id": "claude@studio", "agent_name": "Claude",
+            "agent_runtime": "claude-code", "computer": "studio", "asked_by": who, "prompt_text": "the secret plan", "tool_name": "Edit",
+            "tool_input": {"file_path": "plan.md"}, "files_modified": ["plan.md"]});
+        for event in ["session_start", "post_tool_use"] {
+            assert!(studio.call("POST", &format!("{hooks}/{event}"), hook("owners-session", json!("host"))).await.0.is_success());
+        }
+
+        let ask = |by: &str| json!({"target_agent": "claude@studio", "prompt": "Hello", "sprint": "s1", "requested_by": by});
+        let wake = w.robin.call("POST", "/api/v1/projects/garden/wake", ask("Robin")).await.1["wake"].clone();
+        let path = format!("/api/v1/projects/garden/wakes/{}/status", wake["id"].as_str().unwrap());
+        let status = |s: &str, session: Value| json!({"runner_id": runner, "status": s, "result_note": "", "tool_session_id": session});
+        assert!(studio.call("POST", &path, status("running", Value::Null)).await.0.is_success());
+        w.owner.call("POST", "/api/v1/projects/garden/send", json!({"text": "for the owner's agent", "sprint": "s1", "targets": ["claude@studio"]})).await;
+
+        let robin = format!("user:{}", w.robin_id);
+        let who = if says_for_whom { json!(robin) } else { Value::Null };
+        let start = studio.call("POST", &format!("{hooks}/session_start"), hook("robins-session", who)).await.1;
+        assert_eq!((&start["latest_summaries"], &start["recent_observations"], &start["pending_messages"]), (&json!([]), &json!([]), &json!([])));
+        assert!(!start["context"].to_string().contains("plan.md"), "{start}");
+        if !says_for_whom {
+            assert!(studio.call("POST", &path, status("completed", json!("robins-session"))).await.0.is_success());
+        }
+        let next = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("Alex")).await.1["wake"].clone();
+        assert_eq!((&next["owner_key"], &next["resume_session_id"]), (&json!("host"), &json!("owners-session")));
+
+        // The same key, asked by an agent that says for whom it works.
+        let search = "/api/v1/projects/garden/memory/search?q=plan";
+        assert_eq!(studio.get(search).await.0, StatusCode::OK);
+        let key = studio.header.1.clone();
+        let ask = |who: &str| Client::new().get(format!("{}{search}", w.base)).header("X-Skein-Key", &key).header("X-Skein-For", who).send();
+        for (who, status) in [(robin.as_str(), StatusCode::FORBIDDEN), ("user:nobody", StatusCode::FORBIDDEN), ("host", StatusCode::OK)] {
+            assert_eq!(ask(who).await.unwrap().status(), status, "{who}");
+        }
+        w.hub.server_task.abort();
+    }
 }
 
 /// The next message to an agent continues its last session. Only its own computer says which one that is.
@@ -214,9 +308,8 @@ async fn nobody_else_names_the_session_an_agent_continues() {
         let (status, r) = laptop.call("POST", start, foreign).await;
         assert!(status.is_success(), "the notes are kept: {r}");
         let named = r["session"]["agent_id"].as_str().unwrap();
-        assert!(named.starts_with("claude@studio-"), "{named}");
+        assert_eq!(named, "claude@studio-robin");
     }
-    assert_eq!(w.hello(&sam, "claude@studio", "studio").await, StatusCode::FORBIDDEN);
     assert_eq!(laptop.call("POST", start, hook("claude@laptop", "laptop", "robins-session")).await.1["session"]["agent_id"], "claude@laptop");
 
     let wake = |resume: &'static str| {
@@ -273,4 +366,141 @@ async fn only_the_hubs_own_page_opens_a_line_with_the_owners_cookie() {
         got.push((path, seen));
     }
     assert_eq!(got, [("/ws?project=garden", "refused".to_string()), ("/api/v1/runners/ws", "refused".to_string())]);
+}
+
+/// The memory a wake starts with and the session it goes on with are for the owner, and for the computer that runs it.
+#[tokio::test]
+async fn a_wake_shows_a_friend_neither_memory_nor_session() {
+    use futures::StreamExt;
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    const SESSION: &str = "5f0c1d7e-3b52-4c1a-9f7e-2a6d8c40b911";
+    let w = world("who_sees_wakes", 1).await;
+    let (studio, runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let start = json!({"session_id": SESSION, "agent_id": "claude@studio", "agent_name": "Claude", "agent_runtime": "claude", "computer": "studio"});
+    assert!(studio.call("POST", "/api/v1/projects/garden/memory/hooks/session-start", start).await.0.is_success());
+
+    let mut line = format!("{}/ws?project=garden", w.base.replace("http", "ws")).into_client_request().unwrap();
+    line.headers_mut().insert("cookie", w.robin.header.1.parse().unwrap());
+    line.headers_mut().insert("origin", w.base.parse().unwrap());
+    let (mut line, _) = tokio_tungstenite::connect_async(line).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    let ask = |prompt: &str| json!({"sprint": "s1", "target_agent": "claude@studio", "prompt": prompt, "requested_by": "Alex", "post_to_board": true});
+    let whole = |wake: &Value| {
+        assert_eq!(wake["resume_session_id"], SESSION, "{wake}");
+        assert!(wake["handoff_context"].as_str().unwrap().contains("the owner's own words"), "{wake}");
+    };
+    // The fields stay, so that older pages go on working.
+    let cut = |wake: &Value, prompt: &str| {
+        assert_eq!((&wake["resume_session_id"], &wake["handoff_context"]), (&json!(""), &json!("")), "{wake}");
+        assert_eq!(wake["prompt"], prompt);
+    };
+
+    let (status, asked) = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("the owner's own words")).await;
+    assert_eq!(status, StatusCode::CREATED, "{asked}");
+    whole(&asked["wake"]);
+    let id = asked["wake"]["id"].clone();
+    let live = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(Ok(message)) = line.next().await {
+            let Message::Text(text) = message else { continue };
+            let event: Value = serde_json::from_str(&text).unwrap();
+            if event["type"] == "wake_updated" && event["data"]["id"] == id {
+                return event["data"].clone();
+            }
+        }
+        panic!("the line ended");
+    });
+    cut(&live.await.expect("Robin may wake agents, so they hear of it"), "the owner's own words");
+
+    let (status, asked) = w.robin.call("POST", "/api/v1/projects/garden/wake", ask("the friend's own words")).await;
+    assert_eq!(status, StatusCode::CREATED, "{asked}");
+    cut(&asked["wake"], "the friend's own words");
+    cut(&asked["wakes"][0], "the friend's own words");
+    let own = asked["wake"]["id"].clone();
+
+    let list = |who: Value| move |id: &Value| who["wakes"].as_array().unwrap().iter().find(|x| x["id"] == *id).unwrap().clone();
+    let wakes = "/api/v1/projects/garden/wakes";
+    whole(&list(w.owner.get(wakes).await.1)(&id));
+    cut(&list(w.robin.get(wakes).await.1)(&id), "the owner's own words");
+
+    // Without the chat, only their own words.
+    let mut less = all_scopes();
+    less["can_read_board"] = json!(false);
+    let body = json!({"projects": [{"slug": "garden", "scopes": less}]});
+    assert!(w.owner.call("PATCH", &format!("/api/v1/people/{}", w.robin_id), body).await.0.is_success());
+    let seen = list(w.robin.get(wakes).await.1);
+    cut(&seen(&id), "");
+    cut(&seen(&own), "the friend's own words");
+
+    // The computer that runs it gets everything.
+    let beat = json!({"runner_id": runner, "name": "Studio", "os": "macos", "device_fp": "aaaaaaaaaa11",
+        "projects": ["garden"], "agents": ["claude"], "transport": "http", "status": "online"});
+    let waiting = studio.call("POST", "/api/v1/runners/heartbeat", beat).await.1;
+    let frame = waiting["pending_wakes"].as_array().unwrap().iter().find(|f| f["wake"]["id"] == id).expect("it is still waiting");
+    whole(&frame["wake"]);
+}
+
+/// Ticked off by somebody else, a message would never reach its agent, and nothing would start it.
+#[tokio::test]
+async fn looking_at_somebody_elses_messages_does_not_tick_them_off() {
+    let w = world("who_reads", 1).await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    assert_eq!(w.hello(&studio, "claude@studio", "studio").await, StatusCode::OK);
+    w.send(&w.owner, "for the studio").await;
+
+    let inbox = "/api/v1/projects/garden/inbox?agent_id=claude@studio";
+    let id = studio.get(&format!("{inbox}&ack=false")).await.1["deliveries"][0]["id"].as_str().unwrap().to_string();
+    for who in [&laptop, &w.robin] {
+        let (status, seen) = who.get(inbox).await;
+        assert_eq!(status, StatusCode::OK, "{seen}");
+        assert_eq!(seen["deliveries"], json!([]), "that name is not theirs");
+        assert!(who.get("/api/v1/projects/garden/sync?agent=claude@studio").await.0.is_success());
+        let (status, acked) = who.call("POST", &format!("/api/v1/projects/garden/deliveries/{id}/ack"), Value::Null).await;
+        assert_eq!((status, &acked["acked"]), (StatusCode::OK, &json!(false)));
+    }
+    let sync = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "board_sync", "arguments": {"agent": "claude@studio"}}});
+    let (status, answer) = laptop.call("POST", "/mcp?project=garden", sync).await;
+    assert_eq!((status, &answer["result"]["isError"]), (StatusCode::OK, &json!(false)), "{answer}");
+
+    let waits = studio.get(&format!("{inbox}&ack=false")).await.1;
+    assert_eq!(waits["deliveries"][0]["text"], "for the studio", "{waits}");
+    assert_eq!(w.wake_for("for the studio").await.expect("it still starts the owner's agent").owner_key, "host");
+
+    // Their own agent reads as before.
+    assert_eq!(w.hello(&laptop, "claude@laptop", "laptop").await, StatusCode::OK);
+    let body = json!({"text": "for the laptop", "sprint": "s1", "targets": ["claude@laptop"]});
+    assert!(w.owner.call("POST", "/api/v1/projects/garden/send", body).await.0.is_success());
+    let inbox = "/api/v1/projects/garden/inbox?agent_id=claude@laptop";
+    assert_eq!(laptop.get(inbox).await.1["deliveries"][0]["text"], "for the laptop");
+    assert_eq!(laptop.get(inbox).await.1["deliveries"], json!([]), "read once");
+}
+
+/// An agent on a friend's computer is the friend, not one of the owner's own.
+#[tokio::test]
+async fn a_friends_computer_has_the_limits_of_the_friend() {
+    let w = world("who_asked_limits", 1).await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let start = json!({"session_id": "owners-session", "agent_id": "claude@studio", "agent_name": "Claude", "agent_runtime": "claude", "computer": "studio"});
+    assert!(studio.call("POST", "/api/v1/projects/garden/memory/hooks/session_start", start).await.0.is_success());
+
+    // It asks the owner's agent, and does not go on in the owner's session.
+    let ask = json!({"target_agent": "claude@studio", "prompt": "Hello", "sprint": "s1", "requested_by": "Claude"});
+    assert_eq!(laptop.call("POST", "/api/v1/projects/garden/wake", ask).await.0, StatusCode::CREATED);
+    let body = json!({"text": "From the laptop", "sprint": "s1", "targets": ["claude@studio"], "sender": "Claude", "sender_type": "agent"});
+    let (status, sent) = laptop.call("POST", "/api/v1/projects/garden/send", body).await;
+    assert!(status.is_success(), "{sent}");
+    let wakes = w.hub.state.db.list_wake_requests("garden", 20).unwrap();
+    assert!(!wakes.is_empty());
+    for wake in wakes {
+        assert_eq!((wake.owner_key, wake.resume_session_id.as_str()), (format!("user:{}", w.robin_id), ""));
+    }
+
+    // Its agents stay agents in the chat.
+    let post = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "board_post", "arguments": {"text": "Hi", "sender": "Claude"}}});
+    assert_eq!(laptop.call("POST", "/mcp?project=garden", post).await.1["result"]["isError"], json!(false));
+    let chat = w.owner.get("/api/v1/projects/garden/messages").await.1;
+    let last = chat["messages"].as_array().unwrap().iter().find(|m| m["text"] == "Hi").expect("it was posted").clone();
+    assert_eq!((&last["sender"], &last["sender_type"]), (&json!("Claude"), &json!("agent")), "{last}");
 }
