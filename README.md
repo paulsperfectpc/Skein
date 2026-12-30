@@ -224,7 +224,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | **CPU-Only / Shared Laptop** | **`qwen3:1.7b`** or **`qwen3:4b`** | ~1.4–2.6 GB | Notes are written in the background, so a slow model never makes an agent wait |
 | **Another model for search by meaning** | **`nomic-embed-text`** | ~274 MB | Not needed: Skein has a small English model built in. For other languages, switch on one from Ollama in Settings, Memory model, Advanced |
 
-**No server that can run a model, and no API key?** Let one of your computers write the notes: `skein runner memory on`. It uses Ollama there, or Claude Code or Codex with the plan you already have, always with a small model. Skein starts the tool without its tools and files, and never sees your sign-in. The notes count toward the limits of that plan. When the computer is off, the Hub writes simpler notes by fixed rules.
+**No server that can run a model, and no API key?** Let one of your computers write the notes: `skein runner memory on`. It looks at memory, processor and graphics card, offers a free model that fits, and times a real note before it says yes. Claude Code or Codex work too, with a small model and the plan you already have. Skein starts the tool without its tools and files, and never sees your sign-in. The notes count toward the limits of that plan. When the computer is off, the Hub writes simpler notes by fixed rules.
 
 > Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings → Memory & BYOM**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 

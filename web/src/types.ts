@@ -433,6 +433,8 @@ export interface MemoryComputer {
   name: string;
   /** The tool and its model, like "claude haiku". */
   model: string;
+  /** Its hardware and how long a note takes, when it runs the model itself. */
+  about: string;
 }
 
 /** The memory model on the machine of the Hub. */

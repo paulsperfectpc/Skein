@@ -139,7 +139,7 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     let waits = studio_key.call("POST", "/api/v1/memory/computers/work", work(&studio));
     assert!(tokio::time::timeout(std::time::Duration::from_secs(1), waits).await.is_err());
     let (_, ready) = owner.get("/api/v1/memory/computers").await;
-    assert_eq!(ready["computers"], json!([{"runner_id": studio["runner_id"], "name": "x", "model": "claude haiku"}]));
+    assert_eq!(ready["computers"], json!([{"runner_id": studio["runner_id"], "name": "x", "model": "claude haiku", "about": ""}]));
 
     // One agent of theirs: only in projects they are in, with the rights they have there.
     let secret = json!({"project": "secret"});

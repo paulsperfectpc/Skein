@@ -14,11 +14,25 @@ use crate::guest::{api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
 
 pub(crate) const PATH: &str = "/api/v1/memory/server";
-const GIB: u64 = 1024 * 1024 * 1024;
+pub const GIB: u64 = 1024 * 1024 * 1024;
 
-/// Name, size of the download, and the memory that a machine needs to run it next to the Hub.
-// shortcut: the memory is an estimate from the size of the models, measure it when somebody reports a full machine
-const MODELS: [(&str, u64, u64); 2] = [("qwen3:4b", 2_500_000_000, 12 * GIB), ("qwen3:1.7b", 1_400_000_000, 6 * GIB)];
+/// A model that writes good notes, and the machine it needs. The largest one comes first.
+pub struct Model {
+    pub name: &'static str,
+    pub download: u64,
+    /// For the whole machine, next to everything else that runs there.
+    pub memory: u64,
+    /// Of a graphics card, to hold the model and the text.
+    pub card: u64,
+    /// Of the processor, when it has to do the work alone.
+    pub threads: usize,
+}
+
+// shortcut: estimates from the size of the models, measure them when somebody reports a full machine
+pub const MODELS: [Model; 2] = [
+    Model { name: "qwen3:4b", download: 2_500_000_000, memory: 12 * GIB, card: 5 * GIB, threads: 8 },
+    Model { name: "qwen3:1.7b", download: 1_400_000_000, memory: 6 * GIB, card: 3 * GIB, threads: 4 },
+];
 
 /// Next to the Hub, on the machine around its container, and in the container that Skein's compose file has.
 const PLACES: [&str; 3] = ["http://127.0.0.1:11434", "http://host.docker.internal:11434", "http://ollama:11434"];
@@ -45,7 +59,7 @@ async fn models_at(base_url: String) -> Option<Found> {
     Some(Found { base_url, models })
 }
 
-fn total_memory() -> Option<u64> {
+pub fn total_memory() -> Option<u64> {
     if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
         let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?.trim().trim_end_matches(" kB").parse::<u64>().ok()?;
         return Some(kib * 1024);
@@ -60,9 +74,9 @@ fn total_memory() -> Option<u64> {
 }
 
 /// The largest of our models that fits. When nobody knows the memory, the smallest one.
-fn model_for(memory: Option<u64>) -> Option<&'static (&'static str, u64, u64)> {
+fn model_for(memory: Option<u64>) -> Option<&'static Model> {
     match memory {
-        Some(memory) => MODELS.iter().find(|(_, _, needs)| memory >= *needs),
+        Some(memory) => MODELS.iter().find(|m| memory >= m.memory),
         None => MODELS.last(),
     }
 }
@@ -84,10 +98,10 @@ async fn look(state: &HubState) -> Look {
     let memory = tokio::task::spawn_blocking(|| *MEMORY.get_or_init(total_memory)).await.unwrap_or_default();
 
     let there = |name: &str| found.as_ref().is_some_and(|f| f.models.iter().any(|m| m == name));
-    let installed = [current.model.as_str()].into_iter().chain(MODELS.map(|m| m.0)).find(|m| there(m));
+    let installed = [current.model.as_str()].into_iter().chain(MODELS.map(|m| m.name)).find(|m| there(m));
     let model = match installed {
         Some(name) => Some((name.to_string(), 0)),
-        None => model_for(memory).map(|(name, size, _)| (name.to_string(), *size)),
+        None => model_for(memory).map(|m| (m.name.to_string(), m.download)),
     };
     Look { found, memory, model }
 }
@@ -180,7 +194,12 @@ pub(crate) async fn follow_ollama(state: Arc<HubState>) {
 
 async fn download_and_test(state: &HubState, cfg: &MemoryConfig, missing: bool) -> Result<()> {
     if missing {
-        download(state, cfg).await?;
+        let news = |completed, total| {
+            if let Some(download) = state.model_download.write().unwrap().as_mut() {
+                (download.completed, download.total) = (completed, total);
+            }
+        };
+        pull(&cfg.base_url, &cfg.model, news).await?;
     }
     let test = state.byom.test_connection(cfg, None).await;
     if !test.ok {
@@ -190,10 +209,11 @@ async fn download_and_test(state: &HubState, cfg: &MemoryConfig, missing: bool) 
     Ok(())
 }
 
-async fn download(state: &HubState, cfg: &MemoryConfig) -> Result<()> {
+/// Lets Ollama download a model, and tells how many bytes of how many are there.
+pub async fn pull(base_url: &str, model: &str, mut news_of: impl FnMut(u64, u64)) -> Result<()> {
     // While Ollama checks a finished download, it says nothing for a while.
     let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).read_timeout(Duration::from_secs(300)).build()?;
-    let resp = http.post(format!("{}/api/pull", cfg.base_url)).json(&json!({ "model": cfg.model })).send().await?.error_for_status()?;
+    let resp = http.post(format!("{base_url}/api/pull")).json(&json!({ "model": model })).send().await?.error_for_status()?;
     let mut stream = resp.bytes_stream();
     let mut parts: HashMap<String, (u64, u64)> = HashMap::new();
     let mut waiting = Vec::new();
@@ -210,10 +230,7 @@ async fn download(state: &HubState, cfg: &MemoryConfig) -> Result<()> {
             }
             let (Some(part), Some(total)) = (news["digest"].as_str(), news["total"].as_u64()) else { continue };
             parts.insert(part.to_string(), (news["completed"].as_u64().unwrap_or(0), total));
-            if let Some(download) = state.model_download.write().unwrap().as_mut() {
-                download.completed = parts.values().map(|p| p.0).sum();
-                download.total = parts.values().map(|p| p.1).sum();
-            }
+            news_of(parts.values().map(|p| p.0).sum(), parts.values().map(|p| p.1).sum());
         }
     }
     bail!("The download stopped before it was complete. Try again, it goes on where it stopped.")
@@ -226,11 +243,11 @@ mod tests {
     #[test]
     fn a_machine_gets_the_largest_model_that_fits() {
         // Machines show a little less than their label says.
-        let fits = |gib: f64| model_for(Some((gib * GIB as f64) as u64)).map(|m| m.0);
+        let fits = |gib: f64| model_for(Some((gib * GIB as f64) as u64)).map(|m| m.name);
         assert_eq!(fits(15.5), Some("qwen3:4b"));
         assert_eq!(fits(7.7), Some("qwen3:1.7b"));
         assert_eq!(fits(3.8), None);
-        assert_eq!(model_for(None).map(|m| m.0), Some("qwen3:1.7b"));
+        assert_eq!(model_for(None).map(|m| m.name), Some("qwen3:1.7b"));
         assert!(total_memory().is_none_or(|m| m > GIB / 4));
     }
 }

@@ -5,6 +5,7 @@ mod hubs;
 mod hud;
 mod install;
 mod mcp;
+mod machine;
 mod memory_run;
 mod runner;
 mod service;

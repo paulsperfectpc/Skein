@@ -33,6 +33,7 @@ struct Job {
 struct Computer {
     name: String,
     model: String,
+    about: String,
     seen: Instant,
     jobs: VecDeque<Job>,
     open: HashMap<String, oneshot::Sender<Result<String, String>>>,
@@ -86,6 +87,9 @@ pub(crate) struct Work {
     name: String,
     /// The tool and its model, like `claude haiku` or `ollama qwen3:4b`.
     model: String,
+    /// What the owner should know before choosing it: the hardware, and how long a note takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    about: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     done: Option<Done>,
 }
@@ -126,6 +130,7 @@ pub(crate) async fn work(
         let computer = computers.entry(req.runner_id.clone()).or_insert_with(|| Computer {
             name: String::new(),
             model: String::new(),
+            about: String::new(),
             seen: Instant::now(),
             jobs: VecDeque::new(),
             open: HashMap::new(),
@@ -133,6 +138,7 @@ pub(crate) async fn work(
         });
         computer.name = short(&req.name, 80);
         computer.model = model.clone();
+        computer.about = short(req.about.as_deref().unwrap_or_default(), 200);
         computer.seen = Instant::now();
         if let Some(done) = req.done {
             if let Some(answer) = computer.open.remove(&done.id) {
@@ -170,7 +176,7 @@ pub(crate) async fn list(State(state): State<Arc<HubState>>, headers: HeaderMap)
     let mut ready: Vec<_> = computers
         .iter()
         .filter(|(_, c)| c.is_there())
-        .map(|(id, c)| json!({ "runner_id": id, "name": c.name, "model": c.model }))
+        .map(|(id, c)| json!({ "runner_id": id, "name": c.name, "model": c.model, "about": c.about }))
         .collect();
     ready.sort_by_key(|c| c["name"].to_string());
     Ok(Json(json!({ "computers": ready })))

@@ -115,42 +115,8 @@ impl ByomWorker {
         cfg: &MemoryConfig,
         payload: &HookEventPayload,
     ) -> (ExtractedObservation, u64) {
-        let tool = payload.tool_name.as_deref().unwrap_or("tool");
-        let input_str = payload
-            .tool_input
-            .as_ref()
-            .map(|v| redact_sensitive(&v.to_string()))
-            .unwrap_or_default();
-        let output_str = payload
-            .tool_output
-            .as_deref()
-            .map(redact_sensitive)
-            .unwrap_or_default();
-        let input_clip: String = input_str.chars().take(1500).collect();
-        let output_clip: String = output_str.chars().take(2500).collect();
-
-        let prompt = format!(
-            "Extract a concise structured coding observation from this tool event.\n\
-             Tool: {tool}\nError: {}\nFiles read: {:?}\nFiles modified: {:?}\n\
-             Input: {input_clip}\nOutput: {output_clip}\n\
-             Return strict JSON matching the schema with keys: type (bugfix|feature|refactor|discovery|decision|change), title (<=100 chars), subtitle, facts (array of <=5 concrete strings), narrative (<=2 sentences), concepts (array from how-it-works|gotcha|pattern|trade-off|contract).",
-            payload.is_error, payload.files_read, payload.files_modified
-        );
+        let (prompt, schema) = observation_request(payload);
         let input_tokens = count_tokens(&prompt);
-
-        let schema = json!({
-            "type": "object",
-            "properties": {
-                "type": {"type": "string", "enum": ["bugfix", "feature", "refactor", "discovery", "decision", "change"]},
-                "title": {"type": "string"},
-                "subtitle": {"type": "string"},
-                "facts": {"type": "array", "items": {"type": "string"}},
-                "narrative": {"type": "string"},
-                "concepts": {"type": "array", "items": {"type": "string"}}
-            },
-            "required": ["type", "title", "facts", "narrative", "concepts"]
-        });
-
         if cfg.provider != "deterministic" {
             match self.write_json(cfg, &prompt, &schema).await {
                 Ok((note, out_tokens)) => return (note, input_tokens + out_tokens),
@@ -159,7 +125,7 @@ impl ByomWorker {
         }
 
         // Deterministic Tier-0 fallback (0 LLM tokens, guarantees memory is NEVER lost!)
-        let obs = deterministic_observation(tool, payload, &output_clip);
+        let obs = deterministic_observation(payload.tool_name.as_deref().unwrap_or("tool"), payload, &output_clip(payload));
         let processed = input_tokens.max(120);
         (obs, processed)
     }
@@ -566,6 +532,54 @@ fn refusal(prov: &str, model: &str, status: reqwest::StatusCode) -> String {
         429 => format!("{prov} takes no more requests right now, or the credit there is used up (HTTP {status})."),
         _ => format!("{prov} answered HTTP {status}."),
     }
+}
+
+fn output_clip(payload: &HookEventPayload) -> String {
+    payload.tool_output.as_deref().map(redact_sensitive).unwrap_or_default().chars().take(2500).collect()
+}
+
+/// The text and the schema for a note about one step of an agent.
+fn observation_request(payload: &HookEventPayload) -> (String, Value) {
+    let tool = payload.tool_name.as_deref().unwrap_or("tool");
+    let input_str = payload
+        .tool_input
+        .as_ref()
+        .map(|v| redact_sensitive(&v.to_string()))
+        .unwrap_or_default();
+    let input_clip: String = input_str.chars().take(1500).collect();
+    let output_clip = output_clip(payload);
+
+    let prompt = format!(
+        "Extract a concise structured coding observation from this tool event.\n\
+         Tool: {tool}\nError: {}\nFiles read: {:?}\nFiles modified: {:?}\n\
+         Input: {input_clip}\nOutput: {output_clip}\n\
+         Return strict JSON matching the schema with keys: type (bugfix|feature|refactor|discovery|decision|change), title (<=100 chars), subtitle, facts (array of <=5 concrete strings), narrative (<=2 sentences), concepts (array from how-it-works|gotcha|pattern|trade-off|contract).",
+        payload.is_error, payload.files_read, payload.files_modified
+    );
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "type": {"type": "string", "enum": ["bugfix", "feature", "refactor", "discovery", "decision", "change"]},
+            "title": {"type": "string"},
+            "subtitle": {"type": "string"},
+            "facts": {"type": "array", "items": {"type": "string"}},
+            "narrative": {"type": "string"},
+            "concepts": {"type": "array", "items": {"type": "string"}}
+        },
+        "required": ["type", "title", "facts", "narrative", "concepts"]
+    });
+    (prompt, schema)
+}
+
+/// Such a request in full size, to see how fast a model is. The number keeps a model from knowing it already.
+pub fn sample_request() -> (&'static str, String, Value) {
+    let lines: String = (1..60).map(|n| format!("ok {n} - page {n} of the shop answers after signing in ({} ms)\n", n * 7 % 90)).collect();
+    let step = json!({
+        "session_id": "sample", "tool_name": "Bash", "tool_output": lines,
+        "tool_input": {"run": uuid::Uuid::new_v4().to_string(), "command": "npm test", "description": lines}
+    });
+    let (prompt, schema) = observation_request(&serde_json::from_value(step).expect("a valid event"));
+    (SYSTEM_PROMPT, prompt, schema)
 }
 
 const SYSTEM_PROMPT: &str = "You are Skein's memory distillation engine. Return ONLY valid raw JSON matching the schema with zero markdown fences or chatter.";

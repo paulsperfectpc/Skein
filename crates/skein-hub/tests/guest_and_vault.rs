@@ -555,7 +555,7 @@ async fn a_computer_of_the_owner_writes_the_notes() {
         let mut done = Value::Null;
         for n in 0.. {
             let model = if n < 2 { "claude haiku" } else { "ollama qwen3:4b" };
-            let mut ask = json!({"runner_id": "runner-mac", "name": "Mac", "model": model});
+            let mut ask = json!({"runner_id": "runner-mac", "name": "Mac", "model": model, "about": "Apple M1, 8 GB of memory."});
             if !done.is_null() {
                 ask["done"] = done.take();
             }
@@ -571,6 +571,7 @@ async fn a_computer_of_the_owner_writes_the_notes() {
     for _ in 0..100 {
         let (_, list) = h.get("/api/v1/memory/computers", None).await;
         if list["computers"][0]["model"] == "claude haiku" {
+            assert_eq!(list["computers"][0]["about"], "Apple M1, 8 GB of memory.");
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

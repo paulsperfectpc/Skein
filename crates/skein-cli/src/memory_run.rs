@@ -17,7 +17,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use skein_core::config::ClientConfig;
+use skein_hub::{byom::sample_request, server_model::{self, MODELS}};
 
+use crate::machine::Machine;
 use crate::runner::{
     configure_process_group, kill_process_group, load_runner_config, refuse_for_woken_agents, save_runner_config,
     RunnerRuntime,
@@ -31,8 +33,13 @@ const WRITE_WITHIN: Duration = Duration::from_secs(170);
 /// The Hub answers after at most 25 seconds.
 const ANSWER_WITHIN: Duration = Duration::from_secs(40);
 const LOOK_EVERY: u64 = 5;
-/// shortcut: only Ollama at its usual address, until somebody needs it elsewhere.
-const OLLAMA: &str = "http://127.0.0.1:11434";
+/// An agent makes a note for almost every step. With slower ones, they pile up.
+const NOTE_WITHIN: u64 = 45;
+
+/// shortcut: an installed worker only knows the usual address of Ollama, until somebody needs another one.
+fn ollama_url() -> String {
+    std::env::var("SKEIN_OLLAMA_URL").unwrap_or_else(|_| "http://127.0.0.1:11434".to_string())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MemorySwitch {
@@ -53,6 +60,9 @@ pub enum MemoryWith {
 pub struct MemoryTool {
     pub with: MemoryWith,
     pub model: String,
+    /// The hardware and the speed, for the page where the owner chooses this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub about: Option<String>,
 }
 
 impl fmt::Display for MemoryTool {
@@ -79,12 +89,9 @@ impl MemoryWith {
         }
     }
 
+    /// The model for a tool that runs it somewhere else.
     fn small_model(self) -> &'static str {
-        match self {
-            Self::Ollama => "qwen3:4b",
-            Self::Claude => "haiku",
-            Self::Codex => "gpt-6-luna",
-        }
+        if self == Self::Codex { "gpt-6-luna" } else { "haiku" }
     }
 
     /// Start options without any tool, MCP server, setting, instruction file or saved session. The text goes
@@ -160,7 +167,7 @@ fn binaries(program: &str) -> Vec<String> {
 
 async fn ollama(path: &str, body: Option<Value>, within: Duration) -> Result<Value> {
     let http = reqwest::Client::builder().no_proxy().timeout(within).build()?;
-    let url = format!("{OLLAMA}{path}");
+    let url = format!("{}{path}", ollama_url());
     let request = body.map_or_else(|| http.get(&url), |b| http.post(&url).json(&b));
     let response = request.send().await.context("Ollama does not answer on this computer")?;
     let ok = response.status().is_success();
@@ -193,22 +200,26 @@ pub async fn set(path: &Path, state: Option<MemorySwitch>, with: Option<MemoryWi
         if path.parent().is_some_and(|dir| ClientConfig::load_from(dir).is_member) {
             bail!("this Hub belongs to someone else. Its notes come from every project, so only its owner's computers write them");
         }
+        let machine = Machine::look();
         let with = match with {
-            Some(with) if !with.is_here().await => bail!("{} was not found on this computer", with.label()),
             Some(with) => with,
-            None => choose().await?,
+            None => choose(&machine).await?,
         };
-        let model = model.unwrap_or_else(|| with.small_model().to_string());
-        if with == MemoryWith::Ollama {
-            download(&model).await?;
-        }
-        Some(MemoryTool { with, model })
+        Some(if with == MemoryWith::Ollama {
+            wait_for_ollama().await?;
+            model_here(&machine, model).await?
+        } else {
+            if !with.is_here().await {
+                bail!("{} was not found on this computer", with.label());
+            }
+            MemoryTool { with, model: model.unwrap_or_else(|| with.small_model().to_string()), about: None }
+        })
     };
     let mut cfg = load()?;
     cfg.memory = tool.clone();
     save_runner_config(path, &cfg)?;
     match tool {
-        Some(tool) => println!("`{tool}` is ready to write memory notes. Choose this computer in Skein, under Settings, Memory."),
+        Some(tool) => println!("`{tool}` is ready to write memory notes. Go back to your Hub in the browser and choose this computer there."),
         None => println!("This computer writes no more memory notes."),
     }
     Ok(())
@@ -222,50 +233,129 @@ fn ask(question: &str) -> Result<String> {
     Ok(line.trim().to_ascii_lowercase())
 }
 
-async fn choose() -> Result<MemoryWith> {
+async fn choose(machine: &Machine) -> Result<MemoryWith> {
+    println!("This computer: {machine}.");
+    let asks = std::io::stdin().is_terminal();
+    let fits = machine.model();
+    if fits.is_none() {
+        println!("That is not enough for an AI model of its own.");
+    }
+    let ollama = MemoryWith::Ollama.is_here().await;
+    // Nobody is there to say yes to a download of some GB, so then it has to be there already.
+    let ready = ollama && (asks || model_is_here(fits.map_or("", |m| m.name)).await?);
     let mut here = Vec::new();
-    for with in [MemoryWith::Ollama, MemoryWith::Claude, MemoryWith::Codex] {
+    if fits.is_some() && (asks || ready) {
+        here.push(MemoryWith::Ollama);
+    }
+    for with in [MemoryWith::Claude, MemoryWith::Codex] {
         if with.is_here().await {
             here.push(with);
         }
     }
     let Some(first) = here.first().copied() else {
-        bail!("found no Ollama, Claude Code or Codex on this computer. Install one of them, sign in to it, then run: skein runner memory on");
+        bail!("found nothing here that can write notes. Install Ollama, Claude Code or Codex, then run: skein runner memory on");
     };
-    if here.len() == 1 || !std::io::stdin().is_terminal() {
+    if !asks {
         return Ok(first);
     }
     println!("What should write the memory notes?");
     for (n, with) in here.iter().enumerate() {
-        let cost = if *with == MemoryWith::Ollama { "free, on this computer" } else { "counts toward the plan you have there" };
-        println!("  {}  {} ({cost})", n + 1, with.label());
+        match (with, fits) {
+            (MemoryWith::Ollama, Some(model)) => println!(
+                "  {}  An AI model on this computer: {}, {:.1} GB (free{})",
+                n + 1,
+                model.name,
+                model.download as f64 / 1e9,
+                if ollama { "" } else { ", needs the free program Ollama" }
+            ),
+            _ => println!("  {}  {} (counts toward the plan you have there)", n + 1, with.label()),
+        }
     }
     loop {
         let answer = ask("Number:")?;
         if let Some(with) = answer.parse::<usize>().ok().and_then(|n| here.get(n.checked_sub(1)?)) {
             return Ok(*with);
         }
-        if answer.is_empty() {
-            return Ok(first);
-        }
     }
 }
 
-async fn download(model: &str) -> Result<()> {
-    let tags = ollama("/api/tags", None, Duration::from_secs(10)).await?;
-    let names = tags["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str());
-    if names.into_iter().any(|n| n == model || n.strip_suffix(":latest") == Some(model)) {
+async fn wait_for_ollama() -> Result<()> {
+    if MemoryWith::Ollama.is_here().await {
         return Ok(());
     }
-    let by_hand = format!("Ollama does not have the model yet. Run: ollama pull {model}");
-    if !std::io::stdin().is_terminal() || ask(&format!("Download the model {model} with Ollama now? It has a few GB. [Y/n]"))?.starts_with('n') {
-        bail!(by_hand);
+    let get = "Get Ollama from https://ollama.com/download and start it";
+    if !std::io::stdin().is_terminal() {
+        bail!("Ollama does not answer on this computer. {get}");
     }
-    let done = Command::new("ollama").args(["pull", model]).status().await;
-    if !done.is_ok_and(|s| s.success()) {
-        bail!(by_hand);
+    println!("{get}. This goes on by itself as soon as it runs.");
+    while !MemoryWith::Ollama.is_here().await {
+        tokio::time::sleep(Duration::from_secs(3)).await;
     }
     Ok(())
+}
+
+async fn model_is_here(model: &str) -> Result<bool> {
+    let tags = ollama("/api/tags", None, Duration::from_secs(10)).await?;
+    let mut names = tags["models"].as_array().into_iter().flatten().filter_map(|m| m["name"].as_str());
+    Ok(names.any(|n| n == model || n.strip_suffix(":latest") == Some(model)))
+}
+
+/// Downloads a model and lets it write a real note. A computer that is too slow gets a smaller one.
+async fn model_here(machine: &Machine, wanted: Option<String>) -> Result<MemoryTool> {
+    let chosen = wanted.is_some();
+    let too_small = || format!("This computer ({machine}) is too small for an AI model of its own. Others can write the notes: skein runner memory on --with claude");
+    let mut model = match wanted {
+        Some(model) => model,
+        None => machine.model().with_context(too_small)?.name.to_string(),
+    };
+    loop {
+        if !model_is_here(&model).await? {
+            println!("Downloading {model} with Ollama.");
+            let shows = std::io::stdout().is_terminal();
+            let news = |done: u64, total: u64| {
+                if shows {
+                    print!("\r{:>3} % of {:.1} GB ", done * 100 / total.max(1), total as f64 / 1e9);
+                    let _ = std::io::stdout().flush();
+                }
+            };
+            let result = server_model::pull(&ollama_url(), &model, news).await;
+            if shows {
+                println!();
+            }
+            result?;
+        }
+        println!("{model} writes a test note.");
+        let secs = time_a_note(&model).await?;
+        if secs <= NOTE_WITHIN || chosen {
+            println!("Done, that took {secs} seconds.{}", if secs > NOTE_WITHIN { " That is slow, so notes will come late." } else { "" });
+            let about = Some(format!("{machine}. A note takes {secs} {}.", if secs == 1 { "second" } else { "seconds" }));
+            return Ok(MemoryTool { with: MemoryWith::Ollama, model, about });
+        }
+        println!("That took {secs} seconds. It is too slow, because agents make many notes.");
+        let smaller = MODELS.iter().skip_while(|m| m.name != model).nth(1);
+        model = smaller.with_context(|| "This computer is too slow for an AI model of its own. Others can write the notes: skein runner memory on --with claude")?.name.to_string();
+    }
+}
+
+/// In seconds, without the time to load the model, which only the first note after a break needs.
+async fn time_a_note(model: &str) -> Result<u64> {
+    let (system, prompt, schema) = sample_request();
+    let answer = ollama_note(model, system, &prompt, &schema).await?;
+    let note = answer["message"]["content"].as_str().unwrap_or_default();
+    if !serde_json::from_str::<Value>(note).is_ok_and(|n| n["title"].is_string()) {
+        bail!("{model} answered, but not with a note. Try another model: skein runner memory on --with ollama --model <model>");
+    }
+    let took = |part: &str| answer[part].as_u64().unwrap_or(0);
+    Ok(Duration::from_nanos(took("total_duration").saturating_sub(took("load_duration"))).as_secs().max(1))
+}
+
+async fn ollama_note(model: &str, system: &str, prompt: &str, schema: &Value) -> Result<Value> {
+    let body = json!({
+        "model": model, "stream": false, "think": false, "format": schema,
+        "options": {"temperature": 0.1, "num_ctx": 8192},
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    });
+    ollama("/api/chat", Some(body), WRITE_WITHIN).await
 }
 
 // ---------- In the worker ----------
@@ -302,7 +392,7 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
             wait(&rt, &set, 3600).await;
             continue;
         };
-        let body = json!({"runner_id": rt.cfg.runner_id, "name": rt.cfg.name, "model": tool.to_string(), "done": done});
+        let body = json!({"runner_id": rt.cfg.runner_id, "name": rt.cfg.name, "model": tool.to_string(), "about": tool.about, "done": done});
         match rt.client.post_json_within("/api/v1/memory/computers/work", &body, ANSWER_WITHIN).await {
             Ok((status, answer)) if status.is_success() => {
                 done = None;
@@ -334,12 +424,7 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
 async fn write(rt: &RunnerRuntime, tool: &MemoryTool, job: &Value) -> Result<String> {
     let (system, prompt) = (job["system"].as_str().unwrap_or_default(), job["prompt"].as_str().unwrap_or_default());
     if tool.with == MemoryWith::Ollama {
-        let body = json!({
-            "model": tool.model, "stream": false, "think": false, "format": job["schema"],
-            "options": {"temperature": 0.1, "num_ctx": 8192},
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
-        });
-        let answer = ollama("/api/chat", Some(body), WRITE_WITHIN).await?;
+        let answer = ollama_note(&tool.model, system, prompt, &job["schema"]).await?;
         return Ok(answer["message"]["content"].as_str().unwrap_or_default().to_string());
     }
     let schema = &job["schema"];
@@ -405,4 +490,72 @@ fn read(with: MemoryWith, ok: bool, stdout: &[u8], stderr: &[u8]) -> std::result
     let err = String::from_utf8_lossy(stderr);
     let last = [said.as_str(), err.as_ref()].iter().find_map(|t| t.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string));
     Err(last.unwrap_or_else(|| "it wrote nothing".to_string()).chars().take(200).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::AsyncReadExt;
+
+    /// An Ollama that is fast only with the small model, and starts without any.
+    async fn slow_ollama(asked: Arc<Mutex<Vec<String>>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut models: Vec<Value> = vec![];
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let body = loop {
+                    stream.read_buf(&mut request).await.unwrap();
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() >= length.unwrap_or(0) {
+                        break serde_json::from_str::<Value>(body).unwrap_or_default();
+                    }
+                };
+                let path = String::from_utf8_lossy(&request).split(' ').nth(1).unwrap().to_string();
+                let model = body["model"].as_str().unwrap_or_default().to_string();
+                asked.lock().unwrap().push(format!("{path} {model}").trim().to_string());
+                let secs: u64 = if model == "qwen3:1.7b" { 9 } else { 80 };
+                let answer = match path.as_str() {
+                    "/api/pull" => {
+                        models.push(json!({ "name": model }));
+                        json!({"status": "success"})
+                    }
+                    "/api/chat" => json!({
+                        "message": {"content": "{\"title\": \"All pages answer\"}"},
+                        "total_duration": (secs + 30) * 1_000_000_000, "load_duration": 30_000_000_000_u64
+                    }),
+                    _ => json!({ "models": models }),
+                }
+                .to_string()
+                    + "\n";
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", answer.len());
+                stream.write_all((head + &answer).as_bytes()).await.unwrap();
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_slow_computer_gets_a_smaller_model_or_an_honest_no() {
+        let asked = Arc::new(Mutex::new(vec![]));
+        std::env::set_var("SKEIN_OLLAMA_URL", slow_ollama(asked.clone()).await);
+
+        let tool = model_here(&Machine::with(16, 8), None).await.unwrap();
+        assert_eq!(tool.to_string(), "ollama qwen3:1.7b");
+        assert_eq!(tool.about.as_deref(), Some("Test processor, 16 GB of memory. A note takes 9 seconds."));
+        let asked = asked.lock().unwrap().clone();
+        let pulls: Vec<_> = asked.iter().filter(|a| a.starts_with("/api/pull")).collect();
+        assert_eq!(pulls, ["/api/pull qwen3:4b", "/api/pull qwen3:1.7b"], "the large one is tried first");
+
+        // Somebody who names a model gets it, slow or not.
+        let tool = model_here(&Machine::with(16, 8), Some("gemma4:e2b".into())).await.unwrap();
+        assert!(tool.model == "gemma4:e2b" && tool.about.unwrap().contains("80 seconds"));
+        let no = model_here(&Machine::with(4, 2), None).await.unwrap_err().to_string();
+        assert!(no.contains("too small") && no.contains("--with claude"), "{no}");
+    }
 }

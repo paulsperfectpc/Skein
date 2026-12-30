@@ -13,6 +13,8 @@ fn skein(home: &Path, bin: &Path, args: &[&str]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_skein"));
     cmd.args(args)
         .env("SKEIN_HOME", home)
+        // Not the Ollama of the machine that runs this test.
+        .env("SKEIN_OLLAMA_URL", "http://127.0.0.1:1")
         .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

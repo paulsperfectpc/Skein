@@ -24,7 +24,7 @@ const WAYS = [
   {
     id: 'computer',
     label: 'My computer',
-    hint: 'With Ollama, or with Claude Code or Codex and the plan you already have there.',
+    hint: 'Skein checks whether it can run a free model. Claude Code or Codex work too, with the plan you already have there.',
   },
   { id: 'key', label: 'An API key', hint: 'For Claude, ChatGPT, Gemini, OpenRouter, OpenCode and others. You pay them for what the notes use.' },
 ];
@@ -252,15 +252,19 @@ export function ComputerModel({ onReady }: { onReady: () => void }) {
   return (
     <div class="stack" aria-live="polite">
       {ready?.map((c) => (
-        <button type="button" class="btn btn-primary" key={c.runner_id} disabled={busy} onClick={() => void use(c)}>
-          {busy ? 'Writing a test note…' : `Use ${c.name} with ${c.model}`}
-        </button>
+        <div key={c.runner_id}>
+          <button type="button" class="btn btn-primary" disabled={busy} onClick={() => void use(c)}>
+            {busy ? 'Writing a test note…' : `Use ${c.name} with ${c.model}`}
+          </button>
+          {c.about && <p class="card-subtitle">{c.about}</p>}
+        </div>
       ))}
       {ready && !ready.length && (
         <>
           <p>
-            Run one command on your computer. It connects the computer to this Hub and asks which AI should write the
-            notes. Your sign-in there stays there.
+            Run one command on your computer. It connects the computer to this Hub, looks at its memory, processor and
+            graphics card, and offers a free AI model that fits. You can also choose Claude Code or Codex there. Your
+            sign-in stays on that computer.
           </p>
           {command ? (
             <Secret label="Command" value={command}>
