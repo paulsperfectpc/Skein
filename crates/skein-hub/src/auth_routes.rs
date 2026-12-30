@@ -902,10 +902,38 @@ fn name_err(e: anyhow::Error) -> ApiErr {
 
 /// Adds the invite's project to an account and remembers which invite it was.
 fn join_project(state: &HubState, inv: &skein_core::types::InviteRecord, user_id: &str) -> anyhow::Result<()> {
-    state.db.upsert_project_member(&inv.project, user_id, &inv.scopes, &inv.created_by)?;
-    state.db.record_invite_use(&inv.id, user_id)?;
+    state.db.join_project_from_invite(
+        &inv.id,
+        &inv.project,
+        user_id,
+        &inv.scopes,
+        &inv.created_by,
+        &inv.created_at,
+    )?;
     state.emit_event("people_updated", "global", json!({}));
     Ok(())
+}
+
+/// Applies an invite to an existing account without counting a duplicate acceptance as another use.
+/// Owners already have access to every project, so their invite stays unused.
+fn accept_invite_for_existing_user(
+    state: &HubState,
+    token: &str,
+    user_id: &str,
+    role: &str,
+    on_fail: impl Fn(),
+) -> Result<skein_core::types::InviteRecord, ApiErr> {
+    let inv = crate::guest::authenticate(state, token, false).inspect_err(|_| on_fail())?;
+    if role != "member" {
+        return Ok(inv);
+    }
+    let inv = if state.db.has_used_invite(&inv.id, user_id).map_err(err_500)? {
+        inv
+    } else {
+        crate::guest::authenticate(state, token, true).inspect_err(|_| on_fail())?
+    };
+    join_project(state, &inv, user_id).map_err(err_500)?;
+    Ok(inv)
 }
 
 async fn auth_sign_out(
@@ -1482,12 +1510,17 @@ async fn oauth_callback(
         let Some(inv_tok) = flow.invite_token.as_deref() else {
             return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
         };
-        let Ok(inv) = crate::guest::authenticate(&state, inv_tok, true) else {
-            return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
-        };
         let user_rec = match state.db.find_user_by_identity(norm_id, &subject) {
-            Ok(Some(existing)) => existing,
+            Ok(Some(existing)) => {
+                if accept_invite_for_existing_user(&state, inv_tok, &existing.id, &existing.role, || {}).is_err() {
+                    return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
+                }
+                existing
+            }
             Ok(None) => {
+                let Ok(inv) = crate::guest::authenticate(&state, inv_tok, true) else {
+                    return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
+                };
                 let display = if !label.trim().is_empty() {
                     label.clone()
                 } else {
@@ -1503,13 +1536,13 @@ async fn oauth_callback(
                 {
                     return Redirect::temporary("/?sign_in_error=ERR:LINK_FAILED").into_response();
                 }
+                if join_project(&state, &inv, &created.id).is_err() {
+                    return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
+                }
                 created
             }
             Err(_) => return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response(),
         };
-        if join_project(&state, &inv, &user_rec.id).is_err() {
-            return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
-        }
         return complete_oauth_redirect(&state, &headers, &caller, &user_rec.id, &flow.return_to)
             .await;
     }
@@ -1947,19 +1980,22 @@ async fn github_device_poll(
     }
     if flow.mode == "invite" {
         if let Some(tok) = flow.invite_token.as_deref() {
-            let inv = crate::guest::authenticate(&state, tok, true)?;
             let rec = match state.db.find_user_by_identity("github", &subject).map_err(err_500)? {
-                Some(u) => u,
+                Some(existing) => {
+                    accept_invite_for_existing_user(&state, tok, &existing.id, &existing.role, || {})?;
+                    existing
+                }
                 None => {
+                    let inv = crate::guest::authenticate(&state, tok, true)?;
                     let created = state.db.create_member_user_with_free_name(&label).map_err(err_500)?;
                     state
                         .db
                         .link_user_identity(&created.id, "github", &subject, &label)
                         .map_err(err_500)?;
+                    join_project(&state, &inv, &created.id).map_err(err_500)?;
                     created
                 }
             };
-            join_project(&state, &inv, &rec.id).map_err(err_500)?;
             let user = state.db.get_user_summary(&rec.id).map_err(err_500)?.unwrap();
             return issue_session_response(&state, &headers, &caller, &user, "auth.github_device_invite").await;
         }
@@ -2070,11 +2106,9 @@ async fn accept_invite_password(
         })
     };
     if let Some((user, _)) = authenticate_session_cookie(&state, &headers, &Method::POST, false)? {
-        // The owner can open every project already, so their invite stays unused.
-        let inv = open_invite(user.role == "member")?;
-        if user.role == "member" {
-            join_project(&state, &inv, &user.id).map_err(err_500)?;
-        }
+        let inv = accept_invite_for_existing_user(&state, &req.token, &user.id, &user.role, || {
+            let _ = state.access_shield.record_auth_failure(caller.ip);
+        })?;
         let user = state.db.get_user_summary(&user.id).map_err(err_500)?;
         return Ok(Json(json!({ "user": user, "project": inv.project })).into_response());
     }

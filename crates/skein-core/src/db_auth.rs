@@ -141,6 +141,7 @@ impl SkeinDb {
             "ALTER TABLE computer_codes ADD COLUMN project TEXT NOT NULL DEFAULT ''",
             [],
         );
+        revoke_all_left_over_invites(&conn, &Utc::now().to_rfc3339())?;
         Ok(())
     }
 
@@ -720,6 +721,71 @@ impl SkeinDb {
             "INSERT OR IGNORE INTO invite_uses (invite_id, user_id) VALUES (?1, ?2)",
             params![invite_id, user_id],
         )?;
+        Ok(())
+    }
+
+    /// Whether this account has already joined using `invite_id`.
+    pub fn has_used_invite(&self, invite_id: &str, user_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM invite_uses WHERE invite_id = ?1 AND user_id = ?2)",
+            params![invite_id, user_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Joins a member to a project via an invite and records the invite use.
+    /// An existing membership row is only overwritten when the invite was created strictly after
+    /// that row's `updated_at`, so an older link can never restore rights the owner took away.
+    pub fn join_project_from_invite(
+        &self,
+        invite_id: &str,
+        project: &str,
+        user_id: &str,
+        scopes: &InviteScopes,
+        added_by: &str,
+        invite_created_at: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let scopes_json = serde_json::to_string(scopes)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let existing_updated: Option<String> = tx
+            .query_row(
+                "SELECT updated_at FROM project_members WHERE project = ?1 AND user_id = ?2",
+                params![project, user_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing_updated {
+            None => {
+                tx.execute(
+                    "INSERT INTO project_members (project, user_id, scopes_json, added_by, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                    params![project, user_id, scopes_json, added_by, now],
+                )?;
+            }
+            Some(existing_at) => {
+                let newer = match (
+                    chrono::DateTime::parse_from_rfc3339(invite_created_at),
+                    chrono::DateTime::parse_from_rfc3339(&existing_at),
+                ) {
+                    (Ok(inv_dt), Ok(mem_dt)) => inv_dt > mem_dt,
+                    _ => false,
+                };
+                if newer {
+                    tx.execute(
+                        "UPDATE project_members SET scopes_json = ?1, updated_at = ?2
+                         WHERE project = ?3 AND user_id = ?4",
+                        params![scopes_json, now, project, user_id],
+                    )?;
+                }
+            }
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO invite_uses (invite_id, user_id) VALUES (?1, ?2)",
+            params![invite_id, user_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1787,15 +1853,87 @@ fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) ->
     Ok(())
 }
 
-/// Ends every invite this person joined with, except for projects they are still in.
+/// Whether `invite` grants any right that `member` does not have.
+fn scopes_exceed(invite: &InviteScopes, member: &InviteScopes) -> bool {
+    let InviteScopes {
+        can_read_board,
+        can_post_board,
+        can_claim_tasks,
+        can_use_scratch,
+        can_view_skills,
+        can_view_git,
+        can_read_plans,
+        can_read_memory,
+        can_wake_runners,
+    } = *invite;
+    (can_read_board && !member.can_read_board)
+        || (can_post_board && !member.can_post_board)
+        || (can_claim_tasks && !member.can_claim_tasks)
+        || (can_use_scratch && !member.can_use_scratch)
+        || (can_view_skills && !member.can_view_skills)
+        || (can_view_git && !member.can_view_git)
+        || (can_read_plans && !member.can_read_plans)
+        || (can_read_memory && !member.can_read_memory)
+        || (can_wake_runners && !member.can_wake_runners)
+}
+
+/// Ends every invite this person joined with when they are no longer in that project
+/// or when the link grants any right in that project that the person no longer has.
 fn revoke_left_over_invites(conn: &rusqlite::Connection, user_id: &str, now: &str) -> Result<()> {
-    conn.execute(
-        "UPDATE project_invites SET revoked_at = ?2
-         WHERE revoked_at IS NULL
-           AND id IN (SELECT invite_id FROM invite_uses WHERE user_id = ?1)
-           AND project NOT IN (SELECT project FROM project_members WHERE user_id = ?1)",
-        params![user_id, now],
-    )?;
+    let rows: Vec<(String, String, Option<String>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.scopes_json, m.scopes_json
+             FROM project_invites i
+             JOIN invite_uses u ON u.invite_id = i.id
+             LEFT JOIN project_members m ON m.project = i.project AND m.user_id = u.user_id
+             WHERE u.user_id = ?1 AND i.revoked_at IS NULL",
+        )?;
+        let out = stmt
+            .query_map(params![user_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    };
+    for (invite_id, inv_json, mem_json) in rows {
+        let should_revoke = match mem_json {
+            None => true,
+            Some(ms) => match (
+                serde_json::from_str::<InviteScopes>(&inv_json),
+                serde_json::from_str::<InviteScopes>(&ms),
+            ) {
+                (Ok(inv_scopes), Ok(mem_scopes)) => scopes_exceed(&inv_scopes, &mem_scopes),
+                _ => true,
+            },
+        };
+        if should_revoke {
+            conn.execute(
+                "UPDATE project_invites SET revoked_at = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![invite_id, now],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs when opening a database so accounts whose rights were reduced before this update
+/// also lose access via their older, broader invite links.
+fn revoke_all_left_over_invites(conn: &rusqlite::Connection, now: &str) -> Result<()> {
+    let users: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT u.user_id
+             FROM invite_uses u
+             JOIN project_invites i ON i.id = u.invite_id
+             LEFT JOIN users usr ON usr.id = u.user_id
+             WHERE i.revoked_at IS NULL
+               AND (usr.id IS NULL OR usr.disabled_at IS NOT NULL OR usr.role = 'member')",
+        )?;
+        let out = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        out
+    };
+    for uid in users {
+        revoke_left_over_invites(conn, &uid, now)?;
+    }
     Ok(())
 }
 

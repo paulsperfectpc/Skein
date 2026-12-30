@@ -84,17 +84,17 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     }
     let scopes = json!({"can_read_board": true, "can_post_board": true, "can_claim_tasks": true, "can_use_scratch": true,
         "can_view_skills": true, "can_view_git": true, "can_read_plans": false, "can_read_memory": false, "can_wake_runners": true});
-    let invite = |project: &'static str| {
+    let invite = |project: &'static str, max_uses: i64| {
         let (owner, scopes) = (&owner, scopes.clone());
         async move {
-            let body = json!({"label": "Robin", "max_uses": 1, "scopes": scopes});
+            let body = json!({"label": "Robin", "max_uses": max_uses, "scopes": scopes});
             let (_, r) = owner.call("POST", &format!("/api/v1/projects/{project}/invites"), body).await;
             r["token"].as_str().unwrap().to_string()
         }
     };
 
     // Joining: a taken name does not use up the one-time link.
-    let link = invite("garden").await;
+    let link = invite("garden", 1).await;
     let nobody = as_caller("X-Test", "1".to_string());
     for taken in ["alex", " ALEX ", "Backup"] {
         let body = json!({"token": link, "name": taken, "password": "friend-test-password"});
@@ -224,7 +224,9 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     assert_eq!((&wake.owner_key, wake.requested_by.as_str()), (&format!("user:{robin_id}"), "Robin"));
 
     // A second invite adds its project; removing the person ends browser, link and computer.
-    let second = invite("secret").await;
+    let open_garden = invite("garden", 0).await;
+    assert_eq!(robin.call("POST", "/api/v1/invites/accept", json!({"token": open_garden})).await.0, StatusCode::OK);
+    let second = invite("secret", 0).await;
     let (status, r) = robin.call("POST", "/api/v1/invites/accept", json!({"token": second})).await;
     assert_eq!((status, &r["project"]), (StatusCode::OK, &json!("secret")));
     assert!(robin.get("/api/v1/projects/secret/messages?sprint=s1").await.0.is_success());
@@ -254,11 +256,14 @@ async fn members_stay_in_their_projects_and_lose_everything_when_removed() {
     }
     assert_eq!(pushed["frame"]["wake"]["project"], "garden", "nothing from a project they left, and the new connection counts");
     let link_guest = |t: &String| as_caller("X-Skein-Invite", t.clone());
+    // The 1-use link Robin already spent creating an account cannot be reused as a key;
+    // the unlimited `garden` link stays usable until Robin is removed, while `secret` was revoked.
+    assert_eq!(link_guest(&link).get("/api/v1/projects/garden/messages").await.0, StatusCode::UNAUTHORIZED);
     assert_eq!(link_guest(&second).get("/api/v1/projects/secret/messages").await.0, StatusCode::UNAUTHORIZED);
-    assert!(link_guest(&link).get("/api/v1/projects/garden/messages").await.0.is_success());
+    assert!(link_guest(&open_garden).get("/api/v1/projects/garden/messages").await.0.is_success());
 
     assert_eq!(owner.call("DELETE", &format!("/api/v1/people/{robin_id}"), Value::Null).await.0, StatusCode::NO_CONTENT);
-    for (who, caller) in [("browser", robin), ("computer", key), ("link", link_guest(&link))] {
+    for (who, caller) in [("browser", robin), ("computer", key), ("link", link_guest(&open_garden))] {
         assert_eq!(caller.get("/api/v1/projects/garden/messages").await.0, StatusCode::UNAUTHORIZED, "{who}");
     }
     let ends = async { while let Some(Ok(_)) = live.0.next().await {} };

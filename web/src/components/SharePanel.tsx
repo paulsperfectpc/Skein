@@ -206,6 +206,9 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
               value={maxUses}
               onInput={(e) => setMaxUses(Math.max(0, Number((e.target as HTMLInputElement).value) || 0))}
             />
+            <small class="quiet">
+              Counts people who join; whoever has the link can use it as a key until it ends or you press Remove access.
+            </small>
           </div>
           <div class="field">
             <label for="share-tier">Longest message</label>

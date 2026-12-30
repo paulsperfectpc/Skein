@@ -2991,8 +2991,21 @@ impl SkeinDb {
             if increment_use && rec.use_count >= rec.max_uses {
                 return Ok(InviteAuthResult::MaxUsesExceeded);
             }
-            if !increment_use && rec.use_count > rec.max_uses {
-                return Ok(InviteAuthResult::MaxUsesExceeded);
+            if !increment_use {
+                if rec.use_count > rec.max_uses {
+                    return Ok(InviteAuthResult::MaxUsesExceeded);
+                }
+                if rec.use_count == rec.max_uses {
+                    // A used-up link stays usable as a key only while an accountless guest relies on it.
+                    let account_uses: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM invite_uses WHERE invite_id = ?1",
+                        params![rec.id],
+                        |r| r.get(0),
+                    )?;
+                    if rec.use_count - account_uses <= 0 {
+                        return Ok(InviteAuthResult::MaxUsesExceeded);
+                    }
+                }
             }
         }
 
