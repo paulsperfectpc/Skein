@@ -16,7 +16,9 @@ fn main() {
     let out_dir = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let ico_path = out_dir.join("skein.ico");
     let rc_path = out_dir.join("skein.rc");
-    let res_path = out_dir.join("skein.res");
+    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    // Not `.res`: the GNU linkers know this one by its ending.
+    let res_path = out_dir.join(if is_msvc { "skein.res" } else { "skein.o" });
 
     let rgba = icon::pixels(icon::Look::Connected, false);
     let ico = encode_ico_dib(&rgba, icon::SIZE);
@@ -62,7 +64,6 @@ fn main() {
     );
     std::fs::write(&rc_path, rc).expect("write skein.rc");
 
-    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     if let Some((compiler, kind)) = find_resource_compiler(is_msvc) {
         let ok = match kind {
             RcKind::MsRc => std::process::Command::new(&compiler)
@@ -78,6 +79,14 @@ fn main() {
                 .arg(&res_path)
                 .status()
                 .is_ok_and(|s| s.success()),
+            RcKind::Zig => std::process::Command::new(&compiler)
+                .current_dir(&out_dir)
+                .args(["rc", "/:auto-includes", "none", "/:output-format", "coff", "/:target"])
+                .arg(std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default())
+                .args(["--", "skein.rc"])
+                .arg(&res_path)
+                .status()
+                .is_ok_and(|s| s.success()),
         };
         if ok && res_path.exists() {
             println!("cargo:rustc-link-arg-bins={}", res_path.display());
@@ -85,13 +94,15 @@ fn main() {
             println!("cargo:warning=skein-tray resource compiler ({}) failed; using runtime window icon only", compiler.display());
         }
     } else {
-        println!("cargo:warning=no Windows resource compiler (rc.exe / llvm-rc / windres) found; skein-tray will use runtime window icon only");
+        println!("cargo:warning=no Windows resource compiler (rc.exe / llvm-rc / windres / zig) found; skein-tray will use runtime window icon only");
     }
 }
 
 enum RcKind {
     MsRc,
     Windres,
+    /// What builds the release on a Mac.
+    Zig,
 }
 
 fn find_resource_compiler(is_msvc: bool) -> Option<(std::path::PathBuf, RcKind)> {
@@ -138,6 +149,9 @@ fn find_resource_compiler(is_msvc: bool) -> Option<(std::path::PathBuf, RcKind)>
             if probe(cand) {
                 return Some((std::path::PathBuf::from(cand), RcKind::Windres));
             }
+        }
+        if probe("zig") {
+            return Some((std::path::PathBuf::from("zig"), RcKind::Zig));
         }
     }
     None
