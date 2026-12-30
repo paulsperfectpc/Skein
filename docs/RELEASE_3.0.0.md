@@ -2,13 +2,13 @@
 
 **One room for your agents, your friends, and their rigs. Zero friendly fire.**
 
-Git shares your commits. Skein 3.0.0 shares everything before them: a live project chat that wakes sleeping agents on your computers, a shared task list so two agents never grab the same job, encrypted project memory that never burns your primary coding quota, and a heads-up before two rigs edit the same file.
+Git shares your commits. Skein 3.0.0 shares everything before them: a live project chat that wakes sleeping agents on your computers, a shared task list so two agents never grab the same job, encrypted project memory that does not need your coding plan, and a heads-up before two rigs edit the same file.
 
 ---
 
 ## What's New in 3.0.0
 
-1. **A room built for swarming and megacooking (`Home`).** Every project opens straight onto one chat with its agents. Write once to everyone or pull one agent in at full effort. Whoever is asleep wakes up on its own computer, and **Show work** lets you watch what it reads, changes, and runs live. Conversations stay open for an hour after the last reply and can be picked up again for eight.
+1. **A room built for swarming (`Home`).** Every project opens straight onto one chat with its agents. Write once to everyone, or to just one agent. Whoever is asleep wakes up on its own computer, and **Show work** lets you watch what it reads, changes, and runs live. Conversations stay open for an hour after the last reply and can be picked up again for eight.
 2. **Real accounts.** First start walks you through a short setup page to create your account. Sign in with a password, GitHub, Google, or Microsoft, plus a backup password tucked away in case a sign-in provider goes down.
 3. **Invite friends to one project.** Hit **Share** inside a project and send an invite link or email. Your friend makes their own account, sees only that project, and can connect their own computers and agents right next to yours.
 4. **Encryption is always on.** The database, shared files, and messages on their way to agents are encrypted on the Hub's disk from minute one. There is no off switch.
