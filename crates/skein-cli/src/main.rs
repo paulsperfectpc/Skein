@@ -917,7 +917,7 @@ async fn async_main() -> Result<()> {
             if api_key.is_some() {
                 cfg.api_key = api_key;
             }
-            cfg.device_fp = Some(compute_device_fingerprint());
+            cfg.device_fp.get_or_insert_with(compute_device_fingerprint);
             if cfg.invite_token.is_some() {
                 let path = if resume { "/api/v1/guest/session?resume=1" } else { "/api/v1/guest/session" };
                 let session = SkeinClient::from_config(cfg.clone()).get_json(path).await?;

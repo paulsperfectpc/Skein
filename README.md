@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.0.0`
+# Skein `v3.0.1`
 
 ### *Interwoven agent context.*
 
@@ -262,13 +262,13 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.0.0`)
+## CLI Quick Reference (`v3.0.1`)
 
 | Command | Purpose |
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
 | `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
-| `skein login <hub-url> [code]` | Connect this computer to a Hub. Opens the browser (after 3.0.0), or takes a one-time code from Settings → Computers |
+| `skein login <hub-url> [code]` | Connect this computer to a Hub. Opens the browser (from 3.1.0), or takes a one-time code from Settings → Computers |
 | `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
