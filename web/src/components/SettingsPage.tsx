@@ -41,7 +41,7 @@ import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
 import { SignInSettings } from './SignInSettings';
 import { StorageUse } from './StorageUse';
-import { Strand } from './ui';
+import { InstallSkein, Strand } from './ui';
 
 interface SettingsPageProps {
   /** "project" shows the open project's settings, "global" the settings of the whole Hub. */
@@ -1117,7 +1117,7 @@ skein doctor --project ${project}`;
             </Check>
             <div>
               <p class="card-subtitle" style="margin-bottom:8px">
-                To set up the agents on a computer by hand, run this in the project folder:
+                To set up the agents on a computer by hand, run this in the project folder (<InstallSkein />):
               </p>
               <pre class="prompt-box">{skillCommands}</pre>
             </div>
@@ -1243,7 +1243,9 @@ skein doctor --project ${project}`;
                   </Field>
                 )}
               </div>
-              <p class="card-subtitle">{setup[system].note}</p>
+              <p class="card-subtitle">
+                {setup[system].note} <InstallSkein />.
+              </p>
               <pre class="prompt-box">{setup[system].cmd}</pre>
               <button
                 type="button"

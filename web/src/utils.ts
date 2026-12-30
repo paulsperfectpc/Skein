@@ -51,11 +51,11 @@ export const AGENT_CATALOG: RuntimeCatalogItem[] = [
   },
   {
     id: 'cursor',
-    label: 'Cursor',
-    short: 'Cursor',
+    label: 'Grok Build',
+    short: 'Grok Build',
     color: '#d6a84b',
     surfaceHint: 'IDE',
-    tagline: 'HTTP /mcp + IDE status-bar pill',
+    tagline: 'Formerly Cursor. HTTP /mcp + IDE status-bar pill',
   },
   {
     id: 'windsurf',

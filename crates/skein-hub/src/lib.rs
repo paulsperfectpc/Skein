@@ -374,6 +374,7 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     let (addr, server_task) = spawn_http_server(state.clone(), &cfg.hub.http_addr).await?;
     let background_task = BackgroundGuard(spawn_hub_background_loop(state.clone()));
     let memory_task = BackgroundGuard(tokio::spawn(memory::run_worker(state.clone())));
+    tokio::spawn(server_model::follow_ollama(state.clone()));
 
     Ok(RunningHub {
         addr,

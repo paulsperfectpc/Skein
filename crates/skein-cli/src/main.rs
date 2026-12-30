@@ -809,7 +809,9 @@ async fn async_main() -> Result<()> {
                 hub.state.db.update_saved_settings(|s| s.scratch_max_bytes = Some(bytes))?;
                 *hub.state.scratch_max_bytes.write().unwrap() = bytes;
             }
-            println!("Skein Hub live at http://{}", hub.addr);
+            // 0.0.0.0 means every address of this machine. It is not one to open.
+            let host = if hub.addr.ip().is_unspecified() { "localhost".to_string() } else { hub.addr.ip().to_string() };
+            println!("Skein Hub live at http://{host}:{}", hub.addr.port());
             println!(
                 "  NATS: {} | Scratch Quota: {} | Security: {}",
                 if hub.state.nats.is_some() {

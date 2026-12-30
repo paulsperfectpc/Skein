@@ -107,22 +107,53 @@ curl -sS http://127.0.0.1:11434/api/chat -d '{
 
 ---
 
-## 4. Docker Compose Setup (Host Ollama vs. Bundled Ollama)
+## 4. Skein in Docker
+<a id="docker"></a>
 
-### Option A: Connect Dockerized `skein-hub` to Host Ollama *(Default)*
-`deploy/docker-compose.yml` defaults `SKEIN_MEMORY_BASE_URL` to `http://host.docker.internal:11434` (with `host-gateway` enabled for Linux):
+### Give Skein an Ollama of its own
+In a terminal, in the folder with Skein's `docker-compose.yml`:
 ```sh
-docker compose -f deploy/docker-compose.yml up -d
-```
-Make sure host Ollama is listening on the Docker bridge or `0.0.0.0:11434` (`OLLAMA_HOST=0.0.0.0:11434` on Linux if firewall-restricted to private/bridge subnets).
-
-### Option B: Run Bundled Ollama via Compose Profile
-```sh
-docker compose -f deploy/docker-compose.yml --profile ollama up -d
+docker compose --profile ollama up -d
 ```
 In Portainer, add the variable `COMPOSE_PROFILES` with the value `ollama` to the stack and update it.
 
-Then open the Hub. The last step of the setup (later: **Settings → Memory → Let Skein set up the model**) finds Ollama in either option, downloads a model that fits the machine, and uses it.
+This is a download of several GB. It works next to an Ollama that you have already, because it opens no port: Ollama has no password, so only the Hub can reach this one. Its own commands work like this: `docker compose exec ollama ollama list`.
+
+### Or use the Ollama that runs on this computer already
+**Mac and Windows with Docker Desktop:** start Ollama. The Hub finds it at `http://host.docker.internal:11434`.
+
+**Linux:** Ollama only listens to programs on the computer itself, and a container does not count as one. Do not set `OLLAMA_HOST=0.0.0.0`: everybody in your network could then use it, without a password. Open a door for Docker alone. systemd passes on what arrives at Docker's own address, and Ollama stays as it is:
+
+```sh
+sudo tee /etc/systemd/system/ollama-docker.socket >/dev/null <<'EOF'
+[Socket]
+ListenStream=172.17.0.1:11434
+FreeBind=true
+
+[Install]
+WantedBy=sockets.target
+EOF
+sudo tee /etc/systemd/system/ollama-docker.service >/dev/null <<'EOF'
+[Unit]
+Requires=ollama-docker.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:11434
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable --now ollama-docker.socket
+```
+
+`172.17.0.1` is Docker's usual address. `ip -4 addr show docker0` shows yours.
+
+If the Hub still does not find it, a firewall is in the way. With `ufw`, let the containers through to this one port:
+
+```sh
+sudo ufw allow from 172.16.0.0/12 to 172.17.0.1 port 11434 proto tcp
+```
+
+### Then open the Hub
+The last step of the setup (later: **Settings → Memory → Let Skein set up the model**) finds Ollama either way, downloads a model that fits the machine, and uses it.
 
 ---
 
