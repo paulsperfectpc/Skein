@@ -47,6 +47,10 @@ fi
 cd "$ROOT"
 mkdir -p "$OUT_DIR"
 
+# Everybody can read what is in a release: no home folder of the person who built it.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/build"
+export CARGO_ZIGBUILD_CACHE_DIR="${CARGO_ZIGBUILD_CACHE_DIR:-/tmp/skein-zigbuild}"
+
 echo "==> Skein Local Release Builder ($TAG | targets=$TARGETS)"
 
 if [[ "$SKIP_WEB" != "true" ]]; then
@@ -102,6 +106,11 @@ build_one() {
     else
       cargo build --release --locked -p skein-tray --target "$base_target"
     fi
+  fi
+
+  if grep -aqF "$HOME/" "$ROOT/target/$base_target/release/"skein{,-tray}{,.exe} 2>/dev/null; then
+    echo "ERROR: $name still names the folder $HOME" >&2
+    exit 1
   fi
 
   local stage
