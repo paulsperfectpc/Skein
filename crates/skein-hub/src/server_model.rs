@@ -165,23 +165,35 @@ pub(crate) async fn start(State(state): State<Arc<HubState>>, headers: HeaderMap
     Ok(answer(&state, &look))
 }
 
+fn on_old_port(cfg: &MemoryConfig) -> bool {
+    cfg.provider == "ollama" && cfg.base_url == PLACES[1]
+}
+
+/// Never away from an Ollama that answers: it may be somebody's own.
+fn should_move(cfg: &MemoryConfig, at_old: Option<&Found>, at_new: Option<&Found>) -> bool {
+    on_old_port(cfg) && at_old.is_none() && at_new.is_some_and(|f| f.models.contains(&cfg.model))
+}
+
 /// Skein's compose file used to open the port of its Ollama to the whole network, and Hubs went that way.
 /// Now the port is closed, and the same Ollama answers only under its own name.
 pub(crate) async fn follow_ollama(state: Arc<HubState>) {
     let [_, old, new] = PLACES;
-    let on_old = || Some(state.config.read().unwrap().memory.clone()).filter(|m| m.provider == "ollama" && m.base_url.trim_end_matches('/') == old);
     // Before the owner has chosen, the setup looks in all places by itself.
     if state.db.saved_settings().choose_memory || !state.db.has_owner_user().unwrap_or(false) {
         return;
     }
     // Both containers start at the same time.
     for _ in 0..12 {
-        let Some(cfg) = on_old() else { return };
+        if !on_old_port(&state.config.read().unwrap().memory) {
+            return;
+        }
         let (at_old, at_new) = tokio::join!(models_at(old.into()), models_at(new.into()));
         if at_old.is_some() {
             return;
         }
-        if at_new.is_some_and(|f| f.models.contains(&cfg.model)) && on_old().is_some() {
+        // Read again: the owner may have chosen something else meanwhile.
+        let cfg = state.config.read().unwrap().memory.clone();
+        if should_move(&cfg, at_old.as_ref(), at_new.as_ref()) {
             match state.use_memory_config(MemoryConfig { base_url: new.into(), ..cfg }) {
                 Ok(()) => tracing::info!("the memory model moved from {old} to {new}"),
                 Err(e) => tracing::warn!("could not save the new address of the memory model: {e:#}"),
@@ -239,6 +251,26 @@ pub async fn pull(base_url: &str, model: &str, mut news_of: impl FnMut(u64, u64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_closed_port_of_the_bundled_ollama_is_left() {
+        let cfg = |provider: &str, base_url: &str| MemoryConfig {
+            provider: provider.into(),
+            base_url: base_url.into(),
+            model: "qwen3:4b".into(),
+            ..Default::default()
+        };
+        let has = |models: &[&str]| Found { base_url: String::new(), models: models.iter().map(|m| m.to_string()).collect() };
+        let (old, bundled) = (cfg("ollama", PLACES[1]), has(&["other", "qwen3:4b"]));
+        assert!(should_move(&old, None, Some(&bundled)));
+
+        assert!(!should_move(&old, Some(&has(&[])), Some(&bundled)), "somebody's own Ollama answers there");
+        assert!(!should_move(&old, None, None), "there is no other one");
+        assert!(!should_move(&old, None, Some(&has(&["other"]))), "the other one lacks the model");
+        for other in [cfg("lmstudio", PLACES[1]), cfg("ollama", PLACES[0]), cfg("ollama", "http://192.168.1.20:11434"), cfg("ollama", "http://host.docker.internal:11435")] {
+            assert!(!should_move(&other, None, Some(&bundled)), "{} {}", other.provider, other.base_url);
+        }
+    }
 
     #[test]
     fn a_machine_gets_the_largest_model_that_fits() {

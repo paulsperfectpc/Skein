@@ -415,7 +415,7 @@ async fn list_handshakes(
         "connect_url": format!("{b}/connect?project={project}"),
         "mcp_http_url": format!("{b}/mcp?project={project}"),
         "universal_prompt": build_universal_connect_prompt(&base, &project, None),
-        "gui_app_prompt": build_gui_app_mcp_prompt(&base, &project, "Claude Desktop / Antigravity / Cursor / Codex")
+        "gui_app_prompt": build_gui_app_mcp_prompt(&base, &project, "Claude Desktop / Antigravity / Grok Build (formerly Cursor) / Codex")
     })))
 }
 

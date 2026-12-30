@@ -117,6 +117,8 @@ docker compose up -d
 
 Open **`http://localhost:8787`** in your browser. It asks for a setup code, which this command shows in the terminal: `docker logs skein-hub`.
 
+**Updating:** `git pull`, then `docker compose up -d --build`, with `--profile ollama` in front of `up` if you use the bundled Ollama. Its port 11434 is closed since December 2026, because Ollama has no password. The Hub finds it by itself. Did other programs or computers use that port? See the comment at `ollama` in `docker-compose.yml`.
+
 **Backups:** `skein_data` and `skein_keys` belong together. Without the key, the data cannot be read. If `skein_keys` is lost, start once with `SKEIN_RECOVERY_KEY` set to your recovery key.
 
 <a id="install"></a>

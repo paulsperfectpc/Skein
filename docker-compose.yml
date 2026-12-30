@@ -135,8 +135,11 @@ services:
     container_name: skein-ollama
     profiles: ["ollama"]
     restart: unless-stopped
-    # No port: Ollama has no password. The Hub reaches it inside Docker, as http://ollama:11434.
-    # Its own commands: docker compose exec ollama ollama list
+    # No port on purpose: Ollama has no password, and Docker opens ports past the firewall.
+    # The Hub reaches it inside Docker, as http://ollama:11434. Its own commands work like this:
+    #   docker compose exec ollama ollama list
+    # Programs on this machine need it too? Then only for them:
+    #   ports: ["127.0.0.1:11434:11434"]
     environment:
       OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-3m}"
       OLLAMA_FLASH_ATTENTION: "1"

@@ -41,7 +41,7 @@ pub fn default_display_name(runtime: &str) -> String {
         "gemini" => "Gemini".to_string(),
         "codex" => "Codex".to_string(),
         "opencode" => "OpenCode".to_string(),
-        "cursor" => "Cursor".to_string(),
+        "cursor" => "Grok Build".to_string(),
         "windsurf" => "Windsurf".to_string(),
         "vscode" => "VS Code".to_string(),
         other => other.to_string(),
