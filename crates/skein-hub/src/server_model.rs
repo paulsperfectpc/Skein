@@ -95,7 +95,7 @@ async fn look(state: &HubState) -> Look {
 fn answer(state: &HubState, look: &Look) -> Json<Value> {
     Json(json!({
         "ollama": look.found.as_ref().map(|f| &f.base_url),
-        "docker": std::path::Path::new("/.dockerenv").exists(),
+        "docker": skein_core::auth::in_container(),
         "memory_bytes": look.memory,
         "model": look.model.as_ref().map(|m| &m.0),
         "download_bytes": look.model.as_ref().map(|m| m.1),
@@ -149,6 +149,33 @@ pub(crate) async fn start(State(state): State<Arc<HubState>>, headers: HeaderMap
         }
     });
     Ok(answer(&state, &look))
+}
+
+/// Skein's compose file used to open the port of its Ollama to the whole network, and Hubs went that way.
+/// Now the port is closed, and the same Ollama answers only under its own name.
+pub(crate) async fn follow_ollama(state: Arc<HubState>) {
+    let [_, old, new] = PLACES;
+    let on_old = || Some(state.config.read().unwrap().memory.clone()).filter(|m| m.provider == "ollama" && m.base_url.trim_end_matches('/') == old);
+    // Before the owner has chosen, the setup looks in all places by itself.
+    if state.db.saved_settings().choose_memory || !state.db.has_owner_user().unwrap_or(false) {
+        return;
+    }
+    // Both containers start at the same time.
+    for _ in 0..12 {
+        let Some(cfg) = on_old() else { return };
+        let (at_old, at_new) = tokio::join!(models_at(old.into()), models_at(new.into()));
+        if at_old.is_some() {
+            return;
+        }
+        if at_new.is_some_and(|f| f.models.contains(&cfg.model)) && on_old().is_some() {
+            match state.use_memory_config(MemoryConfig { base_url: new.into(), ..cfg }) {
+                Ok(()) => tracing::info!("the memory model moved from {old} to {new}"),
+                Err(e) => tracing::warn!("could not save the new address of the memory model: {e:#}"),
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
 }
 
 async fn download_and_test(state: &HubState, cfg: &MemoryConfig, missing: bool) -> Result<()> {

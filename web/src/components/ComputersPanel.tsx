@@ -4,7 +4,7 @@ import { agentName } from '../chat';
 import type { Computer } from '../types';
 import { copyText, formatTimeAgo } from '../utils';
 import { signInError } from './Gate';
-import { ConfirmButton } from './ui';
+import { ConfirmButton, InstallSkein } from './ui';
 
 const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
 
@@ -110,8 +110,8 @@ export function ComputersPanel({
         <div>
           <h2 class="card-title">Connect a computer</h2>
           <p class="card-subtitle">
-            Works on Mac, Windows and Linux. Skein must be installed there. The computer calls the Hub, so you do not
-            open any port on it.
+            Works on Mac, Windows and Linux. The computer calls the Hub, so you do not open any port on it. It needs the{' '}
+            <code>skein</code> program: <InstallSkein />.
           </p>
         </div>
         {connected && <div class="info-banner">{connected} is connected.</div>}

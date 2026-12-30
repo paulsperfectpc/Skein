@@ -175,6 +175,13 @@ export function ConfirmButton({
 }
 
 /** Something shown once, to be saved elsewhere. */
+/** For every page that tells somebody to run a `skein` command. */
+export const InstallSkein = () => (
+  <a href="https://github.com/paulsperfectpc/Skein#install" target="_blank" rel="noreferrer">
+    How to install Skein
+  </a>
+);
+
 export function Secret({ label, value, children }: { label: string; value: string; children: string }) {
   const [copied, setCopied] = useState(false);
   return (

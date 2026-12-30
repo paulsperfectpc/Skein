@@ -4,6 +4,7 @@ import { isHost } from '../guest';
 import { agentName } from '../chat';
 import type { GitBranch, GitCommit, GitOverview } from '../types';
 import { copyText, formatTimeAgo, runtimeMeta } from '../utils';
+import { InstallSkein } from './ui';
 
 interface GitExplorerPageProps {
   project: string;
@@ -228,7 +229,7 @@ export function GitExplorerPage({
           <h2>No repo connected yet</h2>
           <p>
             A computer with the repo reports its branches and commits here. This happens by itself
-            when a connected agent starts there. To do it now, run this in the repo folder:
+            when a connected agent starts there. To do it now, run this in the repo folder (<InstallSkein />):
           </p>
           <pre class="prompt-box">{`skein git sync --project ${project}`}</pre>
           {isHost() && (

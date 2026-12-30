@@ -194,44 +194,46 @@ export function OwnServerModel({ onLoading, onReady }: { onLoading?: (yes: boole
 }
 
 function InstallOllama({ docker }: { docker: boolean }) {
-  return (
-    <>
+  if (!docker) {
+    return (
       <p>
-        The model needs Ollama, a free program that runs AI models. Skein cannot install it from inside, so this one part
-        is yours. This page notices when it runs.
-      </p>
-      {docker && (
-        <>
-          <Secret label="Command" value="docker compose --profile ollama up -d">
-            Run it in the folder with Skein's docker-compose.yml.
-          </Secret>
-          <p class="card-subtitle">
-            With Portainer: add the variable <code>COMPOSE_PROFILES</code> with the value <code>ollama</code> to the
-            stack, then update the stack.
-          </p>
-        </>
-      )}
-      <p class="card-subtitle">
-        {docker ? 'Or install it next to Docker from ' : 'Get it from '}
+        The model needs Ollama, a free program that runs AI models. Get it from{' '}
         <a href="https://ollama.com/download" target="_blank" rel="noreferrer">
           ollama.com
         </a>{' '}
-        and start it.
-        {docker && (
-          <>
-            {' '}
-            On Linux it must also{' '}
-            <a
-              href="https://github.com/paulsperfectpc/Skein/blob/main/docs/OLLAMA_SETUP.md"
-              target="_blank"
-              rel="noreferrer"
-            >
-              listen for Docker
-            </a>
-            .
-          </>
-        )}
+        and start it. This page notices when it runs.
       </p>
+    );
+  }
+  return (
+    <>
+      <p>
+        The model needs Ollama, a free program that runs AI models. This command puts it next to Skein. It downloads
+        several GB, and this page notices when it runs.
+      </p>
+      <Secret label="Command" value="docker compose --profile ollama up -d">
+        Type it in a terminal, in the folder with Skein's docker-compose.yml.
+      </Secret>
+      <p class="card-subtitle">
+        With Portainer: add the variable <code>COMPOSE_PROFILES</code> with the value <code>ollama</code> to the stack,
+        then update the stack.
+      </p>
+      <details>
+        <summary>I have Ollama on this computer already</summary>
+        <p class="card-subtitle">
+          With Docker Desktop on a Mac or on Windows, start it, and this page finds it. On Linux, Docker cannot reach it.
+          The command above is the easy way there: Skein gets an Ollama of its own, and yours stays as it is. You can
+          also{' '}
+          <a
+            href="https://github.com/paulsperfectpc/Skein/blob/main/docs/OLLAMA_SETUP.md#docker"
+            target="_blank"
+            rel="noreferrer"
+          >
+            let Docker use yours
+          </a>
+          .
+        </p>
+      </details>
     </>
   );
 }

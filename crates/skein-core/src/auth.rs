@@ -176,12 +176,17 @@ pub fn resolve_key_location(data_dir: &Path) -> (PathBuf, bool) {
     (wanted, outside)
 }
 
+/// Docker leaves the first file, Podman the second.
+pub fn in_container() -> bool {
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+}
+
 /// In a container, a directory without its own volume is gone with the next update, and the key with it.
 #[cfg(unix)]
 fn is_lost_with_container(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let device = |p: &Path| std::fs::metadata(p).map(|m| m.dev()).ok();
-    (Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists())
+    in_container()
         && !dir.join("master.key").exists()
         && device(dir) == device(Path::new("/"))
 }

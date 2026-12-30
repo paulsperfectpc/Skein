@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tracing::warn;
 
+use skein_core::auth::in_container;
 use skein_core::config::{byom_provider_presets, normalize_reasoning_effort, MemoryConfig};
 use skein_core::db::SkeinDb;
 use skein_core::guardrails::{count_tokens, is_ignored_path, redact_sensitive};
@@ -299,9 +300,7 @@ impl ByomWorker {
             other => bail!("Unknown provider `{other}`."),
         };
         // without_url: some providers accept keys in the URL, and errors must never echo one.
-        let resp = req.send().await.map_err(|e| {
-            anyhow::anyhow!("{} does not answer at {base}: {}", name(&prov), e.without_url())
-        })?;
+        let resp = req.send().await.map_err(|_| no_answer(name(&prov), &base, in_container()))?;
         let status = resp.status();
         if prov == "gemini" && status.as_u16() == 400 {
             bail!("{} rejected the API key (HTTP {status}).", name(&prov));
@@ -496,7 +495,7 @@ impl ByomWorker {
             async move {
                 req.send().await.map_err(|e| match e.is_timeout() {
                     true => anyhow::anyhow!("{prov} took too long to answer."),
-                    false => anyhow::anyhow!("{prov} does not answer at {base}: {}", e.without_url()),
+                    false => no_answer(prov, base, in_container()),
                 })
             }
         };
@@ -601,6 +600,17 @@ fn with_bearer(req: reqwest::RequestBuilder, key: &str) -> reqwest::RequestBuild
     }
 }
 
+/// In a container, `localhost` is the most likely mistake.
+fn no_answer(prov: &str, base: &str, container: bool) -> anyhow::Error {
+    let host = reqwest::Url::parse(base).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    let own = ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"].contains(&host.as_str());
+    let hint = match container && own {
+        true => " Skein runs in a container, and there this address means the container itself. For a program on the same computer, write host.docker.internal instead.",
+        false => "",
+    };
+    anyhow::anyhow!("{prov} does not answer at {base}.{hint}")
+}
+
 /// The base URL to use when only the provider was changed.
 pub(crate) fn base_url_after_switch(next: &MemoryConfig) -> String {
     let prov = next.provider.to_ascii_lowercase();
@@ -629,7 +639,7 @@ pub(crate) fn check_base_url(
     let prov = next.provider.to_ascii_lowercase();
     let url = provider_base(next);
     if !url.is_empty() && !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err("base_url must start with http:// or https://".to_string());
+        return Err("The address must start with http:// or https://, for example http://192.168.1.20:1234/v1.".to_string());
     }
     let same = current.provider.eq_ignore_ascii_case(&prov) && provider_base(current) == url;
     if same || new_key.is_some() || url == preset_base_url(&prov) {
@@ -917,6 +927,16 @@ mod tests {
             ..Default::default()
         };
         provider_body(&cfg, "p", &json!({}))
+    }
+
+    #[test]
+    fn a_server_that_does_not_answer_gets_the_right_hint() {
+        let say = |base: &str, container| no_answer("LM Studio", base, container).to_string();
+        for own in ["http://localhost:1234/v1", "http://127.0.0.1:1234", "http://[::1]:1234"] {
+            assert!(say(own, true).contains("host.docker.internal"), "{own}");
+            assert_eq!(say(own, false), format!("LM Studio does not answer at {own}."));
+        }
+        assert_eq!(say("http://192.168.1.20:1234/v1", true), "LM Studio does not answer at http://192.168.1.20:1234/v1.");
     }
 
     #[test]

@@ -119,8 +119,8 @@ services:
     container_name: skein-ollama
     profiles: ["ollama"]
     restart: unless-stopped
-    ports:
-      - "${SKEIN_OLLAMA_PORT:-11434}:11434"
+    # No port: Ollama has no password. The Hub reaches it inside Docker, as http://ollama:11434.
+    # Its own commands: docker compose exec ollama ollama list
     environment:
       # Automatically unload VRAM between async memory flushes on shared GPUs
       OLLAMA_KEEP_ALIVE: "${OLLAMA_KEEP_ALIVE:-3m}"
