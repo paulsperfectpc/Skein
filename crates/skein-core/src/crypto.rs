@@ -36,9 +36,14 @@ fn load_or_create_key_file(data_dir: &Path, key_dir: &Path, recovery_key: Option
         parse_key_32(raw.trim()).with_context(|| format!("parsing {}", path.display()))
     };
     let write = |key: &[u8; 32]| -> Result<()> {
-        std::fs::write(&path, hex::encode(key))?;
+        use std::io::Write;
+        {
+            let mut file = std::fs::File::create(&path)
+                .with_context(|| format!("creating master key {}", path.display()))?;
+            file.write_all(hex::encode(key).as_bytes())?;
+            file.sync_all()?;
+        }
         set_owner_only_perms(&path);
-        std::fs::File::open(&path)?.sync_all()?;
         if read(&path)? != *key {
             bail!("the master key could not be written to {}", path.display());
         }
@@ -312,6 +317,17 @@ mod tests {
         assert!(!keys.join("master.key").exists());
         assert_eq!(load_or_create_key_file(&data, &keys, Some(&recovery)).unwrap(), old);
         assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), old);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn first_start_creates_and_syncs_master_key_on_fresh_dir() {
+        let root = std::env::temp_dir().join(format!("skein_fresh_key_{}", uuid::Uuid::new_v4()));
+        let (data, keys) = (root.join("hub"), root.join(".hub-keys"));
+        std::fs::create_dir_all(&data).unwrap();
+        let created = load_or_create_key_file(&data, &keys, None)
+            .expect("first master.key creation and sync_all must succeed on Windows and Unix");
+        assert_eq!(load_or_create_key_file(&data, &keys, None).unwrap(), created);
         let _ = std::fs::remove_dir_all(root);
     }
 

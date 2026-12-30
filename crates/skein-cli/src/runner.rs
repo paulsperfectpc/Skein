@@ -262,6 +262,45 @@ pub fn save_runner_config(path: &Path, cfg: &RunnerConfig) -> Result<()> {
     Ok(())
 }
 
+/// Detects which supported agent CLIs are currently installed on `PATH`.
+/// Checks `.exe` and `.cmd` shims on Windows so npm-installed tools (`codex`, `opencode`, `gemini`) are found too.
+pub fn detect_installed_agents() -> Vec<String> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    detect_installed_agents_in_paths(&dirs)
+}
+
+fn detect_installed_agents_in_paths(dirs: &[PathBuf]) -> Vec<String> {
+    const PROBES: &[(&str, &str)] = &[
+        ("claude", "claude"),
+        ("agy", "gemini"),
+        ("gemini", "gemini"),
+        ("codex", "codex"),
+        ("opencode", "opencode"),
+        ("grok", "cursor"),
+        ("cursor-agent", "cursor"),
+    ];
+    let exts: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
+    let mut found = Vec::new();
+    for (bin, runtime) in PROBES {
+        if found.iter().any(|r| r == runtime) {
+            continue;
+        }
+        let present = dirs.iter().any(|dir| {
+            exts.iter().any(|ext| dir.join(format!("{bin}{ext}")).is_file())
+        });
+        if present {
+            found.push((*runtime).to_string());
+        }
+    }
+    found
+}
+
 /// Initializes or updates `~/.skein/runner.toml` with the current (or given) project folder allowlist.
 pub fn run_runner_init(
     config_path: Option<PathBuf>,
@@ -288,7 +327,7 @@ pub fn run_runner_init(
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
     let clean_agents: Vec<String> = if agents.is_empty() {
-        vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
+        detect_installed_agents()
     } else {
         agents.iter().map(|a| canonical_runtime(a)).collect()
     };
@@ -310,12 +349,19 @@ pub fn run_runner_init(
         "  Allowlist : project `{}` -> {} (agents: {})",
         project,
         dir.display(),
-        clean_agents.join(", ")
+        if clean_agents.is_empty() {
+            "none detected".to_string()
+        } else {
+            clean_agents.join(", ")
+        }
     );
+    if clean_agents.is_empty() {
+        println!("  No supported agent CLI was found on PATH. Install one and re-run `skein runner init --project {project}`, or pass `--agents`.");
+    }
     if !can_edit {
         println!("  Woken agents can read these files, not change them. To allow it: `skein runner allow-edits {project}`");
     }
-    println!("Start anytime with: `skein runner start` (outbound only — zero inbound SSH!)");
+    println!("Turn the background worker on with: `skein runner on` (or run in this terminal: `skein runner start`)");
     Ok(())
 }
 
@@ -2155,6 +2201,11 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
     let rt = RunnerRuntime::new(cfg.clone(), path.clone(), hub_dir, client.clone());
+    // Write initial worker.json immediately (before NATS connect) so `skein runner off` always
+    // has our PID right away on Windows.
+    if !once {
+        let _ = service::save_worker_state(&rt.state().await);
+    }
     let state_handle = (!once).then(|| {
         let rt = rt.clone();
         tokio::spawn(async move {
@@ -3147,5 +3198,28 @@ mod tests {
         let real = tr_agy.take_dirty();
         assert_eq!(real[0].text, "zones.csv");
         assert!(!format!("{real:?}").contains("top_secret_999"));
+    }
+
+    #[test]
+    fn detect_installed_agents_only_reports_present_binaries() {
+        let dir = std::env::temp_dir().join(format!("skein_detect_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        let cmd_ext = if cfg!(windows) { ".cmd" } else { "" };
+        std::fs::write(dir.join(format!("claude{ext}")), b"").unwrap();
+        std::fs::write(dir.join(format!("opencode{cmd_ext}")), b"").unwrap();
+        std::fs::write(dir.join(format!("grok{ext}")), b"").unwrap();
+
+        let detected = detect_installed_agents_in_paths(&[dir.clone()]);
+        assert_eq!(detected, vec!["claude", "opencode", "cursor"]);
+        assert!(!detected.contains(&"codex".to_string()));
+        assert!(!detected.contains(&"gemini".to_string()));
+
+        let empty = std::env::temp_dir().join(format!("skein_detect_empty_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(detect_installed_agents_in_paths(&[empty.clone()]).is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 }

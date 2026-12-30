@@ -425,7 +425,11 @@ impl SkeinConfig {
     }
 
     pub fn resolved_data_dir(&self) -> PathBuf {
-        expand_tilde(&self.hub.data_dir)
+        resolve_data_dir_with(
+            &self.hub.data_dir,
+            std::env::var("SKEIN_DATA_DIR").ok().as_deref(),
+            std::env::var("SKEIN_HOME").ok().as_deref(),
+        )
     }
 
     pub fn resolved_scratch_dir(&self) -> PathBuf {
@@ -531,6 +535,20 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
         }
     }
     PathBuf::from(raw)
+}
+
+fn resolve_data_dir_with(
+    configured: &str,
+    env_data_dir: Option<&str>,
+    env_skein_home: Option<&str>,
+) -> PathBuf {
+    let explicit_data = env_data_dir.is_some_and(|v| !v.trim().is_empty());
+    if configured == "~/.skein/hub" && !explicit_data {
+        if let Some(home) = env_skein_home.map(str::trim).filter(|v| !v.is_empty()) {
+            return expand_tilde(home).join("hub");
+        }
+    }
+    expand_tilde(configured)
 }
 
 /// Parses human-friendly byte strings such as `2GiB`, `25GB`, `512MiB`, `256MB`, or raw bytes.
@@ -714,5 +732,28 @@ mod tests {
         sc.max_size = "100MiB".to_string();
         assert!(sc.max_bytes().is_err());
         assert_eq!(sc.max_bytes_clamped(), MIN_SCRATCH_MAX_BYTES);
+    }
+
+    #[test]
+    fn resolved_data_dir_respects_skein_home_without_breaking_default() {
+        // Without SKEIN_HOME, existing Hubs keep resolving ~/.skein/hub identically.
+        assert_eq!(
+            resolve_data_dir_with("~/.skein/hub", None, None),
+            expand_tilde("~/.skein/hub")
+        );
+        // With SKEIN_HOME and default data_dir, Hub data lives under $SKEIN_HOME/hub.
+        assert_eq!(
+            resolve_data_dir_with("~/.skein/hub", None, Some("/tmp/skein-test")),
+            PathBuf::from("/tmp/skein-test").join("hub")
+        );
+        // Explicit SKEIN_DATA_DIR or non-default config.toml data_dir always wins.
+        assert_eq!(
+            resolve_data_dir_with("~/.skein/hub", Some("~/.skein/hub"), Some("/tmp/skein-test")),
+            expand_tilde("~/.skein/hub")
+        );
+        assert_eq!(
+            resolve_data_dir_with("/srv/skein-data", None, Some("/tmp/skein-test")),
+            PathBuf::from("/srv/skein-data")
+        );
     }
 }

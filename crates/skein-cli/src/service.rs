@@ -100,10 +100,16 @@ fn systemd_unit(s: &ServiceSpec) -> String {
 }
 
 fn windows_task_xml(s: &ServiceSpec) -> String {
-    let ps = |v: &str| format!("'{}'", v.replace('\'', "''"));
+    let ps = |v: &str| format!("'{}'", v.replace('\'', "''").replace('"', ""));
+    let env_prefix: String = s
+        .env
+        .iter()
+        .filter(|(_, v)| !v.is_empty())
+        .map(|(k, v)| format!("$env:{k}={}; ", ps(v)))
+        .collect();
     // PowerShell only hides the console window, which would otherwise stay open all day.
     let args = format!(
-        "-NoProfile -WindowStyle Hidden -Command \"& {} runner start{}\"",
+        "-NoProfile -WindowStyle Hidden -Command \"{env_prefix}& {} runner start{}\"",
         ps(&s.exe),
         s.config.iter().map(|c| format!(" --config {}", ps(c))).collect::<String>()
     );
@@ -216,11 +222,13 @@ pub fn stop() -> Result<()> {
         }
         "linux" => run("systemctl", &["--user", "stop", &systemd_unit_name()]),
         _ => {
-            let worker = worker_state();
+            let worker_pid = raw_worker_pid();
             let _ = run("schtasks", &["/End", "/TN", &windows_task()]);
             // Ending the task ends the PowerShell around the worker, not always the worker itself.
-            if let Some(w) = worker {
-                let _ = run("taskkill", &["/T", "/F", "/PID", &w.pid.to_string()]);
+            if let Some(pid) = worker_pid {
+                let _ = run("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
+            } else if let Ok(exe) = std::env::current_exe() {
+                kill_windows_runner_fallback(&exe);
             }
             forget_worker_state();
             Ok(())
@@ -323,6 +331,27 @@ pub fn worker_state() -> Option<WorkerState> {
     (age < 3 * STATE_EVERY_SECS).then_some(state)
 }
 
+/// Reads the PID from `worker.json` without the freshness cutoff, so `stop()` can still terminate
+/// a slow-to-start or temporarily stalled worker process on Windows.
+fn raw_worker_pid() -> Option<u32> {
+    let state: WorkerState = serde_json::from_slice(&std::fs::read(worker_state_path()).ok()?).ok()?;
+    (state.pid > 0).then_some(state.pid)
+}
+
+/// Last-resort Windows cleanup if `stop()` runs before `worker.json` was written.
+fn kill_windows_runner_fallback(exe: &Path) {
+    let esc = exe.display().to_string().replace('\'', "''");
+    let me = std::process::id();
+    let script = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='skein.exe'\" -ErrorAction SilentlyContinue | \
+         Where-Object {{ $_.ProcessId -ne {me} -and $_.ExecutablePath -eq '{esc}' -and $_.CommandLine -like '*runner start*' }} | \
+         ForEach-Object {{ taskkill /T /F /PID $_.ProcessId | Out-Null }}"
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .output();
+}
+
 /// An app on this computer that is connected through `skein mcp`.
 #[derive(Serialize, Deserialize)]
 pub struct OpenApp {
@@ -412,11 +441,23 @@ fn desktop_entry(exe: &str, env: &[(&str, String)]) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=/usr/bin/env {env}{}\nTerminal=false\n", arg(exe))
 }
 
+fn custom_skein_home() -> Option<PathBuf> {
+    (!suffix().is_empty()).then(skein_home_dir)
+}
+
+fn windows_tray_run_value(exe: &Path, custom_home: Option<&Path>) -> String {
+    match custom_home {
+        Some(home) => format!("\"{}\" --home \"{}\"", exe.display(), home.display()),
+        None => format!("\"{}\"", exe.display()),
+    }
+}
+
 pub fn set_tray_at_login(on: bool) -> Result<()> {
     let name = format!("Skein{}", suffix());
+    let custom_home = custom_skein_home();
     let Some(file) = tray_login_file() else {
         if on {
-            let exe = format!("\"{}\"", tray_exe()?.display());
+            let exe = windows_tray_run_value(&tray_exe()?, custom_home.as_deref());
             return run("reg", &["add", RUN_KEY, "/v", &name, "/t", "REG_SZ", "/d", &exe, "/f"]);
         }
         return if tray_at_login() { run("reg", &["delete", RUN_KEY, "/v", &name, "/f"]) } else { Ok(()) };
@@ -525,6 +566,8 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
     let screen = !cfg!(target_os = "linux") || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some());
     if screen && tray_exe().is_ok() && set_tray_at_login(true).and_then(|()| open_tray()).is_ok() {
         println!("The Skein icon shows whether it runs and which Hub it uses.");
+        #[cfg(windows)]
+        println!("On Windows 11, look behind the ^ arrow next to the clock if you do not see it.");
     }
     Ok(())
 }
@@ -584,7 +627,28 @@ mod tests {
         let task = windows_task_xml(&spec());
         assert!(task.contains("<UserId>PC\\Sam &amp; Co</UserId>"));
         assert!(task.contains("InteractiveToken") && task.contains("LogonTrigger"));
-        assert!(task.contains("&quot;&amp; '/opt/A &amp; B/100%/skein' runner start --config '/home/o''neil/$x/runner.toml'&quot;"), "{task}");
+        assert!(task.contains("$env:PATH='/a b/bin:/usr/bin'; "), "{task}");
+        assert!(task.contains("&amp; '/opt/A &amp; B/100%/skein' runner start --config '/home/o''neil/$x/runner.toml'&quot;"), "{task}");
+    }
+
+    #[test]
+    fn windows_task_and_tray_preserve_custom_skein_home() {
+        let mut s = spec();
+        s.env.push(("SKEIN_HOME", r"C:\Temp\o'neil\skein-test".into()));
+        let task = windows_task_xml(&s);
+        assert!(task.contains(r"$env:SKEIN_HOME='C:\Temp\o''neil\skein-test'; "), "{task}");
+
+        assert_eq!(
+            windows_tray_run_value(Path::new(r"C:\Skein\skein-tray.exe"), None),
+            r#""C:\Skein\skein-tray.exe""#
+        );
+        assert_eq!(
+            windows_tray_run_value(
+                Path::new(r"C:\Skein\skein-tray.exe"),
+                Some(Path::new(r"C:\Temp\skein-test")),
+            ),
+            r#""C:\Skein\skein-tray.exe" --home "C:\Temp\skein-test""#
+        );
     }
 
     #[cfg(target_os = "macos")]

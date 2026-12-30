@@ -739,8 +739,23 @@ enum DeviceCmd {
     },
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Windows defaults the main thread to a 1 MiB stack, which `skein`'s large async command
+    // state machine overflows in debug builds (and can hit under deep call stacks in release).
+    let handle = std::thread::Builder::new()
+        .name("skein-main".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(8 * 1024 * 1024)
+                .build()?
+                .block_on(async_main())
+        })?;
+    handle.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -1138,8 +1153,9 @@ async fn main() -> Result<()> {
                 let client = SkeinClient::load();
                 let proj = client.resolve_project(project.as_deref());
                 let ours = config.is_none();
-                runner::run_runner_init(config, proj, path, agents, name)?;
+                runner::run_runner_init(config, proj.clone(), path, agents, name)?;
                 if ours {
+                    warn_if_project_missing_on_hub(&client, &proj).await;
                     if let Err(e) = service::restart_if_on(false) {
                         println!("The worker does not know this folder yet: {e:#}. Then: skein runner off, skein runner on");
                     }
@@ -1206,7 +1222,11 @@ async fn main() -> Result<()> {
             HubCmd::Agents => println!("{}", hubs::agents().await?),
         },
         Commands::Tray { at_login: Some(on) } => service::set_tray_at_login(on)?,
-        Commands::Tray { at_login: None } => service::open_tray()?,
+        Commands::Tray { at_login: None } => {
+            service::open_tray()?;
+            #[cfg(windows)]
+            println!("The Skein icon is open. On Windows 11, look behind the ^ arrow next to the clock if you do not see it.");
+        }
         Commands::Hook {
             event,
             project,
@@ -1793,23 +1813,7 @@ async fn run_computer_login(
     });
 
     // Detect locally installed agent runtimes
-    let mut detected_agents = Vec::new();
-    for (bin, rt) in [
-        ("claude", "claude"),
-        ("agy", "gemini"),
-        ("gemini", "gemini"),
-        ("codex", "codex"),
-    ] {
-        let ok = std::process::Command::new(bin)
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok();
-        if ok && !detected_agents.iter().any(|a| a == rt) {
-            detected_agents.push(rt.to_string());
-        }
-    }
+    let detected_agents = runner::detect_installed_agents();
 
     let rcfg_path = runner_config.unwrap_or_else(|| dir.join("runner.toml"));
     let mut rcfg = if rcfg_path.exists() {
@@ -1915,8 +1919,15 @@ async fn run_computer_login(
     println!(
         "Connected `{computer_name}` to {base} (owner: {owner_name}, runner: {runner_id})."
     );
+    #[cfg(unix)]
     println!(
         "Credentials saved privately (0600) to {} and {}.",
+        client_path.display(),
+        rcfg_path.display()
+    );
+    #[cfg(not(unix))]
+    println!(
+        "Credentials saved privately to {} and {}.",
         client_path.display(),
         rcfg_path.display()
     );
@@ -1935,4 +1946,63 @@ async fn run_computer_login(
     }
     println!("Next: run `skein runner init` inside each project folder you want agents to access, then `skein runner on`.");
     Ok(rcfg_path)
+}
+
+fn missing_project_warning(proj: &str, known_slugs: &[String], hub_url: &str) -> Option<String> {
+    if known_slugs.iter().any(|s| s == proj) {
+        return None;
+    }
+    if known_slugs.is_empty() {
+        Some(format!(
+            "Warning: project `{proj}` does not exist on {hub_url} yet. Create it on the Hub, or re-run `skein runner init --project <slug>` once it exists."
+        ))
+    } else {
+        Some(format!(
+            "Warning: project `{proj}` was not found on {hub_url}. Projects on this Hub: {}. To match one, run: `skein runner init --project <slug>`",
+            known_slugs.join(", ")
+        ))
+    }
+}
+
+async fn warn_if_project_missing_on_hub(client: &SkeinClient, proj: &str) {
+    if client.cfg.api_key.is_none() && client.invite().is_none() {
+        return;
+    }
+    let fast_http = reqwest::Client::builder()
+        .user_agent(crate::client::USER_AGENT)
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_default();
+    let fast = SkeinClient {
+        cfg: client.cfg.clone(),
+        http: fast_http,
+    };
+    let Ok(res) = fast.get_json("/api/v1/projects").await else {
+        return;
+    };
+    let Some(arr) = res["projects"].as_array() else {
+        return;
+    };
+    let slugs: Vec<String> = arr
+        .iter()
+        .filter_map(|p| p["slug"].as_str().map(str::to_string))
+        .collect();
+    if let Some(msg) = missing_project_warning(proj, &slugs, &client.cfg.hub_url) {
+        eprintln!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod t60_tests {
+    use super::*;
+
+    #[test]
+    fn warns_when_runner_init_project_is_not_on_hub() {
+        let hubs = vec!["alpha".to_string(), "t47-demo".to_string()];
+        assert_eq!(missing_project_warning("t47-demo", &hubs, "http://127.0.0.1:8787"), None);
+        let warn = missing_project_warning("demo-project", &hubs, "http://127.0.0.1:8787").unwrap();
+        assert!(warn.contains("demo-project"));
+        assert!(warn.contains("alpha, t47-demo"));
+        assert!(warn.contains("skein runner init --project <slug>"));
+    }
 }

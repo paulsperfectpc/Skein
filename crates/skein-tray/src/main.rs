@@ -116,7 +116,7 @@ fn menu(state: &Value) -> Vec<Entry> {
             menu.push(Entry::Info(format!("{} on {project}, {what}", app_name(app))));
         }
         if agents.is_empty() {
-            menu.push(Entry::Info("No agents on this computer".into()));
+            menu.push(Entry::Info("No agents running right now".into()));
         }
         menu.push(Entry::Line);
     }
@@ -160,8 +160,10 @@ struct Settings {
 }
 
 fn open_settings(target: &EventLoopWindowTarget<Msg>, proxy: &EventLoopProxy<Msg>) -> Option<Settings> {
+    let win_icon = tao::window::Icon::from_rgba(icon::pixels(Look::Connected, false), icon::SIZE, icon::SIZE).ok();
     let window = WindowBuilder::new()
         .with_title("Skein")
+        .with_window_icon(win_icon)
         .with_inner_size(tao::dpi::LogicalSize::new(620.0, 640.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(440.0, 420.0))
         .build(target)
@@ -348,7 +350,30 @@ fn watch(proxy: EventLoopProxy<Msg>, window_open: Arc<AtomicBool>, clicked: mpsc
     }
 }
 
+/// Optional `--home <dir>` passed by autostart entries when a custom `SKEIN_HOME` is used.
+fn parse_home_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().skip(1).map(Into::into);
+    while let Some(arg) = iter.next() {
+        if arg == "--home" {
+            return iter.next().filter(|v| !v.trim().is_empty());
+        }
+        if let Some(rest) = arg.strip_prefix("--home=") {
+            if !rest.trim().is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn main() {
+    if let Some(home) = parse_home_arg(std::env::args()) {
+        std::env::set_var("SKEIN_HOME", home);
+    }
     let state = skein_json(&["hub", "list", "--json"]);
     // One icon is enough. The lock ends with this program, however it ends.
     let lock = state["home"].as_str().map(|home| {
@@ -468,6 +493,21 @@ mod tests {
         let with_hub = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": here}));
         assert_eq!(ids(&with_hub), ["power=true", "use https://a=true", "use https://b=false", "add", "open", "settings", "quit"]);
         assert!(with_hub.iter().any(|e| matches!(e, Entry::Info(t) if t == "Claude on garden, working")));
+        let idle = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": []}));
+        assert!(idle.iter().any(|e| matches!(e, Entry::Info(t) if t == "No agents running right now")));
+    }
+
+    #[test]
+    fn parses_custom_home_arg_for_autostart() {
+        assert_eq!(parse_home_arg(["skein-tray"]), None);
+        assert_eq!(
+            parse_home_arg(["skein-tray", "--home", r"C:\tmp\skein-test"]),
+            Some(r"C:\tmp\skein-test".to_string())
+        );
+        assert_eq!(
+            parse_home_arg(["skein-tray", "--home=/tmp/skein-test"]),
+            Some("/tmp/skein-test".to_string())
+        );
     }
 
     #[test]
