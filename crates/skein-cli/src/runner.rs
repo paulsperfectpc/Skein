@@ -1326,8 +1326,11 @@ fn stream_candidate_binaries(
 }
 
 /// Deny-by-default OpenCode v2 permission config (live-tested on OpenCode v2.5.1).
-/// Removes write, edit, shell/bash, automation, worktree, and arbitrary MCP tools completely.
-const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","webfetch":"allow","websearch":"allow"}}"#;
+/// Applied at both top-level and `agent.plan.permission` (so a project `opencode.json` cannot
+/// override it), denies `external_directory` (cannot read outside the project folder), and omits
+/// `webfetch`/`websearch` (no exfiltration over web). Paired with `OPENCODE_DISABLE_PROJECT_CONFIG=true`
+/// so `.opencode/plugin/` scripts in the project never execute.
+const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":"deny"},"agent":{"plan":{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","list":"allow","external_directory":"deny"}}}}"#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OneshotProtocol {
@@ -1455,6 +1458,10 @@ impl OneshotParseState {
                             }
                         }
                     }
+                } else if ev_type == "turn.completed" {
+                    // Codex may emit transient `error` reconnect notices mid-turn; a completed
+                    // turn supersedes any earlier reconnect notice.
+                    self.error_msg = None;
                 } else if ev_type == "error" || ev_type == "turn.failed" {
                     let msg = val
                         .get("error")
@@ -1662,9 +1669,11 @@ fn candidate_binaries(
         }
         "codex" => {
             // Live-tested on codex-cli 0.180.0:
-            // - `--sandbox read-only` + `--config approval_policy="never"` hard-blocks shell and node_repl writes (EPERM).
-            // - `--sandbox workspace-write` + `--config approval_policy="never"` lets Codex edit non-interactively.
-            // - Prompt is passed on stdin via `-` so multi-line prompts & long handoffs work cleanly on Windows & Unix.
+            // - `--sandbox read-only` still allows reading files outside the project folder
+            //   (e.g. via `node_repl`) and calling MCP servers configured outside the sandbox,
+            //   so `read_only_tested` stays `false` (Codex wakes only after `allow-edits`).
+            // - `--sandbox workspace-write` + `--config approval_policy="never"` edits non-interactively.
+            // - Prompt is passed on stdin via `-` so multi-line prompts & long handoffs work cleanly.
             let sandbox = if can_edit { "workspace-write" } else { "read-only" };
             let mut args = vec!["exec".to_string()];
             if !sid.is_empty() {
@@ -1673,6 +1682,10 @@ fn candidate_binaries(
                 args.push(if wake.fork_session { "fork" } else { "resume" }.to_string());
                 args.push("--json".to_string());
                 args.push("--skip-git-repo-check".to_string());
+                if !can_edit {
+                    args.push("--web-search".to_string());
+                    args.push("disabled".to_string());
+                }
                 args.push("--config".to_string());
                 args.push(r#"approval_policy="never""#.to_string());
                 args.push("--config".to_string());
@@ -1684,6 +1697,10 @@ fn candidate_binaries(
                 args.push("--skip-git-repo-check".to_string());
                 args.push("--sandbox".to_string());
                 args.push(sandbox.to_string());
+                if !can_edit {
+                    args.push("--web-search".to_string());
+                    args.push("disabled".to_string());
+                }
                 args.push("--config".to_string());
                 args.push(r#"approval_policy="never""#.to_string());
                 args.push("-".to_string());
@@ -1694,13 +1711,17 @@ fn candidate_binaries(
                 vec![],
                 Some(prompt_arg.to_string()),
                 OneshotProtocol::Codex,
-                true,
+                false,
             )
         }
         "opencode" => {
             // Live-tested on OpenCode v2.5.1:
-            // - `--standalone` uses an isolated server so OPENCODE_CONFIG_CONTENT always takes effect.
-            // - Deny-by-default OPENCODE_CONFIG_CONTENT + `--agent plan` strips write/edit/shell/automation/worktree tools.
+            // - `--standalone` uses an isolated server so env config always takes effect.
+            // - Read-only: `--agent plan` + `OPENCODE_CONFIG_CONTENT` (deny-by-default on both
+            //   top-level and `agent.plan.permission`, `external_directory: deny`, no web) +
+            //   `OPENCODE_DISABLE_PROJECT_CONFIG=true` (blocks `.opencode/plugin/` & project overrides).
+            // - `allow-edits`: `--agent build` WITHOUT `--auto`, so file edits work while shell
+            //   commands still follow the user's permission rules.
             // - Prompt is passed on stdin (avoids Windows `opencode.cmd` multi-line arg rejection).
             let mut args = vec![
                 "run".to_string(),
@@ -1712,12 +1733,14 @@ fn candidate_binaries(
             let extra_env = if can_edit {
                 args.push("--agent".to_string());
                 args.push("build".to_string());
-                args.push("--auto".to_string());
                 vec![]
             } else {
                 args.push("--agent".to_string());
                 args.push("plan".to_string());
-                vec![("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG)]
+                vec![
+                    ("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG),
+                    ("OPENCODE_DISABLE_PROJECT_CONFIG", "true"),
+                ]
             };
             if !sid.is_empty() {
                 args.push("--session".to_string());
@@ -1761,8 +1784,6 @@ fn candidate_binaries(
             ];
             if !can_edit {
                 cursor_args.push("--mode=ask".to_string());
-            } else {
-                cursor_args.push("--force".to_string());
             }
             if !sid.is_empty() && !wake.fork_session {
                 cursor_args.push("--resume".to_string());
@@ -3654,6 +3675,8 @@ mod tests {
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
+                "--web-search",
+                "disabled",
                 "--config",
                 r#"approval_policy="never""#,
                 "-"
@@ -3661,7 +3684,7 @@ mod tests {
         );
         assert_eq!(x_fresh_ro[0].stdin_prompt.as_deref(), Some("hello"));
         assert_eq!(x_fresh_ro[0].protocol, OneshotProtocol::Codex);
-        assert!(x_fresh_ro[0].read_only_tested);
+        assert!(!x_fresh_ro[0].read_only_tested, "Codex can read outside workspace / call MCP outside sandbox");
 
         let x_normal = candidate_binaries("codex", &mk_wake("safe-app", "codex", "cx-7", false), "hello", true);
         assert_eq!(
@@ -3691,6 +3714,8 @@ mod tests {
                 "fork",
                 "--json",
                 "--skip-git-repo-check",
+                "--web-search",
+                "disabled",
                 "--config",
                 r#"approval_policy="never""#,
                 "--config",
@@ -3717,15 +3742,25 @@ mod tests {
             ]
         );
         assert_eq!(oc_ro[0].stdin_prompt.as_deref(), Some("hello"));
-        assert_eq!(oc_ro[0].extra_env, vec![("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG)]);
+        assert_eq!(
+            oc_ro[0].extra_env,
+            vec![
+                ("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG),
+                ("OPENCODE_DISABLE_PROJECT_CONFIG", "true"),
+            ]
+        );
+        assert!(!OPENCODE_READONLY_CONFIG.contains("webfetch"));
+        assert!(!OPENCODE_READONLY_CONFIG.contains("websearch"));
+        assert!(OPENCODE_READONLY_CONFIG.contains("external_directory"));
         assert_eq!(oc_ro[0].protocol, OneshotProtocol::OpenCode);
         assert!(oc_ro[0].read_only_tested);
 
         let oc_rw = candidate_binaries("opencode", &mk_wake("safe-app", "opencode", "", false), "hello", true);
         assert_eq!(
             oc_rw[0].args,
-            vec!["run", "--standalone", "--format", "json", "--thinking", "--agent", "build", "--auto"]
+            vec!["run", "--standalone", "--format", "json", "--thinking", "--agent", "build"]
         );
+        assert!(!oc_rw[0].args.contains(&"--auto".to_string()));
         assert!(oc_rw[0].extra_env.is_empty());
 
         let grok_rw = candidate_binaries("grok", &mk_wake("safe-app", "grok", "g-1", false), "hello", true);
@@ -3733,7 +3768,8 @@ mod tests {
         let cur_entry = grok_rw.iter().find(|c| c.bin.starts_with("cursor-agent")).unwrap();
         assert_eq!(grok_entry.args, vec!["-p", "--output-format", "streaming-json", "-r", "g-1", "hello"]);
         assert!(!grok_entry.read_only_tested);
-        assert_eq!(cur_entry.args, vec!["-p", "--output-format", "stream-json", "--force", "--resume", "g-1", "hello"]);
+        assert_eq!(cur_entry.args, vec!["-p", "--output-format", "stream-json", "--resume", "g-1", "hello"]);
+        assert!(!cur_entry.args.contains(&"--force".to_string()));
         assert!(!cur_entry.read_only_tested);
 
         let grok_ro = candidate_binaries("cursor", &mk_wake("safe-app", "cursor", "", false), "hello", false);
@@ -3820,6 +3856,29 @@ mod tests {
         assert!(looks_like_resume_error(
             "Error: thread/resume: thread/resume failed: no rollout found for thread id 00000000"
         ));
+
+        // Codex transient reconnect `error` before `turn.completed` must NOT fail the turn,
+        // while a real `turn.failed` MUST remain an error.
+        let mut cx_reconnect = OneshotParseState::new(OneshotProtocol::Codex, None);
+        for line in [
+            r#"{"type":"thread.started","thread_id":"t-reconn"}"#,
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Recovered answer","phase":"final_answer"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+        ] {
+            cx_reconnect.ingest_line(line, None);
+        }
+        assert!(cx_reconnect.error_msg.is_none(), "turn.completed must clear transient reconnect error");
+        assert_eq!(cx_reconnect.reply_text(), "Recovered answer");
+
+        let mut cx_failed = OneshotParseState::new(OneshotProtocol::Codex, None);
+        for line in [
+            r#"{"type":"thread.started","thread_id":"t-fail"}"#,
+            r#"{"type":"turn.failed","error":{"message":"Quota exceeded"}}"#,
+        ] {
+            cx_failed.ingest_line(line, None);
+        }
+        assert_eq!(cx_failed.error_msg.as_deref(), Some("Quota exceeded"));
     }
 
     #[test]
