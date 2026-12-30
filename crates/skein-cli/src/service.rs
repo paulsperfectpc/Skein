@@ -401,6 +401,17 @@ pub fn tray_at_login() -> bool {
     }
 }
 
+/// Like the worker, the icon needs `SKEIN_HOME`, and `claude` on the PATH when it sets the worker up.
+fn desktop_entry(exe: &str, env: &[(&str, String)]) -> String {
+    // Escaped once inside the quotes and once more as a value of the file, as the Desktop Entry spec asks.
+    let arg = |v: &str| {
+        let quoted = ['\\', '"', '`', '$'].iter().fold(v.to_string(), |v, c| v.replace(*c, &format!("\\{c}")));
+        format!("\"{}\"", quoted.replace('\\', "\\\\").replace('%', "%%"))
+    };
+    let env: String = env.iter().map(|(k, v)| format!("{} ", arg(&format!("{k}={v}")))).collect();
+    format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=/usr/bin/env {env}{}\nTerminal=false\n", arg(exe))
+}
+
 pub fn set_tray_at_login(on: bool) -> Result<()> {
     let name = format!("Skein{}", suffix());
     let Some(file) = tray_login_file() else {
@@ -431,7 +442,7 @@ pub fn set_tray_at_login(on: bool) -> Result<()> {
             xml(&exe)
         )
     } else {
-        format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=\"{}\"\nTerminal=false\n", exe.replace('%', "%%"))
+        desktop_entry(&exe, &service_env())
     };
     std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))?;
     Ok(std::fs::write(&file, text)?)
@@ -534,6 +545,8 @@ pub fn uninstall_service() -> Result<()> {
     if std::env::consts::OS == "linux" {
         let _ = run("systemctl", &["--user", "daemon-reload"]);
     }
+    // Installing the service put it there.
+    set_tray_at_login(false)?;
     match stopped {
         Ok(()) => println!("The runner service is removed. {} is unchanged.", default_runner_config_path().display()),
         Err(e) => println!("Removed {}, but stopping it reported: {e:#}", path.display()),
@@ -564,6 +577,9 @@ mod tests {
         let unit = systemd_unit(&spec());
         assert!(unit.contains(r#"ExecStart="/opt/A & B/100%%/skein" runner start --config "/home/o'neil/$$x/runner.toml""#), "{unit}");
         assert!(unit.contains("Environment=\"PATH=/a b/bin:/usr/bin\"\n"));
+
+        let entry = desktop_entry("/opt/A & B/100%/skein-tray", &[("SKEIN_HOME", r#"/home/sam/$x "y\z"#.into())]);
+        assert!(entry.contains(r#"Exec=/usr/bin/env "SKEIN_HOME=/home/sam/\\$x \\"y\\\\z" "/opt/A & B/100%%/skein-tray""#), "{entry}");
 
         let task = windows_task_xml(&spec());
         assert!(task.contains("<UserId>PC\\Sam &amp; Co</UserId>"));
