@@ -149,6 +149,9 @@ gets what both of them may see: whoever asked, and the person the computer belon
 It can read every file in the project folder, also a `.env` with passwords. Keep such files outside folders you open to
 guests.
 
+Your own agents start each other with your rights. So an agent that read something harmful, on a website for example, can
+hand it to a second one that may change files. Allow changes only in projects where you would accept that.
+
 ---
 
 ## 4. Private Cloud & VPS Networking (Tailscale, NetBird, WireGuard)
