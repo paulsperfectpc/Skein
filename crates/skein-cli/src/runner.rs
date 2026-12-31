@@ -4519,6 +4519,7 @@ mod tests {
         let home = std::env::temp_dir();
         let path = std::env::join_paths([Path::new(""), Path::new("."), &home, Path::new("node_modules/.bin")]).unwrap();
         assert_eq!(absolute_only(&path).unwrap(), std::env::join_paths([&home]).unwrap());
+        assert_eq!(absolute_only(std::ffi::OsStr::new(".")), None, "an empty path means the current folder on Linux");
     }
 
     /// What npm installs on Windows: a `.cmd` file that calls `node`. One in the project folder must not answer.
