@@ -595,6 +595,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/projects/{project}/memory/hooks/{event}",
             post(handle_memory_hook),
         )
+        .route("/api/v1/projects/{project}/memory/notes", post(save_memory_notes))
         .route(
             "/api/v1/projects/{project}/memory/sessions",
             get(list_memory_sessions),
@@ -2873,6 +2874,26 @@ async fn fetch_memory(
         "summaries": summaries,
         "prompts": prompts
     })))
+}
+
+/// The notes an agent wrote itself. `mem_save` of the local MCP server ends here.
+async fn save_memory_notes(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
+    body: axum::body::Bytes,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/memory/notes");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), false)?;
+    let bad = |error: String| (StatusCode::BAD_REQUEST, Json(json!({"error": error, "code": "ERR:BAD_NOTE"})));
+    let args: Value = serde_json::from_slice(&body).map_err(|e| bad(e.to_string()))?;
+    let save = crate::memory::read_notes(&args).map_err(bad)?;
+    let agent = guest_name(&ctx, args["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()).unwrap_or("agent"));
+    let key_owner = guest::key_owner(&ctx, guest.as_ref().map(|g| &*g.0 .0));
+    let session = crate::memory::own_session(&key_owner, &project, &agent, args["conversation"].as_str());
+    let saved = crate::memory::save_notes(&state, &project, &session, &agent, &ctx.device_fp, save).await.map_err(err_500)?;
+    Ok(Json(saved))
 }
 
 async fn list_memory_summaries(

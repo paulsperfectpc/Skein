@@ -186,9 +186,15 @@ export function MemoryPage({
           <section>
             {searchResults.length === 0 && (
               <div class="empty-state">
-                {query.trim()
-                  ? 'Nothing found. Try fewer words.'
-                  : 'Nothing saved yet. The memory fills up while the agents work.'}
+                {query.trim() ? (
+                  'Nothing found. Try fewer words.'
+                ) : (
+                  <>
+                    Nothing saved yet. Agents connected with <code>skein setup</code> record their work by themselves.
+                    An app connected by MCP saves the important points, or when you ask it to: "Save what we
+                    decided."
+                  </>
+                )}
               </div>
             )}
             <ul class="rows">

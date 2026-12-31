@@ -105,7 +105,7 @@ fn rule(method: &Method, route: &str) -> Rule {
             "GET",
             "memory/sessions" | "memory/prompts" | "memory/search" | "memory/timeline" | "memory/summaries",
         )
-        | ("POST", "memory/fetch") => Scope(|s| s.can_read_memory),
+        | ("POST", "memory/fetch" | "memory/notes") => Scope(|s| s.can_read_memory),
         _ => HostOnly,
     }
 }
@@ -118,7 +118,7 @@ pub(crate) fn tool_scope(tool: &str) -> Option<ScopeCheck> {
         "task_claim_or_update" => |s| s.can_claim_tasks,
         "scratch_put_get" => |s| s.can_use_scratch,
         "plan_read" => |s| s.can_read_plans,
-        "mem_query" => |s| s.can_read_memory,
+        "mem_query" | "mem_save" => |s| s.can_read_memory,
         "skills_list" | "skills_get" | "skills_propose" => |s| s.can_view_skills,
         "git_status" => |s| s.can_view_git,
         _ => return None,
@@ -201,6 +201,11 @@ pub(crate) fn is_guest(ctx: &IdentityContext) -> bool {
 pub(crate) fn owner_key(inv: &InviteRecord) -> String {
     let kind = if inv.id.starts_with("usr_") { "user" } else { "guest" };
     format!("{kind}:{}", inv.id)
+}
+
+/// Whose key a request came with, for what belongs to one key alone. Two invites can have the same name.
+pub(crate) fn key_owner(ctx: &IdentityContext, guest: Option<&InviteRecord>) -> String {
+    guest.map_or_else(|| format!("{}/{}", ctx.user_id, ctx.key_fp), owner_key)
 }
 
 /// The signed-in `member` behind a request, and whether it came from their computer instead of

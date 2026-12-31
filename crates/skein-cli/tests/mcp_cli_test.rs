@@ -46,7 +46,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
 
     let list_resp: Value = serde_json::from_str(lines[1]).unwrap();
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11);
+    assert_eq!(tools.len(), 12);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "board_sync",
@@ -56,6 +56,7 @@ fn skein_cli_mcp_lists_all_7_frozen_tools_and_statusline_exits_fast() {
         "plan_read",
         "scratch_put_get",
         "mem_query",
+        "mem_save",
         "skills_list",
         "skills_get",
         "skills_propose",
@@ -246,4 +247,87 @@ fn an_agent_for_somebody_else_stays_in_the_project_it_was_started_for() {
     let robins = "is_member = true\nowner_key = \"user:usr_1\"\n";
     assert!(asked_elsewhere("user:usr_1", robins) > 0, "a member's own agent reads the member's other projects");
     assert_eq!(asked_elsewhere("host", robins), 0, "the owner's start on a member's computer stays in its project");
+}
+
+/// Runs `skein mcp` as an app with this name would, and returns the text of each answer.
+fn as_app(home: &std::path::Path, app: &str, calls: &[(&str, Value)]) -> Vec<String> {
+    let mut server = Command::new(env!("CARGO_BIN_EXE_skein"))
+        .arg("mcp")
+        .env("SKEIN_HOME", home)
+        .env("HOME", home)
+        .env("SKEIN_CHECK", "1") // no heartbeat and no trace of an open app
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = server.stdin.as_mut().unwrap();
+        let hello = serde_json::json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"clientInfo": {"name": app}}});
+        writeln!(stdin, "{hello}").unwrap();
+        for (id, (tool, args)) in calls.iter().enumerate() {
+            let call = serde_json::json!({"jsonrpc": "2.0", "id": id + 1, "method": "tools/call", "params": {"name": tool, "arguments": args}});
+            writeln!(stdin, "{call}").unwrap();
+        }
+    }
+    let out = server.wait_with_output().unwrap();
+    let answers = std::str::from_utf8(&out.stdout).unwrap().lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+    answers
+        .map(|a| a["result"]["instructions"].as_str().or(a["result"]["content"][0]["text"].as_str()).unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_local_server_saves_to_the_memory_and_says_when_the_hub_is_too_old() {
+    use serde_json::json;
+    let dir = TestDir::new("mcp_mem_save");
+    let mut cfg = skein_core::config::SkeinConfig::default();
+    cfg.security.mode = skein_core::config::SecurityMode::Open;
+    cfg.hub.http_addr = "127.0.0.1:0".into();
+    cfg.hub.nats_url = "nats://127.0.0.1:1".into();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = dir.join("hub").display().to_string();
+    cfg.scratch.dir = Some(dir.join("scratch").display().to_string());
+    cfg.memory.provider = "none".into();
+    let hub = skein_hub::start_hub(cfg).await.unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let client = |url: &str| {
+        let toml = format!("hub_url = \"{url}\"\nnats_url = \"nats://127.0.0.1:1\"\nagent_name = \"Desk\"\ndefault_project = \"ferry\"\n");
+        std::fs::write(home.join("client.toml"), toml).unwrap();
+    };
+    client(&format!("http://{}", hub.addr));
+
+    let note = json!({"notes": [{"type": "decision", "title": "The ferry runs every hour", "text": "Every half hour costs too much."}]});
+    let post = ("board_post", json!({"text": "hello"}));
+    let calls = [("mem_save", note.clone()), ("mem_save", note.clone()), ("mem_query", json!({"action": "search", "query": "ferry hour"})), post.clone(), post.clone(), post.clone()];
+    let (home_c, calls_c) = (home.clone(), calls.clone());
+    let said = tokio::task::spawn_blocking(move || as_app(&home_c, "claude-ai", &calls_c)).await.unwrap();
+    assert!(said[0].contains("without being asked"), "an app keeps the memory itself: {}", said[0]);
+    assert!(said[1].contains("The ferry runs every hour") && said[2].contains("\"already_saved\": 1"), "{} {}", said[1], said[2]);
+    assert!(said[3].contains("The ferry runs every hour"), "{}", said[3]);
+    assert!(!said[6].contains("mem_save"), "it has saved, so nothing reminds it: {}", said[6]);
+    let notes = hub.state.db.search_memory_index("ferry", None, &Default::default(), 10).unwrap();
+    assert_eq!((notes.len(), notes[0].agent_name.as_str()), (1, "Claude"), "the name the app has on the board");
+
+    // An app that saves nothing hears about the memory once. Claude Code has hooks and hears nothing.
+    let posts = [post.clone(), post.clone(), post.clone(), post.clone()];
+    let (home_c, posts_c) = (home.clone(), posts.clone());
+    let quiet = tokio::task::spawn_blocking(move || as_app(&home_c, "claude-ai", &posts_c)).await.unwrap();
+    assert!(!quiet[2].contains("mem_save") && quiet[3].contains("mem_save") && !quiet[4].contains("mem_save"), "{quiet:?}");
+    let (home_c, posts_c) = (home.clone(), posts.clone());
+    let recorded = tokio::task::spawn_blocking(move || as_app(&home_c, "claude-code", &posts_c)).await.unwrap();
+    assert!(recorded[0].contains("recorded by itself") && recorded.iter().skip(1).all(|a| !a.contains("mem_save")), "{recorded:?}");
+
+    // A Hub from before 3.1.1 does not know the route.
+    let old = TcpListener::bind("127.0.0.1:0").unwrap();
+    client(&format!("http://{}", old.local_addr().unwrap()));
+    std::thread::spawn(move || {
+        for mut conn in old.incoming().flatten() {
+            let _ = conn.read(&mut [0u8; 8192]);
+            let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    let (home_c, call) = (home.clone(), [("mem_save", note)]);
+    let refused = tokio::task::spawn_blocking(move || as_app(&home_c, "claude-ai", &call)).await.unwrap();
+    assert!(refused[1].contains("this Hub is older than this program") && refused[1].contains("3.1.1"), "{}", refused[1]);
 }

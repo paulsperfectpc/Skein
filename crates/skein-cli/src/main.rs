@@ -219,7 +219,7 @@ enum Commands {
         #[command(subcommand)]
         action: RunnerCmd,
     },
-    /// Run the minimal 11-tool stdio MCP server (sends 15s awake heartbeats while open)
+    /// Run the minimal 12-tool stdio MCP server (sends 15s awake heartbeats while open)
     Mcp {
         #[arg(long)]
         runtime: Option<String>,

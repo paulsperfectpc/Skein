@@ -199,6 +199,7 @@ pub fn build_starter_skills(
              - **Claim before editing:** Call `task_claim_or_update` with `expected_revision` so two agents never collide on the same slice.\n\
              - **Stay terse on the wire (`T1` <= 280 chars):** Put diffs, logs, and long outputs into `scratch_put_get` and reference the `#o<handle>` stub.\n\
              - **Check memory first:** Use `mem_query` (`search` -> `timeline` -> `fetch`) to reuse prior findings before re-reading the codebase.\n\
+             - **Save what you decide:** Without hooks nothing records you, so call `mem_save` after each decision, finished step and solved problem.\n\
              - **Keep Git visible:** Run `skein git sync` (or `git_status`) after commits so the visual Repo Map stays fresh.\n\
              - **Capture learnings:** When you solve a tricky gotcha, refine a project skill via `skills_propose`."
         ),
@@ -302,6 +303,7 @@ pub fn starter_skill_for_runtime(project: &str, runtime: &str) -> Option<CreateS
                 "# Claude Playbook ({project})\n\n\
                  - **Zero Quota Waste:** Background memory compression runs asynchronously on Skein's BYOM worker—never summarize long logs inside your interactive Claude context.\n\
                  - **Progressive Memory:** Call `mem_query(action=\"search\")` first and only `fetch` the exact observation IDs you need.\n\
+                 - **Memory in an app:** Claude Code with hooks records by itself. Claude Desktop has no hooks, so it calls `mem_save` after each decision and finished step.\n\
                  - **Hooks & Native Skills:** Local Claude Code syncs `.claude/skills/*/SKILL.md` via `skein skills sync`; Claude Desktop connects directly via Skein's Streamable HTTP `/mcp`.\n\
                  - **Concise Handoffs:** Keep `board_post` updates under 280 chars (`T1`) and spill patches/traces to `scratch_put_get`."
             ),
@@ -357,7 +359,7 @@ pub fn starter_skill_for_runtime(project: &str, runtime: &str) -> Option<CreateS
             body_md: format!(
                 "# OpenCode Playbook ({project})\n\n\
                  - Follow the managed `AGENTS.md` instructions and `.agents/skills/` playbooks.\n\
-                 - Use `board_sync`, `task_claim_or_update`, and `mem_query` over MCP to stay aligned with all active agents."
+                 - Use `board_sync`, `task_claim_or_update`, and `mem_query` over MCP to stay aligned with all active agents, and `mem_save` to keep what you decide."
             ),
             source: Some("auto_bootstrap".to_string()),
             status: Some("active".to_string()),

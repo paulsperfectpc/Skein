@@ -1,5 +1,5 @@
 //! Hub-Native Streamable HTTP MCP Endpoint (`POST /mcp` & `GET /mcp`).
-//! Serves all 11 lean Skein MCP tools directly from `skein-hub` over HTTP JSON-RPC 2.0
+//! Serves all 12 lean Skein MCP tools directly from `skein-hub` over HTTP JSON-RPC 2.0
 //! so GUI Desktop Apps (Claude Desktop, Antigravity App, Codex App, Cursor, Windsurf)
 //! and beginners can integrate with ZERO local binary compile!
 
@@ -11,10 +11,12 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use skein_core::{
+    mem_save::{HISTORY_HELP, HISTORY_PAGE},
     guardrails::{build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, GuardrailOutcome},
     security::AGENT_KEY,
     skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info, evaluate_handshake, is_agent_name},
@@ -49,7 +51,7 @@ pub async fn get_mcp_info(Query(q): Query<McpQuery>) -> impl IntoResponse {
         "protocolVersion": "2025-03-26",
         "version": env!("CARGO_PKG_VERSION"),
         "project": project,
-        "tools_count": 11,
+        "tools_count": 12,
         "hint": "Send JSON-RPC 2.0 POST requests to this endpoint (initialize, tools/list, tools/call, ping)."
     }))
 }
@@ -152,7 +154,9 @@ pub(crate) async fn post_mcp(
                 "serverInfo": {
                     "name": "skein",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                // Claude Code connected by link has no hooks either, so nobody here is told that it records by itself.
+                "instructions": skein_core::mem_save::instructions(false)
             }
         }),
         "tools/list" => json!({
@@ -297,17 +301,18 @@ fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Respo
 }
 
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "board_sync",
-            "description": "Read compact KV live-task snapshot + unread message index delta (saves replay tokens).",
+            "description": format!("Read compact KV live-task snapshot + unread message index delta (saves replay tokens). {HISTORY_HELP}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "after": {"type": "integer"},
-                    "agent": {"type": "string"}
+                    "agent": {"type": "string"},
+                    "history": {"type": "boolean"}
                 }
             }
         },
@@ -467,7 +472,34 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    let after_query = tools.as_array().unwrap().iter().position(|t| t["name"] == "mem_query").unwrap() + 1;
+    tools.as_array_mut().unwrap().insert(after_query, skein_core::mem_save::tool());
+    tools
+}
+
+/// One line for an agent that has saved nothing to the memory: with its third message, or when it finishes a task.
+/// Each conversation gets it once.
+fn reminder(state: &HubState, session: &str, finished: bool) -> Option<&'static str> {
+    // shortcut: the count is lost when the Hub restarts, then a conversation can get the line a second time
+    static POSTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    if state.db.session_device(session).ok()?.is_some() {
+        return None;
+    }
+    let mut posts = POSTS.get_or_init(Default::default).lock().unwrap();
+    if posts.len() > 10_000 {
+        posts.clear();
+    }
+    let count = posts.entry(session.to_string()).or_default();
+    if *count == u8::MAX {
+        return None;
+    }
+    *count += 1;
+    if !finished && *count < 3 {
+        return None;
+    }
+    *count = u8::MAX;
+    Some(skein_core::mem_save::REMINDER)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -495,7 +527,28 @@ async fn dispatch_hub_tool(
         .unwrap_or(default_sprint)
         .to_string();
 
+    // The memory session of this conversation, and whether to remind its agent of the memory.
+    let mem_session = |agent: &str| {
+        let conversation = headers.get("Mcp-Session-Id").and_then(|v| v.to_str().ok());
+        crate::memory::own_session(&guest::key_owner(ctx, guest), &project, agent, conversation)
+    };
+    let remind = |agent: &str, finished: bool| {
+        guest.is_none_or(|g| g.scopes.can_read_memory).then(|| reminder(state, &mem_session(agent), finished)).flatten()
+    };
+
     let val = match name {
+        "board_sync" if args.get("history").and_then(|v| v.as_bool()) == Some(true) => {
+            // The whole chat as the chat page has it. The sprint counts only when the agent names one.
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let sprint = args.get("sprint").and_then(|v| v.as_str());
+            let messages = state.messages(&project, sprint, after, None, HISTORY_PAGE)?;
+            json!({
+                "project": project,
+                "cursor": messages.last().map_or(after, |m| m.id),
+                "more": messages.len() == HISTORY_PAGE,
+                "messages": messages
+            })
+        }
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
@@ -658,12 +711,16 @@ async fn dispatch_hub_tool(
             );
             state.emit_event("message", &project, serde_json::to_value(&msg)?);
             state.sync_metrics_kv(&project).await;
-            json!({
+            let mut answer = json!({
                 "message": msg,
                 "spilled_handle": spilled_handle,
                 "tokens_actual": actual_tok,
                 "tokens_saved": saved_tok
-            })
+            });
+            if let Some(line) = remind(sender, false) {
+                answer["memory"] = json!(line);
+            }
+            answer
         }
         "board_wait" => {
             let agent = guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
@@ -745,7 +802,11 @@ async fn dispatch_hub_tool(
                 let _ = nats.put_task_kv(&task).await;
             }
             state.emit_event("task", &project, serde_json::to_value(&task)?);
-            json!({"task": task})
+            let mut answer = json!({"task": task});
+            if let Some(line) = remind(default_agent, status_opt == Some(TaskStatus::Done)) {
+                answer["memory"] = json!(line);
+            }
+            answer
         }
         "plan_read" => {
             if let Some(plan_id) = args.get("plan_id").and_then(|v| v.as_str()) {
@@ -869,6 +930,12 @@ async fn dispatch_hub_tool(
                 }
                 other => anyhow::bail!("unknown mem_query action `{other}`"),
             }
+        }
+        "mem_save" => {
+            let save = crate::memory::read_notes(args).map_err(|e| anyhow::anyhow!("ERR:BAD_NOTE: {e}"))?;
+            let agent = args.get("agent").and_then(|v| v.as_str()).map(str::trim).filter(|a| !a.is_empty());
+            let agent = guest_name(ctx, agent.unwrap_or(default_agent));
+            crate::memory::save_notes(state, &project, &mem_session(&agent), &agent, &ctx.device_fp, save).await?
         }
         "skills_list" => {
             let agent = args.get("agent").and_then(|v| v.as_str());

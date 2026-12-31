@@ -1377,8 +1377,8 @@ fn claude_for_others(hub_dir: &Path, args: &[String]) -> std::result::Result<Vec
 /// agent that only reads may not. For the others it stays in the project folder, see `in_own_project`.
 fn own_tools(can_edit: bool) -> String {
     let mut tools = vec![
-        "board_sync", "board_post", "board_wait", "task_claim_or_update", "plan_read", "mem_query", "skills_list",
-        "skills_get", "git_status",
+        "board_sync", "board_post", "board_wait", "task_claim_or_update", "plan_read", "mem_query", "mem_save",
+        "skills_list", "skills_get", "git_status",
     ];
     if can_edit {
         tools.push("scratch_put_get");

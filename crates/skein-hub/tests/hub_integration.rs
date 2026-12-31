@@ -592,7 +592,7 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
     assert_eq!(hs2["handshake"]["status"], "ready_http_mcp");
     assert!(hs2["carryover_bundle"]["skills"].as_array().unwrap().len() >= 3);
 
-    // 5. Hub-native Streamable HTTP POST /mcp (11 tools, zero binary required!)
+    // 5. Hub-native Streamable HTTP POST /mcp (12 tools, zero binary required!)
     let mcp_init = http
         .post(format!("{base}/mcp?project=alpha&agent=Claude-Desktop"))
         .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
@@ -611,7 +611,7 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
         .json()
         .await
         .unwrap();
-    assert_eq!(mcp_list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(mcp_list["result"]["tools"].as_array().unwrap().len(), 12);
 
     let mcp_skills: Value = http
         .post(format!("{base}/mcp?project=alpha"))

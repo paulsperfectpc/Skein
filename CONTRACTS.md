@@ -217,7 +217,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 - `GET /api/v1/metrics`, `GET /api/v1/projects/:p/metrics`
 - `GET|PATCH /api/v1/scratch/config`, `GET|POST /api/v1/projects/:p/scratch`, `GET|DELETE .../scratch/:handle`, `PATCH .../scratch/:handle/pin`
 - `GET|POST /api/v1/projects/:p/plans`, `GET .../plans/:id`, `GET .../plans/:id/toc`, `GET .../plans/:id/sections/:slug`
-- `POST /api/v1/projects/:p/memory/hooks/:event`, `GET .../memory/sessions|prompts|search|timeline|summaries`, `POST .../memory/fetch`, `GET|PATCH /api/v1/memory/config`
+- `POST /api/v1/projects/:p/memory/hooks/:event`, `GET .../memory/sessions|prompts|search|timeline|summaries`, `POST .../memory/fetch`, `POST .../memory/notes` (the body of `mem_save` plus `conversation`, for the local MCP server; guests need `can_read_memory`), `GET|PATCH /api/v1/memory/config`
   - Events: `session-start`, `user-prompt`, `post-tool`, `post-tool-failure`, `stop`, `session-end`. `stop` may carry `last_assistant_message`, the reasons for a decision are often only there. `session-start` with `has_last_session: true` leaves the last session out of the answer: the worker told it with the first message (`SKEIN_HAS_LAST_SESSION=1`). File paths are relative to the repo, so the same file has the same name on every computer.
   - `search`: `q`, `limit`, `type` (`bugfix|feature|refactor|discovery|decision|change|summary|prompt`, several with commas), `file` (part of a path), `since` and `until` (days in UTC, `2026-12-29`; anything else is `400 ERR:BAD_DATE`). A result has `kind` `observation`, `summary` or `prompt`; prompts only come when `type` asks for them.
   - `post_tool_use`, `stop` and `session_end` answer `{"queued": true}` when a model writes the notes. A background worker writes them in order. With `provider: "deterministic"` they answer with the finished note or summary.
@@ -404,8 +404,12 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
 ### 6.5 Hub-Native Streamable HTTP MCP (`POST /mcp`)
 - `POST /mcp?project=<p>&agent=<name>` — JSON-RPC 2.0 Streamable HTTP MCP server directly on `skein-hub` (zero local binary needed!).
 - Supports `initialize`, `notifications/initialized`, `tools/list`, `tools/call`, `ping`.
-- Sets `Mcp-Session-Id` header and serves all **11 lean tools**:
-  `board_sync`, `board_post`, `board_wait`, `task_claim_or_update`, `plan_read`, `scratch_put_get`, `mem_query`, `skills_list`, `skills_get`, `skills_propose`, `git_status`.
+- Sets `Mcp-Session-Id` header and serves all **12 lean tools**:
+  `board_sync`, `board_post`, `board_wait`, `task_claim_or_update`, `plan_read`, `scratch_put_get`, `mem_query`, `mem_save`, `skills_list`, `skills_get`, `skills_propose`, `git_status`.
+- `initialize` returns `instructions`: look into the memory first, and save to it without being asked. The local server says instead that a session with hooks records by itself.
+- `mem_save` `{notes?: [{type, title, text, files?}] (1 to 20), summary?: {request, learned, completed, next_steps}, agent?, project?}` → `{saved: [{id, type, title}], session, already_saved?, left_out_as_private?, summary?: {id}}`. `type` is one of `bugfix`, `feature`, `refactor`, `discovery`, `decision`, `change`. Limits: `title` 200 characters, `text` 4000, 20 `files`, each part of `summary` 2000. Over a limit nothing is stored and the error (`ERR:BAD_NOTE`) names it. No memory model is asked. The same note sent twice is stored once. The memory session comes from the key of the caller and `Mcp-Session-Id`, without that header from key, agent and day.
+- `board_sync` with `history: true` → `{messages: [Message], cursor, more}`: the whole chat in full text, also to other recipients, 30 a call from `after`.
+- `board_post` and `task_claim_or_update` carry `memory: "..."` once for a conversation that has saved nothing: with its third message, or when it sets a task to `done`.
 
 ### 6.6 Client-Pushed Visual Git & PR Telemetry
 - `POST /api/v1/projects/:p/git/snapshot` → Body `GitSnapshotInput`:
@@ -515,7 +519,7 @@ CREATE TABLE IF NOT EXISTS project_keys (
   `200 {"valid": true, "invite_id": "...", "project": "...", "project_name": "...", "default_sprint": "s1", "label": "...", "scopes": InviteScopes, "wire_tier": "T1", "expires_at": "...", "connect_url": "...", "mcp_http_url": "...", "friend_prompt": "..."}`
 - `GET /join/{token}` *(Public)* → Serves embedded SPA `index.html` so browser boots directly into the locked-down **Scoped Guest Mini-GUI**.
 - `GET /connect?invite=<tok>` & `POST /api/v1/handshake` & `POST /mcp?invite=<tok>` & `GET /ws?invite=<tok>`:
-  - Honor guest token, auto-target `invite.project`, enforce per-tool `InviteScopes` (`board_sync`/`board_post`/`board_wait` → board scopes; `task_claim_or_update` → `can_claim_tasks`; `scratch_put_get` → `can_use_scratch`; `plan_read` → `can_read_plans`; `mem_query` → `can_read_memory`; `skills_*` → `can_view_skills`; `git_status` → `can_view_git`), and return pre-scoped `mcp_http_url` (`.../mcp?invite=<tok>`) in `/connect` & `/handshake`!
+  - Honor guest token, auto-target `invite.project`, enforce per-tool `InviteScopes` (`board_sync`/`board_post`/`board_wait` → board scopes; `task_claim_or_update` → `can_claim_tasks`; `scratch_put_get` → `can_use_scratch`; `plan_read` → `can_read_plans`; `mem_query`/`mem_save` → `can_read_memory`; `skills_*` → `can_view_skills`; `git_status` → `can_view_git`), and return pre-scoped `mcp_http_url` (`.../mcp?invite=<tok>`) in `/connect` & `/handshake`!
 - `GET /api/v1/projects/:p/encryption` *(Host only)* → `{"project": "...", "enabled": false, "key_fingerprint": "", "created_at": "", "updated_at": ""}`
 - `POST /api/v1/projects/:p/encryption` *(Host only)* → Body `{enabled: bool, rotate?: bool}` → `200 ProjectEncryptionStatus` (seals newly stored message text, prompts, summaries, observation narratives & scratch blobs with `ENC:v1:<nonce>:<ct>` / `SKNE1` using the project's AES-256-GCM DEK; observation titles/facts, tasks, plans, skills, filenames & wake prompts stay searchable unsealed; transparently decrypts for authorized host/guest reads; legacy plaintext rows remain readable!).
 
@@ -571,7 +575,7 @@ The Hub never calls a computer. A worker with memory switched on asks the Hub fo
 | `skein skills list\|sync\|bootstrap\|evolve\|revert ...` | Manage canonical skills & compile `AGENTS.md` (managed fence) + `.agents/` + `.claude/` + `.gemini/` |
 | `skein agents list\|add\|rm ...` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Fast (<25ms) local git + optional `gh pr list` snapshot push to Hub |
-| `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 11-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
+| `skein mcp [--runtime <rt>] [--project <slug>] [--agent <id>]` | Run 12-tool stdio MCP server (sends 15s awake heartbeats while open; auto-detects runtime from `initialize.clientInfo.name`) |
 | `skein runner memory [on\|off] [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes (7.6). `skein login … --memory` does it in one step |
 | `skein runner init\|enroll\|start\|status\|install-service\|uninstall-service\|on\|off` | Outbound signed-wake daemon (`enroll` fetches per-runner `skn_wk_` signing key) + 1-cmd login service installer, and its switch |
 | `skein runner auto-add [folder] [--off]` | `[runner.auto_add]` in `runner.toml`: root folder → project folders seen there so far. Every minute the worker opens new ones with `can_edit = false` and creates missing projects, only on a Hub of one's own |

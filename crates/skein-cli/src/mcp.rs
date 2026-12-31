@@ -9,6 +9,7 @@ use std::sync::{
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
+use skein_core::mem_save::{HISTORY_HELP, HISTORY_PAGE};
 use skein_core::skills::detect_runtime_from_client_info;
 
 use crate::client::{require_str, SkeinClient};
@@ -21,9 +22,13 @@ struct McpIdentity {
     computer: String,
     explicit_runtime: bool,
     project: String,
+    /// Hooks write the memory of this session, so the agent saves only when it is asked to.
+    records_itself: bool,
+    /// One for each run of this server. The Hub makes the memory session of `mem_save` from it.
+    conversation: String,
 }
 
-/// Runs the minimal 11-tool stdio JSON-RPC 2.0 MCP server (`skein mcp`) for
+/// Runs the minimal 12-tool stdio JSON-RPC 2.0 MCP server (`skein mcp`) for
 /// Claude Code, Claude Desktop, Codex, Antigravity, Gemini CLI, Cursor, and Windsurf.
 /// Lives for the duration of the agent session and sends a 15-second awake heartbeat to the Hub.
 pub async fn run_mcp_server(
@@ -47,6 +52,8 @@ pub async fn run_mcp_server(
         computer,
         explicit_runtime,
         project,
+        records_itself: false,
+        conversation: uuid::Uuid::new_v4().simple().to_string(),
     }));
 
     let check_mode = crate::check::is_check_mode();
@@ -105,6 +112,8 @@ pub async fn run_mcp_server(
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut stdout = io::stdout();
+    // Messages and task updates since this conversation last saved to the memory. `u8::MAX`: it was reminded already.
+    let mut unsaved = 0u8;
 
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
@@ -142,6 +151,10 @@ pub async fn run_mcp_server(
                     .and_then(|ci| ci.get("name"))
                     .and_then(|v| v.as_str())
                 {
+                    // `skein install` gives these two their hooks together with this server.
+                    // shortcut: goes by the name of the app, read its settings when one of them loses its hooks often
+                    let lower = cname.to_ascii_lowercase();
+                    identity.write().unwrap().records_itself = lower.contains("claude-code") || lower.contains("antigravity");
                     let should_update = !identity.read().unwrap().explicit_runtime;
                     if should_update {
                         if let Some(detected_rt) = detect_runtime_from_client_info(cname) {
@@ -166,7 +179,8 @@ pub async fn run_mcp_server(
                         "serverInfo": {
                             "name": "skein",
                             "version": env!("CARGO_PKG_VERSION")
-                        }
+                        },
+                        "instructions": skein_core::mem_save::instructions(identity.read().unwrap().records_itself)
                     }
                 })
             }
@@ -186,6 +200,16 @@ pub async fn run_mcp_server(
                 let snap = identity.read().unwrap().clone();
                 match dispatch_tool(&client, &snap, name, &args).await {
                     Ok(mut text) => {
+                        let finished = name == "task_claim_or_update" && args["status"] == "done";
+                        if name == "mem_save" {
+                            unsaved = u8::MAX;
+                        } else if matches!(name, "board_post" | "task_claim_or_update") && !snap.records_itself && unsaved != u8::MAX {
+                            unsaved += 1;
+                            if finished || unsaved == 3 {
+                                unsaved = u8::MAX;
+                                text.push_str(&format!("\n{}", skein_core::mem_save::REMINDER));
+                            }
+                        }
                         if !check_mode && client.cfg.mcp_stats_footer {
                             if let Ok(m) = client.get_json("/api/v1/metrics").await {
                                 let saved = m["tokens_saved"].as_u64().unwrap_or(0);
@@ -263,17 +287,18 @@ pub async fn run_mcp_server(
 }
 
 fn tool_definitions() -> Value {
-    json!([
+    let mut tools = json!([
         {
             "name": "board_sync",
-            "description": "Read compact KV live-task snapshot + unread message index delta (saves replay tokens).",
+            "description": format!("Read compact KV live-task snapshot + unread message index delta (saves replay tokens). {HISTORY_HELP}"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "after": {"type": "integer"},
-                    "agent": {"type": "string"}
+                    "agent": {"type": "string"},
+                    "history": {"type": "boolean"}
                 }
             }
         },
@@ -433,7 +458,10 @@ fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]);
+    let after_query = tools.as_array().unwrap().iter().position(|t| t["name"] == "mem_query").unwrap() + 1;
+    tools.as_array_mut().unwrap().insert(after_query, skein_core::mem_save::tool());
+    tools
 }
 
 /// Nobody watches a woken agent, so the files it shares and saves stay in its project folder, also through a link.
@@ -479,6 +507,38 @@ async fn dispatch_tool(
         .unwrap_or(&client.cfg.default_sprint);
 
     let val = match name {
+        "board_sync" if args.get("history").and_then(|v| v.as_bool()) == Some(true) => {
+            let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
+            let named = args.get("sprint").and_then(|v| v.as_str()).map(|s| format!("&sprint={s}")).unwrap_or_default();
+            let mut found = client
+                .get_json(&format!("/api/v1/projects/{project}/messages?after={after}&limit={HISTORY_PAGE}{named}"))
+                .await?;
+            let messages = found["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let (last, count) = (messages.last().and_then(|m| m["id"].as_i64()).unwrap_or(after), messages.len());
+            found["cursor"] = json!(last);
+            found["more"] = json!(count == HISTORY_PAGE);
+            found
+        }
+        "mem_save" => {
+            let mut body = args.clone();
+            if !body.is_object() {
+                anyhow::bail!("`mem_save` needs `notes` or a `summary`");
+            }
+            if body["agent"].as_str().is_none_or(|a| a.trim().is_empty()) {
+                body["agent"] = json!(identity.display_name);
+            }
+            body["conversation"] = json!(identity.conversation);
+            let (status, answer) = client.post_json_with_status(&format!("/api/v1/projects/{project}/memory/notes"), &body).await?;
+            // A Hub from before 3.1.1 has no such route. It refuses an invited person there as it refuses every unknown one.
+            let known = ["ERR:SCOPE_DENIED", "ERR:PROJECT_FORBIDDEN"].contains(&answer["code"].as_str().unwrap_or(""));
+            if matches!(status.as_u16(), 404 | 405) || (status.as_u16() == 403 && !known) {
+                anyhow::bail!("this Hub is older than this program and cannot save to the memory yet. It needs an update to 3.1.1 or newer.");
+            }
+            if !status.is_success() {
+                anyhow::bail!("{}: {}", answer["code"].as_str().unwrap_or("HTTP error"), answer["error"].as_str().unwrap_or(status.as_str()));
+            }
+            answer
+        }
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = args

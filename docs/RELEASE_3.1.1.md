@@ -26,6 +26,17 @@ Setup asks once whether new project folders under your projects folder should be
 
 When you wake Claude Code, it can use the project's chat, tasks, plan and memory without waiting for an "allow" that nobody can click. Suggesting a change to the skills still needs your yes. For guests nothing changes.
 
+### Every app can save to the memory
+
+An app that is connected only with a link, such as Claude's desktop app, could read the memory but not write to it. Now it saves decisions, results and open points by itself while you work, and the next agent on any computer starts with them.
+
+- You can also say "save what we decided" or "save the chat so far to memory". That works for older messages too.
+- The new tool is called `mem_save`. Reconnect the app once so that it sees the tool.
+- It needs no memory model and counts against nothing.
+- Agents connected with `skein setup` record by themselves as before.
+- An invited person's app saves only when their invite allows the memory.
+- An app can now read the whole chat of a project, from the first message.
+
 ## Fixed
 
 1. On Windows, the worker runs without a window. Updating changes that by itself.

@@ -8,11 +8,18 @@ use tracing::warn;
 use skein_core::{
     config::MemoryConfig,
     db::search_words,
-    guardrails::{count_tokens, redact_sensitive, tidy_event},
-    types::{HookEventPayload, MemoryFilter, MemorySearchItem},
+    guardrails::{count_tokens, redact_sensitive, tidy_event, PRIVATE},
+    mem_save::{MAX_FILES, MAX_NOTES, MAX_NOTE_CHARS, MAX_SUMMARY_CHARS, MAX_TITLE_CHARS, NOTE_TYPES},
+    security::sha256_hex,
+    skills::canonical_runtime,
+    types::{HookEventPayload, MemoryFilter, MemorySearchItem, Observation, SessionSummary},
 };
 
-use crate::{byom::embedding_model, meaning, server::HubState};
+use crate::{
+    byom::{embedding_model, ExtractedObservation, ExtractedSummary},
+    meaning,
+    server::HubState,
+};
 
 /// With more jobs than this waiting, the fixed rules write the notes until the model has caught up.
 const MAX_WAITING: i64 = 200;
@@ -240,43 +247,47 @@ pub(crate) async fn write_note(
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
     }
+    let obs = store_note(state, project, &payload.session_id, &payload.agent_name, &extracted, &payload.files_read, &payload.files_modified, byom_tokens).await?;
+    Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": 0 }))
+}
+
+/// Stores a note that is written already, by the memory model or by the agent itself.
+#[allow(clippy::too_many_arguments)]
+async fn store_note(
+    state: &Arc<HubState>,
+    project: &str,
+    session_id: &str,
+    agent_name: &str,
+    note: &ExtractedObservation,
+    files_read: &[String],
+    files_modified: &[String],
+    byom_tokens: u64,
+) -> Result<Observation> {
     let mut obs = {
         let _no_rotation = state.dek_lock.read().unwrap();
-        let narrative = state.seal(project, &extracted.narrative)?;
+        let narrative = state.seal(project, &note.narrative)?;
         state.db.insert_observation(
-            &payload.session_id,
+            session_id,
             project,
-            &payload.agent_name,
-            &extracted.r#type,
-            &extracted.title,
-            extracted.subtitle.as_deref(),
-            &extracted.facts,
+            agent_name,
+            &note.r#type,
+            &note.title,
+            note.subtitle.as_deref(),
+            &note.facts,
             &narrative,
-            &extracted.concepts,
-            &payload.files_read,
-            &payload.files_modified,
+            &note.concepts,
+            files_read,
+            files_modified,
             None,
             byom_tokens,
         )
     }?;
-    obs.narrative = extracted.narrative;
-
-    let _ = state.db.record_savings(
-        project,
-        Some(&payload.agent_name),
-        0,
-        0,
-        0,
-        byom_tokens,
-        0,
-        0,
-        0,
-        false,
-    );
+    obs.narrative = note.narrative.clone();
+    let _ = state.db.record_savings(project, Some(agent_name), 0, 0, 0, byom_tokens, 0, 0, 0, false);
     state.sync_metrics_kv(project).await;
     state.emit_event("memory", project, json!({"kind": "observation", "record": obs}));
     state.memory_wake.notify_one(); // for the meaning of this note
-    Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": 0 }))
+    Ok(obs)
 }
 
 pub(crate) async fn write_summary(
@@ -306,34 +317,7 @@ pub(crate) async fn write_summary(
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
     }
-    let mut summary = {
-        let _no_rotation = state.dek_lock.read().unwrap();
-        let seal = |t: &str| state.seal(project, t);
-        state.db.upsert_session_summary(
-            &payload.session_id,
-            project,
-            &seal(&extracted.request)?,
-            &seal(&extracted.investigated)?,
-            &seal(&extracted.learned)?,
-            &seal(&extracted.completed)?,
-            &seal(&extracted.next_steps)?,
-        )
-    }?;
-    state.open(project, crate::vault::summary_texts(&mut summary));
-    let _ = state.db.record_savings(
-        project,
-        Some(&payload.agent_name),
-        0,
-        0,
-        0,
-        byom_tokens,
-        0,
-        0,
-        0,
-        false,
-    );
-    state.sync_metrics_kv(project).await;
-    state.emit_event("memory", project, json!({"kind": "summary", "record": summary}));
+    let summary = store_summary(state, project, &payload.session_id, &payload.agent_name, &extracted, byom_tokens).await?;
 
     let (evolved_skills, _, _) = crate::v2_routes::maybe_auto_evolve_skills(
         state,
@@ -349,4 +333,170 @@ pub(crate) async fn write_summary(
         "primary_quota_tokens": 0,
         "skills_evolved": evolved_skills.len()
     }))
+}
+
+/// Stores the summary of a session that is written already, by the memory model or by the agent itself.
+async fn store_summary(
+    state: &Arc<HubState>,
+    project: &str,
+    session_id: &str,
+    agent_name: &str,
+    text: &ExtractedSummary,
+    byom_tokens: u64,
+) -> Result<SessionSummary> {
+    let mut summary = {
+        let _no_rotation = state.dek_lock.read().unwrap();
+        let seal = |t: &str| state.seal(project, t);
+        state.db.upsert_session_summary(
+            session_id,
+            project,
+            &seal(&text.request)?,
+            &seal(&text.investigated)?,
+            &seal(&text.learned)?,
+            &seal(&text.completed)?,
+            &seal(&text.next_steps)?,
+        )
+    }?;
+    state.open(project, crate::vault::summary_texts(&mut summary));
+    let _ = state.db.record_savings(project, Some(agent_name), 0, 0, 0, byom_tokens, 0, 0, 0, false);
+    state.sync_metrics_kv(project).await;
+    state.emit_event("memory", project, json!({"kind": "summary", "record": summary}));
+    Ok(summary)
+}
+
+// ---------- mem_save: an agent writes its own notes ----------
+
+const MAX_FILE_CHARS: usize = 300;
+
+/// What one call of `mem_save` asks to store, checked and without secrets or private parts.
+pub(crate) struct NotesToSave {
+    notes: Vec<(ExtractedObservation, Vec<String>)>,
+    summary: Option<ExtractedSummary>,
+    private: usize,
+}
+
+/// Checks the arguments of `mem_save`. The error names the limit, so that the agent can send it again shorter.
+pub(crate) fn read_notes(args: &Value) -> std::result::Result<NotesToSave, String> {
+    let text = |value: &Value, name: &str, what: &str, max: usize| -> std::result::Result<String, String> {
+        let text = match &value[name] {
+            Value::Null => "",
+            Value::String(text) => text.trim(),
+            _ => return Err(format!("{what}: `{name}` has to be text")),
+        };
+        let chars = text.chars().count();
+        if chars > max {
+            return Err(format!("{what}: `{name}` has {chars} characters, the limit is {max}"));
+        }
+        Ok(redact_sensitive(text))
+    };
+    let empty = Vec::new();
+    let list = match &args["notes"] {
+        Value::Null => &empty,
+        Value::Array(list) => list,
+        _ => return Err("`notes` has to be a list".to_string()),
+    };
+    if list.len() > MAX_NOTES {
+        return Err(format!("{} notes in one call, the limit is {MAX_NOTES}. Send the rest in a second call", list.len()));
+    }
+    let (mut notes, mut private) = (Vec::new(), 0);
+    for (i, note) in list.iter().enumerate() {
+        let what = format!("note {}", i + 1);
+        let kind = note["type"].as_str().unwrap_or("discovery").trim().to_lowercase();
+        if !NOTE_TYPES.contains(&kind.as_str()) {
+            return Err(format!("{what}: the type `{kind}` is not known, use one of {}", NOTE_TYPES.join(", ")));
+        }
+        let title = text(note, "title", &what, MAX_TITLE_CHARS)?;
+        let narrative = text(note, "text", &what, MAX_NOTE_CHARS)?;
+        if title.is_empty() || narrative.is_empty() {
+            return Err(format!("{what}: `title` and `text` are both needed"));
+        }
+        let files = match &note["files"] {
+            Value::Null => &empty,
+            Value::Array(files) if files.len() <= MAX_FILES => files,
+            Value::Array(files) => return Err(format!("{what}: {} files, the limit is {MAX_FILES}", files.len())),
+            _ => return Err(format!("{what}: `files` has to be a list of paths")),
+        };
+        let files = files.iter().filter_map(Value::as_str).map(|f| redact_sensitive(&f.chars().take(MAX_FILE_CHARS).collect::<String>()));
+        // What the person marked as private is not stored, and neither is a note that is nothing else.
+        if [&title, &narrative].iter().any(|t| t.replace(PRIVATE, "").trim().is_empty()) {
+            private += 1;
+            continue;
+        }
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let found = ExtractedObservation { r#type: kind, title, subtitle: None, facts: vec![], narrative, concepts: vec![] };
+        notes.push((found, files.collect()));
+    }
+    let summary = match &args["summary"] {
+        Value::Null => None,
+        said @ Value::Object(_) => {
+            let part = |name: &str| text(said, name, "summary", MAX_SUMMARY_CHARS);
+            let found = ExtractedSummary { request: part("request")?, investigated: String::new(), learned: part("learned")?,
+                completed: part("completed")?, next_steps: part("next_steps")? };
+            let all = [&found.request, &found.learned, &found.completed, &found.next_steps];
+            (!all.iter().all(|t| t.is_empty())).then_some(found)
+        }
+        _ => return Err("`summary` has to be an object with request, learned, completed and next_steps".to_string()),
+    };
+    if list.is_empty() && summary.is_none() {
+        return Err(format!("nothing to save: give `notes` (1 to {MAX_NOTES}) or a `summary`"));
+    }
+    Ok(NotesToSave { notes, summary, private })
+}
+
+/// The memory session of a conversation over MCP. It is made from the key of the caller, so nobody writes into a
+/// session of somebody else, and no app chooses one. An app that sends no session id has one session a day.
+pub(crate) fn own_session(key_owner: &str, project: &str, agent: &str, conversation: Option<&str>) -> String {
+    let conversation = match conversation.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(id) => format!("id\n{id}"),
+        None => format!("day\n{agent}\n{}", chrono::Utc::now().date_naive()),
+    };
+    format!("mcp-{}", &sha256_hex(format!("{key_owner}\n{project}\n{conversation}").as_bytes())[..32])
+}
+
+/// Stores the notes an agent wrote itself. No memory model is asked, so this works without one and costs nothing.
+pub(crate) async fn save_notes(
+    state: &Arc<HubState>,
+    project: &str,
+    session_id: &str,
+    agent_name: &str,
+    device_fp: &str,
+    save: NotesToSave,
+) -> Result<Value> {
+    let tier = state.config.read().unwrap().wire.default_tier;
+    let _ = state.db.ensure_project(project, None, tier, "");
+    if !save.notes.is_empty() || save.summary.is_some() {
+        let runtime = canonical_runtime(agent_name);
+        // The list of sessions shows what the person asked for. No hook tells it here, the summary does.
+        let asked = save.summary.as_ref().map(|s| s.request.as_str()).filter(|asked| !asked.is_empty());
+        let _no_rotation = state.dek_lock.read().unwrap();
+        let asked = asked.map(|asked| state.seal(project, asked)).transpose()?;
+        state.db.upsert_session_with_identity(session_id, project, &runtime, agent_name, "", "", device_fp, asked.as_deref())?;
+    }
+    let (mut saved, mut repeated) = (Vec::new(), 0);
+    for (note, files) in &save.notes {
+        // An app that got no answer in time sends the same call again.
+        // shortcut: two of the same call at the same moment store the note twice, check inside one transaction when that happens
+        let sent = format!("note/{session_id}/{}", sha256_hex(format!("{}\n{}\n{}", note.r#type, note.title, note.narrative).as_bytes()));
+        if state.db.hook_event_seen(&sent)? {
+            repeated += 1;
+            continue;
+        }
+        let only_read = matches!(note.r#type.as_str(), "discovery" | "decision");
+        let (read, modified): (&[String], &[String]) = if only_read { (files, &[]) } else { (&[], files) };
+        let obs = store_note(state, project, session_id, agent_name, note, read, modified, 0).await?;
+        state.db.mark_hook_event(&sent)?;
+        saved.push(json!({"id": obs.id, "type": obs.obs_type, "title": obs.title}));
+    }
+    let mut answer = json!({ "saved": saved, "session": session_id });
+    if repeated > 0 {
+        answer["already_saved"] = json!(repeated);
+    }
+    if save.private > 0 {
+        answer["left_out_as_private"] = json!(save.private);
+    }
+    if let Some(summary) = &save.summary {
+        let stored = store_summary(state, project, session_id, agent_name, summary, 0).await?;
+        answer["summary"] = json!({"id": stored.id});
+    }
+    Ok(answer)
 }

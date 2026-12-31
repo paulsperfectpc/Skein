@@ -182,7 +182,7 @@ Open **`+ Connect / Swap Agent`** in the Web UI and paste the 1-click prompt int
 
 > *"Integrate with my Skein hub at `http://<hub>:8787/connect?project=my-app` and sync up."*
 
-Skein negotiates capabilities automatically, exposes all **11 MCP tools** over Hub-native Streamable HTTP `POST /mcp?project=my-app`, syncs project-local `AGENTS.md` / skills inside managed fences, asks once before touching any global home-directory config, and lights up a live green checklist in the Web UI!
+Skein negotiates capabilities automatically, exposes all **12 MCP tools** over Hub-native Streamable HTTP `POST /mcp?project=my-app`, syncs project-local `AGENTS.md` / skills inside managed fences, asks once before touching any global home-directory config, and lights up a live green checklist in the Web UI!
 
 ### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
@@ -215,7 +215,7 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 
 | Surface | Live Integration |
 | :--- | :--- |
-| **Claude Code** | 11-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
+| **Claude Code** | 12-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
 | **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
 | **Antigravity / Gemini CLI / Codex CLI / OpenCode / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
 | **VS Code / Grok Build (formerly Cursor) / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
@@ -287,7 +287,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein hub list\|use\|remove\|agents` | The Hubs this computer is signed in to: switch, sign out, see connected agents |
 | `skein tray` | Show the Skein icon next to the clock |
 | `skein ip-rules off` | On the server: lift access rules after locking yourself out |
-| `skein mcp` | Run 11-tool stdio MCP server (parity with Hub `POST /mcp`) |
+| `skein mcp` | Run 12-tool stdio MCP server (parity with Hub `POST /mcp`) |
 | `skein runner memory on\|off [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes of your Hub |
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 

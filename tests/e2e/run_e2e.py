@@ -1044,6 +1044,7 @@ def test_v2_handshake_and_http_mcp(base_url: str) -> str:
         "plan_read",
         "scratch_put_get",
         "mem_query",
+        "mem_save",
         "skills_list",
         "skills_get",
         "skills_propose",
@@ -1715,7 +1716,7 @@ def main() -> int:
         runner.run_check("4. 111-msg verbose replay benchmark (>=75% T1 savings)", lambda: test_replay_benchmark_t1_savings(open_url, runner))
         runner.run_check("5. 5-hook + 4-table claude-mem BYOM pipeline (0 primary tok)", lambda: test_five_hook_memory_pipeline(open_url, byom_url, mock_ollama))
         runner.run_check("6. HTTPS fallback parity, Plans TOC & Embedded Web UI", lambda: test_https_fallback_plans_and_ui(open_url))
-        runner.run_check("8. [v2] Self-negotiating Handshake & Streamable HTTP POST /mcp (11 tools)", lambda: test_v2_handshake_and_http_mcp(open_url))
+        runner.run_check("8. [v2] Self-negotiating Handshake & Streamable HTTP POST /mcp (12 tools)", lambda: test_v2_handshake_and_http_mcp(open_url))
         runner.run_check("9. [v2] Outbound skein runner Wake, Allowlist rejection & SKEIN_AUDIT", lambda: test_v2_runner_wake_and_audit(open_url))
         runner.run_check("10. [v2] Auto-Skills IR, Agent Swap, Managed AGENTS.md & 1-Click Revert", lambda: test_v2_skills_and_agent_swap(open_url))
         runner.run_check("11. [v2] Multi-Machine Visual Git Snapshots & Credential URL Scrubbing", lambda: test_v2_visual_git_snapshots_and_scrubbing(open_url))

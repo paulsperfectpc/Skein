@@ -142,6 +142,12 @@ export function ConnectAgentModal({
             </button>
           </>
         )}
+        {kind === 'app' && (
+          <p class="card-subtitle">
+            The app saves decisions and results to the project's memory by itself. You can also tell it: "Save the
+            chat so far to memory."
+          </p>
+        )}
         <p class="card-subtitle">You can remove an agent's key under Settings, Computers.</p>
 
         <section>
