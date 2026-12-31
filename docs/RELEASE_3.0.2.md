@@ -58,14 +58,16 @@ Windows (PowerShell):
 irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
 ```
 
-### 3. Start the new version
+### 3. Restart what still runs the old version
 
-Restart the computer. Or, without that: stop a Hub that runs in a terminal with Ctrl+C and start it again with `skein up`, and restart the worker with the icon next to the clock (off, then on) or in a terminal:
+The installer restarts the worker by itself, and on Windows the icon too. It says so when an agent is working right now and the worker has to wait. Then run this later:
 
 ```sh
 skein runner off
 skein runner on
 ```
+
+A Hub that runs in a terminal keeps the old version until you stop it with Ctrl+C and start it again with `skein up`. On a Mac, quit the icon next to the clock and open it again with `skein tray`.
 
 As with 3.0.0, the Linux download comes without the icon next to the clock.
 
