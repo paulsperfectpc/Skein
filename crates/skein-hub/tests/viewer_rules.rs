@@ -104,11 +104,16 @@ async fn working_agent(w: &World, name: &str) -> (Caller, String) {
 }
 
 /// The page and the website say: home folders, email and IP addresses and known kinds of keys are
-/// taken out, and names of computers never appear. Every line here is one of those, in a common spelling.
+/// taken out, and so are the names of this Hub's computers. Every line here is one of those, in a common spelling.
 #[tokio::test]
 async fn what_the_page_promises_to_take_out_is_taken_out() {
     let w = world("viewer_filter").await;
     let (worker, steps) = working_agent(&w, "Pats-MacBook-Pro").await;
+    // Another computer of this Hub. It works in another project, and its worker has not checked in yet.
+    let code = w.owner.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+    let body = json!({"code": code["code"], "name": "Kitchen-PC", "device_fp": "bbbbbbbbbb22", "agents": ["claude"],
+        "projects": [{"slug": "other", "can_edit": false}]});
+    assert_eq!(w.caller("X-Test", "1").call("POST", "/api/v1/computers/connect", body).await.0, StatusCode::CREATED);
     let on = w.link(json!({"enabled": true, "delay_secs": 0, "show_work": true})).await;
     let token = on["token"].as_str().unwrap().to_string();
 
@@ -120,6 +125,7 @@ async fn what_the_page_promises_to_take_out_is_taken_out() {
         ("home folder, Claude's own folder for a name with a dot", "See ~/.claude/projects/-Users-pat-millar-game/x.jsonl", "millar"),
         ("name of a computer of this Hub, as people address an agent", "@claude@pats-macbook-pro please run the tests", "pats-macbook"),
         ("name of the person and of the computer, in a pasted prompt", "patz@Pats-MacBook-Pro game % cargo test", "Pats-MacBook"),
+        ("name of a computer that works in another project", "The other half is still on kitchen-pc", "kitchen"),
         ("IP address, short IPv6", "The server is 2001:db8::1 now", "2001:db8"),
         ("Skein's own key of a computer", "claude mcp add skein --header 'X-Skein-Key: skn_0123456789abcdef0123456789abcdef0123456789abcdef'", "skn_0123456789"),
         ("Skein's own recovery key", "My recovery key is SKN-RK-AB12-CD34-EF56-GH78-JK90-MN12", "AB12-CD34"),
