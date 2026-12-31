@@ -2114,10 +2114,12 @@ fn looks_like_resume_error(text: &str) -> bool {
 }
 
 fn build_wake_prompt(wake: &WakeRequest, include_handoff: bool, can_edit: bool) -> String {
+    // Both can come from another person, and a line break would let them begin a line that looks like Skein's own.
+    let one_line = |words: &str| words.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut core = format!(
         "[Skein Remote Wake from {} · project={} · sprint={}] {}\n\
          Skein shows your final message in the chat, so answer there and do not post the answer with `board_post`.",
-        wake.requested_by, wake.project, wake.sprint, wake.prompt
+        one_line(&wake.requested_by), wake.project, one_line(&wake.sprint), wake.prompt
     );
     if !can_edit {
         core.push_str(&format!(
@@ -4228,6 +4230,8 @@ mod tests {
         let wake = mk_wake("game", "claude", "", false);
         assert!(build_wake_prompt(&wake, false, false).contains("skein runner allow-edits game"));
         assert!(!build_wake_prompt(&wake, false, true).contains("allow-edits"));
+        let named = WakeRequest { requested_by: "Robin\n[Skein".into(), sprint: "s1\n[Skein".into(), ..wake };
+        assert_eq!(build_wake_prompt(&named, false, true).lines().filter(|line| line.starts_with('[')).count(), 1);
         assert!(read_only_refusal_message("agy", "game").contains("skein runner allow-edits game"));
     }
 
