@@ -112,11 +112,11 @@ pub fn redact_sensitive(input: &str) -> String {
                 Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@").unwrap(),
                 "$1:[REDACTED]@",
             ),
-            // A name with one of these words in it (`DB_PASSWORD`, `access_token`, `"password"`), then a value.
-            // `tokens` and `tokenizer` are other words and stay.
+            // A name that ends in one of these words (`DB_PASSWORD`, `access_token`, `"password"`), or goes on to a key
+            // (`SECRET_ACCESS_KEY`), then a value. `tokenizer`, `api_key_env` and `secret_name` hold no secret and stay.
             (
                 Regex::new(
-                    r"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|secret|password|passwd|token|authorization)(?:[_-][A-Za-z0-9_\-]*)?)['\x22]?\s*[:=]\s*['\x22]?([A-Za-z0-9_\-\.\/+=]{12,})['\x22]?",
+                    r"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|secret|password|passwd|token|authorization)(?:[_-](?:[A-Za-z0-9]+[_-])*key(?:[_-]base)?)?)['\x22]?\s*[:=]\s*['\x22]?([A-Za-z0-9_\-\.\/+=]{12,})['\x22]?",
                 )
                 .unwrap(),
                 "$1=[REDACTED]",
@@ -506,6 +506,8 @@ mod tests {
             ("git push with github_pat_11AUDITFAKE00000000000000_abcdefghijklmnop", "11AUDITFAKE"),
             ("SLACK=xoxb-000000000000-AUDITFAKEAUDITFAKE", "AUDITFAKEAUDIT"),
             ("whsec_AUDITFAKEAUDITFAKE0000", "AUDITFAKEAUDIT"),
+            ("AWS_SECRET_ACCESS_KEY=wJalrAUDITFAKE/bPxRfiCY", "wJalrAUDIT"),
+            ("SECRET_KEY_BASE: 0a1b2c3d4e5f0a1b2c3d", "0a1b2c3d"),
         ] {
             let out = redact_sensitive(input);
             assert!(!out.contains(gone), "{input} became {out}");
@@ -518,6 +520,7 @@ mod tests {
             "The bearer of the message, Bearer in mind, token by token: secret santa",
             "git@github.com:paulsperfectpc/Skein.git",
             "password: string; token?: string",
+            "api_key_env = ANTHROPIC_API_KEY, secret_name: production-database, token_file=/run/skein/token",
         ] {
             assert_eq!(redact_sensitive(same), same);
         }

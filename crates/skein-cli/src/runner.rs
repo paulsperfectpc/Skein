@@ -3384,7 +3384,9 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
     let wake = frame.wake;
     {
         if frame.issued_at < rt.since {
-            return; // The Hub signs it anew at the next check-in, if it still waits.
+            // The Hub signs it anew at the next check-in, if it still waits.
+            println!("[runner] Skipped a start from before this worker ran: {}", wake.id);
+            return;
         }
         let mut guard = rt.seen_wakes.lock().await;
         if !guard.insert(wake.id.clone()) || !guard.insert(format!("nonce:{}", frame.nonce)) {

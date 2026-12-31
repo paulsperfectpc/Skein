@@ -159,8 +159,9 @@ fn build_set_cookie(https: bool, https_name: &str, http_name: &str, val: &str, m
     HeaderValue::from_str(&raw).expect("ASCII cookie value")
 }
 
-/// Anybody can begin a sign-in, so the list of begun ones has an end.
-const OPEN_SIGN_INS: usize = 100;
+/// Anybody can begin a sign-in, so the list of begun ones has an end. A few megabytes, and far more than somebody can
+/// begin in the half minute in which a person signs in: with a short list they would push that person out.
+pub const OPEN_SIGN_INS: usize = 10_000;
 
 /// Forgets the sign-ins that nobody finished in time. When the list is full, the one nearest its end goes.
 fn make_room<T>(flows: &mut HashMap<String, T>, ends: impl Fn(&T) -> i64) {
