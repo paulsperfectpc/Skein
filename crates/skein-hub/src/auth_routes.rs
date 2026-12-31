@@ -124,9 +124,13 @@ impl AuthRuntimeState {
 // Cookie, Origin & Session Helpers
 // =========================================================================
 
+/// Set by the Hub itself on a request for which it sets its cookies with the HTTPS names. Never taken from a caller.
+pub const COOKIES_FOR_HTTPS: &str = "x-skein-cookies-for-https";
+
 /// Over HTTPS the Hub only sets the `__Host-` name, which no neighbouring address can plant. So only that one counts.
 pub fn read_cookie(headers: &HeaderMap, https_name: &str, http_name: &str) -> Option<String> {
-    let over_https = headers.get("x-forwarded-proto").is_some_and(|p| p.as_bytes().trim_ascii().eq_ignore_ascii_case(b"https"));
+    let over_https = headers.contains_key(COOKIES_FOR_HTTPS)
+        || headers.get("x-forwarded-proto").is_some_and(|p| p.as_bytes().trim_ascii().eq_ignore_ascii_case(b"https"));
     cookie_named(headers, https_name).or_else(|| if over_https { None } else { cookie_named(headers, http_name) })
 }
 
