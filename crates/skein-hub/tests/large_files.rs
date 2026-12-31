@@ -62,6 +62,58 @@ impl Hub {
         Client::new().get(url).header("X-Skein-Key", &self.hub.state.admin_key).send().await.unwrap()
     }
 
+    /// Streams chunks over raw HTTP/1.1 while reading the response concurrently so an early 413
+    /// does not lose its response body to Winsock's WSAECONNABORTED (10053) on Windows.
+    async fn put_chunked(&self, name: &str, chunks: impl IntoIterator<Item = Vec<u8>>) -> (StatusCode, Value) {
+        let tcp = tokio::net::TcpStream::connect(self.hub.addr).await.unwrap();
+        let (mut rd, mut wr) = tcp.into_split();
+        let head = format!(
+            "POST {FILES}?filename={name} HTTP/1.1\r\nHost: hub\r\nTransfer-Encoding: chunked\r\nConnection: close\r\nX-Skein-Key: {}\r\n\r\n",
+            self.hub.state.admin_key
+        );
+        wr.write_all(head.as_bytes()).await.unwrap();
+        let chunks: Vec<Vec<u8>> = chunks.into_iter().collect();
+        let writer = tokio::spawn(async move {
+            for chunk in chunks {
+                let frame = format!("{:x}\r\n", chunk.len());
+                if wr.write_all(frame.as_bytes()).await.is_err()
+                    || wr.write_all(&chunk).await.is_err()
+                    || wr.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let _ = wr.write_all(b"0\r\n\r\n").await;
+        });
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match rd.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head_s = String::from_utf8_lossy(&raw[..split]);
+                        let cl = head_s
+                            .lines()
+                            .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse::<usize>().ok()));
+                        if cl.is_some_and(|n| raw.len() >= split + 4 + n) {
+                            break;
+                        }
+                    }
+                }
+                Err(_) if !raw.is_empty() => break,
+                Err(e) => panic!("reading chunked response: {e}"),
+            }
+        }
+        writer.abort();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or_else(|| panic!("malformed response: {text:?}"));
+        let code: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (StatusCode::from_u16(code).unwrap(), serde_json::from_str(body.trim()).unwrap_or(Value::Null))
+    }
+
     /// Sends the head of a request and none of its body. Returns the status line, or nothing after 3 seconds.
     async fn announce(&self, bytes: usize, header: &str) -> Option<String> {
         let mut tcp = tokio::net::TcpStream::connect(self.hub.addr).await.unwrap();
@@ -112,8 +164,8 @@ async fn one_byte_too_many_names_the_limit() {
     assert!(answer.contains("This file is 5.1 MB. This Hub takes files up to 5 MB."), "{answer}");
 
     // Without a length it is counted on the way.
-    let pieces = (0..60).map(|i| Ok::<_, std::io::Error>(noise(100_000, i + 9)));
-    let (status, refused) = h.put("chunked.zip", reqwest::Body::wrap_stream(futures::stream::iter(pieces))).await;
+    let pieces = (0..60).map(|i| noise(100_000, i + 9));
+    let (status, refused) = h.put_chunked("chunked.zip", pieces).await;
     assert_eq!((status, refused["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("ERR:FILE_TOO_LARGE")));
     assert_eq!(h.hub.state.db.scratch_usage().unwrap(), (0, 0));
 

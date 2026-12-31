@@ -305,6 +305,20 @@ async fn whatever_goes_wrong_the_new_hub_stays_empty() {
     assert_eq!(there.call("POST", "/api/v1/setup/restore/finish", json!({})).await.1["code"], "ERR:HUB_NOT_EMPTY");
 }
 
+fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_all(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_restart_in_the_middle_leaves_nothing_behind() {
     let (old, _) = used_hub().await;
@@ -320,7 +334,7 @@ async fn a_restart_in_the_middle_leaves_nothing_behind() {
     assert_eq!(names().iter().filter(|f| f.starts_with(".skein-restore-")).count(), 4, "database, its log and the files");
     // A power cut: nothing is tidied up.
     let copy = TestDir::new("full");
-    assert!(std::process::Command::new("cp").arg("-r").arg(&new.dir).arg(&copy).status().unwrap().success());
+    copy_dir_all(&new.dir, &copy).unwrap();
 
     let after = hub_at(copy).await;
     let left = [files_in(&after.dir.join("data")), files_in(&after.dir.join("files"))].concat();

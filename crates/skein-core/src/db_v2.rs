@@ -2608,16 +2608,19 @@ impl SkeinDb {
     }
 
     /// Returns the last `limit` `audience='chat'` messages in chronological order (for handoff context).
-    pub fn recent_chat_messages_for_handoff(&self, project: &str, limit: usize) -> Result<Vec<(String, String)>> {
+    /// Name, text, and who is behind it: `user:<id>` or `guest:<id>` for an invited person, `host` for the owner's side.
+    pub fn recent_chat_messages_for_handoff(&self, project: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT sender, text FROM messages
+            "SELECT sender, text, CASE WHEN sender_type = 'guest' THEN COALESCE(NULLIF(sender_agent_id, ''), 'guest:') END FROM messages
              WHERE project = ?1 AND audience = 'chat'
              ORDER BY id DESC LIMIT ?2",
         )?;
-        let mut rows: Vec<(String, String)> = stmt
+        let mut rows: Vec<(String, String, String)> = stmt
             .query_map(params![project, limit.clamp(1, 50) as i64], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                let by: Option<String> = r.get(2)?;
+                let person = by.filter(|s| s.starts_with("user:") || s.starts_with("guest:")).unwrap_or_else(|| "host".to_string());
+                Ok((r.get(0)?, r.get(1)?, person))
             })?
             .filter_map(|r| r.ok())
             .collect();
