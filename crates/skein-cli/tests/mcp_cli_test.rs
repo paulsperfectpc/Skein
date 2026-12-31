@@ -195,11 +195,12 @@ fn a_closed_session_ends_also_while_it_says_hello() {
 /// started for, whatever project the friend asks it to look into. The owner's own agents may go where the owner may.
 #[test]
 fn an_agent_for_somebody_else_stays_in_the_project_it_was_started_for() {
-    let asked_elsewhere = |works_for: &str| {
+    // `whose`: what a member's computer has in its settings, nothing for a computer of the owner.
+    let asked_elsewhere = |works_for: &str, whose: &str| {
         let hub = TcpListener::bind("127.0.0.1:0").unwrap();
         let home = TestDir::new("mcp_other_project");
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(home.join("client.toml"), format!("hub_url = \"http://{}\"\napi_key = \"skn_test\"\n", hub.local_addr().unwrap())).unwrap();
+        std::fs::write(home.join("client.toml"), format!("hub_url = \"http://{}\"\napi_key = \"skn_test\"\n{whose}", hub.local_addr().unwrap())).unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let note = seen.clone();
         std::thread::spawn(move || {
@@ -238,7 +239,11 @@ fn an_agent_for_somebody_else_stays_in_the_project_it_was_started_for() {
         let seen = seen.lock().unwrap();
         seen.iter().filter(|line| line.contains("/projects/secret-plans/")).count()
     };
-    assert_eq!(asked_elsewhere("guest:inv_1"), 0, "the tools of an agent for a guest asked the Hub for another project");
-    assert_eq!(asked_elsewhere("user:usr_1"), 0, "the same for a member");
-    assert!(asked_elsewhere("host") > 0, "the owner's own agent reads the owner's other projects");
+    assert_eq!(asked_elsewhere("guest:inv_1", ""), 0, "the tools of an agent for a guest asked the Hub for another project");
+    assert_eq!(asked_elsewhere("user:usr_1", ""), 0, "the same for a member");
+    assert!(asked_elsewhere("host", "") > 0, "the owner's own agent reads the owner's other projects");
+    // On a member's own computer it is the member whose agents go where the member may, and the owner's stay.
+    let robins = "is_member = true\nowner_key = \"user:usr_1\"\n";
+    assert!(asked_elsewhere("user:usr_1", robins) > 0, "a member's own agent reads the member's other projects");
+    assert_eq!(asked_elsewhere("host", robins), 0, "the owner's start on a member's computer stays in its project");
 }
