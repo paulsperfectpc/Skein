@@ -620,7 +620,8 @@ fn pick_projects_interactive(items: &[FoundProjectView]) -> Result<Vec<usize>> {
             Some(m) => format!("matches Hub project `{m}`"),
             None => "new on Hub".to_string(),
         };
-        println!("  {}) {} ({}) — {} [{}]", idx + 1, p.slug, p.marker, p.path, tag);
+        let row = format!("  {}) {} ({}) — {} [{}]", idx + 1, p.slug, p.marker, p.path, tag);
+        println!("{}", row.replace(char::is_control, ""));
     }
     let already = items.len() - selectable.len();
     if already > 0 {

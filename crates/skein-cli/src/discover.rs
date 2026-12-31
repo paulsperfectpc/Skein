@@ -153,15 +153,15 @@ pub fn path_key(path: &Path) -> String {
     }
 }
 
-/// Returns `true` if `path` is a filesystem root (`/`, `C:\`, `\\server\share\`) or the user's
-/// home directory itself — folders that may be *searched*, but must never be opened as a project.
+/// Returns `true` if `path` is a filesystem root (`/`, `C:\`, `\\server\share\`), the user's
+/// home directory itself or a folder above it — folders that may be *searched*, but must never be opened as a project.
 pub fn is_forbidden_project_root(path: &Path, home: Option<&Path>) -> bool {
     let resolved = clean_path(&path.canonicalize().unwrap_or_else(|_| path.to_path_buf()));
     if is_filesystem_root(&resolved) || is_filesystem_root(path) {
         return true;
     }
     if let Some(h) = home {
-        if path_key(&resolved) == path_key(h) {
+        if Path::new(&path_key(h)).starts_with(path_key(&resolved)) {
             return true;
         }
     }
@@ -453,6 +453,7 @@ mod tests {
         mk_file(&fake_home.join("Library/Caches/tool/Cargo.toml"));
 
         assert!(is_forbidden_project_root(&fake_home, Some(&fake_home)));
+        assert!(is_forbidden_project_root(fake_home.parent().unwrap(), Some(&fake_home)), "it holds the home folder");
         assert!(is_forbidden_project_root(Path::new("/"), Some(&fake_home)));
         #[cfg(windows)]
         {

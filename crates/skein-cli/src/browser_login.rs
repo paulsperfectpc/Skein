@@ -77,6 +77,12 @@ fn confirm(hub: &str, name: &str, terminal: bool, read_line: impl FnOnce() -> St
     Ok(())
 }
 
+/// The addresses of a home or office network, and those of Tailscale.
+fn is_private(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private() || ip.is_loopback() || ip.is_link_local() || (a == 100 && (64..128).contains(&b))
+}
+
 /// People type `skein.example.com`. Only at home a Hub has no certificate.
 pub fn with_scheme(typed: &str) -> String {
     let typed = typed.trim().trim_end_matches('/');
@@ -84,7 +90,7 @@ pub fn with_scheme(typed: &str) -> String {
         return typed.to_string();
     }
     let host = typed.split([':', '/']).next().unwrap_or_default();
-    let at_home = host == "localhost" || host.ends_with(".local") || host.parse::<Ipv4Addr>().is_ok();
+    let at_home = host == "localhost" || host.ends_with(".local") || host.parse().is_ok_and(is_private);
     format!("{}://{typed}", if at_home { "http" } else { "https" })
 }
 
@@ -254,7 +260,10 @@ mod tests {
     fn addresses_people_type() {
         assert_eq!(with_scheme(" my-hub.skein.cloud/ "), "https://my-hub.skein.cloud");
         assert_eq!(with_scheme("localhost:8787"), "http://localhost:8787");
-        assert_eq!(with_scheme("192.0.2.7:8787"), "http://192.0.2.7:8787");
+        for home in ["192.168.1.20:8787", "10.0.0.7", "100.101.102.103:8787"] {
+            assert_eq!(with_scheme(home), format!("http://{home}"));
+        }
+        assert_eq!(with_scheme("192.0.2.7:8787"), "https://192.0.2.7:8787", "in the internet the key does not go out readable");
         assert_eq!(with_scheme("http://hub.example"), "http://hub.example");
     }
 
