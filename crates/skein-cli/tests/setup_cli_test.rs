@@ -237,8 +237,19 @@ async fn setup_find_add_respects_privacy_read_only_and_safe_rerun() {
         all["projects"].as_array().unwrap().iter().map(|p| p["slug"].as_str().unwrap().to_string()).collect()
     };
     assert!(slugs().await.contains(&"shop".to_string()), "{}", String::from_utf8_lossy(&init.stderr));
-    let init_home = skein_cmd(&skein_home).args(["runner", "init"]).current_dir(&skein_home).output().unwrap();
+    // On Windows `dirs::home_dir()` reads the OS user profile rather than `HOME`; refusing before any write is read-only.
+    let home_dir = if cfg!(windows) {
+        dirs::home_dir().unwrap()
+    } else {
+        skein_home.clone()
+    };
+    let init_home = skein_cmd(&skein_home).args(["runner", "init"]).current_dir(&home_dir).output().unwrap();
     assert!(!init_home.status.success());
+    #[cfg(windows)]
+    {
+        let init_root = skein_cmd(&skein_home).args(["runner", "init"]).current_dir(r"C:\").output().unwrap();
+        assert!(!init_root.status.success());
+    }
 
     // 7. New project folders open by themselves, but not what was there and left out.
     let config = skein_home.join("runner.toml");
