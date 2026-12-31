@@ -303,6 +303,11 @@ async fn a_new_password_signs_the_other_browsers_out_and_a_planted_cookie_signs_
     };
     assert_eq!(over_https(here.clone()).await, StatusCode::UNAUTHORIZED);
     assert_eq!(over_https(format!("{here}; __Host-{here}")).await, StatusCode::OK);
+
+    // A proxy that says nothing about HTTPS: the Hub's own public address decides, as it does when a cookie is set.
+    hub.hub.state.access_shield.policy.write().unwrap().public_url = "https://hub.example".into();
+    assert_eq!(me(here.clone()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(format!("{here}; __Host-{here}")).await, StatusCode::OK);
 }
 
 #[tokio::test]

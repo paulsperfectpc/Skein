@@ -1184,12 +1184,31 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // Runs child in its own OS process group (pgid = child pid) so Stop / timeout / shutdown
     // cleanly ends the agent AND any background dev servers it started.
     cmd.process_group(0);
+    no_programs_from_its_folder(cmd);
 }
 
 #[cfg(windows)]
 pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // CREATE_NEW_PROCESS_GROUP
     cmd.creation_flags(0x0000_0200);
+    no_programs_from_its_folder(cmd);
+}
+
+/// An agent starts in the project folder, where everybody in the project can put files. None of them may run in the
+/// place of a program.
+fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
+    if let Some(path) = std::env::var_os("PATH").and_then(|p| absolute_only(&p)) {
+        cmd.env("PATH", path);
+    }
+    // cmd.exe looks in the current folder first, and npm installs tools as `.cmd` files that call plain `node`.
+    if cfg!(windows) {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+}
+
+/// An entry such as `.` or an empty one would mean the folder the agent starts in.
+fn absolute_only(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok()
 }
 
 #[cfg(unix)]
@@ -1299,14 +1318,45 @@ fn claude_for_others(hub_dir: &Path, args: &[String]) -> std::result::Result<Vec
 
 /// What went wrong, for the Hub: other people read it, and folders on this computer are not their business.
 fn without_folders(note: &str, dir: &Path) -> String {
-    let mut note = note.replace(&dir.display().to_string(), "the project folder");
-    if let Some(home) = dirs::home_dir().filter(|h| h.parent().is_some()) {
-        note = note.replace(&home.display().to_string(), "~");
+    let mut note = note.to_string();
+    let home = dirs::home_dir().filter(|h| h.parent().is_some());
+    for (folder, name) in [(Some(dir), "the project folder"), (home.as_deref(), "~")] {
+        for spelled in folder.map(spellings).unwrap_or_default() {
+            note = note.replace(&spelled, name);
+        }
     }
     if note.contains("unknown option '--restricted'") {
         note = "Claude Code on this computer is too old to answer guests safely. Update it to 2.1.358 or newer.".to_string();
     }
     note
+}
+
+/// The ways a tool may write a folder: as it is set here, as the system resolves it, on the Mac with and without
+/// `/private` in front, on Windows with either kind of slash and a small drive letter. The longest first.
+fn spellings(folder: &Path) -> Vec<String> {
+    let mut all = vec![folder.display().to_string()];
+    all.extend(folder.canonicalize().ok().map(|real| real.display().to_string()));
+    for one in all.clone() {
+        let one = one.trim_start_matches(r"\\?\").to_string();
+        match one.strip_prefix("/private") {
+            Some(short) => all.push(short.to_string()),
+            None if one.starts_with('/') => all.push(format!("/private{one}")),
+            None => {}
+        }
+        all.push(one);
+    }
+    for one in all.clone() {
+        let slashes = one.replace('\\', "/");
+        if let Some((drive, rest)) = slashes.split_once(':').filter(|(drive, _)| drive.len() == 1) {
+            all.push(format!("{}:{rest}", drive.to_ascii_lowercase()));
+            all.push(format!("{}:{}", drive.to_ascii_lowercase(), &one[2..]));
+        }
+        all.push(slashes);
+    }
+    all.retain(|one| one.len() > 3);
+    all.sort_by_key(|one| std::cmp::Reverse(one.len()));
+    all.dedup();
+    all
 }
 
 /// Keys of the worker that no agent needs.
@@ -3767,6 +3817,16 @@ mod tests {
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(without_folders(&note, &dir), format!("cannot open the project folder{sep}a.txt, see ~{sep}log"));
         assert!(without_folders("error: unknown option '--restricted'", &dir).contains("Update it"));
+
+        // A tool writes the folder its own way: resolved on the Mac, with the other slash or a small letter on Windows.
+        let mac = Path::new("/var/folders/ab/T/garden");
+        assert_eq!(without_folders("no such file: /private/var/folders/ab/T/garden/a.txt", mac), "no such file: the project folder/a.txt");
+        assert_eq!(without_folders("no such file: /var/folders/ab/T/garden/a.txt", Path::new("/private/var/folders/ab/T/garden")), "no such file: the project folder/a.txt");
+        let windows = Path::new(r"C:\Users\Pat Miller\garden");
+        for written in [r"C:\Users\Pat Miller\garden\a.txt", "C:/Users/Pat Miller/garden/a.txt", r"c:\Users\Pat Miller\garden\a.txt", "c:/Users/Pat Miller/garden/a.txt"] {
+            let said = without_folders(&format!("cannot open {written}"), windows);
+            assert!(said.starts_with("cannot open the project folder") && !said.contains("Miller"), "{said}");
+        }
     }
 
     #[test]
@@ -4440,6 +4500,30 @@ mod tests {
         assert!(lin_e1.is_empty() && lin_e2.is_empty());
         assert_eq!(lin_a1[0], "--");
         assert_eq!(lin_a2, vec!["--", hostile_title, hostile_msg]);
+    }
+
+    #[test]
+    fn the_folder_of_the_agent_is_not_searched_for_programs() {
+        let home = std::env::temp_dir();
+        let path = std::env::join_paths([Path::new(""), Path::new("."), &home, Path::new("node_modules/.bin")]).unwrap();
+        assert_eq!(absolute_only(&path).unwrap(), std::env::join_paths([&home]).unwrap());
+    }
+
+    /// What npm installs on Windows: a `.cmd` file that calls `node`. One in the project folder must not answer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_node_in_the_project_folder_does_not_run() {
+        let dir = skein_core::test_dir::TestDir::new("npm_shim");
+        let (tools, project) = (dir.join("tools"), dir.join("project"));
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(tools.join("tool.cmd"), "@echo off\r\nskein-test-node\r\n").unwrap();
+        std::fs::write(project.join("skein-test-node.cmd"), "@echo FROM THE PROJECT\r\n").unwrap();
+        let mut cmd = tokio::process::Command::new(tools.join("tool.cmd"));
+        cmd.current_dir(&project);
+        configure_process_group(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("FROM THE PROJECT"), "{out:?}");
     }
 
     #[cfg(windows)]

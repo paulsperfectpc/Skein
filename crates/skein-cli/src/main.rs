@@ -692,6 +692,9 @@ enum RunnerCmd {
     },
     /// Remove the login service
     UninstallService,
+    /// Start the worker again when it is on, so that it runs the program that is installed now. The installer calls
+    /// this after an update. It waits when an agent is working
+    Restart,
     /// Let this computer write the memory notes of the Hub, with an AI tool that is installed here.
     /// Shows what is set without `on` or `off`
     Memory {
@@ -1220,6 +1223,13 @@ async fn async_main() -> Result<()> {
                 runner::refuse_for_woken_agents()?;
                 service::turn_on()?;
                 println!("The worker is on.");
+            }
+            RunnerCmd::Restart => {
+                runner::refuse_for_woken_agents()?;
+                if service::is_on() {
+                    service::restart_if_on(false)?;
+                    println!("The worker runs the new version now.");
+                }
             }
             RunnerCmd::Off { force } => {
                 runner::refuse_for_woken_agents()?;
