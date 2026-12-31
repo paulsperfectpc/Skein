@@ -248,8 +248,34 @@ pub fn verify_incoming_command_bytes(
     Ok(frame)
 }
 
+/// Retries briefly on Windows when concurrent reader/writer access to `runner.toml` hits transient
+/// `ERROR_ACCESS_DENIED` (5) or `ERROR_SHARING_VIOLATION` (32).
+fn retry_windows_io<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..10u64 {
+            match op() {
+                Ok(v) => return Ok(v),
+                Err(e)
+                    if attempt < 9
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || e.raw_os_error() == Some(32)) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
+    }
+    #[cfg(not(windows))]
+    {
+        op()
+    }
+}
+
 pub fn load_runner_config(path: &Path) -> Result<RunnerConfig> {
-    let raw = std::fs::read_to_string(path)
+    let raw = retry_windows_io(|| std::fs::read_to_string(path))
         .with_context(|| format!("reading runner config {}", path.display()))?;
     let wrapper: RunnerConfigFile = toml::from_str(&raw)
         .with_context(|| format!("parsing runner config {}", path.display()))?;
@@ -267,7 +293,7 @@ pub fn save_runner_config(path: &Path, cfg: &RunnerConfig) -> Result<()> {
     let new = path.with_extension(format!("toml.{}", std::process::id()));
     std::fs::write(&new, text)?;
     skein_core::auth::enforce_owner_only_perms(&new);
-    std::fs::rename(&new, path).inspect_err(|_| _ = std::fs::remove_file(&new))?;
+    retry_windows_io(|| std::fs::rename(&new, path)).inspect_err(|_| _ = std::fs::remove_file(&new))?;
     Ok(())
 }
 
@@ -4666,5 +4692,47 @@ mod tests {
             .expect("verify script must run");
         assert!(check.status.success(), "NotifyIcon did not preserve exact text: {}", String::from_utf8_lossy(&check.stderr));
         assert!(!marker.exists(), "marker file must not exist");
+    }
+
+    #[test]
+    fn save_and_load_runner_config_survive_concurrent_reads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = skein_core::test_dir::TestDir::made("runner_toml_hammer");
+        let path = dir.join("runner.toml");
+        let mut cfg = RunnerConfig::default();
+        cfg.projects.insert(
+            "alpha".into(),
+            AllowedProjectConfig {
+                path: dir.display().to_string(),
+                allowed_agents: vec!["claude".into()],
+                can_edit: false,
+            },
+        );
+        save_runner_config(&path, &cfg).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let path_r = path.clone();
+        let reader = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                let loaded = load_runner_config(&path_r).expect("concurrent load_runner_config failed");
+                assert!(loaded.projects.contains_key("alpha"), "entry lost during concurrent read");
+            }
+        });
+
+        for i in 0..100 {
+            cfg.projects.get_mut("alpha").unwrap().can_edit = i % 2 == 1;
+            save_runner_config(&path, &cfg).expect("concurrent save_runner_config failed");
+        }
+        stop.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("runner.toml."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }
