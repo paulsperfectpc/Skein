@@ -136,6 +136,9 @@ export function WatchLink({
           Names of shared files
         </label>
       </fieldset>
+      <small class="quiet">
+        A tick also shows what happened since you turned the link on. Press "Hide everything so far" first if they should not see that.
+      </small>
 
       <div class="pill-row">
         {link.enabled ? (

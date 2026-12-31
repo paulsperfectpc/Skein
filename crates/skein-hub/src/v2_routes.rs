@@ -3074,15 +3074,6 @@ fn load_project_github_token(state: &HubState, project: &str) -> Option<String> 
     if let Some(token) = state.db.github_token(&state.master_key, project) {
         return Some(token);
     }
-    if let Ok(ref_str) = state.db.get_project_github_token_ref(project) {
-        if let Some(env_name) = ref_str.strip_prefix("env:") {
-            if let Ok(v) = std::env::var(env_name) {
-                if !v.trim().is_empty() {
-                    return Some(v.trim().to_string());
-                }
-            }
-        }
-    }
     std::env::var("SKEIN_GITHUB_TOKEN")
         .ok()
         .filter(|v| !v.trim().is_empty())

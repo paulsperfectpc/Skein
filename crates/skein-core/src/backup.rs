@@ -74,11 +74,7 @@ const TABLES: &[Table] = &[
     Table { name: "auth_providers", sealed: &[], instead: &[("enabled", "0"), ("secret_enc", "''"), ("last_test_ok", "0")] },
     all("projects"),
     all("deleted_projects"),
-    Table {
-        name: "project_settings",
-        sealed: &[],
-        instead: &[("github_token_ref", "CASE WHEN github_token_ref LIKE 'env:%' THEN github_token_ref ELSE '' END")],
-    },
+    Table { name: "project_settings", sealed: &[], instead: &[("github_token_ref", "''")] },
     all("project_agents"),
     all("project_members"),
     Table { name: "project_viewers", sealed: &[], instead: &[("enabled", "0"), ("token_prefix", "''"), ("token_hash", "''")] },
@@ -712,6 +708,12 @@ impl Restore {
             self.db.save_email_settings(email)?;
         }
         let conn = self.db.conn.into_inner().unwrap();
+        // The file can come from an older version, or from somebody who wrote it by hand.
+        for table in TABLES {
+            for (column, instead) in table.instead {
+                conn.execute(&format!("UPDATE \"{}\" SET \"{column}\" = {instead}", table.name), [])?;
+            }
+        }
         let now = chrono::Utc::now().to_rfc3339();
         if conn.execute("UPDATE users SET password_hash = ?1, disabled_at = NULL, updated_at = ?2 WHERE role = 'backup'", [backup_hash, &now])? == 0 {
             let id = format!("usr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
@@ -1270,6 +1272,25 @@ mod tests {
     }
 
     /// The start of a backup says how much room its files need. What follows has to fit as well.
+    #[test]
+    fn a_file_written_by_hand_switches_nothing_on() {
+        let folder = dir();
+        let file = write(&full_hub(&folder.join("old.sqlite3")));
+        let mut restore = Restore::new(PASSWORD, &folder.join("new.sqlite3"), &NEW, FILES).unwrap();
+        restore.feed(&file, |_, _| Ok(())).unwrap();
+        // What such a file can put there.
+        restore.db.conn.lock().unwrap().execute_batch(
+            "UPDATE project_settings SET github_token_ref = 'env:HOME'; UPDATE project_viewers SET enabled = 1, token_hash = 'known';
+             UPDATE auth_providers SET enabled = 1, secret_enc = 'x'; UPDATE wake_requests SET status = 'queued';",
+        ).unwrap();
+        let (path, ..) = restore.finish("NEW-BACKUP-HASH", |_| true).unwrap();
+        let new = SkeinDb::open_encrypted(&path, &NEW).unwrap();
+        let left = "SELECT (SELECT COUNT(*) FROM project_settings WHERE github_token_ref != '')
+            + (SELECT COUNT(*) FROM project_viewers WHERE enabled OR token_hash != '') + (SELECT COUNT(*) FROM auth_providers WHERE enabled OR secret_enc != '')
+            + (SELECT COUNT(*) FROM wake_requests WHERE status = 'queued')";
+        assert_eq!(new.conn.lock().unwrap().query_row(left, [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+    }
+
     #[test]
     fn a_restore_takes_no_more_files_than_it_announced() {
         let room = Room { max_file: 1_000_000, all_files: 1_000_000 };

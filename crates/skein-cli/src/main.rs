@@ -1297,8 +1297,14 @@ async fn async_main() -> Result<()> {
             RunnerCmd::Start { config, once } => {
                 runner::run_runner_daemon(config, once).await?;
             }
-            RunnerCmd::InstallService { config, dry_run } => service::install_service(config, dry_run)?,
-            RunnerCmd::UninstallService => service::uninstall_service()?,
+            RunnerCmd::InstallService { config, dry_run } => {
+                runner::refuse_for_woken_agents()?;
+                service::install_service(config, dry_run)?;
+            }
+            RunnerCmd::UninstallService => {
+                runner::refuse_for_woken_agents()?;
+                service::uninstall_service()?;
+            }
             RunnerCmd::Memory { state, with, model, config } => {
                 let ours = config.is_none();
                 let path = config.unwrap_or_else(runner::default_runner_config_path);

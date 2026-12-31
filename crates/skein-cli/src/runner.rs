@@ -166,6 +166,7 @@ pub fn load_runner_key(cfg: &RunnerConfig) -> Option<String> {
 /// Provisions a per-runner wake signing key from the Hub (`POST /api/v1/admin/runners/{id}/key`)
 /// and saves it locally with 0600 permissions.
 pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
+    refuse_for_woken_agents()?;
     let path = config_path.unwrap_or_else(default_runner_config_path);
     let mut cfg = load_runner_config(&path).with_context(|| {
         format!(
@@ -309,10 +310,12 @@ pub fn run_runner_init(
     agents: Vec<String>,
     name: Option<String>,
 ) -> Result<()> {
+    refuse_for_woken_agents()?;
     let path = config_path.unwrap_or_else(default_runner_config_path);
     let client = SkeinClient::load();
     let mut cfg = if path.exists() {
-        load_runner_config(&path).unwrap_or_default()
+        // Taken for empty, saving it again would lose the key and every folder.
+        load_runner_config(&path)?
     } else {
         RunnerConfig {
             hub_url: client.cfg.hub_url.clone(),
@@ -1734,6 +1737,12 @@ impl OneshotParseState {
     }
 }
 
+/// Windows does not start a `.cmd` file, as npm installs them, with an argument that has a line break in it.
+fn args_for(bin: &str, args: &[String]) -> Vec<String> {
+    let one_line = |a: &String| a.split(['\r', '\n']).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+    args.iter().map(|a| if bin.ends_with(".cmd") && a.contains(['\r', '\n']) { one_line(a) } else { a.clone() }).collect()
+}
+
 fn expand_platform_bins(
     bins: (&'static str, &'static str, &'static str),
     args: Vec<String>,
@@ -1745,7 +1754,7 @@ fn expand_platform_bins(
     let (base, win_exe, win_cmd) = bins;
     let mk = |bin: &'static str| OneshotCandidate {
         bin,
-        args: args.clone(),
+        args: args_for(bin, &args),
         extra_env: extra_env.clone(),
         stdin_prompt: stdin_prompt.clone(),
         protocol,
@@ -4520,6 +4529,15 @@ mod tests {
         let path = std::env::join_paths([Path::new(""), Path::new("."), &home, Path::new("node_modules/.bin")]).unwrap();
         assert_eq!(absolute_only(&path).unwrap(), std::env::join_paths([&home]).unwrap());
         assert_eq!(absolute_only(std::ffi::OsStr::new(".")), None, "an empty path means the current folder on Linux");
+    }
+
+    #[test]
+    fn a_cmd_file_gets_the_message_in_one_line() {
+        let args = ["-p".to_string(), "Look at  this:\r\n\n  a\nb\rc".to_string()];
+        assert_eq!(args_for("gemini", &args), args);
+        let sent = args_for("gemini.cmd", &args);
+        assert_eq!(sent[0], "-p");
+        assert!(!sent[1].contains(['\r', '\n']) && sent[1] == "Look at  this:   a b c", "{sent:?}");
     }
 
     /// What npm installs on Windows: a `.cmd` file that calls `node`. One in the project folder must not answer.

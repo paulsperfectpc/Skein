@@ -19,6 +19,35 @@ async fn skein(home: &Path, args: &[&str]) -> (bool, String) {
     (out.status.success(), String::from_utf8_lossy(&text).into_owned())
 }
 
+/// Which folders and tools an agent can be started in is up to the person at the computer.
+#[test]
+fn a_woken_agent_opens_no_folder_and_a_list_that_cannot_be_read_stays() {
+    let dir = TestDir::made("woken_init");
+    let (list, garden) = (dir.join("runner.toml"), dir.join("garden"));
+    std::fs::create_dir_all(&garden).unwrap();
+    // Always with `--config` and a home of its own, so that the worker of whoever runs this is left alone.
+    let run = |woken: bool, args: &[&str]| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_skein"));
+        cmd.args(args).arg("--config").arg(&list).envs([("SKEIN_HOME", dir.join("home")), ("HOME", dir.join("home"))]);
+        cmd.env_remove("SKEIN_WAKE_ID").env_remove("SKEIN_RUNNER_CHILD");
+        if woken {
+            cmd.env("SKEIN_RUNNER_CHILD", "1");
+        }
+        cmd.output().unwrap().status.success()
+    };
+    let open = |project: &'static str| ["runner", "init", "--project", project, "--agents", "claude", "--path", garden.to_str().unwrap()].map(str::to_string);
+    let init = |woken: bool, project: &'static str| run(woken, &open(project).iter().map(String::as_str).collect::<Vec<_>>());
+
+    assert!(init(false, "garden"));
+    let before = std::fs::read(&list).unwrap();
+    assert!(!init(true, "other") && !run(true, &["runner", "install-service", "--dry-run"]));
+    assert_eq!(std::fs::read(&list).unwrap(), before);
+
+    std::fs::write(&list, "one line that is [not right").unwrap();
+    assert!(!init(false, "other"));
+    assert_eq!(std::fs::read_to_string(&list).unwrap(), "one line that is [not right", "the key and the folders are still in there");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn invite_create_join_list_and_revoke() {
     let dir = TestDir::new("cli");
