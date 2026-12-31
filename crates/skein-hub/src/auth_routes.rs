@@ -39,6 +39,8 @@ pub const SETUP_COOKIE_HTTP: &str = "skein_setup";
 pub const SETUP_COOKIE_HTTPS: &str = "__Host-skein_setup";
 pub const GH_FLOW_COOKIE_HTTP: &str = "skein_gh_flow";
 pub const GH_FLOW_COOKIE_HTTPS: &str = "__Host-skein_gh_flow";
+pub const OAUTH_COOKIE_HTTP: &str = "skein_oauth";
+pub const OAUTH_COOKIE_HTTPS: &str = "__Host-skein_oauth";
 
 const MIN_PASSWORD_LEN: usize = 12;
 const MAX_PASSWORD_LEN: usize = 128;
@@ -77,6 +79,10 @@ pub struct PendingOAuthFlow {
     pub actor_user_id: Option<String>,
     pub invite_token: Option<String>,
     pub expires_at: i64,
+    /// The browser that went to the provider, as the hash of its cookie. Empty until then. Only this one may come back.
+    pub browser_hash: String,
+    /// Sent on to the address that the provider sends people back to.
+    pub sent_on: bool,
 }
 
 #[derive(Clone)]
@@ -118,15 +124,20 @@ impl AuthRuntimeState {
 // Cookie, Origin & Session Helpers
 // =========================================================================
 
+/// Over HTTPS the Hub only sets the `__Host-` name, which no neighbouring address can plant. So only that one counts.
 pub fn read_cookie(headers: &HeaderMap, https_name: &str, http_name: &str) -> Option<String> {
+    let over_https = headers.get("x-forwarded-proto").is_some_and(|p| p.as_bytes().trim_ascii().eq_ignore_ascii_case(b"https"));
+    cookie_named(headers, https_name).or_else(|| if over_https { None } else { cookie_named(headers, http_name) })
+}
+
+fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
     for hdr in headers.get_all(header::COOKIE) {
         let Ok(raw) = hdr.to_str() else { continue };
         for part in raw.split(';') {
             let Some((k, v)) = part.trim().split_once('=') else {
                 continue;
             };
-            let key = k.trim();
-            if key == https_name || key == http_name {
+            if k.trim() == name {
                 let val = v.trim();
                 if !val.is_empty() {
                     return Some(val.to_string());
@@ -146,6 +157,33 @@ fn build_set_cookie(https: bool, https_name: &str, http_name: &str, val: &str, m
     let secure = if https { "; Secure" } else { "" };
     let raw = format!("{name}={val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}");
     HeaderValue::from_str(&raw).expect("ASCII cookie value")
+}
+
+/// Anybody can begin a sign-in, so the list of begun ones has an end. A few megabytes, and far more than somebody can
+/// begin in the half minute in which a person signs in: with a short list they would push that person out.
+pub const OPEN_SIGN_INS: usize = 10_000;
+
+/// Forgets the sign-ins that nobody finished in time. When the list is full, the one nearest its end goes.
+fn make_room<T>(flows: &mut HashMap<String, T>, ends: impl Fn(&T) -> i64) {
+    let now = Utc::now().timestamp();
+    flows.retain(|_, f| ends(f) >= now);
+    while flows.len() >= OPEN_SIGN_INS {
+        let Some(first) = flows.iter().min_by_key(|(_, f)| ends(f)).map(|(id, _)| id.clone()) else { break };
+        flows.remove(&first);
+    }
+}
+
+/// Notes a sign-in that begins.
+fn remember_flow(state: &HubState, id: &str, flow: PendingOAuthFlow) {
+    let mut flows = state.auth.oauth_flows.write().unwrap();
+    make_room(&mut flows, |f| f.expires_at);
+    flows.insert(id.to_string(), flow);
+}
+
+/// The cookie that tells one browser from another while it is at a provider. All its tabs share it.
+fn oauth_browser(headers: &HeaderMap) -> Option<String> {
+    read_cookie(headers, OAUTH_COOKIE_HTTPS, OAUTH_COOKIE_HTTP)
+        .filter(|t| t.len() == 43 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
 fn build_clear_cookie(https: bool, https_name: &str, http_name: &str) -> HeaderValue {
@@ -902,10 +940,52 @@ fn name_err(e: anyhow::Error) -> ApiErr {
 
 /// Adds the invite's project to an account and remembers which invite it was.
 fn join_project(state: &HubState, inv: &skein_core::types::InviteRecord, user_id: &str) -> anyhow::Result<()> {
-    state.db.upsert_project_member(&inv.project, user_id, &inv.scopes, &inv.created_by)?;
-    state.db.record_invite_use(&inv.id, user_id)?;
+    state.db.join_project_from_invite(
+        &inv.id,
+        &inv.project,
+        user_id,
+        &inv.scopes,
+        &inv.created_by,
+        &inv.created_at,
+    )?;
     state.emit_event("people_updated", "global", json!({}));
     Ok(())
+}
+
+fn lookup_active_invite(state: &HubState, token: &str) -> Result<skein_core::types::InviteRecord, ApiErr> {
+    let (code, msg) = match state.db.lookup_active_invite_by_token(token).map_err(err_500)? {
+        skein_core::types::InviteAuthResult::Valid(rec) => return Ok(*rec),
+        skein_core::types::InviteAuthResult::Expired => ("ERR:INVITE_EXPIRED", "this invite key has expired"),
+        skein_core::types::InviteAuthResult::MaxUsesExceeded => ("ERR:INVITE_MAX_USES", "this invite key has no uses left"),
+        skein_core::types::InviteAuthResult::Revoked | skein_core::types::InviteAuthResult::Invalid => {
+            ("ERR:INVITE_INVALID", "this invite key is invalid or was revoked")
+        }
+    };
+    Err(api_err(StatusCode::UNAUTHORIZED, code, msg))
+}
+
+/// Applies an invite to an existing account without counting a duplicate acceptance as another use.
+/// Owners already have access to every project, so opening even a used-up link succeeds without
+/// consuming a use or counting as a failed sign-in; the same holds for a member who already joined
+/// with this link.
+fn accept_invite_for_existing_user(
+    state: &HubState,
+    token: &str,
+    user_id: &str,
+    role: &str,
+    on_fail: impl Fn(),
+) -> Result<skein_core::types::InviteRecord, ApiErr> {
+    let inv = lookup_active_invite(state, token).inspect_err(|_| on_fail())?;
+    if role != "member" {
+        return Ok(inv);
+    }
+    let inv = if state.db.has_used_invite(&inv.id, user_id).map_err(err_500)? {
+        inv
+    } else {
+        crate::guest::authenticate(state, token, true).inspect_err(|_| on_fail())?
+    };
+    join_project(state, &inv, user_id).map_err(err_500)?;
+    Ok(inv)
 }
 
 async fn auth_sign_out(
@@ -979,7 +1059,7 @@ async fn change_my_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, ApiErr> {
-    let (user, _sid) = require_signed_in_user(&state, &headers, &Method::POST)?;
+    let (user, sid) = require_signed_in_user(&state, &headers, &Method::POST)?;
     if req.new.len() < MIN_PASSWORD_LEN || req.new.len() > MAX_PASSWORD_LEN {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -1004,6 +1084,9 @@ async fn change_my_password(
         .db
         .update_user_password(&user.id, &new_hash)
         .map_err(err_500)?;
+    // Whoever changes it because somebody else is signed in wants that person out.
+    state.db.revoke_other_user_sessions(&user.id, &sid).map_err(err_500)?;
+    sessions_ended(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1224,8 +1307,9 @@ async fn test_sign_in_provider(
     let flow_id = format!("tst_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (verifier, _challenge) = generate_pkce_pair();
     let nonce = format!("n_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    state.auth.oauth_flows.write().unwrap().insert(
-        flow_id.clone(),
+    remember_flow(
+        &state,
+        &flow_id,
         PendingOAuthFlow {
             provider: norm_id.to_string(),
             code_verifier: verifier,
@@ -1235,6 +1319,8 @@ async fn test_sign_in_provider(
             actor_user_id: maybe_user.map(|u| u.id),
             invite_token: None,
             expires_at: Utc::now().timestamp() + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         },
     );
     Ok(Json(json!({
@@ -1294,6 +1380,7 @@ async fn oauth_start(
     State(state): State<Arc<HubState>>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    caller: Option<Extension<CallerInfo>>,
     Query(q): Query<OAuthStartQuery>,
 ) -> Result<Response, ApiErr> {
     let pid = provider.trim().to_ascii_lowercase();
@@ -1349,17 +1436,35 @@ async fn oauth_start(
             actor_user_id: signed_in,
             invite_token: None,
             expires_at: now + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         };
-        state
-            .auth
-            .oauth_flows
-            .write()
-            .unwrap()
-            .insert(state_id.clone(), fl.clone());
+        remember_flow(&state, &state_id, fl.clone());
         (state_id, fl)
     };
 
     let base = effective_base_url(&headers, &state);
+    // The provider sends people back to this address. Opened at another one, such as the one at home, the cookie would
+    // not be there then. Once only: behind a proxy the Hub may never see its own address.
+    let host_of = |url: &str| reqwest::Url::parse(url).ok().map(|u| (u.host_str().unwrap_or_default().to_string(), u.port_or_known_default()));
+    let elsewhere = host_of(&base) != host_of(&hub_base_from_headers(&headers, &state));
+    let browser = oauth_browser(&headers).unwrap_or_else(|| generate_session_token().0);
+    let browser_hash = sha256_hex(browser.as_bytes());
+    {
+        let mut flows = state.auth.oauth_flows.write().unwrap();
+        let Some(noted) = flows.get_mut(&state_key) else {
+            return Err(api_err(StatusCode::BAD_REQUEST, "ERR:CODE_EXPIRED", "OAuth flow expired"));
+        };
+        if noted.browser_hash.is_empty() {
+            if elsewhere && !noted.sent_on {
+                noted.sent_on = true;
+                return Ok(Redirect::temporary(&format!("{base}/api/v1/auth/{norm_id}/start?flow={state_key}")).into_response());
+            }
+            noted.browser_hash = browser_hash;
+        } else if !constant_time_eq(noted.browser_hash.as_bytes(), browser_hash.as_bytes()) {
+            return Err(api_err(StatusCode::FORBIDDEN, "ERR:ORIGIN_MISMATCH", "this sign-in was started in another browser"));
+        }
+    }
     let redirect_uri = format!("{base}/api/v1/auth/{norm_id}/callback");
     let (auth_url_base, _, _, scope) = oauth_endpoints(norm_id, &prov.tenant);
     use sha2::Digest;
@@ -1378,7 +1483,13 @@ async fn oauth_start(
             qp.append_pair("nonce", &flow.nonce);
         }
     }
-    Ok(Redirect::temporary(url.as_str()).into_response())
+    let https = is_https_req(&headers, caller.map(|c| c.0).as_ref(), &state);
+    let mut resp = Redirect::temporary(url.as_str()).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        build_set_cookie(https, OAUTH_COOKIE_HTTPS, OAUTH_COOKIE_HTTP, &browser, OAUTH_FLOW_TTL_SECS),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1402,7 +1513,15 @@ async fn oauth_callback(
     let Some(state_key) = q.state.as_deref() else {
         return Redirect::temporary("/?sign_in_error=ERR:OAUTH_STATE_MISSING").into_response();
     };
-    let flow = state.auth.oauth_flows.write().unwrap().remove(state_key);
+    // Only for the browser that went there. Otherwise a link would sign its reader in as whoever made it.
+    let browser_hash = oauth_browser(&headers).map(|t| sha256_hex(t.as_bytes())).unwrap_or_default();
+    let flow = {
+        let mut flows = state.auth.oauth_flows.write().unwrap();
+        let same = flows.get(state_key).is_some_and(|f| {
+            !f.browser_hash.is_empty() && constant_time_eq(f.browser_hash.as_bytes(), browser_hash.as_bytes())
+        });
+        if same { flows.remove(state_key) } else { None }
+    };
     let Some(flow) = flow.filter(|f| f.provider == norm_id && f.expires_at >= Utc::now().timestamp())
     else {
         return Redirect::temporary("/?sign_in_error=ERR:OAUTH_STATE_EXPIRED").into_response();
@@ -1462,7 +1581,8 @@ async fn oauth_callback(
 
     // Mode 2: Link identity to currently signed-in account
     if flow.mode == "link" {
-        if let Some(uid) = flow.actor_user_id.as_deref() {
+        let signed_in = authenticate_session_cookie(&state, &headers, &Method::GET, false).ok().flatten().map(|(u, _)| u.id);
+        if let Some(uid) = flow.actor_user_id.as_deref().filter(|uid| signed_in.as_deref() == Some(*uid)) {
             if let Err(e) = state.db.link_user_identity(uid, norm_id, &subject, &label) {
                 let code = if e.to_string().contains("ERR:IDENTITY_IN_USE") {
                     "ERR:IDENTITY_IN_USE"
@@ -1482,12 +1602,17 @@ async fn oauth_callback(
         let Some(inv_tok) = flow.invite_token.as_deref() else {
             return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
         };
-        let Ok(inv) = crate::guest::authenticate(&state, inv_tok, true) else {
-            return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
-        };
         let user_rec = match state.db.find_user_by_identity(norm_id, &subject) {
-            Ok(Some(existing)) => existing,
+            Ok(Some(existing)) => {
+                if accept_invite_for_existing_user(&state, inv_tok, &existing.id, &existing.role, || {}).is_err() {
+                    return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
+                }
+                existing
+            }
             Ok(None) => {
+                let Ok(inv) = crate::guest::authenticate(&state, inv_tok, true) else {
+                    return Redirect::temporary("/?sign_in_error=ERR:INVITE_INVALID").into_response();
+                };
                 let display = if !label.trim().is_empty() {
                     label.clone()
                 } else {
@@ -1503,13 +1628,13 @@ async fn oauth_callback(
                 {
                     return Redirect::temporary("/?sign_in_error=ERR:LINK_FAILED").into_response();
                 }
+                if join_project(&state, &inv, &created.id).is_err() {
+                    return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
+                }
                 created
             }
             Err(_) => return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response(),
         };
-        if join_project(&state, &inv, &user_rec.id).is_err() {
-            return Redirect::temporary("/?sign_in_error=ERR:INTERNAL").into_response();
-        }
         return complete_oauth_redirect(&state, &headers, &caller, &user_rec.id, &flow.return_to)
             .await;
     }
@@ -1804,6 +1929,7 @@ async fn github_device_start(
     };
     let flow_id = format!("ghd_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (bind_tok, bind_hash) = generate_session_token();
+    make_room(&mut state.auth.gh_device_flows.write().unwrap(), |f| f.expires_at);
     state.auth.gh_device_flows.write().unwrap().insert(
         flow_id.clone(),
         PendingGhDeviceFlow {
@@ -1947,19 +2073,22 @@ async fn github_device_poll(
     }
     if flow.mode == "invite" {
         if let Some(tok) = flow.invite_token.as_deref() {
-            let inv = crate::guest::authenticate(&state, tok, true)?;
             let rec = match state.db.find_user_by_identity("github", &subject).map_err(err_500)? {
-                Some(u) => u,
+                Some(existing) => {
+                    accept_invite_for_existing_user(&state, tok, &existing.id, &existing.role, || {})?;
+                    existing
+                }
                 None => {
+                    let inv = crate::guest::authenticate(&state, tok, true)?;
                     let created = state.db.create_member_user_with_free_name(&label).map_err(err_500)?;
                     state
                         .db
                         .link_user_identity(&created.id, "github", &subject, &label)
                         .map_err(err_500)?;
+                    join_project(&state, &inv, &created.id).map_err(err_500)?;
                     created
                 }
             };
-            join_project(&state, &inv, &rec.id).map_err(err_500)?;
             let user = state.db.get_user_summary(&rec.id).map_err(err_500)?.unwrap();
             return issue_session_response(&state, &headers, &caller, &user, "auth.github_device_invite").await;
         }
@@ -2014,6 +2143,7 @@ async fn patch_person(
         .replace_user_project_memberships(&id, &req.projects, &ctx.user_id)
         .map_err(err_500)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "person not found"))?;
+    crate::v2_routes::stop_what_lost_its_right(&state).await;
     state.emit_event("people_updated", "global", json!({ "person": updated }));
     Ok(Json(json!({ "person": updated })))
 }
@@ -2027,6 +2157,7 @@ async fn delete_person(
     require_owner_session_or_admin(&state, &headers, &Method::DELETE, &path, b"")?;
     match state.db.delete_user(&id) {
         Ok(true) => {
+            crate::v2_routes::stop_what_lost_its_right(&state).await;
             state.emit_event("people_updated", "global", json!({ "removed": id }));
             Ok(StatusCode::NO_CONTENT)
         }
@@ -2070,11 +2201,9 @@ async fn accept_invite_password(
         })
     };
     if let Some((user, _)) = authenticate_session_cookie(&state, &headers, &Method::POST, false)? {
-        // The owner can open every project already, so their invite stays unused.
-        let inv = open_invite(user.role == "member")?;
-        if user.role == "member" {
-            join_project(&state, &inv, &user.id).map_err(err_500)?;
-        }
+        let inv = accept_invite_for_existing_user(&state, &req.token, &user.id, &user.role, || {
+            let _ = state.access_shield.record_auth_failure(caller.ip);
+        })?;
         let user = state.db.get_user_summary(&user.id).map_err(err_500)?;
         return Ok(Json(json!({ "user": user, "project": inv.project })).into_response());
     }
@@ -2147,16 +2276,18 @@ async fn accept_invite_oauth(
     let Some((norm_id, _, _)) = provider_meta(&pid) else {
         return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", "unknown provider"));
     };
-    // Validate token without consuming yet (consumed upon OAuth completion)
-    if let Err(e) = crate::guest::authenticate(&state, &req.token, false) {
+    // Validate token without consuming yet (consumed upon OAuth completion); allow a spent link
+    // to start OAuth so the callback can still admit the owner or an account that already used it.
+    if let Err(e) = lookup_active_invite(&state, &req.token) {
         let _ = state.access_shield.record_auth_failure(caller.ip);
         return Err(e);
     }
     let flow_id = format!("inv_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (verifier, _) = generate_pkce_pair();
     let nonce = format!("n_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    state.auth.oauth_flows.write().unwrap().insert(
-        flow_id.clone(),
+    remember_flow(
+        &state,
+        &flow_id,
         PendingOAuthFlow {
             provider: norm_id.to_string(),
             code_verifier: verifier,
@@ -2166,6 +2297,8 @@ async fn accept_invite_oauth(
             actor_user_id: None,
             invite_token: Some(req.token),
             expires_at: Utc::now().timestamp() + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         },
     );
     Ok(Json(json!({
@@ -2297,6 +2430,10 @@ async fn connect_computer(
             "this computer is already connected by someone else; they have to remove it first",
         ));
     }
+    let name = &match owner.as_ref().filter(|_| is_member) {
+        Some(user) => crate::guest::worker_name(&state, user, name)?,
+        None => name.to_string(),
+    };
     let owner_name = owner.map_or_else(|| "Owner".to_string(), |u| u.name);
     let (computer_id, runner_id, api_key, wake_key) = state
         .db
@@ -2348,7 +2485,9 @@ async fn connect_computer(
             "nats_token": nats_token,
             "hub_url": hub_url,
             "owner_name": owner_name,
-            "is_member": is_member
+            "is_member": is_member,
+            // What a wake calls this person, so that the computer knows whose words may change its files.
+            "owner_key": if is_member { format!("user:{owner_user_id}") } else { "host".to_string() }
         })),
     ))
 }
@@ -2393,8 +2532,18 @@ async fn delete_computer(
 // Wave 3: Encryption Settings, Recovery Key Rotation, Export & 64 GB Storage
 // =========================================================================
 
-/// Files an older, unencrypted Hub leaves behind until the owner deletes them.
-const READABLE_LEFTOVERS: [&str; 2] = ["skein.sqlite3.plaintext.bak", "audit.jsonl"];
+/// Files an older, unencrypted Hub leaves behind until the owner deletes them. The settings are in the database now.
+const READABLE_LEFTOVERS: [&str; 9] = [
+    "skein.sqlite3.plaintext.bak",
+    "audit.jsonl",
+    "hub_settings.json",
+    "memory_config.json",
+    "access_policy.json",
+    "email_config.json",
+    "byom_keys.json",
+    "cf_vault.json",
+    "email_vault.json",
+];
 
 async fn get_encryption_settings(
     State(state): State<Arc<HubState>>,

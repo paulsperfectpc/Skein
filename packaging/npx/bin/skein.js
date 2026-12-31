@@ -20,6 +20,7 @@ async function install() {
   const base =
     process.env.SKEIN_DOWNLOAD_URL ||
     `https://github.com/paulsperfectpc/Skein/releases/download/v${version}`;
+  if (!base.startsWith('https://')) throw new Error('SKEIN_DOWNLOAD_URL must start with https://');
   const get = async (name) => {
     const res = await fetch(`${base}/${name}`);
     if (!res.ok) throw new Error(`could not download ${base}/${name} (HTTP ${res.status})`);

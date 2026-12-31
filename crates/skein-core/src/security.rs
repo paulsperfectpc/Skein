@@ -175,6 +175,16 @@ pub fn sign_wake_frame(
     })
 }
 
+/// The id of an agent's own session. It ends up on that agent's command line, and other computers report it,
+/// so everything that does not look like an id counts as no session.
+pub fn session_id_for_command(raw: &str) -> &str {
+    let id = raw.trim();
+    let is_id = id.len() <= 200
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c));
+    if is_id { id } else { "" }
+}
+
 /// Verifies a signed wake frame against this runner's enrolled `wake_key`, `runner_id`, and freshness window.
 pub fn verify_wake_frame(
     wake_key: &str,
@@ -463,5 +473,15 @@ mod tests {
         let mut unsigned = frame.clone();
         unsigned.sig.clear();
         assert!(verify_wake_frame(&key, "runner-mac1", &unsigned, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+    }
+
+    #[test]
+    fn only_a_session_id_reaches_a_command_line() {
+        for id in ["3f0c1d2e-0a1b-4c5d-8e9f-001122334455", "ses_4kQ9zX", "conv-agy-77", " before-names "] {
+            assert_eq!(session_id_for_command(id), id.trim());
+        }
+        for no in ["", "--help", "-c", "a b", "a\"b", "a&b", "a\nb", "../a", "%PATH%", &"a".repeat(201)] {
+            assert_eq!(session_id_for_command(no), "", "{no:?}");
+        }
     }
 }

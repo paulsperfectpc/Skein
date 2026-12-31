@@ -76,6 +76,7 @@ services:
       nats:
         condition: service_healthy
     ports:
+      # With a proxy or a tunnel on this machine: SKEIN_HTTP_PORT=127.0.0.1:8787, or people can go around it.
       - "${SKEIN_HTTP_PORT:-8787}:8787"
     environment:
       SKEIN_HTTP_ADDR: "0.0.0.0:8787"

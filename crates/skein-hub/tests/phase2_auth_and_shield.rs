@@ -155,7 +155,7 @@ async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
     let https_origin = base.replacen("http://", "https://", 1);
     let finish_resp = http
         .post(format!("{base}/api/v1/setup/finish"))
-        .header(COOKIE, &setup_cookie)
+        .header(COOKIE, format!("__Host-{setup_cookie}"))
         .header(ORIGIN, &https_origin)
         .header("X-Forwarded-Proto", "https")
         .json(&json!({
@@ -838,12 +838,13 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let redir1 = no_redir
-        .get(format!("{base}{}", test_start["url"].as_str().unwrap()))
-        .send()
-        .await
-        .unwrap();
+    let start = format!("{base}{}", test_start["url"].as_str().unwrap());
+    // Opened at another address than the public one, it goes there first, or the cookie would be missing on the way back.
+    let first = no_redir.get(&start).send().await.unwrap();
+    assert!(first.headers()["location"].to_str().unwrap().starts_with("https://squad.skein.example.com/api/v1/auth/github/start?flow="));
+    let redir1 = no_redir.get(&start).send().await.unwrap();
     assert_eq!(redir1.status(), 307);
+    let browser = extract_cookie_pair(&redir1, "__Host-skein_oauth=").expect("the way back is for this browser only");
     let loc = redir1.headers().get("location").unwrap().to_str().unwrap();
     let parsed_loc = reqwest::Url::parse(loc).unwrap();
     let qp: HashMap<String, String> = parsed_loc.query_pairs().into_owned().collect();
@@ -852,6 +853,7 @@ async fn access_shield_ip_geo_warp_rs256_jwt_and_cloudflare_api_sync_import() {
             "{base}/api/v1/auth/github/callback?code=mock_code&state={}",
             qp["state"]
         ))
+        .header(COOKIE, &browser)
         .send()
         .await
         .unwrap();

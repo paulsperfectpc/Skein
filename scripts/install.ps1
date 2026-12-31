@@ -12,6 +12,7 @@
     $url = "$releases/latest/download"
     if ($env:SKEIN_VERSION) { $url = "$releases/download/v$($env:SKEIN_VERSION -replace '^v')" }
     if ($env:SKEIN_DOWNLOAD_URL) { $url = $env:SKEIN_DOWNLOAD_URL }
+    if ($url -notlike 'https://*') { throw 'SKEIN_DOWNLOAD_URL must start with https://' }
     $dir = Join-Path $env:LOCALAPPDATA 'Programs\Skein'
     if ($env:SKEIN_INSTALL_DIR) { $dir = $env:SKEIN_INSTALL_DIR }
 

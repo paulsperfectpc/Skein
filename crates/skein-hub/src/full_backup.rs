@@ -48,7 +48,7 @@ const TICKET: Duration = Duration::from_secs(60);
 const PIECE: usize = 16 * 1024 * 1024;
 /// A large backup over a slow line.
 const RESTORE_SECS: i64 = 24 * 60 * 60;
-const UNFINISHED: &str = ".skein-restore-";
+pub(crate) const UNFINISHED: &str = ".skein-restore-";
 
 pub fn full_backup_router() -> Router<Arc<HubState>> {
     Router::new()
@@ -72,11 +72,14 @@ struct Ticket {
 }
 
 impl FullBackups {
-    /// Also removes what a restore left behind when the Hub was stopped in the middle of it.
+    /// Also removes what a restore or an import left behind when the Hub was stopped in the middle of it.
     pub fn new(data_dir: &Path, scratch_dir: &Path) -> Self {
         for dir in [data_dir, scratch_dir] {
             for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if old.file_name().to_string_lossy().starts_with(UNFINISHED) {
+                let name = old.file_name().to_string_lossy().into_owned();
+                // Up to 3.0.1 an import lay in the data folder as `import-<id>.db`, readable.
+                let older_import = dir == data_dir && name.starts_with("import-") && name.ends_with(".db");
+                if name.starts_with(UNFINISHED) || older_import {
                     let _ = std::fs::remove_dir_all(old.path()).or_else(|_| std::fs::remove_file(old.path()));
                 }
             }
@@ -408,7 +411,7 @@ async fn finish_now(state: Arc<HubState>, headers: HeaderMap, caller: CallerInfo
 /// The files first, the database last: until it is there, the Hub is as empty as before.
 fn put_in_place(state: &HubState, mut job: Job, backup_password: &str, recovery_key: &str) -> Result<(Manifest, Totals)> {
     let restore = job.restore.take().context("this restore is over")?;
-    let (database, manifest, totals) = restore.finish(&hash_password(backup_password)?)?;
+    let (database, manifest, totals) = restore.finish(&hash_password(backup_password)?, crate::byom::is_known_address)?;
     for file in std::fs::read_dir(&job.files)? {
         let file = file?;
         std::fs::rename(file.path(), state.scratch_dir.join(file.file_name()))?;
@@ -422,7 +425,7 @@ fn put_in_place(state: &HubState, mut job: Job, backup_password: &str, recovery_
 fn use_settings(state: &HubState, settings: &Settings) {
     let mut cfg = state.config.write().unwrap();
     if let Some(memory) = &settings.memory {
-        cfg.memory = memory.clone();
+        cfg.memory = skein_core::config::MemoryConfig { api_key_env: cfg.memory.api_key_env.take(), ..memory.clone() };
     }
     if let Some(wire) = &settings.hub.wire {
         cfg.wire = wire.clone();

@@ -643,6 +643,14 @@ fn no_answer(prov: &str, base: &str, container: bool) -> anyhow::Error {
     anyhow::anyhow!("{prov} does not answer at {base}.{hint}")
 }
 
+/// Whether the memory goes to the provider itself or stays on this machine. Another address in a restored backup
+/// could be anybody's, so the owner is asked once.
+pub(crate) fn is_known_address(cfg: &MemoryConfig) -> bool {
+    let prov = cfg.provider.to_ascii_lowercase();
+    let url = provider_base(cfg);
+    matches!(prov.as_str(), "deterministic" | "computer") || url == preset_base_url(&prov) || url == MemoryConfig::default().base_url
+}
+
 /// The base URL to use when only the provider was changed.
 pub(crate) fn base_url_after_switch(next: &MemoryConfig) -> String {
     let prov = next.provider.to_ascii_lowercase();

@@ -844,7 +844,7 @@ async fn async_main() -> Result<()> {
                      Use strict mode before exposing on a shared network."
                 );
             }
-            println!("  Admin key file: {}/admin.key", hub.state.data_dir.display());
+            println!("  Admin key file: {}", skein_core::auth::key_file(&hub.state.data_dir, "admin.key")?.display());
             tokio::signal::ctrl_c().await?;
             hub.server_task.abort();
             drop(hub.sidecar);
@@ -1942,6 +1942,7 @@ async fn run_computer_login(
     ccfg.api_key = Some(api_key);
     ccfg.invite_token = None;
     ccfg.is_member = payload["is_member"].as_bool().unwrap_or(false);
+    ccfg.owner_key = payload["owner_key"].as_str().filter(|_| ccfg.is_member).map(str::to_string);
     ccfg.device_fp = Some(fp);
     ccfg.nkey_seed_path = Some(seed_path.display().to_string());
     ccfg.computer_name = Some(computer_name.clone());

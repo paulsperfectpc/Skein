@@ -710,7 +710,7 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     if opts.claude {
         let settings_path = home.join(".claude").join("settings.json");
         let mut doc = read_json_or_obj(&settings_path)?;
-        if !add_claude_hooks(&mut doc, &bin_path) {
+        if !add_claude_hooks(&mut doc, &for_claude(&bin_path, cfg!(windows))) {
             println!("Kept your own statusLine. Skein's is `{bin_path} statusline`.");
         }
         write_json(&settings_path, &doc)?;
@@ -807,6 +807,19 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     Ok(())
 }
 
+/// Settings for Claude Code with nothing but Skein's hooks in them.
+pub(crate) fn only_our_claude_hooks() -> Value {
+    let bin = std::env::current_exe().map_or_else(|_| "skein".to_string(), |p| p.display().to_string());
+    let mut doc = json!({});
+    add_claude_hooks(&mut doc, &for_claude(&bin, cfg!(windows)));
+    doc
+}
+
+/// Claude Code on Windows runs hooks in Git Bash, which takes every `\\` out of a path without quotes.
+fn for_claude(path: &str, windows: bool) -> String {
+    quote_if_spaces(&if windows { path.replace('\\', "/") } else { path.to_string() })
+}
+
 /// Adds Skein's hooks next to the ones that are there, and replaces those of an earlier install.
 /// Returns false when there is a statusLine that is not from Skein.
 fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
@@ -876,6 +889,9 @@ mod tests {
         let mut doc = json!({"model": "opus", "statusLine": {"command": "mine"}, "hooks": {"PreToolUse": [mine], "Notification": [mine]}});
         assert!(!add_claude_hooks(&mut doc, "/old/skein"));
         assert!(!add_claude_hooks(&mut doc, "/new/skein"), "a second install changes nothing but the path");
+        assert_eq!(for_claude(r"C:\Tools\skein.exe", true), "C:/Tools/skein.exe");
+        assert_eq!(for_claude(r"C:\My Tools\skein.exe", true), r#""C:/My Tools/skein.exe""#);
+        assert_eq!(for_claude("/usr/local/bin/skein", false), "/usr/local/bin/skein");
         assert_eq!((&doc["model"], &doc["statusLine"]["command"]), (&json!("opus"), &json!("mine")));
         assert_eq!(doc["hooks"]["Notification"], json!([mine]));
         assert_eq!(doc["hooks"]["PreToolUse"][0], mine);

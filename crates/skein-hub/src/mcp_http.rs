@@ -23,7 +23,9 @@ use skein_core::{
 
 use crate::files;
 use crate::guest::{self, cap_tier, guest_name, is_guest, refuse_name_of_person, Guest};
-use crate::server::{authorize, classify_audience, guest_scratch_room, HubState, MAX_CHAT_CHARS};
+use crate::server::{
+    authorize, classify_audience, current_presence_for_project, guest_scratch_room, HubState, MAX_CHAT_CHARS,
+};
 
 /// How much of a file an agent gets as text.
 const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
@@ -171,6 +173,7 @@ pub(crate) async fn post_mcp(
             }
             let result = dispatch_hub_tool(
                 &state,
+                &headers,
                 &ctx,
                 guest.as_deref(),
                 &default_project,
@@ -462,6 +465,7 @@ pub fn tool_definitions() -> Value {
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_hub_tool(
     state: &Arc<HubState>,
+    headers: &HeaderMap,
     ctx: &IdentityContext,
     guest: Option<&InviteRecord>,
     default_project: &str,
@@ -487,19 +491,15 @@ async fn dispatch_hub_tool(
         "board_sync" => {
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
-            let _ = state.db.drain_agent_inbox(&project, agent, true);
+            if let Ok(Some(own)) = guest::own_inbox(state, headers, ctx, agent) {
+                let asks = guest.map_or_else(|| "host".to_string(), guest::owner_key);
+                let _ = state.db.drain_agent_inbox(&project, &own, &asks, false, true);
+            }
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
                 .message_index(&project, Some(&sprint), after, Some(agent), 50)?;
             let cursor = state.db.max_message_id(&project)?;
-            let presence: Vec<PresenceEntry> = state
-                .presence
-                .read()
-                .unwrap()
-                .values()
-                .filter(|p| p.project == project)
-                .cloned()
-                .collect();
+            let presence = current_presence_for_project(state, &project, guest);
             let snap_json = serde_json::to_string(&json!({
                 "tasks": tasks, "unread_index": unread, "presence": presence
             }))?;
@@ -524,11 +524,9 @@ async fn dispatch_hub_tool(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("missing required argument `text`"))?;
             let sender = &guest_name(ctx, args.get("sender").and_then(|v| v.as_str()).unwrap_or(default_agent));
-            let (sender_type, breaker_key) = if is_guest(ctx) {
-                ("guest", ctx.user_id.as_str())
-            } else {
-                ("agent", sender.as_str())
-            };
+            // The agents on a member's computer are agents, but count together.
+            let sender_type = if is_guest(ctx) && ctx.device_id.is_none() { "guest" } else { "agent" };
+            let breaker_key = if is_guest(ctx) { ctx.user_id.as_str() } else { sender.as_str() };
             if sender_type == "agent" {
                 refuse_name_of_person(state, &project, sender).map_err(|(_, Json(e))| anyhow::anyhow!("{}: {}", e["code"].as_str().unwrap_or(""), e["error"].as_str().unwrap_or("")))?;
             }
@@ -542,7 +540,14 @@ async fn dispatch_hub_tool(
                 .unwrap_or("handoff");
             let tag = args.get("tag").and_then(|v| v.as_str()).unwrap_or("");
             let task_id = args.get("task_id").and_then(|v| v.as_str());
-            let request_id = args.get("request_id").and_then(|v| v.as_str());
+            let request_id = guest::request_id(guest, &project, args.get("request_id").and_then(|v| v.as_str()));
+            // The agents on a member's computer say which one they are, or they would count as any of their kind.
+            let said = if is_guest(ctx) && sender_type == "agent" {
+                let own = guest::own_sender(state, headers, ctx, sender);
+                Some(own.map_err(|(_, Json(e))| anyhow::anyhow!("{}", e["error"].as_str().unwrap_or("")))?)
+            } else {
+                None
+            };
 
             let clean = redact_sensitive(text);
             let raw_tok = count_tokens(&clean);
@@ -612,7 +617,7 @@ async fn dispatch_hub_tool(
                         &project,
                         &sprint,
                         sender,
-                        None,
+                        said.as_deref(),
                         sender_type,
                         recipient,
                         kind,
@@ -627,7 +632,7 @@ async fn dispatch_hub_tool(
                         actual_tok,
                         saved_tok,
                         None,
-                        request_id,
+                        request_id.as_deref(),
                     )
                 })
                 .await?;

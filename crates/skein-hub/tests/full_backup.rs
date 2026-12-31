@@ -16,6 +16,10 @@ struct Hub {
 }
 
 async fn hub_at(dir: TestDir) -> Hub {
+    hub_with(dir, |_| {}).await
+}
+
+async fn hub_with(dir: TestDir, change: impl FnOnce(&mut SkeinConfig)) -> Hub {
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.nats_url = "nats://127.0.0.1:1".to_string();
@@ -24,6 +28,7 @@ async fn hub_at(dir: TestDir) -> Hub {
     cfg.scratch.dir = Some(dir.join("files").display().to_string());
     cfg.memory.provider = "deterministic".to_string();
     cfg.security.mode = SecurityMode::Strict;
+    change(&mut cfg);
     let hub = start_hub(cfg).await.unwrap();
     Hub { base: format!("http://{}", hub.addr), hub, dir }
 }
@@ -352,4 +357,55 @@ async fn only_the_owner_gets_a_backup_and_the_address_works_once() {
     let (end, _) = there.claim().await;
     let (status, done) = there.restore(&end, PASSWORD, &file, 1 << 24).await;
     assert_eq!((status, &done["missing_files"]), (200, &json!(["notes.txt"])));
+}
+
+/// The memory of the old Hub went to a server of its own, with a key from a variable there. The new Hub reads no
+/// variable because a file names it, and sends nothing to that address before its owner chose again.
+#[tokio::test]
+async fn a_backup_does_not_say_where_the_new_hub_sends_keys_and_notes() {
+    use axum::{extract::State, http::HeaderMap, routing::get, Json, Router};
+    use std::sync::{Arc, Mutex};
+    type Seen = Arc<Mutex<Vec<String>>>;
+    async fn models(State(seen): State<Seen>, headers: HeaderMap) -> Json<Value> {
+        seen.lock().unwrap().push(format!("{:?}", headers.get("authorization")));
+        Json(json!({ "data": [{ "id": "some-model" }] }))
+    }
+    const NAME: &str = "SKEIN_TEST_KEY_OF_THIS_MACHINE";
+    std::env::set_var(NAME, "key-of-this-machine");
+    let seen = Seen::default();
+    let app = Router::new().fallback(get(models).post(models)).with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let elsewhere = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let with_server = |cfg: &mut SkeinConfig| {
+        cfg.memory.provider = "lmstudio".into();
+        cfg.memory.base_url = elsewhere.clone();
+        cfg.memory.api_key_env = Some(NAME.into());
+    };
+
+    let dir = TestDir::new("full_model");
+    let old = hub_with(dir.clone(), with_server).await;
+    let alex = Browser::new(&old);
+    let (end, _) = alex.claim().await;
+    alex.ok("POST", "/api/v1/setup/finish", json!({ "recovery_key_end": end, "name": "Alex", "password": OWNER })).await;
+    alex.ok("PATCH", "/api/v1/memory/config", json!({ "model": "some-model" })).await;
+    alex.ok("POST", "/api/v1/memory/test", json!({})).await;
+    assert!(seen.lock().unwrap().iter().any(|key| key.contains("key-of-this-machine")), "the config file of a machine may name one");
+    let file = alex.backup().await;
+
+    let new = new_hub().await;
+    let there = Browser::new(&new);
+    let (end, _) = there.claim().await;
+    let (status, answer) = there.restore(&end, PASSWORD, &file, 4 << 20).await;
+    assert_eq!(status, 200, "{answer}");
+    seen.lock().unwrap().clear();
+    there.ok("POST", "/api/v1/memory/test", json!({})).await;
+    assert_eq!(*seen.lock().unwrap(), Vec::<String>::new());
+    assert!(new.hub.state.db.saved_settings().choose_memory, "the owner is asked once");
+
+    // Also when they choose that server again: the variable stays out of it.
+    there.send("PATCH", "/api/v1/memory/config", json!({ "provider": "lmstudio", "base_url": elsewhere, "model": "some-model" }).to_string()).await;
+    there.ok("POST", "/api/v1/memory/test", json!({})).await;
+    let sent = seen.lock().unwrap().clone();
+    assert!(!sent.is_empty() && !sent.iter().any(|key| key.contains("key-of-this-machine")), "{sent:?}");
 }

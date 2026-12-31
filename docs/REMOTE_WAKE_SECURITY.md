@@ -1,4 +1,4 @@
-# Skein Remote Wake & Runner Security Guide (`v3.0.1`)
+# Skein Remote Wake & Runner Security Guide (`v3.0.2`)
 
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
 
@@ -88,7 +88,12 @@ This counts from the next message, without a restart. The Hub shows no switch fo
 | Codex | Not started: Codex's read-only sandbox can still read files outside the project folder and call configured MCP servers outside the sandbox | Writes only inside the project folder (`--sandbox workspace-write`). **Note:** Codex can still read other readable files on this computer and call MCP servers from `~/.codex/config.toml` |
 | Grok Build (`grok` / `cursor-agent`), Gemini CLI | Not started, because we have not live-tested that they stay with reading | Starts with your tool's normal settings (no `--force`) |
 
-- **Guests** can never make an agent change files on your computer, also when this is on.
+- **Guests** can never make an agent change files on your computer, also when this is on. For their messages Claude Code
+  starts in its restricted mode, whatever you allow in your own Claude settings: it reads files in the project folder and
+  has no commands, no web and no MCP servers. `CLAUDE.md` is a file like any other there: it does not load by itself.
+  That needs Claude Code 2.1.358 or newer.
+- **Your computer on somebody else's Hub** belongs to you: there, only your own messages can change files. If you connected
+  it before 3.0.2, run `skein login` once more with a new code.
 - An agent cannot turn it on for itself.
 - **Updating from an older version:** `agy`, Codex and OpenCode could change files before. Turn it on for the projects where you want that.
 
@@ -136,6 +141,13 @@ A guest key can only wake your runners if you ticked **Start AI agents on your c
 That permission is off by default. With it on, the guest's words become instructions for an agent that
 runs with your files and logins, inside the folders in your allowlist. The runner's allowlist still
 applies, but it limits *where* an agent runs, not *what* it is told to do.
+
+An agent that works for a guest gets no more from the Hub than the guest: no memory without the right to read it, none of
+your messages, never your own session, and it starts no other agents. On a guest's computer an agent
+gets what both of them may see: whoever asked, and the person the computer belongs to.
+
+It can read every file in the project folder, also a `.env` with passwords. Keep such files outside folders you open to
+guests.
 
 ---
 

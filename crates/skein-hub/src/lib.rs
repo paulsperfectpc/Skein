@@ -35,7 +35,7 @@ use crate::nats_sidecar::NatsSidecar;
 use crate::server::{spawn_http_server, HubState};
 
 fn load_or_create_sidecar_nats_token(data_dir: &std::path::Path) -> Result<String> {
-    let tok_path = data_dir.join("nats.token");
+    let tok_path = skein_core::auth::key_file(data_dir, "nats.token")?;
     if let Ok(raw) = std::fs::read_to_string(&tok_path) {
         let t = raw.trim();
         if !t.is_empty() {
@@ -44,11 +44,7 @@ fn load_or_create_sidecar_nats_token(data_dir: &std::path::Path) -> Result<Strin
     }
     let tok = generate_nats_token();
     std::fs::write(&tok_path, &tok)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600));
-    }
+    skein_core::auth::enforce_owner_only_perms(&tok_path);
     Ok(tok)
 }
 
@@ -170,27 +166,18 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     .db
                     .list_wake_runners(Some(&dlv.project))
                     .unwrap_or_default();
-                let matched = crate::v2_routes::worker_for(&runners, &rt, &comp);
+                let matched = crate::v2_routes::worker_for(&state, &runners, &rt, &comp, &dlv.owner_key);
                 // Rule 4 (Draft 5): 20s fallback targets an agent that may still be open in a terminal.
                 // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
                 // non-Claude tools start fresh, and guest messages always start fresh.
-                let (resume_mode, owner_key, allow_mem) = if dlv.sender_type.eq_ignore_ascii_case("guest") {
-                    (
-                        crate::v2_routes::WakeResumeMode::Fresh,
-                        state
-                            .db
-                            .message_person(dlv.message_id)
-                            .ok()
-                            .flatten()
-                            .unwrap_or_else(|| format!("guest:{}", dlv.sender)),
-                        false,
-                    )
+                // Who asked is what the Hub noted when the message came in, never what the message says about itself.
+                let resume_mode = if dlv.owner_key == "host" {
+                    crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal
+                } else if crate::guest::wake_rights(&state, &dlv.project, &dlv.owner_key).is_some() {
+                    crate::v2_routes::WakeResumeMode::Fresh
                 } else {
-                    (
-                        crate::v2_routes::WakeResumeMode::FallbackFromOpenTerminal,
-                        "host".to_string(),
-                        true,
-                    )
+                    let _ = state.db.drop_delivery_fallback(&dlv.id);
+                    continue;
                 };
                 if let Ok(wake) = crate::v2_routes::dispatch_signed_wake_for_agent(
                     &state,
@@ -202,8 +189,7 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     &wake_prompt,
                     "",
                     resume_mode,
-                    &owner_key,
-                    allow_mem,
+                    &dlv.owner_key,
                     matched,
                 )
                 .await
@@ -277,8 +263,8 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
             before.display()
         );
     }
-    std::fs::create_dir_all(&data_dir)?;
-    std::fs::create_dir_all(&scratch_dir)?;
+    skein_core::auth::private_dir(&data_dir)?;
+    skein_core::auth::private_dir(&scratch_dir)?;
 
     if cfg.security.mode == SecurityMode::Open {
         warn!(

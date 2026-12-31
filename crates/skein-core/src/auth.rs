@@ -155,6 +155,71 @@ pub fn enforce_owner_only_perms(path: &Path) {
 #[cfg(not(unix))]
 pub fn enforce_owner_only_perms(_path: &Path) {}
 
+/// A folder that no other account of this computer can look into. On Windows the place of the folder decides that.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Not ours, such as a mounted disk: then its owner decides.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Where a file with a key belongs: beside `master.key`, not beside the data it opens. An older Hub kept it with the
+/// data. Then it moves. When it cannot, it stays where it is, and the Hub goes on with it there.
+pub fn key_file(data_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    Ok(move_key_file(data_dir, &resolve_key_location(data_dir).0, name))
+}
+
+fn move_key_file(data_dir: &Path, key_dir: &Path, name: &str) -> PathBuf {
+    let (old, path) = (data_dir.join(name), key_dir.join(name));
+    let beside = |what: &str| key_dir.join(format!("{name}.{what}-{}", uuid::Uuid::new_v4().simple()));
+    let read = |p: &Path| std::fs::read(p).ok().filter(|key| !key.trim_ascii().is_empty());
+    if old == path {
+        enforce_owner_only_perms(&path);
+        return path;
+    }
+    let Some(key) = read(&old) else {
+        // Nothing to move. A folder that can only be read takes no new key either.
+        let probe = beside("probe");
+        let writable = std::fs::File::create(&probe).is_ok();
+        let _ = std::fs::remove_file(&probe);
+        let unreadable = old.is_file() && std::fs::read(&old).is_err();
+        if unreadable || (!writable && read(&path).is_none()) {
+            return old;
+        }
+        enforce_owner_only_perms(&path);
+        return path;
+    };
+    let there = read(&path);
+    if there.as_ref() != Some(&key) {
+        let new = beside("new");
+        let moved = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&new)?;
+            enforce_owner_only_perms(&new);
+            file.write_all(&key)?;
+            file.sync_all()?;
+            // The one in the data folder counts: a move that was cut off left half of it here, or an older Hub ran in
+            // between and made its own. What was here is kept.
+            if there.is_some() {
+                std::fs::rename(&path, beside("before"))?;
+            }
+            std::fs::rename(&new, &path)
+        };
+        if moved().is_err() || read(&path).as_ref() != Some(&key) {
+            let _ = std::fs::remove_file(&new);
+            return old;
+        }
+    }
+    // Only now, when both hold the same key. A file that is mounted there cannot go, and need not.
+    let _ = std::fs::remove_file(&old);
+    enforce_owner_only_perms(&path);
+    path
+}
+
 /// The directory for `master.key`, and whether it is outside the data it protects: `SKEIN_KEY_DIR`, or
 /// `.<name>-keys` next to the data directory. Falls back to the data directory where the key would
 /// otherwise be lost.
@@ -164,13 +229,8 @@ pub fn resolve_key_location(data_dir: &Path) -> (PathBuf, bool) {
         Some(dir) => PathBuf::from(dir.trim()),
         None => data_dir.with_file_name(format!(".{name}-keys")),
     };
-    if std::fs::create_dir_all(&wanted).is_err() || is_lost_with_container(&wanted) {
+    if private_dir(&wanted).is_err() || is_lost_with_container(&wanted) {
         return (data_dir.to_path_buf(), false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&wanted, std::fs::Permissions::from_mode(0o700));
     }
     let outside = !wanted.starts_with(data_dir);
     (wanted, outside)
@@ -523,6 +583,48 @@ mod tests {
     use crate::test_dir::TestDir;
     use rsa::traits::PublicKeyParts;
     use rsa::RsaPrivateKey;
+
+    #[test]
+    fn a_key_is_never_lost_when_it_moves() {
+        let tmp = TestDir::made("key_file");
+        let (data, keys) = (tmp.join("data"), tmp.join("keys"));
+        for dir in [&data, &keys] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let (old, new) = (data.join("admin.key"), keys.join("admin.key"));
+        let text = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let go = || move_key_file(&data, &keys, "admin.key");
+        assert_eq!(go(), new, "a new Hub writes it there");
+
+        std::fs::write(&old, "first").unwrap();
+        assert_eq!((go(), text(&new).as_str(), old.exists()), (new.clone(), "first", false));
+        assert_eq!((go(), text(&new).as_str()), (new.clone(), "first"), "and it stays there");
+        // The last move was cut off, or the disk was full.
+        for half in ["", "fi"] {
+            std::fs::write(&old, "first").unwrap();
+            std::fs::write(&new, half).unwrap();
+            assert_eq!((go(), text(&new).as_str(), old.exists()), (new.clone(), "first", false), "{half:?}");
+        }
+        // An older Hub ran in between and made its own.
+        std::fs::write(&old, "second").unwrap();
+        assert_eq!((go(), text(&new).as_str()), (new.clone(), "second"));
+        let kept = std::fs::read_dir(&keys).unwrap().flatten().any(|f| text(&f.path()) == "first");
+        assert!(kept, "the first one is still in the folder");
+
+        // Keys that are mounted to be read only. For root every folder can be written to.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set = |mode| std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(mode)).unwrap();
+            set(0o500);
+            if std::fs::File::create(keys.join("probe")).is_err() {
+                std::fs::write(&old, "third").unwrap();
+                assert_eq!((go(), text(&old).as_str()), (old.clone(), "third"), "it stays and goes on being used");
+                assert_eq!(move_key_file(&data, &keys, "nats.token"), data.join("nats.token"));
+            }
+            set(0o700);
+        }
+    }
 
     #[test]
     fn argon2_password_and_recovery_envelope_roundtrip() {

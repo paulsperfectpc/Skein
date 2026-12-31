@@ -256,6 +256,7 @@ async fn full_hub_nats_guardrails_scratch_memory_and_security_e2e() {
 
     let enroll: Value = http
         .post(format!("{base}/api/v1/auth/enroll"))
+        .header("X-Skein-Key", &admin_key)
         .json(&json!({
             "device_name": "macbook-test", "agent_runtime": "claude-code",
             "device_fp": "fp-test-123", "public_nkey": "UABC123"

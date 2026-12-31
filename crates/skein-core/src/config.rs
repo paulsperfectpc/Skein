@@ -307,6 +307,9 @@ pub struct ClientConfig {
     /// This Hub belongs to someone else and we have an account on it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_member: bool,
+    /// What a member is called in a wake (`user:<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_key: Option<String>,
     pub device_fp: Option<String>,
     pub nkey_seed_path: Option<String>,
     pub mcp_stats_footer: bool,
@@ -327,6 +330,7 @@ impl Default for ClientConfig {
             api_key: None,
             invite_token: None,
             is_member: false,
+            owner_key: None,
             device_fp: None,
             nkey_seed_path: None,
             mcp_stats_footer: false,
@@ -450,6 +454,11 @@ impl SkeinConfig {
 }
 
 impl ClientConfig {
+    /// Who this computer belongs to, as a wake names them. `None`: a member who connected it before 3.0.2.
+    pub fn belongs_to(&self) -> Option<&str> {
+        if self.is_member { self.owner_key.as_deref() } else { Some("host") }
+    }
+
     pub fn load_or_default() -> Self {
         Self::load_from(&hub_home_dir())
     }
@@ -469,9 +478,7 @@ impl ClientConfig {
 
     pub fn save_to(&self, hub_dir: &Path) -> Result<PathBuf> {
         let p = hub_dir.join("client.toml");
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        crate::auth::private_dir(hub_dir)?;
         std::fs::write(&p, toml::to_string_pretty(self)?)?;
         crate::auth::enforce_owner_only_perms(&p);
         Ok(p)
