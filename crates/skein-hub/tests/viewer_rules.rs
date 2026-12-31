@@ -245,6 +245,17 @@ async fn holds_the_link_opens_nothing_but_what_viewers_may_see() {
     w.link(json!({"delay_secs": 0})).await;
     let seen = w.watch(&token).await;
     assert!(seen.contains("for the viewers") && !seen.contains("the other project"), "{seen}");
+    // The Hub counts the messages of all its projects with one number. Viewers do not get it: from one message to the
+    // next they could read how much was written elsewhere.
+    let first: Value = serde_json::from_str(&seen).unwrap();
+    w.say("other", "more in the other project").await;
+    w.say("garden", "one more for the viewers").await;
+    w.link(json!({"delay_secs": 0})).await;
+    let both: Value = serde_json::from_str(&w.watch(&token).await).unwrap();
+    let ids: Vec<&str> = both["messages"].as_array().unwrap().iter().map(|m| m["id"].as_str().expect("an id that is no number")).collect();
+    assert_eq!(ids.len(), 2, "{both}");
+    assert!(ids[0] == first["messages"][0]["id"] && ids[0] != ids[1], "an entry keeps its id from one look to the next: {ids:?}");
+    assert!(ids.iter().all(|id| id.parse::<i64>().is_err()), "{ids:?}");
 
     // The token in every place where the Hub takes a key, on routes that read or write. GET /mcp is left out:
     // it answers everybody with the same few words about the Hub (name, version) and no data.

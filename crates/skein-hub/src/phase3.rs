@@ -729,6 +729,14 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
         None => viewer_text(input),
     };
 
+    // The page needs these only to tell entries apart. The Hub's own numbers count all its projects, so the gaps
+    // between them would show viewers how busy the others are.
+    let entry = |kind: &str, id: &str| {
+        let mut seed = state.master_key.to_vec();
+        seed.extend_from_slice(format!(":viewer:{project}:{kind}:{id}").as_bytes());
+        skein_core::security::sha256_hex(&seed)[..12].to_string()
+    };
+
     let mut msgs = state.db.list_chat_between(project, &from.to_rfc3339(), &until.to_rfc3339(), 100)?;
     state.open(project, msgs.iter_mut().map(|m| &mut m.text));
     let messages: Vec<Value> = msgs
@@ -742,7 +750,7 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
                 None => text,
             };
             json!({
-                "id": m.id,
+                "id": entry("message", &m.id.to_string()),
                 "sender": viewer_name(&m.sender),
                 "sender_type": m.sender_type,
                 "text": text,
@@ -812,7 +820,7 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
                 .collect();
             steps.drain(..steps.len().saturating_sub(VIEWER_STEPS));
             if !steps.is_empty() {
-                activity.push(json!({ "wake_id": w.id, "agent": viewer_name(&w.target_agent), "steps": steps }));
+                activity.push(json!({ "wake_id": entry("work", &w.id), "agent": viewer_name(&w.target_agent), "steps": steps }));
             }
         }
         payload["activity"] = json!(activity);
