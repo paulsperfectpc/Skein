@@ -562,6 +562,9 @@ fn default_runtime() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySearchItem {
     pub id: i64,
+    /// The session it was written in.
+    #[serde(default)]
+    pub session_id: String,
     pub kind: String, // observation | prompt | summary
     #[serde(rename = "type")]
     pub obs_type: String,
@@ -570,6 +573,32 @@ pub struct MemorySearchItem {
     pub est_tokens: u64,
     pub created_at_epoch: i64,
 }
+
+/// Who wrote something into the memory, and where. It comes from the session, so what was saved before this existed has
+/// it too. An empty field means that the Hub does not know.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origin {
+    pub agent: String,
+    pub computer: String,
+    pub person: String,
+    /// `recorded` by the hooks, `saved` by the agent itself, or `imported`.
+    pub how: String,
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.agent)?;
+        match (&*self.computer, &*self.how) {
+            ("", "saved") => write!(f, " in an app")?,
+            ("", _) => {}
+            (computer, _) => write!(f, " on {computer}")?,
+        }
+        if self.person.is_empty() { Ok(()) } else { write!(f, ", for {}", self.person) }
+    }
+}
+
+/// What a memory session is called that `mem_save` made. No program can go on with one, it only holds notes.
+pub const SAVED_SESSION: &str = "mcp-";
 
 /// Narrows a memory search. An empty field narrows nothing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -585,6 +614,9 @@ pub struct MemoryFilter {
     pub since: String,
     #[serde(default)]
     pub until: String,
+    /// Only what was written in these sessions. The Hub fills it in.
+    #[serde(skip)]
+    pub sessions: Option<Vec<String>>,
 }
 
 impl MemoryFilter {

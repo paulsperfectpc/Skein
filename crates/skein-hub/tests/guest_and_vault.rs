@@ -245,7 +245,7 @@ async fn guests_cannot_fetch_other_projects_by_id_or_steer_host_agents() {
     let (_, plan) = h.post("/api/v1/projects/proj-b/plans", None, plan).await;
     let plan_id = plan["plan"]["id"].as_str().unwrap().to_string();
     let slug = plan["toc"][0]["slug"].as_str().unwrap().to_string();
-    let hook = json!({"session_id": "s", "agent_name": "C", "agent_runtime": "claude", "tool_name": "Bash", "tool_output": "b secret"});
+    let hook = json!({"session_id": "s", "agent_name": "C", "agent_runtime": "claude", "tool_name": "Bash", "tool_input": {"command": "x"}, "tool_output": "b secret"});
     let (_, obs) = h.post("/api/v1/projects/proj-b/memory/hooks/post_tool_use", None, hook).await;
     let obs_id = obs["observation"]["id"].as_i64().unwrap();
 

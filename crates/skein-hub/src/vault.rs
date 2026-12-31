@@ -155,12 +155,6 @@ impl HubState {
         Ok(found)
     }
 
-    pub(crate) fn sessions(&self, project: &str, limit: usize) -> Result<Vec<MemorySession>> {
-        let mut found = self.db.list_sessions(project, limit)?;
-        self.open(project, found.iter_mut().filter_map(|s| s.initial_prompt.as_mut()));
-        Ok(found)
-    }
-
     pub(crate) fn prompts(&self, project: &str, session: Option<&str>, limit: usize) -> Result<Vec<UserPrompt>> {
         let mut found = self.db.list_prompts(project, session, limit)?;
         self.open(project, found.iter_mut().map(|p| &mut p.prompt_text));

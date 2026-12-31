@@ -669,7 +669,7 @@ async fn t40_part2_prune_old_messages_preserves_tasks_plans_notes_and_frees_page
         .unwrap();
     let _ = http
         .post(format!("{base}/api/v1/projects/default/memory/hooks/post_tool_use"))
-        .json(&json!({"session_id":"s1","agent_name":"A","agent_runtime":"claude","tool_name":"Edit","tool_output":"Keep Note"}))
+        .json(&json!({"session_id":"s1","agent_name":"A","agent_runtime":"claude","tool_name":"Edit","files_modified":["a.rs"],"tool_output":"Keep Note"}))
         .send()
         .await
         .unwrap();

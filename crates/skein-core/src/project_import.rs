@@ -1809,8 +1809,8 @@ impl SkeinDb {
                     "INSERT INTO sessions (
                         content_session_id, memory_session_id, project, agent_runtime, agent_name,
                         agent_id, computer, device_fp, initial_prompt, started_at_epoch,
-                        ended_at_epoch, status, prompt_counter
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        ended_at_epoch, status, prompt_counter, asked_by
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'elsewhere')", // The file does not say for whom.
                 )
                 .map_err(anyhow::Error::from)?;
             for s in &prep.sessions {

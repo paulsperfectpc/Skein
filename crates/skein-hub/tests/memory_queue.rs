@@ -184,9 +184,10 @@ async fn a_session_is_remembered_the_way_claude_mem_does_it() {
     assert_eq!(hook("user-prompt", json!({"prompt_text": "<private>my cat</private>"})).await["reason"], "private");
     hook("user-prompt", json!({"prompt_text": "Add a quantity to the cart"})).await;
     // Not worth a note: a listing, and what goes through Skein's own tools.
-    for (tool, input) in [("Bash", json!({"command": "ls -la"})), ("mcp__skein__mem_query", json!({})), ("TodoWrite", json!({}))] {
+    for (tool, input) in [("Bash", json!({"command": "ls -la"})), ("mcp__skein-shop__mem_query", json!({})), ("TodoWrite", json!({}))] {
         assert_eq!(hook("post-tool", json!({"tool_name": tool, "tool_input": input})).await["skipped"], true, "{tool}");
     }
+    assert_eq!(hook("post-tool", json!({"tool_name": "mcp__chrome__select_browser"})).await["reason"], "nothing_to_remember");
     hook("post-tool", json!({"tool_name": "Read", "files_read": ["README.md"]})).await;
     hook("post-tool", json!({"tool_name": "Edit", "files_modified": ["src/cart.py"]})).await;
     let command = json!({"command": "ls | python3 missing.py", "description": "Run the old script"});
@@ -209,7 +210,7 @@ async fn a_session_is_remembered_the_way_claude_mem_does_it() {
     assert_eq!(found("type=discovery&q=missing.py").await, one("observation", "Failed: Bash: Run the old script"));
     assert_eq!(found("type=bugfix,change").await, one("observation", "Changed src/cart.py"));
     let today = chrono::Utc::now().date_naive();
-    assert_eq!(found(&format!("since={today}&until={today}")).await.len(), 3);
+    assert_eq!(found(&format!("since={today}&until={today}")).await.len(), 2, "a file that was only read is for the summary");
     assert!(found("until=2020-01-01").await.is_empty() && found("until=2020-01-01&q=cart").await.is_empty());
     assert_eq!(get("search?since=yesterday").await.status(), 400);
 

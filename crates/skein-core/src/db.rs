@@ -482,6 +482,8 @@ impl SkeinDb {
             "ALTER TABLE sessions ADD COLUMN computer TEXT NOT NULL DEFAULT ''",
             [],
         );
+        // For whom the agent worked, when that was not the person whose computer it is.
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN asked_by TEXT NOT NULL DEFAULT ''", []);
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -2149,14 +2151,14 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let find = |matching: &str, from: &str, order: &str, text: &str| -> Result<Vec<MemorySearchItem>> {
             let mut stmt = conn.prepare(&format!(
-                "SELECT o.id, o.type, o.title, o.agent_name, o.narrative, o.facts, o.created_at_epoch
-                 FROM observations o {from}
-                 WHERE o.project = :project AND {matching} AND {NARROW}
+                "SELECT {ITEM} FROM observations o {from}
+                 WHERE o.project = :project AND {matching} AND {NARROW} AND {SHOWN}
                  ORDER BY {order} o.created_at_epoch DESC, o.id DESC LIMIT :limit"
             ))?;
             let rows = stmt.query_map(
                 rusqlite::named_params! {":project": project, ":text": text, ":types": filter.types.replace(' ', ""),
-                    ":file": filter.file.trim(), ":since": since, ":until": until, ":limit": limit.clamp(1, 100) as i64},
+                    ":file": filter.file.trim(), ":since": since, ":until": until,
+                    ":sessions": serde_json::to_string(&filter.sessions)?, ":limit": limit.clamp(1, 100) as i64},
                 Self::row_to_search_item,
             )?;
             Ok(rows.filter_map(|r| r.ok()).collect())
@@ -2183,52 +2185,16 @@ impl SkeinDb {
         after: usize,
     ) -> Result<Vec<MemorySearchItem>> {
         let conn = self.conn.lock().unwrap();
-        let mut prev_stmt = conn.prepare(
-            "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
-             FROM observations WHERE project = ?1 AND id <= ?2 ORDER BY id DESC LIMIT ?3",
-        )?;
-        let mut prev: Vec<MemorySearchItem> = prev_stmt
-            .query_map(params![project, anchor_id, (before + 1) as i64], |r| {
-                let title: String = r.get(2)?;
-                let narrative: String = r.get(4)?;
-                let facts: String = r.get(5)?;
-                Ok(MemorySearchItem {
-                    id: r.get(0)?,
-                    kind: "observation".to_string(),
-                    obs_type: r.get(1)?,
-                    title: title.clone(),
-                    agent_name: r.get(3)?,
-                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
-                    created_at_epoch: r.get(6)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
+        let find = |matching: &str, count: usize| -> Result<Vec<MemorySearchItem>> {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ITEM} FROM observations o WHERE o.project = ?1 AND {SHOWN} AND {matching} LIMIT ?3"
+            ))?;
+            let rows = stmt.query_map(params![project, anchor_id, count as i64], Self::row_to_search_item)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut prev = find("o.id <= ?2 ORDER BY o.id DESC", before + 1)?;
         prev.reverse();
-
-        let mut next_stmt = conn.prepare(
-            "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch
-             FROM observations WHERE project = ?1 AND id > ?2 ORDER BY id ASC LIMIT ?3",
-        )?;
-        let next: Vec<MemorySearchItem> = next_stmt
-            .query_map(params![project, anchor_id, after as i64], |r| {
-                let title: String = r.get(2)?;
-                let narrative: String = r.get(4)?;
-                let facts: String = r.get(5)?;
-                Ok(MemorySearchItem {
-                    id: r.get(0)?,
-                    kind: "observation".to_string(),
-                    obs_type: r.get(1)?,
-                    title: title.clone(),
-                    agent_name: r.get(3)?,
-                    est_tokens: count_tokens(&format!("{title} {narrative} {facts}")),
-                    created_at_epoch: r.get(6)?,
-                })
-            })?
-            .filter_map(|r| r.ok())
-            .collect();
-
-        prev.extend(next);
+        prev.extend(find("o.id > ?2 ORDER BY o.id", after)?);
         Ok(prev)
     }
 
@@ -2576,7 +2542,7 @@ impl SkeinDb {
         Ok((sess_n, prompt_n, obs_n, sum_n))
     }
 
-    fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemorySession> {
+    pub(crate) fn row_to_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<MemorySession> {
         Ok(MemorySession {
             id: r.get(0)?,
             content_session_id: r.get(1)?,
@@ -2617,6 +2583,7 @@ impl SkeinDb {
             title,
             agent_name: r.get(3)?,
             created_at_epoch: r.get(6)?,
+            session_id: r.get(7)?,
         })
     }
 
@@ -3142,7 +3109,14 @@ const FILLER: [&str; 50] = [
 /// Holds for the notes that a `MemoryFilter` lets through. The table is called `o`.
 pub(crate) const NARROW: &str = "(:types = '' OR instr(',' || LOWER(:types) || ',', ',' || LOWER(o.type) || ',') > 0)
      AND (:file = '' OR instr(LOWER(o.files_read || o.files_modified), LOWER(:file)) > 0)
-     AND o.created_at_epoch BETWEEN :since AND :until";
+     AND o.created_at_epoch BETWEEN :since AND :until
+     AND (:sessions = 'null' OR o.memory_session_id IN (SELECT value FROM json_each(:sessions)))";
+
+/// The fixed rules note each file that was read. The summary of the session is made from that, in a list it only is in the way.
+pub(crate) const SHOWN: &str = "NOT (COALESCE(o.subtitle, '') LIKE 'tool=%' AND o.title LIKE 'Read %')";
+
+/// The columns for `row_to_search_item`.
+pub(crate) const ITEM: &str = "o.id, o.type, o.title, o.agent_name, o.narrative, o.facts, o.created_at_epoch, o.memory_session_id";
 
 /// The words of a question that are worth searching for.
 pub fn search_words(raw: &str) -> Vec<String> {

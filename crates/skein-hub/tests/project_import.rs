@@ -558,6 +558,8 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
     }
     let raw_sess = db2.export_project_sessions("atlas").unwrap();
     assert!(raw_sess[0].initial_prompt.as_deref().unwrap().starts_with(ENC_TEXT_PREFIX));
+    let from = &db2.session_origins("atlas").unwrap()[new_cs];
+    assert_eq!((from.agent.is_empty(), from.person.as_str()), (false, ""), "the owner of this Hub did not ask for it");
     let raw_prompts = db2.export_project_prompts("atlas").unwrap();
     assert!(raw_prompts[0].prompt_text.starts_with(ENC_TEXT_PREFIX));
     let raw_obs = db2.export_project_observations("atlas").unwrap();

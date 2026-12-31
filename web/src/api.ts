@@ -20,12 +20,14 @@ import type {
   MemoryComputer,
   MemoryConfig,
   MemoryImportCounts,
+  ClutterNote,
+  MemoryDelete,
   MemorySearchResult,
+  OpenSession,
   MemorySession,
   MemoryTestResponse,
   Message,
   MetricsSnapshot,
-  Observation,
   OverviewResponse,
   Person,
   PlanMeta,
@@ -44,14 +46,13 @@ import type {
   SendPayload,
   SendResponse,
   ServerModel,
-  SessionSummary,
   SetupSecrets,
   SignInProvider,
   SkillBundle,
   SkillRevision,
   StorageSummary,
   Task,
-  UserPrompt,
+  Wrote,
   UserSummary,
   ViewerLink,
   WakeRequest,
@@ -521,50 +522,23 @@ export const api = {
     ),
 
   // 5.9 Memory Explorer & BYOM Config
-  listSessions: (project: string, limit = 30) =>
-    requestJson<{ sessions: MemorySession[] }>(
-      `/api/v1/projects/${enc(project)}/memory/sessions?limit=${limit}`
+  listSessions: (project: string, wrote: Wrote, limit = 30) =>
+    requestJson<{ sessions: MemorySession[]; choices: { agents: string[]; computers: string[]; people: string[] } }>(
+      `/api/v1/projects/${enc(project)}/memory/sessions?${new URLSearchParams({ ...wrote, limit: String(limit) })}`
     ),
-  listPrompts: (project: string, sessionId = '', limit = 60) =>
-    requestJson<{ prompts: UserPrompt[] }>(
-      `/api/v1/projects/${enc(project)}/memory/prompts?limit=${limit}${
-        sessionId ? `&session_id=${enc(sessionId)}` : ''
-      }`
-    ),
-  searchMemory: (project: string, q: string, type = '', limit = 30) =>
+  readSession: (project: string, id: string) =>
+    requestJson<OpenSession>(`/api/v1/projects/${enc(project)}/memory/session?id=${enc(id)}`),
+  searchMemory: (project: string, q: string, type = '', wrote?: Wrote, limit = 30) =>
     requestJson<{ results: MemorySearchResult[] }>(
-      `/api/v1/projects/${enc(project)}/memory/search?q=${enc(q)}&limit=${limit}${
-        type ? `&type=${enc(type)}` : ''
-      }`
+      `/api/v1/projects/${enc(project)}/memory/search?${new URLSearchParams({ q, type, ...wrote, limit: String(limit) })}`
     ),
-  memoryTimeline: (project: string, anchorId: number, before = 5, after = 5) =>
-    requestJson<{
-      items?: MemorySearchResult[];
-      timeline?: MemorySearchResult[];
-      observations?: Observation[];
-    }>(
-      `/api/v1/projects/${enc(project)}/memory/timeline?anchor_id=${anchorId}&before=${before}&after=${after}`
-    ),
-  fetchMemory: (
-    project: string,
-    payload: {
-      observation_ids?: number[];
-      summary_ids?: number[];
-      prompt_ids?: number[];
-    }
-  ) =>
-    requestJson<{
-      observations?: Observation[];
-      summaries?: SessionSummary[];
-      prompts?: UserPrompt[];
-    }>(`/api/v1/projects/${enc(project)}/memory/fetch`, {
+  memoryClutter: (project: string) =>
+    requestJson<{ notes: ClutterNote[]; total: number }>(`/api/v1/projects/${enc(project)}/memory/clutter`),
+  deleteMemory: (project: string, what: MemoryDelete) =>
+    requestJson<{ deleted: number }>(`/api/v1/projects/${enc(project)}/memory/delete`, {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify(what),
     }),
-  listSummaries: (project: string, limit = 25) =>
-    requestJson<{ summaries: SessionSummary[] }>(
-      `/api/v1/projects/${enc(project)}/memory/summaries?limit=${limit}`
-    ),
   getMemoryConfig: () => requestJson<MemoryConfig>('/api/v1/memory/config'),
   updateMemoryConfig: (payload: Partial<MemoryConfig> & { api_key?: string }) =>
     requestJson<MemoryConfig>('/api/v1/memory/config', {

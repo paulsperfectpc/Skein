@@ -121,7 +121,7 @@ pub async fn run_hook(
     let mut files_read = Vec::new();
     let mut files_modified = Vec::new();
     if let Some(ti) = &tool_input {
-        for key in ["file_path", "path", "Path", "target_file"] {
+        for key in ["file_path", "path", "Path", "target_file", "TargetFile", "AbsolutePath", "notebook_path"] {
             if let Some(p) = ti.get(key).and_then(|v| v.as_str()) {
                 let p = in_repo(p, &folder);
                 let tn = tool_name.as_deref().unwrap_or("").to_ascii_lowercase();

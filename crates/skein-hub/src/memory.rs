@@ -8,15 +8,16 @@ use tracing::warn;
 use skein_core::{
     config::MemoryConfig,
     db::search_words,
+    db_memory::SessionLine,
     guardrails::{count_tokens, redact_sensitive, tidy_event, PRIVATE},
     mem_save::{MAX_FILES, MAX_NOTES, MAX_NOTE_CHARS, MAX_SUMMARY_CHARS, MAX_TITLE_CHARS, NOTE_TYPES},
     security::sha256_hex,
     skills::canonical_runtime,
-    types::{HookEventPayload, MemoryFilter, MemorySearchItem, Observation, SessionSummary},
+    types::{HookEventPayload, MemoryFilter, MemorySearchItem, Observation, Origin, SessionSummary, SAVED_SESSION},
 };
 
 use crate::{
-    byom::{embedding_model, ExtractedObservation, ExtractedSummary},
+    byom::{embedding_model, ExtractedObservation, ExtractedSummary, NOTHING},
     meaning,
     server::HubState,
 };
@@ -43,7 +44,70 @@ fn costs_money(cfg: &MemoryConfig) -> bool {
     !is_instant(cfg) && !free
 }
 
+/// Asks for what one agent wrote, on one computer, or for one person. An empty field asks for nothing.
+#[derive(Debug, Default, serde::Deserialize)]
+pub(crate) struct Wrote {
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    computer: String,
+    #[serde(default)]
+    person: String,
+}
+
+impl Wrote {
+    /// The sessions it leaves, or `None` for all of them.
+    pub(crate) fn sessions(&self, from: &HashMap<String, Origin>) -> Option<Vec<String>> {
+        let asks = [&self.agent, &self.computer, &self.person];
+        let fits = |o: &Origin| asks.iter().zip([&o.agent, &o.computer, &o.person]).all(|(asked, is)| asked.is_empty() || *asked == is);
+        (!asks.iter().all(|a| a.is_empty())).then(|| from.iter().filter(|(_, o)| fits(o)).map(|(id, _)| id.clone()).collect())
+    }
+}
+
+/// Writes on each entry of an answer who it is `from`. Entries name their session in one of three ways.
+pub(crate) fn say_from(mut answer: Value, from: &HashMap<String, Origin>) -> Value {
+    let lists = answer.as_object_mut().into_iter().flat_map(|o| o.values_mut()).filter_map(Value::as_array_mut);
+    for entry in lists.flatten() {
+        let session = ["session_id", "memory_session_id", "content_session_id"].iter().find_map(|k| entry[*k].as_str());
+        if let Some(origin) = session.and_then(|s| from.get(s)) {
+            entry["from"] = json!(origin);
+        }
+    }
+    answer
+}
+
 impl HubState {
+    /// Sessions for the list, each with a name: what the person asked for, what the summary says, or its first note.
+    pub(crate) fn session_list(
+        &self,
+        project: &str,
+        only: Option<&[String]>,
+        limit: usize,
+        may_delete: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Value>> {
+        let mut found = Vec::new();
+        for SessionLine { mut session, notes, prompts, first_note } in self.db.session_lines(project, only, limit)? {
+            self.open(project, session.initial_prompt.as_mut());
+            let mut title = session.initial_prompt.clone().unwrap_or_default();
+            if title.trim().is_empty() {
+                if let Some(mut summary) = self.db.session_summary(project, &session.memory_session_id)? {
+                    self.open(project, [&mut summary.request]);
+                    title = summary.request;
+                }
+            }
+            if title.trim().is_empty() {
+                title = first_note.unwrap_or_default();
+            }
+            let mut line = json!(session);
+            line["title"] = json!(title);
+            line["notes"] = json!(notes);
+            line["prompts"] = json!(prompts);
+            line["may_delete"] = json!(may_delete(&session.content_session_id));
+            found.push(line);
+        }
+        Ok(found)
+    }
+
     pub(crate) fn use_memory_config(&self, next: MemoryConfig) -> Result<()> {
         self.db.save_memory_config(&next)?;
         self.db.update_saved_settings(|s| s.choose_memory = false)?;
@@ -106,10 +170,10 @@ impl HubState {
     fn search_texts(&self, project: &str, query: &str, filter: &MemoryFilter, limit: usize) -> Result<Vec<MemorySearchItem>> {
         let (since, until) = filter.span()?;
         let asks = |kind: &str| filter.types.split(',').any(|t| t.trim().eq_ignore_ascii_case(kind));
-        let item = |id, kind: &str, title: &str, text: String, at| {
+        let item = |id, session: &str, kind: &str, title: &str, text: String, at| {
             let title = title.chars().take(160).collect();
-            let found = MemorySearchItem { id, kind: kind.into(), obs_type: kind.into(), title, agent_name: String::new(),
-                est_tokens: count_tokens(&text), created_at_epoch: at };
+            let found = MemorySearchItem { id, session_id: session.into(), kind: kind.into(), obs_type: kind.into(), title,
+                agent_name: String::new(), est_tokens: count_tokens(&text), created_at_epoch: at };
             (text.to_lowercase(), found)
         };
         let mut all = Vec::new();
@@ -117,19 +181,20 @@ impl HubState {
         if filter.file.trim().is_empty() && (asks("summary") || (filter.types.trim().is_empty() && !query.is_empty())) {
             for s in self.summaries(project, 200)? {
                 let text = [&*s.request, &s.investigated, &s.learned, &s.completed, &s.next_steps].join("\n");
-                all.push(item(s.id, "summary", &s.request, text, s.created_at_epoch));
+                all.push(item(s.id, &s.memory_session_id, "summary", &s.request, text, s.created_at_epoch));
             }
         }
         // Only when asked for: the best match for a question would be the question itself.
         if asks("prompt") {
             for p in self.prompts(project, None, 200)? {
-                all.push(item(p.id, "prompt", &p.prompt_text, p.prompt_text.clone(), p.created_at_epoch));
+                all.push(item(p.id, &p.content_session_id, "prompt", &p.prompt_text, p.prompt_text.clone(), p.created_at_epoch));
             }
         }
         let words: Vec<String> = search_words(query).iter().map(|w| w.to_lowercase()).collect();
         let mut found: Vec<(usize, MemorySearchItem)> = all
             .into_iter()
             .filter(|(_, item)| (since..=until).contains(&item.created_at_epoch))
+            .filter(|(_, item)| filter.sessions.as_ref().is_none_or(|only| only.contains(&item.session_id)))
             .map(|(text, item)| (words.iter().filter(|w| text.contains(*w)).count(), item))
             .filter(|(hits, _)| hits * 2 >= words.len())
             .collect();
@@ -246,6 +311,9 @@ pub(crate) async fn write_note(
     let (extracted, byom_tokens) = state.byom.extract_observation(cfg, payload).await;
     if state.db.is_project_deleted(project).unwrap_or(false) {
         return Ok(json!({ "skipped": true, "reason": "project_deleted" }));
+    }
+    if extracted.r#type == NOTHING {
+        return Ok(json!({ "skipped": true, "reason": "nothing_to_remember", "byom_tokens": byom_tokens }));
     }
     let obs = store_note(state, project, &payload.session_id, &payload.agent_name, &extracted, &payload.files_read, &payload.files_modified, byom_tokens).await?;
     Ok(json!({ "observation": obs, "byom_tokens": byom_tokens, "primary_quota_tokens": 0 }))
@@ -443,14 +511,29 @@ pub(crate) fn read_notes(args: &Value) -> std::result::Result<NotesToSave, Strin
     Ok(NotesToSave { notes, summary, private })
 }
 
-/// The memory session of a conversation over MCP. It is made from the key of the caller, so nobody writes into a
-/// session of somebody else, and no app chooses one. An app that sends no session id has one session a day.
+/// The memory session of a conversation over MCP. Its first half is made from the key of the caller, so nobody writes into
+/// a session of somebody else, and no app chooses one. An app that sends no session id has one session a day.
 pub(crate) fn own_session(key_owner: &str, project: &str, agent: &str, conversation: Option<&str>) -> String {
     let conversation = match conversation.map(str::trim).filter(|c| !c.is_empty()) {
         Some(id) => format!("id\n{id}"),
-        None => format!("day\n{agent}\n{}", chrono::Utc::now().date_naive()),
+        None => format!("day\n{}", chrono::Utc::now().date_naive()),
     };
-    format!("mcp-{}", &sha256_hex(format!("{key_owner}\n{project}\n{conversation}").as_bytes())[..32])
+    let half = |text: String| sha256_hex(text.as_bytes())[..16].to_string();
+    let whose = half(format!("{key_owner}\n{project}\n{agent}"));
+    format!("{SAVED_SESSION}{whose}{}", half(format!("{key_owner}\n{project}\n{agent}\n{conversation}")))
+}
+
+/// Many apps connect again in the middle of a conversation and get a new id then. What comes within two hours goes on
+/// with the last session of the same agent and person. Not with a summary: it could be another conversation, and each
+/// session has only one.
+fn goes_on_with(state: &HubState, project: &str, session_id: &str, save: &NotesToSave) -> Result<String> {
+    if save.summary.is_none() && state.db.session_device(session_id)?.is_none() {
+        let whose = &session_id[..SAVED_SESSION.len() + 16];
+        if let Some(last) = state.db.saved_session_since(project, whose, chrono::Utc::now().timestamp() - 2 * 3600)? {
+            return Ok(last);
+        }
+    }
+    Ok(session_id.to_string())
 }
 
 /// Stores the notes an agent wrote itself. No memory model is asked, so this works without one and costs nothing.
@@ -459,9 +542,11 @@ pub(crate) async fn save_notes(
     project: &str,
     session_id: &str,
     agent_name: &str,
+    computer: &str,
     device_fp: &str,
     save: NotesToSave,
 ) -> Result<Value> {
+    let session_id = &goes_on_with(state, project, session_id, &save)?;
     let tier = state.config.read().unwrap().wire.default_tier;
     let _ = state.db.ensure_project(project, None, tier, "");
     if !save.notes.is_empty() || save.summary.is_some() {
@@ -470,7 +555,7 @@ pub(crate) async fn save_notes(
         let asked = save.summary.as_ref().map(|s| s.request.as_str()).filter(|asked| !asked.is_empty());
         let _no_rotation = state.dek_lock.read().unwrap();
         let asked = asked.map(|asked| state.seal(project, asked)).transpose()?;
-        state.db.upsert_session_with_identity(session_id, project, &runtime, agent_name, "", "", device_fp, asked.as_deref())?;
+        state.db.upsert_session_with_identity(session_id, project, &runtime, agent_name, "", computer, device_fp, asked.as_deref())?;
     }
     let (mut saved, mut repeated) = (Vec::new(), 0);
     for (note, files) in &save.notes {

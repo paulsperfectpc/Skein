@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api } from '../api';
-import { agentName } from '../chat';
+import { agentName, whoWrote } from '../chat';
 import type { MemorySearchResult, Message, ScratchObject, WakeRequest } from '../types';
 import { formatBytes, formatTimeAgo } from '../utils';
 
@@ -42,7 +42,7 @@ export function ActivityLog({
   useEffect(() => {
     let live = true;
     api
-      .searchMemory(project, '', '', 100)
+      .searchMemory(project, '', '', undefined, 100)
       .then((r) => live && setMemory(r.results || []))
       .catch(() => {});
     return () => {
@@ -70,7 +70,7 @@ export function ActivityLog({
       key: `${m.kind}${m.id}`,
       kind: 'memory' as const,
       at: m.created_at_epoch * (m.created_at_epoch > 1e12 ? 1 : 1000),
-      title: `${m.agent_name ? agentName(m.agent_name) : 'Skein'} saved ${m.type || m.kind}`,
+      title: `${whoWrote(m.from, m.agent_name) || 'Skein'} saved ${m.type || m.kind}`,
       text: m.title,
     })),
     ...objects.filter((o) => o.kind === 'overflow').map((o) => ({

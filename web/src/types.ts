@@ -337,8 +337,24 @@ export interface PlanSectionContent {
   content: string;
 }
 
+/** Who wrote something into the memory, and where. An empty field is not known. */
+export interface Origin {
+  agent: string;
+  computer: string;
+  person: string;
+  how: 'recorded' | 'saved' | 'imported' | string;
+}
+
+/** Narrows the memory to one agent, computer or person. */
+export type Wrote = Pick<Origin, 'agent' | 'computer' | 'person'>;
+
 export interface MemorySession {
   id: number;
+  title: string;
+  prompts: number;
+  notes: number;
+  may_delete: boolean;
+  from?: Origin;
   content_session_id: string;
   memory_session_id: string;
   project: string;
@@ -391,8 +407,32 @@ export interface SessionSummary {
   created_at_epoch: number;
 }
 
+/** Everything about one session. */
+export interface OpenSession {
+  session: MemorySession;
+  prompts: UserPrompt[];
+  notes: Observation[];
+  summary: SessionSummary | null;
+}
+
+export interface MemoryDelete {
+  observation_ids?: number[];
+  prompt_ids?: number[];
+  session_ids?: string[];
+}
+
+/** A note that Skein would not write any more. */
+export interface ClutterNote {
+  id: number;
+  title: string;
+  created_at_epoch: number;
+  from?: Origin;
+}
+
 export interface MemorySearchResult {
   id: number;
+  session_id: string;
+  from?: Origin;
   kind: 'observation' | 'prompt' | 'summary' | string;
   type?: string;
   title: string;

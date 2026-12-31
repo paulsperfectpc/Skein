@@ -528,6 +528,7 @@ async fn dispatch_tool(
                 body["agent"] = json!(identity.display_name);
             }
             body["conversation"] = json!(identity.conversation);
+            body["computer"] = json!(identity.computer);
             let (status, answer) = client.post_json_with_status(&format!("/api/v1/projects/{project}/memory/notes"), &body).await?;
             // A Hub from before 3.1.1 has no such route. It refuses an invited person there as it refuses every unknown one.
             let known = ["ERR:SCOPE_DENIED", "ERR:PROJECT_FORBIDDEN"].contains(&answer["code"].as_str().unwrap_or(""));

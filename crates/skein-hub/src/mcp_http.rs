@@ -478,15 +478,20 @@ pub fn tool_definitions() -> Value {
     tools
 }
 
+/// What each conversation has posted since it began. `u8::MAX`: it has saved something, or was reminded.
+// shortcut: the count is lost when the Hub restarts, then a conversation can get the line a second time
+fn posts() -> &'static Mutex<HashMap<String, u8>> {
+    static POSTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    POSTS.get_or_init(Default::default)
+}
+
 /// One line for an agent that has saved nothing to the memory: with its third message, or when it finishes a task.
 /// Each conversation gets it once.
 fn reminder(state: &HubState, session: &str, finished: bool) -> Option<&'static str> {
-    // shortcut: the count is lost when the Hub restarts, then a conversation can get the line a second time
-    static POSTS: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
     if state.db.session_device(session).ok()?.is_some() {
         return None;
     }
-    let mut posts = POSTS.get_or_init(Default::default).lock().unwrap();
+    let mut posts = posts().lock().unwrap();
     if posts.len() > 10_000 {
         posts.clear();
     }
@@ -890,6 +895,7 @@ async fn dispatch_hub_tool(
             }
         }
         "mem_query" => {
+            let from = state.db.session_origins(&project)?;
             let action = args
                 .get("action")
                 .and_then(|v| v.as_str())
@@ -899,9 +905,9 @@ async fn dispatch_hub_tool(
                 "search" => {
                     let q = args.get("query").and_then(|v| v.as_str());
                     let text = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string();
-                    let filter = MemoryFilter { types: text("type"), file: text("file"), since: text("since"), until: text("until") };
+                    let filter = MemoryFilter { types: text("type"), file: text("file"), since: text("since"), until: text("until"), sessions: None };
                     let results = state.search_memory(&project, q, &filter, limit).await?;
-                    json!({"results": results})
+                    crate::memory::say_from(json!({"results": results}), &from)
                 }
                 "timeline" => {
                     let anchor = args
@@ -909,7 +915,7 @@ async fn dispatch_hub_tool(
                         .and_then(|v| v.as_i64())
                         .ok_or_else(|| anyhow::anyhow!("missing `anchor_id`"))?;
                     let items = state.db.memory_timeline(&project, anchor, 5, 5)?;
-                    json!({"timeline": items})
+                    crate::memory::say_from(json!({"timeline": items}), &from)
                 }
                 "fetch" => {
                     let req = MemoryFetchRequest {
@@ -918,15 +924,15 @@ async fn dispatch_hub_tool(
                         prompt_ids: json_i64_vec(args.get("prompt_ids")),
                     };
                     let (obs, sums, prompts) = state.fetch_memory(&project, &req)?;
-                    json!({"observations": obs, "summaries": sums, "prompts": prompts})
+                    crate::memory::say_from(json!({"observations": obs, "summaries": sums, "prompts": prompts}), &from)
                 }
                 "summaries" => {
                     let sums = state.summaries(&project, limit)?;
-                    json!({"summaries": sums})
+                    crate::memory::say_from(json!({"summaries": sums}), &from)
                 }
                 "prompts" => {
                     let prompts = state.prompts(&project, None, limit)?;
-                    json!({"prompts": prompts})
+                    crate::memory::say_from(json!({"prompts": prompts}), &from)
                 }
                 other => anyhow::bail!("unknown mem_query action `{other}`"),
             }
@@ -935,7 +941,10 @@ async fn dispatch_hub_tool(
             let save = crate::memory::read_notes(args).map_err(|e| anyhow::anyhow!("ERR:BAD_NOTE: {e}"))?;
             let agent = args.get("agent").and_then(|v| v.as_str()).map(str::trim).filter(|a| !a.is_empty());
             let agent = guest_name(ctx, agent.unwrap_or(default_agent));
-            crate::memory::save_notes(state, &project, &mem_session(&agent), &agent, &ctx.device_fp, save).await?
+            let session = mem_session(&agent);
+            let saved = crate::memory::save_notes(state, &project, &session, &agent, "", &ctx.device_fp, save).await?;
+            posts().lock().unwrap().insert(session, u8::MAX);
+            saved
         }
         "skills_list" => {
             let agent = args.get("agent").and_then(|v| v.as_str());

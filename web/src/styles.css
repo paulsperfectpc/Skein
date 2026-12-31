@@ -1033,6 +1033,56 @@ button.file-chip:hover {
   top: 12px;
 }
 
+/* A session can have a hundred notes: it scrolls by itself, next to the list. */
+.memory-side {
+  max-height: calc(100dvh - 240px);
+  overflow-y: auto;
+}
+
+.memory-title {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+
+.row-button[aria-current='true'] {
+  background: var(--bg-hover);
+}
+
+.memory-step {
+  padding: 11px 4px;
+}
+
+.memory-step > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.memory-step > summary small {
+  display: block;
+}
+
+.memory-step > :not(summary) {
+  margin-top: 8px;
+}
+
+.memory-step > p:first-child {
+  margin-top: 0;
+}
+
+.memory-foot {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.memory-foot > small {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
 .two-col-sidebar {
   display: grid;
   grid-template-columns: 220px minmax(0, 1fr);
@@ -2154,6 +2204,7 @@ label.icon-btn:focus-within {
   }
   .split-side {
     position: static;
+    max-height: none;
   }
   .settings {
     flex-direction: column;

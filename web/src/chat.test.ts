@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentName, isMine, mergeSteps, splitMessages, stepText, toAgents, wakeLines } from './chat.ts';
+import { agentName, isMine, mergeSteps, splitMessages, stepText, toAgents, wakeLines, whoWrote } from './chat.ts';
 import type { Message, ProjectAgent, UserSummary, WakeRequest } from './types';
 
 let id = 0;
@@ -18,6 +18,14 @@ const isMe = (m: Message) => m.sender_type === 'human';
 const agent = (a: Partial<ProjectAgent>) =>
   ({ runtime: 'claude', display_name: 'Claude', computer: '', configured: true, enabled: true, state: 'offline', ...a }) as ProjectAgent;
 const texts = (messages: Message[]) => splitMessages(messages, isMe).chat.map((c) => c.text);
+
+test('the memory says who wrote something, and leaves out what nobody knows', () => {
+  const from = { agent: 'Claude', computer: 'dt', person: 'Paul', how: 'recorded' };
+  assert.equal(whoWrote(from), 'Claude on dt, for Paul');
+  assert.equal(whoWrote({ ...from, agent: 'claude-coordinator', computer: '', how: 'saved' }), 'claude-coordinator in an app, for Paul');
+  assert.equal(whoWrote({ ...from, computer: '', person: '' }), 'Claude');
+  assert.equal(whoWrote(undefined, 'codex'), 'Codex');
+});
 
 test('agents talking to each other stay out of the chat, anything a person should see stays in', () => {
   const { chat, internal } = splitMessages(

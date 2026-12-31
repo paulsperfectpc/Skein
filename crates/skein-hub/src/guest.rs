@@ -103,9 +103,11 @@ fn rule(method: &Method, route: &str) -> Rule {
         }
         (
             "GET",
-            "memory/sessions" | "memory/prompts" | "memory/search" | "memory/timeline" | "memory/summaries",
+            "memory/sessions" | "memory/session" | "memory/prompts" | "memory/search" | "memory/timeline" | "memory/summaries"
+            | "memory/clutter",
         )
-        | ("POST", "memory/fetch" | "memory/notes") => Scope(|s| s.can_read_memory),
+        // Who may delete what is decided there: `may_delete_memory`.
+        | ("POST", "memory/fetch" | "memory/notes" | "memory/delete") => Scope(|s| s.can_read_memory),
         _ => HostOnly,
     }
 }
@@ -315,6 +317,37 @@ pub(crate) fn is_borrowed(ctx: &IdentityContext, headers: &HeaderMap) -> bool {
     works_for(own_key(ctx), said_for(headers)).is_some()
 }
 
+/// What a caller may delete from the memory.
+pub(crate) enum MayDelete {
+    Everything,
+    /// What the agents on their own computers wrote.
+    Own(std::collections::HashSet<String>),
+    Nothing,
+}
+
+impl MayDelete {
+    pub(crate) fn allows(&self, session: &str) -> bool {
+        match self {
+            MayDelete::Everything => true,
+            MayDelete::Own(sessions) => sessions.contains(session),
+            MayDelete::Nothing => false,
+        }
+    }
+}
+
+/// People delete, agents do not: the key of a computer or of an app never does, and neither does an agent that works for
+/// somebody. Who came with a link has no account that something could belong to.
+pub(crate) fn may_delete_memory(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext, project: &str) -> Result<MayDelete, ApiErr> {
+    if ctx.device_id.is_some() || said_for(headers).is_some() || is_link_guest(ctx) {
+        return Ok(MayDelete::Nothing);
+    }
+    if !is_guest(ctx) {
+        return Ok(MayDelete::Everything);
+    }
+    let own = state.db.sessions_on_computers_of(project, ctx.user_id.trim_start_matches("user:")).map_err(err_500)?;
+    Ok(MayDelete::Own(own))
+}
+
 /// The workers of an account.
 fn own_workers(state: &HubState, user: &UserSummary) -> Result<Vec<String>, ApiErr> {
     let own = state.db.list_computers(Some(&user.id)).map_err(err_500)?;
@@ -343,7 +376,7 @@ pub(crate) fn worker_name(state: &HubState, user: &UserSummary, name: &str) -> R
 }
 
 /// The name under which an invited person's computer is known, so that nobody speaks for an agent on somebody else's.
-fn computer_of(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext, computer: &str) -> Result<String, ApiErr> {
+pub(crate) fn computer_of(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext, computer: &str) -> Result<String, ApiErr> {
     let Some((user, _)) = member(state, headers) else {
         // A link has no worker of its own.
         let whose = if is_link_guest(ctx) { format!("{computer} {}", ctx.user_id) } else { computer.to_string() };

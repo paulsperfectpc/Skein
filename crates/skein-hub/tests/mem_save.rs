@@ -178,13 +178,26 @@ async fn an_app_saves_its_notes_and_the_next_session_starts_with_them() {
     // Nobody writes into the session of somebody else: not by naming it, and not with the same id under another key.
     let theirs = json!({"session_id": "next-session", "session": "next-session", "notes": [note("change", "Mine now", "text")]});
     let own = h.tool(None, Some("next-session"), "mem_save", theirs).await.unwrap();
-    assert!(own["session"].as_str().unwrap().starts_with("mcp-") && own["session"] != json!(session), "{own}");
+    assert_eq!(own["session"], json!(session), "the app connected again, and goes on with its own last session");
     assert!(h.hub.state.db.list_observations_for_session("next-session").unwrap().is_empty());
+    // With a summary it could be another conversation, and the summary of the first one stays.
+    let second = json!({"notes": [note("change", "Another topic", "text")], "summary": {"request": "Another topic"}});
+    let second = h.tool(None, Some("conv-2"), "mem_save", second).await.unwrap();
+    assert!(second["session"].as_str().unwrap().starts_with("mcp-") && second["session"] != json!(session), "{second}");
+    let one = h.get(&format!("{P}/memory/session?id={session}")).await;
+    assert_eq!((&one["summary"]["request"], &one["session"]["title"]), (&json!("Choose a database"), &json!("Choose a database")), "{one}");
+    // No program goes on with a session that only holds notes, and none of them is an agent on a computer.
+    assert_eq!(h.hub.state.db.latest_session_id_for_agent("demo", "claude@studio", "claude").unwrap(), None);
+    let agents = h.get(&format!("{P}/agents")).await;
+    assert!(!agents.to_string().contains("claude@workstation"), "{agents}");
+
     let guest = h.invite(true).await;
     let as_guest = h.tool(Some(&guest), Some("conv-1"), "mem_save", json!({"agent": "Codex", "notes": [note("discovery", "From a guest", "text")]})).await.unwrap();
     assert_ne!(as_guest["session"], json!(session));
     let from_guest = h.tool(None, None, "mem_query", json!({"action": "search", "query": "From a guest", "type": "discovery"})).await.unwrap();
     assert_eq!(from_guest["results"][0]["agent_name"], "Codex (guest:Alex)", "the name says whose key it was");
+    assert_eq!(from_guest["results"][0]["from"], json!({"agent": "Codex", "computer": "", "person": "Alex", "how": "saved"}));
+    assert_eq!(h.post(&format!("{P}/memory/delete"), Some(&guest), json!({"session_ids": [session]})).await.0, 403);
 
     // Without the right to the memory there is no tool and no route, and no key reaches another project.
     let bare = h.invite(false).await;

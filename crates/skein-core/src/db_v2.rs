@@ -1851,7 +1851,8 @@ impl SkeinDb {
         // Only for sessions from before agents had a name. Any other belongs to another agent.
         let mut stmt = conn.prepare(&format!(
             "SELECT content_session_id, agent_runtime FROM sessions
-             WHERE project = ?1 AND agent_id = '' AND content_session_id NOT IN ({NOT_THE_OWNERS})
+             WHERE project = ?1 AND agent_id = '' AND content_session_id NOT LIKE '{SAVED_SESSION}%'
+               AND content_session_id NOT IN ({NOT_THE_OWNERS})
              ORDER BY started_at_epoch DESC LIMIT 50",
         ))?;
         let rows = stmt.query_map(params![project], |r| {

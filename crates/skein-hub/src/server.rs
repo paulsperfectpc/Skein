@@ -33,6 +33,7 @@ use skein_core::{
     config::{format_bytes_human, parse_byte_size, SecurityMode, SkeinConfig, WireTier},
     crypto,
     db::{DbError, SkeinDb},
+    db_memory::MemoryDelete,
     guardrails::{
         build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, CircuitBreaker, PRIVATE,
         GuardrailOutcome,
@@ -45,6 +46,7 @@ use skein_core::{
 };
 
 use crate::byom::{format_session_start_context, ByomWorker};
+use crate::memory::Wrote;
 use crate::files::{self, Packed, Transfers};
 use crate::full_backup::FullBackups;
 use crate::guest::{self, api_err, cap_tier, guest_name, is_guest, ApiErr, Relay};
@@ -600,6 +602,9 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/api/v1/projects/{project}/memory/sessions",
             get(list_memory_sessions),
         )
+        .route("/api/v1/projects/{project}/memory/session", get(read_memory_session))
+        .route("/api/v1/projects/{project}/memory/clutter", get(list_memory_clutter))
+        .route("/api/v1/projects/{project}/memory/delete", post(delete_memory))
         .route(
             "/api/v1/projects/{project}/memory/prompts",
             get(list_memory_prompts),
@@ -2558,6 +2563,11 @@ async fn handle_memory_hook(
     if let (Some(who), true) = (&works_for, payload.asked_by.is_some()) {
         let _ = state.db.set_conversation_session(&project, &hook_agent_id, who, &payload.session_id);
     }
+    if let Some(who) = &works_for {
+        let (runtime, name) = (&payload.agent_runtime, &payload.agent_name);
+        let _ = state.db.upsert_session_with_identity(&payload.session_id, &project, runtime, name, &hook_agent_id, &hook_computer, &fp, None);
+        let _ = state.db.set_asked_by(&payload.session_id, who);
+    }
     if works_for.is_none() {
         let _ = state.db.touch_agent_last_seen(
             &project,
@@ -2639,7 +2649,8 @@ async fn handle_memory_hook(
             } else {
                 vec![]
             };
-            let context = format_session_start_context(&project, &summaries, payload.has_last_session, &recent_obs);
+            let from = state.db.session_origins(&project).unwrap_or_default();
+            let context = format_session_start_context(&project, &summaries, payload.has_last_session, &recent_obs, &from);
             let pending = drain_pending(&state, &project, &hook_agent_id);
             Ok(Json(json!({
                 "session": sess,
@@ -2785,14 +2796,114 @@ async fn list_memory_sessions(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<SessionsQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/memory/sessions");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let may = guest::may_delete_memory(&state, &headers, &ctx, &project)?;
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    let limit = q.limit.as_deref().and_then(|l| l.parse().ok()).unwrap_or(25);
     let sessions = state
-        .sessions(&project, q.limit.unwrap_or(25))
+        .session_list(&project, q.wrote.sessions(&from).as_deref(), limit, |s| may.allows(s))
         .map_err(err_500)?;
-    Ok(Json(json!({ "sessions": sessions })))
+    // What there is to choose from.
+    let every = |field: fn(&Origin) -> &String| {
+        let names: std::collections::BTreeSet<&String> = from.values().map(field).filter(|name| !name.is_empty()).collect();
+        json!(names)
+    };
+    let choices = json!({ "agents": every(|o| &o.agent), "computers": every(|o| &o.computer), "people": every(|o| &o.person) });
+    let mut answer = crate::memory::say_from(json!({ "sessions": sessions }), &from);
+    answer["choices"] = choices;
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+struct SessionsQuery {
+    #[serde(flatten)]
+    wrote: Wrote,
+    // A flattened query hands every value over as text.
+    limit: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    id: String,
+}
+
+/// Everything about one session: its prompts, its notes and its summary.
+async fn read_memory_session(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/memory/session");
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let may = guest::may_delete_memory(&state, &headers, &ctx, &project)?;
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    let mut found = state.session_list(&project, Some(&[q.id]), 1, |s| may.allows(s)).map_err(err_500)?;
+    let Some(session) = found.pop() else {
+        return Err(api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "this session is not in the memory"));
+    };
+    let (id, memory_id) = (session["content_session_id"].as_str().unwrap_or(""), session["memory_session_id"].as_str().unwrap_or(""));
+    let prompts = state.prompts(&project, Some(id), 200).map_err(err_500)?;
+    let mut notes = state.session_observations(&project, memory_id).map_err(err_500)?;
+    notes.retain(|n| !(n.title.starts_with("Read ") && n.subtitle.as_deref().unwrap_or("").starts_with("tool=")));
+    let mut summary = state.db.session_summary(&project, memory_id).map_err(err_500)?;
+    state.open(&project, summary.iter_mut().flat_map(crate::vault::summary_texts));
+    let mut answer = crate::memory::say_from(json!({ "session": [session] }), &from);
+    answer["session"] = answer["session"][0].take();
+    answer["prompts"] = json!(prompts);
+    answer["notes"] = json!(notes);
+    answer["summary"] = json!(summary);
+    Ok(Json(answer))
+}
+
+/// Notes that would not be written any more, for the person to look through and delete.
+async fn list_memory_clutter(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/memory/clutter");
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let may = guest::may_delete_memory(&state, &headers, &ctx, &project)?;
+    let mut notes = state.db.notes_by_rules(&project).map_err(err_500)?;
+    notes.retain(|n| crate::byom::is_clutter(n) && may.allows(&n.memory_session_id));
+    let total = notes.len();
+    notes.truncate(500);
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    let notes: Vec<Value> = notes
+        .iter()
+        .map(|n| json!({"id": n.id, "title": n.title, "memory_session_id": n.memory_session_id, "created_at_epoch": n.created_at_epoch}))
+        .collect();
+    let mut answer = crate::memory::say_from(json!({ "notes": notes }), &from);
+    answer["total"] = json!(total);
+    Ok(Json(answer))
+}
+
+/// Deletes notes, prompts and whole sessions for good. The owner deletes everything, a member what their own agents wrote.
+async fn delete_memory(
+    State(state): State<Arc<HubState>>,
+    Path(project): Path<String>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let path = format!("/api/v1/projects/{project}/memory/delete");
+    let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), false)?;
+    let what: MemoryDelete = serde_json::from_slice(&body)
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", &e.to_string()))?;
+    let may = guest::may_delete_memory(&state, &headers, &ctx, &project)?;
+    let own = match &may {
+        guest::MayDelete::Everything => None,
+        guest::MayDelete::Own(sessions) => Some(sessions),
+        guest::MayDelete::Nothing => {
+            return Err(api_err(StatusCode::FORBIDDEN, "ERR:OWNER_REQUIRED", "only a person who is signed in can delete from the memory"));
+        }
+    };
+    let deleted = state.db.delete_memory(&project, &what, own).map_err(err_500)?;
+    state.audit(&ctx, "hub", "http", "https", "memory.delete", &project, &body, 0).await;
+    Ok(Json(json!({ "deleted": deleted })))
 }
 
 async fn list_memory_prompts(
@@ -2806,7 +2917,8 @@ async fn list_memory_prompts(
     let prompts = state
         .prompts(&project, q.session_id.as_deref(), q.limit.unwrap_or(50))
         .map_err(err_500)?;
-    Ok(Json(json!({ "prompts": prompts })))
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    Ok(Json(crate::memory::say_from(json!({ "prompts": prompts }), &from)))
 }
 
 #[derive(Deserialize)]
@@ -2814,6 +2926,8 @@ struct SearchMemQuery {
     q: Option<String>,
     #[serde(flatten)]
     filter: MemoryFilter,
+    #[serde(flatten)]
+    wrote: Wrote,
     // A flattened query hands every value over as text.
     limit: Option<String>,
 }
@@ -2822,7 +2936,7 @@ async fn search_memory(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
-    Query(q): Query<SearchMemQuery>,
+    Query(mut q): Query<SearchMemQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/memory/search");
     let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
@@ -2830,11 +2944,13 @@ async fn search_memory(
         return Err((StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string(), "code": "ERR:BAD_DATE"}))));
     }
     let limit = q.limit.as_deref().and_then(|l| l.parse().ok()).unwrap_or(20);
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    q.filter.sessions = q.wrote.sessions(&from);
     let results = state
         .search_memory(&project, q.q.as_deref(), &q.filter, limit)
         .await
         .map_err(err_500)?;
-    Ok(Json(json!({ "results": results })))
+    Ok(Json(crate::memory::say_from(json!({ "results": results }), &from)))
 }
 
 #[derive(Deserialize)]
@@ -2856,7 +2972,8 @@ async fn memory_timeline(
         .db
         .memory_timeline(&project, q.anchor_id, q.before.unwrap_or(5), q.after.unwrap_or(5))
         .map_err(err_500)?;
-    Ok(Json(json!({ "timeline": items })))
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    Ok(Json(crate::memory::say_from(json!({ "timeline": items }), &from)))
 }
 
 async fn fetch_memory(
@@ -2869,11 +2986,9 @@ async fn fetch_memory(
     let raw = serde_json::to_vec(&req).unwrap_or_default();
     let _ctx = authorize(&state, &headers, &Method::POST, &path, &raw, Some(&project), false)?;
     let (observations, summaries, prompts) = state.fetch_memory(&project, &req).map_err(err_500)?;
-    Ok(Json(json!({
-        "observations": observations,
-        "summaries": summaries,
-        "prompts": prompts
-    })))
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    let answer = json!({ "observations": observations, "summaries": summaries, "prompts": prompts });
+    Ok(Json(crate::memory::say_from(answer, &from)))
 }
 
 /// The notes an agent wrote itself. `mem_save` of the local MCP server ends here.
@@ -2892,7 +3007,13 @@ async fn save_memory_notes(
     let agent = guest_name(&ctx, args["agent"].as_str().map(str::trim).filter(|a| !a.is_empty()).unwrap_or("agent"));
     let key_owner = guest::key_owner(&ctx, guest.as_ref().map(|g| &*g.0 .0));
     let session = crate::memory::own_session(&key_owner, &project, &agent, args["conversation"].as_str());
-    let saved = crate::memory::save_notes(&state, &project, &session, &agent, &ctx.device_fp, save).await.map_err(err_500)?;
+    // An invited person's computer does not take the name of somebody else's.
+    let computer = match args["computer"].as_str().filter(|c| !c.trim().is_empty()) {
+        Some(computer) => guest::computer_of(&state, &headers, &ctx, &skein_core::skills::slugify(computer))?,
+        None => String::new(),
+    };
+    let saved =
+        crate::memory::save_notes(&state, &project, &session, &agent, &computer, &ctx.device_fp, save).await.map_err(err_500)?;
     Ok(Json(saved))
 }
 
@@ -2907,7 +3028,8 @@ async fn list_memory_summaries(
     let summaries = state
         .summaries(&project, q.limit.unwrap_or(20))
         .map_err(err_500)?;
-    Ok(Json(json!({ "summaries": summaries })))
+    let from = state.db.session_origins(&project).map_err(err_500)?;
+    Ok(Json(crate::memory::say_from(json!({ "summaries": summaries }), &from)))
 }
 
 const IMPORT_MAX_BYTES: usize = 4 * 1024 * 1024 * 1024;

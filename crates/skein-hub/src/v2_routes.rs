@@ -717,6 +717,10 @@ pub(crate) fn build_project_roster_for_owner(
 
     // 4. Historical sessions (everyone who ever worked in this project!)
     for s in &session_rows {
+        // An app that saved notes is no agent on a computer. The list has it from its connection.
+        if s.content_session_id.starts_with(skein_core::types::SAVED_SESSION) {
+            continue;
+        }
         let rt = canonical_runtime(&s.agent_runtime);
         let comp = if !s.computer.trim().is_empty() {
             slugify(&s.computer)

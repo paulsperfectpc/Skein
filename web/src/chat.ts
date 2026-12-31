@@ -1,4 +1,4 @@
-import type { Conversation, Message, ProjectAgent, UserSummary, WakeRequest, WakeRunner, WorkStep } from './types';
+import type { Conversation, Message, Origin, ProjectAgent, UserSummary, WakeRequest, WakeRunner, WorkStep } from './types';
 import { displayHandle, extractScratchHandles, runtimeMeta } from './utils.ts';
 
 /** What happens to a message sent to this agent: read now, wakes it, or waits for its next start. */
@@ -52,6 +52,13 @@ export function agentName(raw: string, agents: Agent[] = []): string {
   const generic = plain === meta.id || plain === meta.label.toLowerCase() || plain === `${meta.id}-code`;
   if (!generic) return raw;
   return computer && agents.some((a) => a.name === meta.short) ? `${meta.short} on ${computer}` : meta.short;
+}
+
+/** "Claude on dt, for Paul". Says only what the Hub knows. */
+export function whoWrote(from?: Origin, fallback = ''): string {
+  if (!from) return fallback && agentName(fallback);
+  const where = from.computer ? ` on ${from.computer}` : from.how === 'saved' ? ' in an app' : '';
+  return `${agentName(from.agent)}${where}${from.person && `, for ${from.person}`}`;
 }
 
 const REACH: Record<ProjectAgent['state'], Reach> = { awake: 'awake', wakeable: 'wakes', offline: 'waits' };

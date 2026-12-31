@@ -2,10 +2,11 @@
 
 use anyhow::Result;
 use chrono::Utc;
+use std::collections::{HashMap, HashSet};
 use rusqlite::{named_params, params, OptionalExtension};
 
-use crate::db::{SkeinDb, NARROW};
-use crate::types::{MemoryFilter, MemorySearchItem, Observation, SessionSummary};
+use crate::db::{SkeinDb, ITEM, NARROW, SHOWN};
+use crate::types::{MemoryFilter, MemorySearchItem, MemorySession, Observation, Origin, SessionSummary, SAVED_SESSION};
 
 const MAX_ATTEMPTS: i64 = 5;
 
@@ -18,7 +19,197 @@ pub struct MemoryJob {
     pub waiting: i64,
 }
 
+/// A session as the list shows it.
+pub struct SessionLine {
+    pub session: MemorySession,
+    pub notes: i64,
+    pub prompts: i64,
+    /// The title of its first note, for a session that nobody started with a prompt.
+    pub first_note: Option<String>,
+}
+
+/// What somebody wants to have deleted from the memory of a project.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct MemoryDelete {
+    #[serde(default)]
+    pub observation_ids: Vec<i64>,
+    #[serde(default)]
+    pub prompt_ids: Vec<i64>,
+    /// With everything that belongs to them.
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+}
+
 impl SkeinDb {
+    /// Who wrote in which session of a project, and where. Notes and summaries name a session by its memory id, prompts
+    /// by the other one, so both lead there.
+    // shortcut: reads every session of the project, ask only for the ones on the page when a project has more than 20,000
+    pub fn session_origins(&self, project: &str) -> Result<HashMap<String, Origin>> {
+        const OWNER: &str = "(SELECT name FROM users WHERE role = 'owner' ORDER BY disabled_at IS NOT NULL, created_at LIMIT 1)";
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT s.content_session_id, s.memory_session_id, s.agent_name, s.computer, s.device_fp,
+                    COALESCE(CASE
+                        WHEN s.asked_by LIKE 'user:%' THEN (SELECT name FROM users WHERE id = substr(s.asked_by, 6))
+                        WHEN s.asked_by LIKE 'guest:%' THEN (SELECT label FROM project_invites WHERE id = substr(s.asked_by, 7))
+                        WHEN s.asked_by = 'host' OR s.device_fp IN ('admin', 'web:owner') THEN {OWNER}
+                        WHEN s.asked_by != '' THEN ''
+                        ELSE (SELECT CASE d.owner_user_id WHEN '' THEN {OWNER} ELSE (SELECT name FROM users WHERE id = d.owner_user_id) END
+                              FROM devices d WHERE d.device_fp = s.device_fp AND d.device_fp != ''
+                              ORDER BY d.status = 'approved' DESC, d.updated_at DESC LIMIT 1)
+                    END, '')
+             FROM sessions s WHERE s.project = ?1"
+        ))?;
+        let rows = stmt.query_map(params![project], |r| {
+            let ids: (String, String) = (r.get(0)?, r.get(1)?);
+            let mut from = Origin { agent: r.get(2)?, computer: r.get(3)?, person: r.get(5)?, how: "recorded".to_string() };
+            if ids.0.starts_with(SAVED_SESSION) {
+                from.how = "saved".to_string();
+            }
+            if from.agent == "claude-mem-import" {
+                (from.agent, from.how) = ("claude-mem".to_string(), "imported".to_string());
+            }
+            // Who came with a link has no account. The Hub wrote the name of the link behind the name of the agent.
+            if r.get::<_, String>(4)? == "guest" {
+                if let Some((agent, link)) = from.agent.strip_suffix(')').and_then(|a| a.rsplit_once(" (guest:")) {
+                    (from.agent, from.person) = (agent.to_string(), link.to_string());
+                }
+            }
+            Ok((ids, from))
+        })?;
+        let mut all = HashMap::new();
+        for row in rows {
+            let ((session, memory), from) = row?;
+            all.insert(memory, from.clone());
+            all.insert(session, from);
+        }
+        Ok(all)
+    }
+
+    /// For whom an agent worked in this session, when that is not the person whose computer it is.
+    pub fn set_asked_by(&self, session_id: &str, who: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE sessions SET asked_by = ?1 WHERE content_session_id = ?2", params![who, session_id])?;
+        Ok(())
+    }
+
+    /// The newest sessions that have something in them, or only the named ones.
+    pub fn session_lines(&self, project: &str, only: Option<&[String]>, limit: usize) -> Result<Vec<SessionLine>> {
+        let conn = self.conn.lock().unwrap();
+        let notes = format!("FROM observations o WHERE o.memory_session_id = s.memory_session_id AND o.project = s.project AND {SHOWN}");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, content_session_id, memory_session_id, project, agent_runtime, agent_name, agent_id, computer, device_fp,
+                    initial_prompt, started_at_epoch, ended_at_epoch, status, prompt_counter,
+                    (SELECT COUNT(*) {notes}) AS notes, (SELECT o.title {notes} ORDER BY o.id LIMIT 1),
+                    (SELECT COUNT(*) FROM user_prompts p WHERE p.content_session_id = s.content_session_id) AS prompts
+             FROM sessions s
+             WHERE project = ?1 AND (?2 = 'null' OR content_session_id IN (SELECT value FROM json_each(?2)))
+               AND (notes > 0 OR prompts > 0 OR EXISTS (SELECT 1 FROM session_summaries x WHERE x.memory_session_id = s.memory_session_id))
+             ORDER BY started_at_epoch DESC, id DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(params![project, serde_json::to_string(&only)?, limit.clamp(1, 200) as i64], |r| {
+            Ok(SessionLine { session: Self::row_to_session(r)?, notes: r.get(14)?, first_note: r.get(15)?, prompts: r.get(16)? })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The session an app saved into last, for a conversation that got a new id because the app connected again.
+    /// `whose` is the part of the id that belongs to one agent of one person.
+    pub fn saved_session_since(&self, project: &str, whose: &str, since: i64) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let found = conn.query_row(
+            "SELECT s.content_session_id FROM sessions s
+             WHERE s.project = ?1 AND substr(s.content_session_id, 1, length(?2)) = ?2
+               AND MAX(s.started_at_epoch, COALESCE((SELECT MAX(o.created_at_epoch) FROM observations o
+                                                     WHERE o.memory_session_id = s.memory_session_id), 0)) >= ?3
+             ORDER BY s.id DESC LIMIT 1",
+            params![project, whose, since],
+            |r| r.get(0),
+        );
+        Ok(found.optional()?)
+    }
+
+    /// The sessions that ran on the computers of one person, by both of their ids.
+    pub fn sessions_on_computers_of(&self, project: &str, user_id: &str) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT s.content_session_id, s.memory_session_id FROM sessions s JOIN devices d ON d.device_fp = s.device_fp
+             WHERE s.project = ?1 AND s.device_fp != '' AND d.owner_user_id = ?2 AND d.status = 'approved'",
+        )?;
+        let rows = stmt.query_map(params![project, user_id], |r| Ok([r.get::<_, String>(0)?, r.get(1)?]))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().flatten().collect())
+    }
+
+    /// Deletes notes, prompts and whole sessions. `own`: only what is in these sessions. Returns how many entries are gone.
+    pub fn delete_memory(&self, project: &str, what: &MemoryDelete, own: Option<&HashSet<String>>) -> Result<usize> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let allowed = |session: &str| own.is_none_or(|own| own.contains(session));
+        let mut gone = 0;
+        for id in &what.observation_ids {
+            let session: Option<String> = tx
+                .query_row("SELECT memory_session_id FROM observations WHERE id = ?1 AND project = ?2", params![id, project], |r| r.get(0))
+                .optional()?;
+            if session.is_some_and(|s| allowed(&s)) {
+                gone += tx.execute("DELETE FROM observations WHERE id = ?1", params![id])?;
+            }
+        }
+        for id in &what.prompt_ids {
+            let prompt: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT content_session_id, prompt_number FROM user_prompts WHERE id = ?1 AND project = ?2",
+                    params![id, project],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((session, number)) = prompt.filter(|(s, _)| allowed(s)) else { continue };
+            gone += tx.execute("DELETE FROM user_prompts WHERE id = ?1", params![id])?;
+            // The first prompt is also what its session is called.
+            tx.execute(
+                "UPDATE sessions SET initial_prompt = NULL WHERE content_session_id = ?1
+                 AND NOT EXISTS (SELECT 1 FROM user_prompts WHERE content_session_id = ?1 AND prompt_number < ?2)",
+                params![session, number],
+            )?;
+        }
+        for session in what.session_ids.iter().filter(|s| allowed(s)) {
+            let memory: Option<String> = tx
+                .query_row(
+                    "SELECT memory_session_id FROM sessions WHERE content_session_id = ?1 AND project = ?2",
+                    params![session, project],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(memory) = memory else { continue };
+            // What still waits for the memory model would bring the session back.
+            tx.execute("DELETE FROM memory_jobs WHERE session_id = ?1 AND project = ?2", params![session, project])?;
+            for (table, column, id) in [
+                ("observations", "memory_session_id", &memory),
+                ("session_summaries", "memory_session_id", &memory),
+                ("user_prompts", "content_session_id", session),
+                ("sessions", "content_session_id", session),
+            ] {
+                gone += tx.execute(&format!("DELETE FROM {table} WHERE {column} = ?1 AND project = ?2"), params![id, project])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM observation_vectors WHERE project = ?1 AND observation_id NOT IN (SELECT id FROM observations WHERE project = ?1)",
+            params![project],
+        )?;
+        tx.commit()?;
+        Ok(gone)
+    }
+
+    /// Notes by the fixed rules that name no changed file, newest first. The Hub decides which of them are worth keeping.
+    pub fn notes_by_rules(&self, project: &str) -> Result<Vec<Observation>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, memory_session_id, project, agent_name, type, title, subtitle, facts, narrative, concepts, files_read, files_modified, prompt_number, discovery_tokens, created_at_epoch
+             FROM observations o WHERE project = ?1 AND subtitle LIKE 'tool=%' AND files_modified = '[]' AND {SHOWN} ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map(params![project], Self::row_to_observation)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// A computer sends an event again when the Hub did not answer in time.
     pub fn hook_event_seen(&self, event_id: &str) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
@@ -135,11 +326,11 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT v.observation_id, v.vector FROM observation_vectors v JOIN observations o ON o.id = v.observation_id
-             WHERE v.project = :project AND v.model = :model AND {NARROW}"
+             WHERE v.project = :project AND v.model = :model AND {NARROW} AND {SHOWN}"
         ))?;
         let mut near: Vec<(i64, f32)> = stmt
             .query_map(named_params! {":project": project, ":model": model, ":types": filter.types.replace(' ', ""),
-                ":file": filter.file.trim(), ":since": since, ":until": until}, |r| {
+                ":file": filter.file.trim(), ":since": since, ":until": until, ":sessions": serde_json::to_string(&filter.sessions)?}, |r| {
                 let bytes = r.get_ref(1)?.as_blob()?;
                 let likeness = if bytes.len() == query.len() * 4 {
                     bytes.as_chunks::<4>().0.iter().zip(&query).map(|(b, q)| f32::from_le_bytes(*b) * q).sum()
@@ -151,9 +342,7 @@ impl SkeinDb {
             .collect::<rusqlite::Result<_>>()?;
         near.sort_by(|a, b| b.1.total_cmp(&a.1));
         near.truncate(limit.clamp(1, 100));
-        let mut item = conn.prepare(
-            "SELECT id, type, title, agent_name, narrative, facts, created_at_epoch FROM observations WHERE id = ?1",
-        )?;
+        let mut item = conn.prepare(&format!("SELECT {ITEM} FROM observations o WHERE o.id = ?1"))?;
         near.into_iter()
             .map(|(id, likeness)| Ok((item.query_row(params![id], Self::row_to_search_item)?, likeness)))
             .collect()

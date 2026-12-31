@@ -1064,3 +1064,97 @@ async fn an_older_worker_starts_nothing_for_other_people() {
     ask("Robin", "after the update", "claude@studio").await;
     assert!(check_in("3.0.2").await.contains(&"after the update".to_string()));
 }
+
+/// Each entry of the memory says which agent wrote it, on which computer and for whom, and everyone deletes only what is theirs.
+#[tokio::test]
+async fn the_memory_says_who_wrote_it_and_people_delete_only_their_own() {
+    let w = world("who_wrote", 1).await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let app = w.robin.call("POST", "/api/v1/computers/code", json!({"project": "garden", "key": true})).await.1;
+    let app = w.caller("X-Skein-Key", app["api_key"].as_str().unwrap());
+    let memory = |path: &str| format!("/api/v1/projects/garden/memory/{path}");
+    let work = async |who: &Caller, session: &str, computer: &str, asked_by: &str| {
+        for (event, tool, input) in [("user_prompt_submit", "", json!({})), ("post_tool_use", "Edit", json!({"file_path": "a.rs"}))] {
+            let changed = if tool.is_empty() { json!([]) } else { json!([format!("{session}.rs")]) };
+            let step = json!({"session_id": session, "agent_id": format!("claude@{computer}"), "agent_name": "Claude", "agent_runtime": "claude-code",
+                "computer": computer, "asked_by": asked_by, "prompt_text": format!("Work on {session}"), "tool_name": tool, "tool_input": input, "files_modified": changed});
+            let (status, done) = who.call("POST", &memory(&format!("hooks/{event}")), step).await;
+            assert!(status.is_success(), "{done}");
+        }
+    };
+    let robin = format!("user:{}", w.robin_id);
+    work(&studio, "owners", "studio", "host").await;
+    work(&studio, "for-robin", "studio", &robin).await; // Robin woke the agent on the owner's computer.
+    work(&laptop, "robins", "laptop", &robin).await;
+    let note = |title: &str| json!({"agent": "Codex", "computer": "studio", "notes": [{"type": "decision", "title": title, "text": "text"}]});
+    assert!(app.call("POST", &memory("notes"), json!({"agent": "Codex", "notes": note("Saved by an app")["notes"]})).await.0.is_success());
+
+    let sessions = async |who: &Caller, query: &str| {
+        let found = who.get(&memory(&format!("sessions?{query}"))).await.1;
+        let line = |s: &Value| {
+            let from = |k: &str| s["from"][k].as_str().unwrap().to_string();
+            (s["title"].as_str().unwrap().to_string(), [from("agent"), from("computer"), from("person"), from("how")].join("|"), s["may_delete"] == true)
+        };
+        let mut lines: Vec<_> = found["sessions"].as_array().unwrap().iter().map(line).collect();
+        lines.sort();
+        (lines, found["choices"].clone())
+    };
+    let line = |title: &str, from: &str, may: bool| (title.to_string(), from.to_string(), may);
+    let (seen, choices) = sessions(&w.owner, "").await;
+    assert_eq!(seen, [
+        line("Saved by an app", "Codex||Robin|saved", true),
+        line("Work on for-robin", "Claude|studio|Robin|recorded", true),
+        line("Work on owners", "Claude|studio|Alex|recorded", true),
+        line("Work on robins", "Claude|laptop|Robin|recorded", true),
+    ]);
+    assert_eq!(choices, json!({"agents": ["Claude", "Codex"], "computers": ["laptop", "studio"], "people": ["Alex", "Robin"]}));
+    let may: Vec<_> = sessions(&w.robin, "").await.0.into_iter().filter(|l| l.2).map(|l| l.0).collect();
+    assert_eq!(may, ["Saved by an app", "Work on robins"], "not what an agent on the owner's computer wrote");
+    assert_eq!(sessions(&w.owner, "person=Robin&computer=studio").await.0.len(), 1);
+
+    // The search, one session, and what a new session starts with say the same.
+    let found = w.owner.get(&memory("search?agent=Claude&computer=laptop")).await.1;
+    assert_eq!((found["results"].as_array().unwrap().len(), &found["results"][0]["from"]["person"]), (1, &json!("Robin")), "{found}");
+    let one = w.owner.get(&memory("session?id=robins")).await.1;
+    assert_eq!((&one["prompts"][0]["prompt_text"], &one["notes"][0]["title"]), (&json!("Work on robins"), &json!("Changed robins.rs")), "{one}");
+    let start = json!({"session_id": "next", "agent_id": "claude@studio", "agent_name": "Claude", "agent_runtime": "claude-code", "computer": "studio", "asked_by": "host"});
+    let context = studio.call("POST", &memory("hooks/session_start"), start).await.1["context"].as_str().unwrap().to_string();
+    for part in ["Changed owners.rs (Claude on studio, for Alex,", "(Claude on laptop, for Robin,", "(Codex in an app, for Robin,"] {
+        assert!(context.contains(part), "{part} is missing in {context}");
+    }
+
+    // Robin names everything, and only their own goes. No key of a computer or an app deletes.
+    let every = json!({"session_ids": ["owners", "for-robin", "robins"], "observation_ids": [1, 2, 3, 4], "prompt_ids": [1, 2, 3]});
+    for (name, who) in [("the owner's computer", &studio), ("a friend's computer", &laptop), ("an app", &app)] {
+        assert_eq!(who.call("POST", &memory("delete"), every.clone()).await.0, StatusCode::FORBIDDEN, "{name}");
+    }
+    let (status, gone) = w.robin.call("POST", &memory("delete"), every).await;
+    assert_eq!((status, &gone["deleted"]), (StatusCode::OK, &json!(4)), "two notes, one prompt and the session: {gone}");
+    let left: Vec<_> = sessions(&w.owner, "").await.0.into_iter().map(|l| l.0).collect();
+    assert_eq!(left, ["Work on for-robin", "Work on owners"]);
+    let found = w.owner.get(&memory("search?q=robins")).await.1.to_string();
+    assert!(!found.contains("robins.rs") && !found.contains("Saved by an app"), "the search does not find it either: {found}");
+
+    // The first prompt is also the name of its session.
+    let prompt = w.owner.get(&memory("session?id=owners")).await.1["prompts"][0]["id"].clone();
+    assert_eq!(w.owner.call("POST", &memory("delete"), json!({"prompt_ids": [prompt]})).await.1["deleted"], 1);
+    let after = w.owner.get(&memory("session?id=owners")).await.1;
+    assert!(!after.to_string().contains("Work on owners") && after["session"]["title"] == "Changed owners.rs", "{after}");
+
+    // Clutter from before: only what would not be written today.
+    let db = &w.hub.state.db;
+    for (title, subtitle, facts) in [
+        ("Used mcp__chrome__select_browser", Some("tool=mcp__chrome__select_browser"), vec![]),
+        ("mcp__skein-garden__board_wait: x", Some("tool=mcp__skein-garden__board_wait"), vec!["Command: x".to_string()]),
+        ("Bash: npm test", Some("tool=Bash"), vec!["Command: npm test".to_string()]),
+        ("Failed: WebFetch: x", Some("tool=WebFetch"), vec![]),
+        ("Written by a model", Some("Something"), vec![]),
+    ] {
+        db.insert_observation("owners", "garden", "Claude", "discovery", title, subtitle, &facts, "", &[], &[], &[], None, 0).unwrap();
+    }
+    let clutter = w.owner.get(&memory("clutter")).await.1;
+    let titles: Vec<_> = clutter["notes"].as_array().unwrap().iter().map(|n| n["title"].as_str().unwrap()).collect();
+    assert_eq!(titles, ["mcp__skein-garden__board_wait: x", "Used mcp__chrome__select_browser"], "{clutter}");
+    assert_eq!(w.robin.get(&memory("clutter")).await.1["total"], 0, "nothing of somebody else's");
+}
