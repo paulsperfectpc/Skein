@@ -85,6 +85,12 @@ export function ComputersPanel({
                 {c.connect_again && (
                   <small>Connect this computer again. Until then its agents are not started by messages.</small>
                 )}
+                {c.old_version && (
+                  <small>
+                    Skein {c.old_version} is too old here. Update it on this computer. Until then it starts no agents
+                    for other people.
+                  </small>
+                )}
                 {c.projects.map((p) => (
                   <small key={p.slug}>
                     {p.slug}: agents {p.can_edit ? 'can change files' : 'only read files'}

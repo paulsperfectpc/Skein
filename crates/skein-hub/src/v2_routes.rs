@@ -1436,7 +1436,10 @@ pub(crate) fn accept_heartbeat(
         .retain(|p| !state.db.is_project_deleted(p).unwrap_or(false));
     req.projects_meta
         .retain(|p| !state.db.is_project_deleted(&p.slug).unwrap_or(false));
-    let runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
+    let mut runner = state.db.upsert_wake_runner(&req).map_err(err_500)?;
+    let said = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(|name| name.strip_prefix("skein/"));
+    runner.version = said.unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c)).take(20).collect();
+    state.db.note_worker_version(&runner.runner_id, &runner.version).map_err(err_500)?;
     if !req.projects_meta.is_empty() {
         let _ = state.db.update_runner_projects_meta(&runner.runner_id, &req.projects_meta);
     }
@@ -1454,22 +1457,38 @@ pub(crate) fn accept_heartbeat(
     let mut wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
     wakes.retain(|w| !state.db.is_project_deleted(&w.project).unwrap_or(false));
     wakes.retain(|w| {
-        let allowed = guest::may_still_wake(state, w);
-        if !allowed {
-            let refused = UpdateWakeStatusRequest {
-                status: "failed".into(),
-                result_note: format!("{} may no longer start agents here", w.requested_by),
-                ..Default::default()
-            };
-            let _ = state.db.update_wake_status(&w.project, &w.id, &refused);
-            state.emit_event("wake_updated", &w.project, json!({}));
-        }
-        allowed
+        let why = if !guest::may_still_wake(state, w) {
+            format!("{} may no longer start agents here", w.requested_by)
+        } else if too_old_for(state, &runner, &w.owner_key) {
+            update_first(&runner)
+        } else {
+            return true;
+        };
+        end_unstarted(state, w, why);
+        false
     });
     let commands = state.db.drain_runner_commands(&runner.runner_id).unwrap_or_default();
     let wakes = wakes.into_iter().filter_map(|w| sign_wake_frame(&key, &wake_for(state, w, &runner), &runner.runner_id, now).ok()).collect();
     let commands = commands.iter().filter_map(|c| sign_runner_command(&key, c, &runner.runner_id, now).ok()).collect();
     Ok((runner, wakes, commands))
+}
+
+/// A worker before 3.0.2 starts an agent with the rights of its own person, whoever asked. So it only gets what that
+/// person asked for.
+fn too_old_for(state: &HubState, runner: &WakeRunner, asked_by: &str) -> bool {
+    !runner.knows_who_asked()
+        && !state.db.member_of_computer(&runner.device_fp).is_ok_and(|own| own.as_deref().unwrap_or("host") == asked_by)
+}
+
+fn update_first(runner: &WakeRunner) -> String {
+    format!("Skein on the computer `{}` is too old to start agents for other people. Update it there.", runner.computer())
+}
+
+/// Ends a wake that is not handed to a computer. The chat shows the reason.
+fn end_unstarted(state: &HubState, wake: &WakeRequest, why: String) {
+    let refused = UpdateWakeStatusRequest { status: "failed".into(), runner_id: wake.runner_id.clone(), result_note: why, ..Default::default() };
+    let _ = state.db.update_wake_status(&wake.project, &wake.id, &refused);
+    state.emit_event("wake_updated", &wake.project, json!({}));
 }
 
 /// The wake as its computer gets it. To a member's computer goes only what that person may see as well.
@@ -2000,7 +2019,13 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         &handoff_context,
     )?;
 
-    if let Some(runner) = runner_opt {
+    let too_old = runner_opt.filter(|r| too_old_for(state, r, owner));
+    if let Some(old) = too_old.filter(|r| r.version != "?") {
+        end_unstarted(state, &wake, update_first(old));
+        return Ok(state.db.get_wake_request(project, &wake.id)?.unwrap_or(wake));
+    }
+    // One that has not said its version since this Hub started to ask gets it with its next check-in, or never.
+    if let Some(runner) = runner_opt.filter(|_| too_old.is_none()) {
         match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
             Ok(Some(wake_key)) => {
                 let now = chrono::Utc::now().timestamp();

@@ -152,6 +152,8 @@ export interface Computer {
   agent_in?: string;
   /** From before version 3: its agents are not started until it is connected again. */
   connect_again?: boolean;
+  /** Set when its Skein is too old to start agents for other people. */
+  old_version?: string;
 }
 
 export interface DeviceSignIn {

@@ -1411,9 +1411,25 @@ pub struct WakeRunner {
     pub wake_key_enrolled: bool,
     pub last_heartbeat: String,
     pub created_at: String,
+    /// What its worker called itself at the last check-in, such as `3.0.2`. Empty: it said nothing. `?`: it has not
+    /// checked in since this Hub notes it. Only for the Hub and the owner's list of computers.
+    #[serde(skip)]
+    pub version: String,
+}
+
+/// Whether a worker of this version holds an agent to the rights of whoever asked. Every worker that can start agents
+/// says its version, so one that says nothing is behind a proxy that takes it out, and is not held back.
+pub(crate) fn knows_who_asked(version: &str) -> bool {
+    let mut parts = version.split(['.', '-', '+']).map(|n| n.parse::<u32>().unwrap_or(0));
+    version.is_empty() || (parts.next(), parts.next(), parts.next()) >= (Some(3), Some(0), Some(2))
 }
 
 impl WakeRunner {
+    /// A worker before 3.0.2 gives an agent the rights of its own person, whoever asked.
+    pub fn knows_who_asked(&self) -> bool {
+        knows_who_asked(&self.version)
+    }
+
     /// The one place that decides whether a message can start an agent there. A worker from
     /// version 2 checks in as well, but without its key nothing that is sent to it ever starts.
     pub fn can_wake(&self) -> bool {
@@ -2065,6 +2081,9 @@ pub struct ComputerInfo {
     /// Connected before version 3: without a wake key its agents are never started.
     #[serde(default)]
     pub connect_again: bool,
+    /// The version of a worker before 3.0.2: it starts nothing for other people until it is updated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

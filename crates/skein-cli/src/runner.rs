@@ -393,10 +393,12 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
     );
     let client = skein_core::config::ClientConfig::load_or_default();
     if !off && client.belongs_to().is_none() {
-        println!("This Hub does not know yet that this computer is yours. Get a new code under Settings, Computers and run `skein login` once more.");
+        println!("{NOT_KNOWN_AS_YOURS}");
     }
     Ok(())
 }
+
+const NOT_KNOWN_AS_YOURS: &str = "This computer does not know yet that it is yours, so agents only read here, also when you ask. Get a new code in the Hub under Settings, Computers and run `skein login` once more.";
 
 fn normalize_agent_family(raw: &str) -> String {
     let c = canonical_runtime(raw);
@@ -1360,7 +1362,7 @@ fn spellings(folder: &Path) -> Vec<String> {
 }
 
 /// Keys of the worker that no agent needs.
-const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
+pub(crate) const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
 
 fn claude_read_only_env(can_edit: bool) -> Vec<(&'static str, &'static str)> {
     if can_edit {
@@ -3080,6 +3082,9 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    if client.cfg.belongs_to().is_none() {
+        println!("[runner] {NOT_KNOWN_AS_YOURS}");
+    }
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
     let rt = RunnerRuntime::new(cfg.clone(), path.clone(), hub_dir, client.clone());

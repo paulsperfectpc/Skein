@@ -1348,7 +1348,8 @@ impl SkeinDb {
                     COALESCE(r.projects_meta_json, '[]'),
                     COALESCE(r.projects_json, '[]'),
                     d.device_fp, d.projects,
-                    r.runner_id IS NOT NULL AND COALESCE(r.wake_key_enc, '') = ''
+                    r.runner_id IS NOT NULL AND COALESCE(r.wake_key_enc, '') = '',
+                    COALESCE(r.version, '?')
              FROM devices d
              LEFT JOIN wake_runners r ON r.device_fp = d.device_fp AND d.device_fp != ''
              LEFT JOIN users u ON u.id = d.owner_user_id
@@ -1394,6 +1395,7 @@ impl SkeinDb {
                     .then_some(r.get::<_, String>(10)?)
                     .and_then(|slugs| serde_json::from_str::<Vec<String>>(&slugs).ok()?.pop()),
                 connect_again: r.get(11)?,
+                old_version: Some(r.get::<_, String>(12)?).filter(|v| v != "?" && !crate::types::knows_who_asked(v)),
             })
         })?;
         let mut out = Vec::new();

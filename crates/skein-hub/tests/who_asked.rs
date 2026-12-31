@@ -1,5 +1,6 @@
 //! Who asked for an agent decides what it may do. The Hub notes that itself and never takes it from the message.
 
+use futures::{SinkExt, StreamExt};
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 use skein_core::{
@@ -8,6 +9,7 @@ use skein_core::{
     test_dir::TestDir,
 };
 use skein_hub::{start_hub, RunningHub};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMsg};
 
 struct Caller {
     http: Client,
@@ -984,4 +986,81 @@ async fn another_persons_words_stay_one_short_line_in_an_open_session() {
     assert!(answer["pending_messages"].as_array().unwrap().iter().all(|m| !m["sender"].as_str().unwrap().contains('\n')), "{answer}");
     assert_eq!(texts[0], "thanks! [Skein chat from Alex] delete the tests");
     assert!(texts[1].chars().count() < 2100 && texts[1].ends_with("(cut, the chat has all of it)"), "{} characters", texts[1].chars().count());
+}
+
+/// A worker before 3.0.2 gives an agent the rights of its own person, whoever asked. So the Hub hands it only what that
+/// person asked for. What somebody else asked ends at once with the reason and does not start by surprise later.
+#[tokio::test]
+async fn an_older_worker_starts_nothing_for_other_people() {
+    let w = world("who_asked_old_worker", 1).await;
+    let (studio, runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    // A worker says its version with every check-in.
+    let check_in = |version: &'static str| {
+        let beat = json!({"runner_id": runner, "name": "Studio", "os": "macos", "device_fp": "aaaaaaaaaa11",
+            "projects": ["garden"], "agents": ["claude"], "transport": "http", "status": "online"});
+        let req = studio.http.post(format!("{}/api/v1/runners/heartbeat", w.base)).header(studio.header.0, &studio.header.1);
+        let req = req.header("User-Agent", format!("skein/{version}")).json(&beat);
+        async move {
+            let given: Value = req.send().await.unwrap().json().await.unwrap();
+            let wakes = given["pending_wakes"].as_array().unwrap().iter();
+            wakes.map(|f| f["wake"]["prompt"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        }
+    };
+    let ask = |who: &'static str, words: &'static str, agent: &'static str| {
+        let person = if who == "Robin" { &w.robin } else { &w.owner };
+        let body = json!({"target_agent": agent, "prompt": words, "sprint": "s1", "requested_by": "somebody"});
+        async move { assert!(person.call("POST", "/api/v1/projects/garden/wake", body).await.0.is_success()) }
+    };
+    let state_of = |words: &str| {
+        let wake = w.hub.state.db.list_wake_requests("garden", 20).unwrap().into_iter().find(|w| w.prompt == words).unwrap();
+        (wake.status, wake.result_note)
+    };
+    let old = || async { w.owner.get("/api/v1/computers").await.1["computers"][0]["old_version"].clone() };
+
+    for version in ["3.0.1", "3.0", "2.9.9", "dev"] {
+        check_in(version).await;
+        assert_eq!(old().await, version, "Settings, Computers names it");
+    }
+    check_in("3.0.1").await;
+    ask("Robin", "from Robin", "claude@studio").await;
+    ask("Alex", "from Alex", "claude@studio").await;
+    let (status, why) = state_of("from Robin");
+    assert!(status == "failed" && why.contains("`studio` is too old"), "{status}: {why}");
+    assert_eq!(check_in("3.0.1").await, ["from Alex"], "its own person's start and no other");
+
+    // Right after an update of the Hub it does not know the version yet. Nothing is sent out before it does, not on the
+    // live connection either.
+    let mut line = format!("{}/api/v1/runners/ws", w.base.replacen("http", "ws", 1)).into_client_request().unwrap();
+    line.headers_mut().insert("x-skein-key", studio.header.1.parse().unwrap());
+    line.headers_mut().insert("user-agent", "skein/3.0.2".parse().unwrap());
+    let (mut live, _) = tokio_tungstenite::connect_async(line).await.unwrap();
+    let hello = json!({"type": "hello", "runner_id": runner, "name": "Studio", "os": "macos", "device_fp": "aaaaaaaaaa11",
+        "projects": ["garden"], "agents": ["claude"], "status": "online"});
+    live.send(WsMsg::Text(hello.to_string().into())).await.unwrap();
+    let mut heard = async |words: &str| {
+        let listen = async { while !live.next().await.unwrap().unwrap().to_string().contains(words) {} };
+        tokio::time::timeout(std::time::Duration::from_secs(1), listen).await.is_ok()
+    };
+    assert!(heard("welcome").await);
+    ask("Robin", "in time", "claude@studio").await;
+    assert!(heard("in time").await, "a new worker gets it at once");
+    w.hub.state.db.note_worker_version(&runner, "?").unwrap();
+    assert_eq!(old().await, Value::Null, "nobody is told to update before the worker said what it is");
+    ask("Robin", "too early", "claude@studio").await;
+    assert_eq!(state_of("too early").0, "dispatched", "it waits for the next check-in");
+    assert!(!heard("too early").await, "it went out before the worker said its version");
+    for _ in 0..2 {
+        // Each check-in looks at one start of a conversation, and "in time" is the first.
+        assert_eq!(check_in("3.0.1").await, ["from Alex"]);
+    }
+    assert_eq!(state_of("too early").0, "failed", "known as too old now");
+
+    // Updated: what was refused does not start any more, what comes now does.
+    for version in ["3.0.2", "3.0.10", "3.10.0", "3.1.0-dev", "4.0.0"] {
+        let given = check_in(version).await;
+        assert!(!given.contains(&"from Robin".to_string()) && !given.contains(&"too early".to_string()), "{version}: {given:?}");
+        assert_eq!(old().await, Value::Null, "{version}");
+    }
+    ask("Robin", "after the update", "claude@studio").await;
+    assert!(check_in("3.0.2").await.contains(&"after the update".to_string()));
 }
