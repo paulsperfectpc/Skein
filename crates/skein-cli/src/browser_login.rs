@@ -45,8 +45,36 @@ pub async fn sign_in(hub: Option<&str>) -> Result<(String, String)> {
     let Answer::Code { hub: from, code } = answer else {
         bail!("you pressed \"Do not connect\" in the browser. Nothing was changed");
     };
-    let hub = hub.or(from).context("the browser did not say which Hub you picked. Run: skein login <address>")?;
+    let hub = match (hub, from) {
+        (Some(typed), _) => typed,
+        (None, Some(from)) => {
+            use std::io::IsTerminal;
+            let terminal = std::io::stdin().is_terminal();
+            confirm(&from, &name, terminal, || {
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                line
+            })?;
+            from
+        }
+        (None, None) => bail!("the browser did not say which Hub you picked. Run: skein login <address>"),
+    };
     Ok((hub, code))
+}
+
+/// Nobody typed this address: it came back from the browser. The secret that guards the answer is in the address that
+/// the browser was opened with, and on a computer with several accounts another one can read that for a moment and
+/// answer first, with a Hub of its own. So the person says yes to the address before the code is used.
+fn confirm(hub: &str, name: &str, terminal: bool, read_line: impl FnOnce() -> String) -> Result<()> {
+    if !terminal {
+        bail!("the browser picked {hub}. Nobody is here to say that this is your Hub, so nothing was changed. Run: skein login {hub}");
+    }
+    eprint!("Connecting to {hub} as {name}. Is that your Hub? [y/N] ");
+    let said = read_line().trim().to_ascii_lowercase();
+    if said != "y" && said != "yes" {
+        bail!("nothing was changed. If {hub} is your Hub after all, run: skein login {hub}");
+    }
+    Ok(())
 }
 
 /// People type `skein.example.com`. Only at home a Hub has no certificate.
@@ -205,6 +233,21 @@ mod tests {
             assert_eq!(read(wrong), None, "{wrong}");
         }
         assert_eq!(read_answer("POST /?code=K7QP-2M9X&state=secret HTTP/1.1\r\n\r\n", "secret"), None);
+    }
+
+    #[test]
+    fn an_address_that_nobody_typed_needs_a_yes() {
+        let hub = "https://fox.skein.cloud";
+        for yes in ["y\n", " Yes \n", "YES"] {
+            assert!(confirm(hub, "Studio", true, || yes.to_string()).is_ok(), "{yes:?}");
+        }
+        for no in ["", "\n", "n\n", "maybe\n", "yess\n"] {
+            let said = confirm(hub, "Studio", true, || no.to_string()).unwrap_err().to_string();
+            assert!(said.contains("nothing was changed") && said.contains("skein login https://fox.skein.cloud"), "{no:?}: {said}");
+        }
+        // A script, or a program that started this one: nobody can answer, so nobody is asked.
+        let said = confirm(hub, "Studio", false, || panic!("asked without a terminal")).unwrap_err().to_string();
+        assert!(said.contains("skein login https://fox.skein.cloud"), "{said}");
     }
 
     #[test]
