@@ -25,6 +25,11 @@ pub async fn run_hook(
                 .map(|r| r.to_ascii_lowercase().contains("antigravity"))
                 .unwrap_or(false)
         });
+    if crate::check::is_check_mode() {
+        let _ = ClientConfig::load_from(&hub_home_dir());
+        println!("{}", crate::check::CHECK_OK_LINE);
+        return Ok(());
+    }
     // This tool only writes a memory note. Reporting that would make the next note.
     if std::env::var_os(crate::memory_run::NOTE_ONLY).is_some() {
         if is_antigravity {

@@ -905,6 +905,12 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
             yes: opts.yes,
             ..InstallOptions::default()
         })?;
+
+        println!();
+        match crate::check::run_check_current().await {
+            Ok(report) => crate::check::print_report(&report),
+            Err(e) => eprintln!("Could not check connected AI tools: {e:#}"),
+        }
     }
 
     let final_count = runner::load_runner_config(&rcfg_path)

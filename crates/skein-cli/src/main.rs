@@ -1,4 +1,5 @@
 mod browser_login;
+mod check;
 mod client;
 mod discover;
 mod git_sync;
@@ -181,6 +182,12 @@ enum Commands {
         /// Optional `X-Skein-Key` header value when using `--url`
         #[arg(long)]
         key: Option<String>,
+    },
+    /// Verify every connected AI tool's hooks and MCP tools without leaving a trace on the Hub
+    Check {
+        /// Output structured JSON instead of one line per tool
+        #[arg(long)]
+        json: bool,
     },
     /// Self-negotiating onboarding sanity check against Skein Hub (`POST /api/v1/handshake`)
     Doctor {
@@ -1091,6 +1098,12 @@ async fn async_main() -> Result<()> {
                 url,
                 key,
             })?;
+        }
+        Commands::Check { json } => {
+            let ok = check::run_check_cli(json).await?;
+            if !ok {
+                std::process::exit(1);
+            }
         }
         Commands::Doctor {
             project,

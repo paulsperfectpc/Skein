@@ -28,6 +28,11 @@ fn metrics_cache_path() -> PathBuf {
 /// Fast (<5ms cached / 250ms live) Claude Code `statusLine` command (`skein statusline`).
 /// Reads Claude Code's JSON stdin payload and appends Skein's live token-savings & BYOM counters.
 pub async fn run_statusline(client: &SkeinClient) -> Result<()> {
+    if crate::check::is_check_mode() {
+        let _ = &client.cfg;
+        println!("{}", crate::check::CHECK_OK_LINE);
+        return Ok(());
+    }
     let mut stdin_buf = String::new();
     {
         use crossterm::tty::IsTty;
