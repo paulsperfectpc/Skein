@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use skein_core::config::SkeinConfig;
 use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn skein_cmd(home: &std::path::Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_skein"));
@@ -226,11 +226,75 @@ async fn setup_find_add_respects_privacy_read_only_and_safe_rerun() {
         toml::from_str(&std::fs::read_to_string(skein_home.join("runner.toml")).unwrap()).unwrap();
     assert_eq!(rcfg3["runner"]["projects"]["private-unticked"]["can_edit"].as_bool(), Some(false));
 
-    // 6. Woken agent MUST be refused for setup, runner find, and runner add!
+    // 6. `skein runner init` in the folder of a new project is enough, also on the Hub. The home folder is no project.
+    let shop = workspace.join("shop");
+    std::fs::create_dir_all(&shop).unwrap();
+    let init = skein_cmd(&skein_home).args(["runner", "init"]).current_dir(&shop).output().unwrap();
+    assert!(init.status.success(), "{}", String::from_utf8_lossy(&init.stderr));
+    let slugs = async || -> Vec<String> {
+        let all: Value =
+            http.get(format!("{base}/api/v1/projects")).header("X-Skein-Key", &admin_key).send().await.unwrap().json().await.unwrap();
+        all["projects"].as_array().unwrap().iter().map(|p| p["slug"].as_str().unwrap().to_string()).collect()
+    };
+    assert!(slugs().await.contains(&"shop".to_string()), "{}", String::from_utf8_lossy(&init.stderr));
+    let init_home = skein_cmd(&skein_home).args(["runner", "init"]).current_dir(&skein_home).output().unwrap();
+    assert!(!init_home.status.success());
+
+    // 7. New project folders open by themselves, but not what was there and left out.
+    let config = skein_home.join("runner.toml");
+    let read = || toml::from_str::<toml::Value>(&std::fs::read_to_string(&config).unwrap()).unwrap()["runner"].clone();
+    let left_out = workspace.join("left-out");
+    std::fs::create_dir_all(left_out.join(".git")).unwrap();
+    let root = workspace.display().to_string();
+    let auto = skein_cmd(&skein_home).args(["runner", "auto-add", &root]).output().unwrap();
+    assert!(auto.status.success(), "{}", String::from_utf8_lossy(&auto.stderr));
+    std::fs::create_dir_all(workspace.join("New Idea/.git")).unwrap();
+    std::fs::create_dir_all(workspace.join("other/garden/.git")).unwrap();
+    let garden = read()["projects"]["garden"].clone();
+    let mut worker = skein_cmd(&skein_home).args(["runner", "start"]).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    for _ in 0..100 {
+        if read()["projects"].get("other-garden").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // The Hub hears about a new folder with the next check-in, without a restart.
+    let mut heard = false;
+    for _ in 0..150 {
+        let agents: Value = http
+            .get(format!("{base}/api/v1/projects/new-idea/agents"))
+            .header("X-Skein-Key", &admin_key)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        heard = agents["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["state"] == "wakeable"));
+        if heard {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+    let now = read();
+    assert_eq!(now["projects"]["new-idea"]["can_edit"].as_bool(), Some(false), "{now}");
+    assert!(now["projects"].get("left-out").is_none(), "{now}");
+    assert_eq!(now["projects"]["garden"], garden, "a folder of the same name must not take its place");
+    let on_hub = slugs().await;
+    assert!(on_hub.contains(&"new-idea".to_string()) && on_hub.contains(&"other-garden".to_string()), "{on_hub:?}");
+    assert!(!on_hub.contains(&"left-out".to_string()), "{on_hub:?}");
+    assert!(heard || now["projects"]["new-idea"]["allowed_agents"].as_array().unwrap().is_empty(), "the Hub was not told");
+    let off = skein_cmd(&skein_home).args(["runner", "auto-add", &root, "--off"]).output().unwrap();
+    assert!(off.status.success() && read().get("auto_add").is_none());
+
+    // 8. Woken agent MUST be refused for setup, runner find, and runner add!
     for args in [
         vec!["setup", "--no-worker", "--no-install"],
         vec!["runner", "find", "--json"],
         vec!["runner", "add", "--path", &p_secret.display().to_string()],
+        vec!["runner", "auto-add", &root],
     ] {
         let out_woken = skein_cmd(&skein_home)
             .env("SKEIN_RUNNER_CHILD", "1")

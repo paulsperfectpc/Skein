@@ -6,7 +6,7 @@ import { GatePage, signInError } from './Gate';
 import { InstallSkein, Secret } from './ui';
 
 /** Whether this Hub runs on a machine of its owner, which can run a model too. */
-const OWN_SERVER = true;
+export const OWN_SERVER = true;
 
 const KEY_PROVIDERS = [
   { id: 'anthropic', label: 'Anthropic (Claude)', keys: 'https://platform.claude.com/settings/keys' },
@@ -151,20 +151,30 @@ export function OwnServerModel({ onLoading, onReady }: { onLoading?: (yes: boole
   const problem = error || (started && download?.error) || '';
   return (
     <div class="stack" aria-live="polite">
-      {!now && !error && <p class="card-subtitle">Looking at this server…</p>}
-      {now && !now.model && (
+      {!now && !error && <p class="card-subtitle">Checking what this server can run…</p>}
+      {now && !loading && !done && (
         <p>
-          This server has {formatBytes(now.memory_bytes)} of memory. That is too little for a model next to Skein, so an
-          API key is the better way.
+          Checked this server: {now.machine}, {now.threads} processor threads.{' '}
+          {!now.model ? (
+            'That is too little for a model next to Skein. Nothing was downloaded. Let one of your computers write the notes, or use an API key.'
+          ) : now.in_use ? (
+            <>
+              <strong>{now.model}</strong> writes the notes here.
+            </>
+          ) : now.download_bytes ? (
+            <>
+              <strong>{now.model}</strong> should run well on it. It is a download of {formatBytes(now.download_bytes)}.
+            </>
+          ) : (
+            <>
+              <strong>{now.model}</strong> is already there.
+            </>
+          )}
         </p>
       )}
       {now?.model && !now.ollama && <InstallOllama docker={now.docker} />}
-      {now?.model && now.ollama && !loading && !done && (
+      {now?.model && now.ollama && !now.in_use && !loading && !done && (
         <>
-          <p>
-            Ollama runs on this server. <strong>{now.model}</strong>{' '}
-            {now.download_bytes ? `fits it and is a download of ${formatBytes(now.download_bytes)}.` : 'is already there.'}
-          </p>
           <button type="button" class="btn btn-primary" onClick={() => void start()}>
             {problem ? 'Try again' : now.download_bytes ? 'Download and use it' : 'Use it'}
           </button>

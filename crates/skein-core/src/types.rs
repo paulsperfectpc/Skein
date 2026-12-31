@@ -506,6 +506,9 @@ pub struct SessionSummary {
     pub created_at_epoch: i64,
 }
 
+/// Begins the last session in what a woken agent is told, so that its worker knows that it is there.
+pub const LAST_SESSION: &str = "Latest summary from the project's memory";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookEventPayload {
     pub session_id: String,
@@ -527,6 +530,9 @@ pub struct HookEventPayload {
     pub asked_by: Option<String>,
     #[serde(default)]
     pub prompt_text: Option<String>,
+    /// At the start of a session: the worker already gave it the summary of the last one, with its first message.
+    #[serde(default)]
+    pub has_last_session: bool,
     /// What the agent said at the end of its turn. The reasons for a decision are often only here.
     #[serde(default)]
     pub last_assistant_message: Option<String>,

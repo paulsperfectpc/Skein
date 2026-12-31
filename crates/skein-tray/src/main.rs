@@ -436,6 +436,8 @@ fn command(ask: &Value) -> Option<Vec<String>> {
             }
             args
         }
+        "auto_add" if on => vec!["runner".into(), "auto-add".into(), "--".into(), text("folder")],
+        "auto_add" => vec!["runner".into(), "auto-add".into(), "--off".into(), "--".into(), text("folder")],
         "at_login" => vec!["tray".into(), "--at-login".into(), if on { "true" } else { "false" }.into()],
         _ => return None,
     })

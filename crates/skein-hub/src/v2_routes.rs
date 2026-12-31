@@ -17,7 +17,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use skein_core::{
     db::DbError,
@@ -34,7 +34,7 @@ use skein_core::{
 
 use crate::access_shield::CallerInfo;
 use crate::guest::{self, api_err, guest_name, is_guest, Guest};
-use crate::mcp_http::{get_mcp_info, post_mcp};
+use crate::mcp_http::{get_mcp_info, post_mcp, OVER_HTTP, UNNAMED_APP};
 use crate::server::{authorize, err_500, HubState, MAX_CHAT_CHARS};
 
 pub fn v2_router() -> Router<Arc<HubState>> {
@@ -757,6 +757,13 @@ pub(crate) fn build_project_roster_for_owner(
             matched_runner,
         );
     }
+
+    // An app that calls over HTTP cannot say on which computer it is. The same agent on a known computer is the one to
+    // show, and one without a name is the first call of an app that gave its name later.
+    let known: HashSet<String> =
+        roster.values().filter(|a| a.computer != OVER_HTTP && !a.computer.is_empty()).map(|a| a.runtime.clone()).collect();
+    let named = roster.values().any(|a| a.computer == OVER_HTTP && a.runtime != UNNAMED_APP);
+    roster.retain(|_, a| a.computer != OVER_HTTP || !(known.contains(&a.runtime) || (named && a.runtime == UNNAMED_APP)));
 
     // 5. Any configured runtime not yet represented by a concrete machine instance
     for cfg in configured_rows {
@@ -1560,7 +1567,7 @@ fn build_conversation_handoff(state: &HubState, project: &str, people: &[&str]) 
                 }
                 if !lines.is_empty() {
                     parts.push(format!(
-                        "Latest summary from the project's memory, for your information. It can be about the work of another person:\n{}",
+                        "{LAST_SESSION}, for your information. It can be about the work of another person:\n{}",
                         lines.join("\n")
                     ));
                 }

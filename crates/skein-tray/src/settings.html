@@ -391,6 +391,18 @@ function drawPicker() {
 
   syncPickerControls();
 
+  const autoAdd = report.is_member ? null : el('label', { className: 'check', style: 'margin-top:6px' },
+    el('input', {
+      type: 'checkbox',
+      checked: report.auto_add,
+      disabled: adding,
+      onchange: (e) => {
+        report.auto_add = e.target.checked;
+        ask({ do: 'auto_add', folder: report.root, on: report.auto_add });
+      },
+    }),
+    'Open new project folders here by themselves, read only');
+
   const foot = el('div', { className: 'picker-foot' },
     openBtn,
     allBtn,
@@ -400,6 +412,7 @@ function drawPicker() {
     head,
     list,
     extraSlot,
+    ...(autoAdd ? [autoAdd] : []),
     foot,
     el('small', { style: 'margin-top:8px' }, 'Woken agents can read new folders, not change files. You can allow edits per folder above.'));
 }
@@ -504,6 +517,7 @@ function tell(msg) {
   if (msg.failed) {
     busy = '';
     redrawPicker = true;
+    if (msg.failed.do === 'auto_add' && picker) picker.report.auto_add = !msg.failed.on;
     const working = /AGENT_WORKING: (.*?)\. Wait/.exec(msg.error);
     if (working && ['use', 'power'].includes(msg.failed.do)) {
       const stop = working[1].replace('this would stop ', '').replace(/(^|, )(\w+) on/g, (_, sep, id) => `${sep}${(APPS[id] || [id])[0]} on`);

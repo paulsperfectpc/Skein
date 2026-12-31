@@ -99,6 +99,9 @@ for raw in sys.stdin:
             "turn": turn,
             "resume": resume_id,
             "has_handoff": "Skein Conversation Handoff" in content,
+            "has_last_session": "Latest summary from the project" in content,
+            "said_so": os.environ.get("SKEIN_HAS_LAST_SESSION", ""),
+            "own_tools": [a for a in args if a.startswith("--allowedTools=")],
             "content": content
         }}) + "\n")
     if "START_DEV_SERVER" in content:
@@ -414,6 +417,9 @@ for raw in sys.stdin:
                 "Turn 2 must reuse warm Claude process PID (Rule 2)!"
             );
             assert_eq!(entries[1]["turn"], 2);
+            // The key of this computer is the owner's, so Skein's own tools need no yes. This folder is only for reading.
+            let own = entries[0]["own_tools"][0].as_str().unwrap();
+            assert!(own.contains("mcp__skein__board_post,") && !own.contains("scratch") && !own.contains("propose"), "{own}");
             turn2_done = true;
             break;
         }

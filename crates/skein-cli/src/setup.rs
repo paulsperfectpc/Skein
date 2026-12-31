@@ -5,6 +5,8 @@
 //! - Folders are chosen strictly on this computer, never from the Hub.
 //! - The Hub learns only the names of ticked projects (when creating missing ones) and whether
 //!   agents may edit them. It never receives local paths, the search root, or unticked folders.
+//! - New project folders are only opened by themselves under a folder that was chosen for it, and
+//!   only to a Hub of one's own.
 //! - Every newly opened folder defaults to reading only (`can_edit = false`).
 //! - Running setup again is always safe: it shows what is open already and removes nothing unasked.
 //! - Woken agents and guests cannot run setup, find, or add.
@@ -58,6 +60,8 @@ pub struct FindProjectsReport {
     pub root: String,
     pub hub_url: String,
     pub is_member: bool,
+    /// New project folders in `root` are opened by themselves.
+    pub auto_add: bool,
     pub hub_projects: Vec<String>,
     pub projects: Vec<FoundProjectView>,
 }
@@ -77,8 +81,12 @@ fn refuse_for_guests(client: &SkeinClient) -> Result<()> {
 
 /// Fetches project slugs from the active Hub (read-only). Never sends any local paths or folder names.
 async fn fetch_hub_project_slugs(client: &SkeinClient) -> Vec<String> {
+    hub_project_slugs(client).await.unwrap_or_default()
+}
+
+async fn hub_project_slugs(client: &SkeinClient) -> Result<Vec<String>> {
     if client.cfg.api_key.is_none() {
-        return Vec::new();
+        bail!("this computer is not signed in to a Hub");
     }
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
@@ -89,15 +97,121 @@ async fn fetch_hub_project_slugs(client: &SkeinClient) -> Vec<String> {
         cfg: client.cfg.clone(),
         http: fast_http,
     };
-    let Ok(res) = fast.get_json("/api/v1/projects").await else {
-        return Vec::new();
+    let res = fast.get_json("/api/v1/projects").await?;
+    let list = res["projects"].as_array().context("the Hub did not say which projects it has")?;
+    Ok(list.iter().filter_map(|p| p["slug"].as_str().map(str::to_string)).collect())
+}
+
+/// `skein runner init` in a folder of a new project is enough: the Hub gets it too.
+pub async fn make_sure_hub_has(client: &SkeinClient, slug: &str) {
+    let hub = &client.cfg.hub_url;
+    // Without a sign-in or a Hub that answers there is nobody to ask. The folder is open here all the same.
+    let Ok(slugs) = hub_project_slugs(client).await else { return };
+    if slugs.iter().any(|s| s == slug) {
+        return;
+    }
+    if client.cfg.is_member || client.invite().is_some() {
+        eprintln!(
+            "`{slug}` is not on {hub}, and only its owner can add projects. It has: {}. To use one of them: `skein runner init --project <name>`",
+            slugs.join(", ")
+        );
+        return;
+    }
+    for (slug, res) in create_missing_projects_on_hub(client, &[(slug.to_string(), String::new())]).await {
+        match res {
+            Ok(()) => println!("Created the project `{slug}` on {hub}."),
+            Err(e) => eprintln!("Could not create `{slug}` on {hub}: {e:#}. Create it there, the folder is open already."),
+        }
+    }
+}
+
+fn load_or_new(config_path: &Path, client: &SkeinClient) -> Result<RunnerConfig> {
+    if config_path.exists() {
+        return runner::load_runner_config(config_path);
+    }
+    Ok(RunnerConfig { hub_url: client.cfg.hub_url.clone(), nats_url: client.cfg.nats_url.clone(), ..RunnerConfig::default() })
+}
+
+/// `skein runner auto-add [folder] [--off]`
+pub fn run_runner_auto_add(folder: Option<PathBuf>, off: bool) -> Result<()> {
+    runner::refuse_for_woken_agents()?;
+    let client = SkeinClient::load();
+    refuse_for_guests(&client)?;
+    let config_path = runner::default_runner_config_path();
+    let mut cfg = load_or_new(&config_path, &client)?;
+    let Some(folder) = folder else {
+        if cfg.auto_add.is_empty() {
+            println!("New project folders are not opened by themselves. Switch it on with: skein runner auto-add <folder>");
+        }
+        for root in cfg.auto_add.keys() {
+            println!("New project folders in {root} are opened by themselves, read only.");
+        }
+        return Ok(());
     };
-    res["projects"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p["slug"].as_str().map(str::to_string))
-        .collect()
+    let folder = expand_tilde(&folder.to_string_lossy());
+    let root = clean_path(&folder.canonicalize().unwrap_or(folder)).display().to_string();
+    if off {
+        cfg.auto_add.retain(|r, _| path_key(Path::new(r)) != path_key(Path::new(&root)));
+        runner::save_runner_config(&config_path, &cfg)?;
+        println!("New project folders in {root} are no longer opened by themselves. What is open stays open.");
+        return Ok(());
+    }
+    if !Path::new(&root).is_dir() {
+        bail!("folder does not exist: {root}");
+    }
+    if client.cfg.is_member {
+        bail!("this Hub belongs to somebody else, so every folder is opened to it by hand: skein runner add");
+    }
+    // Only what comes later. What is there already and not open was left out on purpose.
+    let seen = discover::find_projects(Path::new(&root)).into_iter().map(|p| p.path).collect();
+    cfg.auto_add.insert(root.clone(), seen);
+    runner::save_runner_config(&config_path, &cfg)?;
+    println!("New project folders in {root} are opened by themselves from now on. Agents can read them, not change files.");
+    Ok(())
+}
+
+fn is_auto_added(config_path: &Path, root: &Path) -> Result<bool> {
+    let cfg = if config_path.exists() { runner::load_runner_config(config_path)? } else { return Ok(false) };
+    Ok(cfg.auto_add.keys().any(|r| path_key(Path::new(r)) == path_key(root)))
+}
+
+/// Opens the project folders that are new, and gives them to the Hub when it does not have them. Only for a Hub of
+/// one's own: nobody else gets to know a folder that nobody picked.
+pub async fn open_new_folders(client: &SkeinClient, config_path: &Path) -> Result<Vec<String>> {
+    let cfg = runner::load_runner_config(config_path)?;
+    let mut opened = vec![];
+    if client.cfg.is_member || client.invite().is_some() {
+        return Ok(opened);
+    }
+    for (root, seen) in &cfg.auto_add {
+        let seen: HashSet<String> = seen.iter().map(|p| path_key(Path::new(p))).collect();
+        let dir = PathBuf::from(root);
+        let mut new = tokio::task::spawn_blocking(move || discover::find_projects(&dir)).await?;
+        new.retain(|p| !seen.contains(&path_key(Path::new(&p.path))));
+        if new.is_empty() {
+            continue;
+        }
+        let slugs = hub_project_slugs(client).await?;
+        let open = open_projects(config_path)?;
+        for p in match_discovered_projects(&new, &open, &slugs) {
+            if !p.already_open {
+                if !slugs.contains(&p.slug) {
+                    for (slug, res) in create_missing_projects_on_hub(client, &[(p.slug.clone(), p.name.clone())]).await {
+                        res.with_context(|| format!("the Hub did not take the project `{slug}`"))?;
+                    }
+                }
+                let entry = [(p.slug.clone(), PathBuf::from(&p.path))];
+                apply_allowed_projects(config_path, client, &entry, dirs::home_dir().as_deref())?;
+                opened.push(p.slug);
+            }
+            let mut cfg = runner::load_runner_config(config_path)?;
+            if let Some(seen) = cfg.auto_add.get_mut(root) {
+                seen.push(p.path);
+                runner::save_runner_config(config_path, &cfg)?;
+            }
+        }
+    }
+    Ok(opened)
 }
 
 /// Matches discovered folders against already-open folders in `runner.toml` and existing Hub projects
@@ -207,16 +321,7 @@ pub fn apply_allowed_projects(
         }
     }
 
-    let mut cfg = if config_path.exists() {
-        runner::load_runner_config(config_path)?
-    } else {
-        RunnerConfig {
-            hub_url: client.cfg.hub_url.clone(),
-            nats_url: client.cfg.nats_url.clone(),
-            ..RunnerConfig::default()
-        }
-    };
-
+    let mut cfg = load_or_new(config_path, client)?;
     let detected_agents = runner::detect_installed_agents();
     let mut added = Vec::new();
     for (slug, dir) in entries {
@@ -304,6 +409,7 @@ pub async fn run_runner_find(folder: Option<PathBuf>, json_out: bool) -> Result<
             root: root.display().to_string(),
             hub_url: client.cfg.hub_url.clone(),
             is_member: client.cfg.is_member,
+            auto_add: is_auto_added(&rcfg_path, &root)?,
             hub_projects,
             projects,
         };
@@ -421,9 +527,6 @@ pub async fn run_runner_add(
 
     if start_worker {
         service::turn_on()?;
-    } else if service::is_on() {
-        // Reload runner with new folders if idle; never kill a working agent.
-        let _ = service::restart_if_on(false);
     }
     Ok(())
 }
@@ -783,9 +886,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
         None
     };
 
-    let mut newly_opened = 0usize;
-    if let Some(root) = search_folder {
-        let discovered = discover::find_projects(&root);
+    if let Some(root) = &search_folder {
+        let discovered = discover::find_projects(root);
         let hub_slugs = fetch_hub_project_slugs(&client).await;
         let views = match_discovered_projects(&discovered, &existing_open, &hub_slugs);
 
@@ -867,7 +969,6 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
                     .map(|p| (p.slug.clone(), PathBuf::from(&p.path)))
                     .collect();
                 let added = apply_allowed_projects(&rcfg_path, &client, &pairs, home.as_deref())?;
-                newly_opened = added.len();
                 for (slug, dir) in &added {
                     println!("  Opened `{slug}` -> {} (read only)", dir.display());
                 }
@@ -878,18 +979,21 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
         }
     }
 
+    if let Some(root) = search_folder.filter(|_| !client.cfg.is_member) {
+        let question = format!(
+            "\nOpen new project folders in {} by themselves from now on? Agents can read them, not change files.",
+            root.display()
+        );
+        if !is_auto_added(&rcfg_path, &root)? && (opts.yes || prompt_yes_no(&question)?) {
+            run_runner_auto_add(Some(root), false)?;
+        }
+    }
+
     // Step 4: Background worker on
     if !opts.no_worker {
         println!();
         if service::is_on() {
-            if newly_opened > 0 {
-                match service::restart_if_on(false) {
-                    Ok(()) => println!("Background worker reloaded with the new projects."),
-                    Err(e) => println!("Background worker is already on (reload skipped while busy: {e:#})."),
-                }
-            } else {
-                println!("Background worker is already on.");
-            }
+            println!("Background worker is already on.");
         } else {
             match service::turn_on() {
                 Ok(()) => println!("Background worker is on (and starts at every login)."),

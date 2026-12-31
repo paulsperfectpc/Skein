@@ -218,6 +218,9 @@ async fn a_session_is_remembered_the_way_claude_mem_does_it() {
         assert!(context.contains(part), "{part} is missing in {context}");
     }
     assert!(!context.contains("- #1 "), "the list has no room for a file that was only read: {context}");
+    // A woken agent has read the last session with its first message.
+    let woken = hook("session-start", json!({"has_last_session": true})).await["context"].as_str().unwrap().to_string();
+    assert!(!woken.contains("Last session") && woken.contains("Changed src/cart.py"), "{woken}");
 }
 
 #[tokio::test]

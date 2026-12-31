@@ -12,7 +12,7 @@ use chrono::Utc;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -27,9 +27,9 @@ use skein_core::security::{
 };
 use skein_core::skills::{build_agent_id, canonical_runtime, local_computer_slug};
 use skein_core::types::{
-    PostWakeActivityRequest, RunnerCommand, RunnerConversationStatusRequest,
+    ComputerProjectInfo, PostWakeActivityRequest, RunnerCommand, RunnerConversationStatusRequest,
     RunnerHeartbeatRequest, SignedRunnerCommand, SignedWakeFrame, UpdateWakeStatusRequest,
-    WakeActivityStep, WakeRequest,
+    WakeActivityStep, WakeRequest, LAST_SESSION,
 };
 
 use crate::client::SkeinClient;
@@ -66,6 +66,10 @@ pub struct RunnerConfig {
     /// What writes the memory notes of this Hub here. Decided on this computer only, never by the Hub.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<MemoryTool>,
+    /// Folders whose new project folders are opened without asking, each with the project folders seen there so far.
+    /// Those stay as they are: closed on purpose, or closed again later.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub auto_add: BTreeMap<String, Vec<String>>,
     pub projects: BTreeMap<String, AllowedProjectConfig>,
 }
 
@@ -98,6 +102,7 @@ impl Default for RunnerConfig {
             warm_idle_secs: 3600,
             allow_gui_notify: true,
             memory: None,
+            auto_add: BTreeMap::new(),
             projects: BTreeMap::new(),
         }
     }
@@ -258,8 +263,11 @@ pub fn save_runner_config(path: &Path, cfg: &RunnerConfig) -> Result<()> {
     let text = toml::to_string_pretty(&RunnerConfigFile {
         runner: cfg.clone(),
     })?;
-    std::fs::write(path, text)?;
-    skein_core::auth::enforce_owner_only_perms(path);
+    // In one step, because the worker reads it all the time.
+    let new = path.with_extension(format!("toml.{}", std::process::id()));
+    std::fs::write(&new, text)?;
+    skein_core::auth::enforce_owner_only_perms(&new);
+    std::fs::rename(&new, path).inspect_err(|_| _ = std::fs::remove_file(&new))?;
     Ok(())
 }
 
@@ -329,6 +337,9 @@ pub fn run_runner_init(
     let dir = project_path
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+    if crate::discover::is_forbidden_project_root(&dir, dirs::home_dir().as_deref()) {
+        anyhow::bail!("{} holds everything of yours, so it cannot be a project. Go into the folder of one project and run this again", dir.display());
+    }
     let clean_agents: Vec<String> = if agents.is_empty() {
         detect_installed_agents()
     } else {
@@ -1086,6 +1097,11 @@ impl RunnerRuntime {
         self.client.cfg.belongs_to() == Some(key.owner_key.as_str())
     }
 
+    /// Read from disk for every message and check-in, so a folder that was opened now counts without a restart.
+    fn cfg_now(&self) -> RunnerConfig {
+        load_runner_config(&self.config_path).unwrap_or_else(|_| (*self.cfg).clone())
+    }
+
     /// Read from disk for every message, so `allow-edits --off` also counts for a program that is already open.
     /// Nobody else can ever make an agent change files on this computer.
     fn can_edit(&self, key: &ConvKey) -> bool {
@@ -1328,6 +1344,28 @@ fn claude_for_others(hub_dir: &Path, args: &[String]) -> std::result::Result<Vec
     let own = args.iter().position(|a| a == "--settings").unwrap_or(args.len());
     all.extend(args.iter().enumerate().filter(|(n, _)| *n != own && *n != own + 1).map(|(_, a)| a.clone()));
     Ok(all)
+}
+
+/// The owner of this computer asked, and nobody is there to say yes to Skein's own tools, so they are allowed from the
+/// start. Two are not: `skills_propose` changes what all agents are told, and `scratch_put_get` writes files, which an
+/// agent that only reads may not. For the others it stays in the project folder, see `in_own_project`.
+fn own_tools(can_edit: bool) -> String {
+    let mut tools = vec![
+        "board_sync", "board_post", "board_wait", "task_claim_or_update", "plan_read", "mem_query", "skills_list",
+        "skills_get", "git_status",
+    ];
+    if can_edit {
+        tools.push("scratch_put_get");
+    }
+    format!("--allowedTools={}", tools.iter().map(|t| format!("mcp__skein__{t}")).collect::<Vec<_>>().join(","))
+}
+
+/// What Claude is started with besides its usual options, depending on who asked.
+fn claude_args(rt: &RunnerRuntime, key: &ConvKey, can_edit: bool, args: &[String]) -> std::result::Result<Vec<String>, String> {
+    if !rt.asked_here(key) {
+        return claude_for_others(&rt.hub_dir, args);
+    }
+    Ok(args.iter().cloned().chain([own_tools(can_edit)]).collect())
 }
 
 /// What went wrong, for the Hub: other people read it, and folders on this computer are not their business.
@@ -2174,6 +2212,7 @@ async fn spawn_warm_session(
     wake: &WakeRequest,
     resume_sid: &str,
     fork_session: bool,
+    include_handoff: bool,
 ) -> std::result::Result<Option<WarmSession>, String> {
     let can_edit = rt.can_edit(&key);
     let candidates = stream_candidate_binaries(agent_family, resume_sid, fork_session, can_edit, dir);
@@ -2190,8 +2229,7 @@ async fn spawn_warm_session(
         for name in NOT_FOR_AGENTS {
             cmd.env_remove(name);
         }
-        let for_others = agent_family == "claude" && !rt.asked_here(&key);
-        let args = if for_others { claude_for_others(&rt.hub_dir, &cand.args)? } else { cand.args.clone() };
+        let args = if agent_family == "claude" { claude_args(&rt, &key, can_edit, &cand.args)? } else { cand.args.clone() };
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -2206,6 +2244,9 @@ async fn spawn_warm_session(
             .stderr(Stdio::piped());
         for (ek, ev) in &cand.extra_env {
             cmd.env(ek, ev);
+        }
+        if include_handoff && wake.handoff_context.contains(LAST_SESSION) {
+            cmd.env("SKEIN_HAS_LAST_SESSION", "1");
         }
         configure_process_group(&mut cmd);
 
@@ -2448,6 +2489,7 @@ async fn run_stream_turn(
             wake,
             resume_sid,
             fork_session,
+            include_handoff,
         )
         .await
         {
@@ -2670,8 +2712,11 @@ async fn run_oneshot_turn(
         for name in NOT_FOR_AGENTS {
             cmd.env_remove(name);
         }
-        let for_others = agent_family == "claude" && !rt.asked_here(key);
-        let args = if for_others { claude_for_others(&rt.hub_dir, &cand.args).map_err(|e| (e, false))? } else { cand.args.clone() };
+        let args = if agent_family == "claude" {
+            claude_args(&rt, key, can_edit, &cand.args).map_err(|e| (e, false))?
+        } else {
+            cand.args.clone()
+        };
         // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
         // `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -2690,6 +2735,9 @@ async fn run_oneshot_turn(
             .stderr(Stdio::piped());
         for (ek, ev) in &cand.extra_env {
             cmd.env(ek, ev);
+        }
+        if include_handoff && wake.handoff_context.contains(LAST_SESSION) {
+            cmd.env("SKEIN_HAS_LAST_SESSION", "1");
         }
         configure_process_group(&mut cmd);
 
@@ -3068,6 +3116,51 @@ async fn handle_runner_command(rt: Arc<RunnerRuntime>, frame: SignedRunnerComman
     rt.stop_conversation(&key).await;
 }
 
+/// What this computer opens to its Hub at the moment.
+struct OpenHere {
+    projects: Vec<String>,
+    meta: Vec<ComputerProjectInfo>,
+    agents: Vec<String>,
+}
+
+impl OpenHere {
+    fn now(rt: &RunnerRuntime) -> Self {
+        let cfg = rt.cfg_now();
+        let agents: BTreeSet<String> = cfg.projects.values().flat_map(|p| &p.allowed_agents).map(|a| canonical_runtime(a)).collect();
+        Self {
+            projects: cfg.projects.keys().cloned().collect(),
+            meta: cfg.projects.into_iter().map(|(slug, p)| ComputerProjectInfo { slug, can_edit: p.can_edit }).collect(),
+            agents: agents.into_iter().collect(),
+        }
+    }
+}
+
+/// Every minute, under the folders that the person chose for it.
+async fn open_what_is_new(rt: Arc<RunnerRuntime>) {
+    let mut last_problem = String::new();
+    loop {
+        match crate::setup::open_new_folders(&rt.client, &rt.config_path).await {
+            Ok(opened) => {
+                last_problem.clear();
+                for slug in opened {
+                    println!("[runner] Opened the new folder `{slug}` (read only)");
+                    if rt.cfg.allow_gui_notify {
+                        let _ = send_os_notification("Skein", &format!("New project {slug}: your agents can read it now."));
+                    }
+                }
+            }
+            Err(e) => {
+                let problem = format!("{e:#}");
+                if problem != last_problem {
+                    eprintln!("[runner] New folders are not opened yet: {problem}");
+                    last_problem = problem;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+}
+
 pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Result<()> {
     // Services of older versions name this file, which today only belongs to the first Hub.
     let config_path = config_path.filter(|p| *p != skein_home_dir().join("runner.toml"));
@@ -3139,14 +3232,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
 
     let notes_handle = (!once).then(|| tokio::spawn(memory_run::write_notes(rt.clone())));
 
-    let all_projects: Vec<String> = cfg.projects.keys().cloned().collect();
-    let mut all_agents_set = HashSet::new();
-    for p in cfg.projects.values() {
-        for a in &p.allowed_agents {
-            all_agents_set.insert(canonical_runtime(a));
-        }
-    }
-    let all_agents: Vec<String> = all_agents_set.into_iter().collect();
+    let folders_handle = (!once).then(|| tokio::spawn(open_what_is_new(rt.clone())));
 
     // Try outbound authenticated NATS subscription first; gracefully continue in HTTP heartbeat mode if unreachable
     let nats_conn = if cfg.nats_url.is_empty() {
@@ -3191,16 +3277,12 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         let rt_ws = rt.clone();
         let key_ws = wake_key.clone();
         let client_ws = client.clone();
-        let all_projects_ws = all_projects.clone();
-        let all_agents_ws = all_agents.clone();
         let fp_ws = client.device_fp();
         tokio::spawn(async move {
             run_outbound_runner_ws(
                 rt_ws,
                 key_ws,
                 client_ws,
-                all_projects_ws,
-                all_agents_ws,
                 fp_ws,
             )
             .await;
@@ -3291,26 +3373,15 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     let mut announced = once;
     let mut last_err_logged: Option<String> = None;
     loop {
-        // Reload runner.toml project metadata dynamically so `can_edit` changes show live on the Hub
-        let live_meta: Vec<skein_core::types::ComputerProjectInfo> = load_runner_config(&rt.config_path)
-            .map(|c| {
-                c.projects
-                    .into_iter()
-                    .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
-                        slug,
-                        can_edit: p.can_edit,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let open = OpenHere::now(&rt);
         let hb = RunnerHeartbeatRequest {
             runner_id: cfg.runner_id.clone(),
             name: cfg.name.clone(),
             os: std::env::consts::OS.to_string(),
             device_fp: fp.clone(),
-            projects: all_projects.clone(),
-            projects_meta: live_meta,
-            agents: all_agents.clone(),
+            projects: open.projects,
+            projects_meta: open.meta,
+            agents: open.agents,
             transport: transport.clone(),
             status: if announced { "online" } else { "started" }.to_string(),
         };
@@ -3404,7 +3475,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
 
     reaper_handle.abort();
-    if let Some(h) = notes_handle {
+    for h in notes_handle.into_iter().chain(folders_handle) {
         h.abort();
     }
     if let Some(h) = state_handle {
@@ -3479,7 +3550,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
 
     let status_path = format!("/api/v1/projects/{}/wakes/{}/status", wake.project, wake.id);
 
-    match validate_wake_against_allowlist(&rt.cfg, &wake) {
+    match validate_wake_against_allowlist(&rt.cfg_now(), &wake) {
         Err(reason) => {
             eprintln!("[runner] REJECTED wake {}: {reason}", wake.id);
             let _ = rt
@@ -3611,8 +3682,6 @@ async fn run_outbound_runner_ws(
     rt: Arc<RunnerRuntime>,
     wake_key: Arc<Option<String>>,
     client: Arc<SkeinClient>,
-    all_projects: Vec<String>,
-    all_agents: Vec<String>,
     device_fp: String,
 ) {
     use futures::SinkExt;
@@ -3654,32 +3723,23 @@ async fn run_outbound_runner_ws(
                 "[runner] Connected outbound via WebSocket ({ws_url}) — instant wake push active (0 inbound ports!)"
             );
             let (mut write, mut read) = ws_stream.split();
-            let live_meta: Vec<skein_core::types::ComputerProjectInfo> =
-                load_runner_config(&rt.config_path)
-                    .map(|c| {
-                        c.projects
-                            .into_iter()
-                            .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
-                                slug,
-                                can_edit: p.can_edit,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-            let hello = json!({
-                "type": "hello",
-                "runner_id": rt.cfg.runner_id,
-                "name": rt.cfg.name,
-                "os": std::env::consts::OS,
-                "device_fp": device_fp,
-                "projects": all_projects,
-                "projects_meta": live_meta,
-                "agents": all_agents,
-                // "started" is said once, by the heartbeat over HTTP. A second one would end
-                // agents that already run.
-                "status": "online"
-            });
-            let _ = write.send(TMsg::Text(hello.to_string().into())).await;
+            let hello = |open: &OpenHere| {
+                json!({
+                    "type": "hello",
+                    "runner_id": rt.cfg.runner_id,
+                    "name": rt.cfg.name,
+                    "os": std::env::consts::OS,
+                    "device_fp": device_fp,
+                    "projects": open.projects,
+                    "projects_meta": open.meta,
+                    "agents": open.agents,
+                    // "started" is said once, by the heartbeat over HTTP. A second one would end
+                    // agents that already run.
+                    "status": "online"
+                })
+            };
+            let mut said = OpenHere::now(&rt);
+            let _ = write.send(TMsg::Text(hello(&said).to_string().into())).await;
 
             let mut hb_tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + Duration::from_secs(25),
@@ -3688,24 +3748,19 @@ async fn run_outbound_runner_ws(
             loop {
                 tokio::select! {
                     _ = hb_tick.tick() => {
-                        let live_meta: Vec<skein_core::types::ComputerProjectInfo> =
-                            load_runner_config(&rt.config_path)
-                                .map(|c| {
-                                    c.projects
-                                        .into_iter()
-                                        .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
-                                            slug,
-                                            can_edit: p.can_edit,
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
-                        let hb = json!({
-                            "type": "heartbeat",
-                            "runner_id": rt.cfg.runner_id,
-                            "projects_meta": live_meta,
-                            "status": "online"
-                        });
+                        // The Hub keeps the projects of the last hello.
+                        let open = OpenHere::now(&rt);
+                        let hb = if (&open.projects, &open.agents) == (&said.projects, &said.agents) {
+                            json!({
+                                "type": "heartbeat",
+                                "runner_id": rt.cfg.runner_id,
+                                "projects_meta": open.meta,
+                                "status": "online"
+                            })
+                        } else {
+                            hello(&open)
+                        };
+                        said = open;
                         if write.send(TMsg::Text(hb.to_string().into())).await.is_err() {
                             break;
                         }
@@ -4294,6 +4349,7 @@ mod tests {
             "gemini",
             &wake,
             "",
+            false,
             false,
         )
         .await;

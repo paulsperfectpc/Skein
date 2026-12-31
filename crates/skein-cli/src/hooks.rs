@@ -182,6 +182,8 @@ pub async fn run_hook(
         "computer": computer,
         "device_fp": client.device_fp(),
         "asked_by": asked_by(),
+        // Not after a long session was cut down: then the first message may be gone.
+        "has_last_session": std::env::var_os("SKEIN_HAS_LAST_SESSION").is_some() && raw["source"] != "compact",
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,

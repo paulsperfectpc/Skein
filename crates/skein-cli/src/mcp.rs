@@ -428,6 +428,27 @@ fn tool_definitions() -> Value {
     ])
 }
 
+/// Nobody watches a woken agent, so the files it shares and saves stay in its project folder, also through a link.
+fn in_own_project(path: &Path) -> anyhow::Result<()> {
+    if std::env::var_os("SKEIN_RUNNER_CHILD").is_none() {
+        return Ok(());
+    }
+    inside(&std::env::current_dir()?, path)
+}
+
+fn inside(folder: &Path, path: &Path) -> anyhow::Result<()> {
+    let full = folder.join(path);
+    // A file that is still to be written has no real path yet, its folder has one. A link that leads nowhere is not new.
+    let real = full.canonicalize().or_else(|e| match (full.parent(), full.file_name()) {
+        (Some(parent), Some(name)) if full.symlink_metadata().is_err() => Ok(parent.canonicalize()?.join(name)),
+        _ => Err(e),
+    });
+    if !real.is_ok_and(|p| folder.canonicalize().is_ok_and(|f| p.starts_with(f))) {
+        anyhow::bail!("a woken agent shares and saves only files in its project folder, and {} is not there", path.display());
+    }
+    Ok(())
+}
+
 async fn dispatch_tool(
     client: &SkeinClient,
     identity: &McpIdentity,
@@ -538,6 +559,7 @@ async fn dispatch_tool(
                 }
                 "put" => {
                     let path = require_str(args, "path")?;
+                    in_own_project(Path::new(path))?;
                     let tid = args.get("task_id").and_then(|v| v.as_str());
                     let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
                     client
@@ -546,8 +568,10 @@ async fn dispatch_tool(
                 }
                 "get" => {
                     let handle = require_str(args, "handle")?;
+                    let out = args.get("output_path").and_then(|v| v.as_str());
+                    out.map_or(Ok(()), |o| in_own_project(Path::new(o)))?;
                     let bytes = client.download_scratch(&project, handle).await?;
-                    if let Some(out) = args.get("output_path").and_then(|v| v.as_str()) {
+                    if let Some(out) = out {
                         std::fs::write(out, &bytes)?;
                         json!({"saved_to": out, "bytes": bytes.len()})
                     } else {
@@ -717,4 +741,27 @@ async fn dispatch_tool(
     };
 
     Ok(serde_json::to_string_pretty(&val)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_woken_agent_shares_and_saves_only_in_its_project() {
+        let tmp = skein_core::test_dir::TestDir::new("mcp_inside");
+        let project = tmp.join("project");
+        std::fs::create_dir_all(project.join("notes")).unwrap();
+        std::fs::write(tmp.join("key"), "secret").unwrap();
+        std::fs::write(project.join("a.txt"), "a").unwrap();
+        let ok = |path: &str| inside(&project, Path::new(path)).is_ok();
+        assert!(ok("a.txt") && ok("notes/new.txt") && ok(project.join("a.txt").to_str().unwrap()));
+        assert!(!ok("../key") && !ok(tmp.join("key").to_str().unwrap()) && !ok("../new.txt") && !ok("missing/new.txt"));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.join("key"), project.join("link")).unwrap();
+            std::os::unix::fs::symlink(tmp.join("later"), project.join("dangling")).unwrap();
+            assert!(!ok("link") && !ok("dangling"));
+        }
+    }
 }

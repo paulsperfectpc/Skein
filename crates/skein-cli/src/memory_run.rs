@@ -19,7 +19,7 @@ use tokio::process::Command;
 use skein_core::config::ClientConfig;
 use skein_hub::{byom::{sample_request, MAX_ANSWER_TOKENS}, server_model::{self, MODELS}};
 
-use crate::machine::Machine;
+use skein_hub::machine::Machine;
 use crate::runner::{
     configure_process_group, kill_process_group, load_runner_config, refuse_for_woken_agents, save_runner_config,
     RunnerRuntime,

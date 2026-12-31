@@ -3,7 +3,7 @@
 use std::fmt;
 use std::process::Command;
 
-use skein_hub::server_model::{total_memory, Model, GIB, MODELS};
+use crate::server_model::{total_memory, Model, GIB, MODELS};
 
 pub struct Machine {
     processor: String,
@@ -45,7 +45,15 @@ impl Machine {
         Self { processor, threads, memory: total_memory(), graphics }
     }
 
-    #[cfg(test)]
+    pub fn threads(&self) -> usize {
+        self.threads
+    }
+
+    pub fn memory(&self) -> Option<u64> {
+        self.memory
+    }
+
+    /// For tests.
     pub fn with(memory_gb: u64, threads: usize) -> Self {
         Self { processor: "Test processor".into(), threads, memory: Some(memory_gb * GIB), graphics: None }
     }
@@ -63,7 +71,7 @@ impl Machine {
     }
 }
 
-fn output(program: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(windows)]

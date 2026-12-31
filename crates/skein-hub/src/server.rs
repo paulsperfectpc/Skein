@@ -2638,7 +2638,7 @@ async fn handle_memory_hook(
             } else {
                 vec![]
             };
-            let context = format_session_start_context(&project, &summaries, &recent_obs);
+            let context = format_session_start_context(&project, &summaries, payload.has_last_session, &recent_obs);
             let pending = drain_pending(&state, &project, &hook_agent_id);
             Ok(Json(json!({
                 "session": sess,

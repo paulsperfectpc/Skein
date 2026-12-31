@@ -652,6 +652,27 @@ async fn fake_ollama(advance: std::sync::Arc<tokio::sync::Notify>) -> String {
 }
 
 #[tokio::test]
+async fn an_agent_is_in_the_list_once() {
+    let h = new_hub(SecurityMode::Open).await;
+    let ids = async || -> Vec<String> {
+        let (_, list) = h.get("/api/v1/projects/skein/agents", None).await;
+        let agents = list["agents"].as_array().unwrap().iter();
+        agents.map(|a| a["agent_id"].as_str().unwrap().to_string()).filter(|id| id.contains('@')).collect()
+    };
+    h.tool("?project=skein", None, "board_sync", json!({})).await;
+    let hello = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "claude-code"}}});
+    h.post("/mcp?project=skein", None, hello).await;
+    h.tool("?project=skein", None, "board_sync", json!({})).await;
+    assert_eq!(ids().await, ["claude@http-mcp"]);
+
+    let beat = json!({"runner_id": "r1", "name": "laptop", "os": "linux", "device_fp": "", "projects": ["skein"],
+        "agents": ["claude"], "transport": "http", "status": "online"});
+    let (st, v) = h.post("/api/v1/runners/heartbeat", None, beat).await;
+    assert!(st.is_success(), "{v}");
+    assert_eq!(ids().await, ["claude@laptop"]);
+}
+
+#[tokio::test]
 async fn the_server_downloads_a_model_and_uses_it() {
     let advance = std::sync::Arc::new(tokio::sync::Notify::new());
     let ollama = fake_ollama(advance.clone()).await;
@@ -666,6 +687,7 @@ async fn the_server_downloads_a_model_and_uses_it() {
         return; // This computer has too little memory for any of the models.
     }
     assert!(seen["download_bytes"].as_u64().unwrap() > 0 && seen["download"].is_null(), "{seen}");
+    assert!(seen["in_use"] == false && seen["machine"].as_str().is_some_and(|m| m.contains("memory")), "{seen}");
     let (_, token) = h.invite("skein", json!({})).await;
     assert_ne!(h.get("/api/v1/memory/server", Some(&token)).await.0, 200, "guests see nothing of it");
     assert_ne!(h.post("/api/v1/memory/server", Some(&token), json!({})).await.0, 200);
@@ -688,7 +710,7 @@ async fn the_server_downloads_a_model_and_uses_it() {
     assert!(halfway, "the progress must be visible");
     // Re-read after `done` so `/api/tags` reflects the completed pull even if `look()` started before it finished.
     let (_, done) = h.get("/api/v1/memory/server", None).await;
-    assert_eq!(done["download_bytes"], 0, "{done}");
+    assert_eq!((&done["download_bytes"], &done["in_use"]), (&json!(0), &json!(true)), "{done}");
     let (_, cfg) = h.get("/api/v1/memory/config", None).await;
     assert_eq!((&cfg["provider"], &cfg["base_url"], &cfg["model"]), (&json!("ollama"), &json!(ollama), &seen["model"]));
     assert!(cfg["problem"].is_null(), "{cfg}");

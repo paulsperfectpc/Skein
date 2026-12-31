@@ -7,7 +7,6 @@ mod hubs;
 mod hud;
 mod install;
 mod mcp;
-mod machine;
 mod memory_run;
 mod runner;
 mod service;
@@ -775,6 +774,13 @@ enum RunnerCmd {
         #[arg(long)]
         start: bool,
     },
+    /// Open new project folders under a directory by themselves, for reading. Without a folder it shows what is set
+    AutoAdd {
+        folder: Option<PathBuf>,
+        /// Stop doing so. Folders that are open stay open
+        #[arg(long)]
+        off: bool,
+    },
     Status {
         #[arg(long)]
         project: Option<String>,
@@ -1282,10 +1288,7 @@ async fn async_main() -> Result<()> {
                 let ours = config.is_none();
                 runner::run_runner_init(config, proj.clone(), path, agents, name)?;
                 if ours {
-                    warn_if_project_missing_on_hub(&client, &proj).await;
-                    if let Err(e) = service::restart_if_on(false) {
-                        println!("The worker does not know this folder yet: {e:#}. Then: skein runner off, skein runner on");
-                    }
+                    setup::make_sure_hub_has(&client, &proj).await;
                 }
             }
             RunnerCmd::AllowEdits { project, off, config } => {
@@ -1342,6 +1345,9 @@ async fn async_main() -> Result<()> {
                 start,
             } => {
                 setup::run_runner_add(entries, project, path, create, start).await?;
+            }
+            RunnerCmd::AutoAdd { folder, off } => {
+                setup::run_runner_auto_add(folder, off)?;
             }
             RunnerCmd::Status { project } => {
                 let client = SkeinClient::load();
@@ -2135,31 +2141,6 @@ fn init_command(on_hub: &[String]) -> String {
     }
 }
 
-fn missing_project_warning(proj: &str, known_slugs: &[String], hub_url: &str) -> Option<String> {
-    if known_slugs.iter().any(|s| s == proj) {
-        return None;
-    }
-    if known_slugs.is_empty() {
-        Some(format!(
-            "Warning: project `{proj}` does not exist on {hub_url} yet. Create it on the Hub, or re-run `skein runner init --project <slug>` once it exists."
-        ))
-    } else {
-        Some(format!(
-            "Warning: project `{proj}` was not found on {hub_url}. Projects on this Hub: {}. To match one, run: `skein runner init --project <slug>`",
-            known_slugs.join(", ")
-        ))
-    }
-}
-
-async fn warn_if_project_missing_on_hub(client: &SkeinClient, proj: &str) {
-    let Some(slugs) = project_slugs(client).await else {
-        return;
-    };
-    if let Some(msg) = missing_project_warning(proj, &slugs, &client.cfg.hub_url) {
-        eprintln!("{msg}");
-    }
-}
-
 /// The projects on the Hub, if it says so quickly.
 async fn project_slugs(client: &SkeinClient) -> Option<Vec<String>> {
     if client.cfg.api_key.is_none() && client.invite().is_none() {
@@ -2177,19 +2158,4 @@ async fn project_slugs(client: &SkeinClient) -> Option<Vec<String>> {
     let res = fast.get_json("/api/v1/projects").await.ok()?;
     let list = res["projects"].as_array()?;
     Some(list.iter().filter_map(|p| p["slug"].as_str().map(str::to_string)).collect())
-}
-
-#[cfg(test)]
-mod t60_tests {
-    use super::*;
-
-    #[test]
-    fn warns_when_runner_init_project_is_not_on_hub() {
-        let hubs = vec!["alpha".to_string(), "t47-demo".to_string()];
-        assert_eq!(missing_project_warning("t47-demo", &hubs, "http://127.0.0.1:8787"), None);
-        let warn = missing_project_warning("demo-project", &hubs, "http://127.0.0.1:8787").unwrap();
-        assert!(warn.contains("demo-project"));
-        assert!(warn.contains("alpha, t47-demo"));
-        assert!(warn.contains("skein runner init --project <slug>"));
-    }
 }

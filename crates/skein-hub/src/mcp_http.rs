@@ -17,7 +17,7 @@ use std::time::Duration;
 use skein_core::{
     guardrails::{build_spill_stub, count_tokens, evaluate_wire_guardrail, redact_sensitive, GuardrailOutcome},
     security::AGENT_KEY,
-    skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info, evaluate_handshake},
+    skills::{build_agent_id, canonical_runtime, compile_skill_bundle, detect_runtime_from_client_info, evaluate_handshake, is_agent_name},
     types::*,
 };
 
@@ -26,6 +26,10 @@ use crate::guest::{self, cap_tier, guest_name, is_guest, refuse_name_of_person, 
 use crate::server::{
     authorize, classify_audience, current_presence_for_project, guest_scratch_room, HubState, MAX_CHAT_CHARS,
 };
+
+/// The computer of an agent that calls over HTTP. It cannot name its own.
+pub(crate) const OVER_HTTP: &str = "http-mcp";
+pub(crate) const UNNAMED_APP: &str = "http-mcp-agent";
 
 /// How much of a file an agent gets as text.
 const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
@@ -64,7 +68,7 @@ pub(crate) async fn post_mcp(
         .or_else(|| q.project.clone())
         .unwrap_or_else(|| "default".to_string());
     let default_sprint = q.sprint.clone().unwrap_or_else(|| "s1".to_string());
-    let default_agent = q.agent.clone().unwrap_or_else(|| "http-mcp-agent".to_string());
+    let default_agent = q.agent.clone().unwrap_or_else(|| UNNAMED_APP.to_string());
 
     let ctx = match authorize(
         &state,
@@ -107,16 +111,20 @@ pub(crate) async fn post_mcp(
         .and_then(|ci| ci.get("name"))
         .and_then(|v| v.as_str())
         .and_then(detect_runtime_from_client_info);
-    let mcp_rt = client_info_rt.unwrap_or_else(|| canonical_runtime(&default_agent));
-    let mcp_agent_id = build_agent_id(&mcp_rt, "http-mcp");
-    let _ = state.db.touch_agent_last_seen(
-        &default_project,
-        &mcp_agent_id,
-        &default_agent,
-        &mcp_rt,
-        "http-mcp",
-        Some(&session_id),
-    );
+    // An app says its name only in its first call. The later ones would add a second agent without one.
+    let first = req.get("method").and_then(|m| m.as_str()) == Some("initialize");
+    let named = q.agent.as_deref().filter(|name| is_agent_name(name)).map(canonical_runtime);
+    if first || named.is_some() {
+        let mcp_rt = named.or(client_info_rt).unwrap_or_else(|| canonical_runtime(&default_agent));
+        let _ = state.db.touch_agent_last_seen(
+            &default_project,
+            &build_agent_id(&mcp_rt, OVER_HTTP),
+            &default_agent,
+            &mcp_rt,
+            OVER_HTTP,
+            Some(&session_id),
+        );
+    }
 
     if ctx.device_fp.starts_with(AGENT_KEY) {
         connected_over_mcp(&state, &ctx, &headers, &default_project);

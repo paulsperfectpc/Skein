@@ -1,4 +1,5 @@
-//! The memory model on the machine of the Hub: finds Ollama, downloads a model that fits, and uses it.
+//! The memory model on the machine of the Hub: checks what the machine can run, finds Ollama there, downloads the model
+//! and uses it.
 
 use std::{collections::HashMap, sync::{Arc, OnceLock}, time::Duration};
 
@@ -11,6 +12,7 @@ use serde_json::{json, Value};
 use skein_core::config::MemoryConfig;
 
 use crate::guest::{api_err, ApiErr};
+use crate::machine::Machine;
 use crate::server::{authorize, err_500, HubState};
 
 pub(crate) const PATH: &str = "/api/v1/memory/server";
@@ -71,50 +73,61 @@ pub fn total_memory() -> Option<u64> {
     } else {
         ("sysctl", &["-n", "hw.memsize"])
     };
-    let out = std::process::Command::new(program).args(args).output().ok()?;
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    crate::machine::output(program, args)?.parse().ok()
 }
 
-/// The best of our models that fits. When nobody knows the memory, the smallest one.
-fn model_for(memory: Option<u64>) -> Option<&'static Model> {
-    match memory {
-        Some(memory) => MODELS.iter().find(|m| memory >= m.memory),
-        None => MODELS.last(),
-    }
+/// The best of our models that runs well. When nobody knows the memory, the smallest one.
+fn model_for(machine: &Machine) -> Option<&'static Model> {
+    machine.model().or_else(|| MODELS.last().filter(|_| machine.memory().is_none()))
+}
+
+/// Whether an address means the machine of the Hub, seen from the Hub itself or from inside its container.
+fn is_here(base_url: &str) -> bool {
+    let host = reqwest::Url::parse(base_url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+    ["127.0.0.1", "localhost", "[::1]"].contains(&host.as_str())
+        || (skein_core::auth::in_container() && ["host.docker.internal", "ollama", "172.17.0.1"].contains(&host.as_str()))
 }
 
 struct Look {
     found: Option<Found>,
-    memory: Option<u64>,
+    machine: &'static Machine,
+    /// The model of `model` writes the notes already.
+    in_use: bool,
     /// The model to use, and what still has to be downloaded for it.
     model: Option<(String, u64)>,
 }
 
 async fn look(state: &HubState) -> Look {
     let current = state.config.read().unwrap().memory.clone();
-    let own = (current.provider == "ollama").then(|| current.base_url.trim().trim_end_matches('/').to_string());
+    let own = (current.provider == "ollama").then(|| current.base_url.trim().trim_end_matches('/').to_string()).filter(|u| is_here(u));
     // The two names mean something only inside a container. Elsewhere any machine in the network can have them.
     let usual = &PLACES[..if skein_core::auth::in_container() { PLACES.len() } else { 1 }];
     let places = own.into_iter().chain(usual.iter().map(|p| p.to_string())).map(models_at);
     let found = futures::future::join_all(places).await.into_iter().flatten().next();
 
-    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
-    let memory = tokio::task::spawn_blocking(|| *MEMORY.get_or_init(total_memory)).await.unwrap_or_default();
+    static MACHINE: OnceLock<Machine> = OnceLock::new();
+    let looked = tokio::task::spawn_blocking(|| MACHINE.get_or_init(Machine::look)).await;
+    let machine = looked.unwrap_or_else(|_| MACHINE.get_or_init(|| Machine::with(0, 0)));
 
     let there = |name: &str| found.as_ref().is_some_and(|f| f.models.iter().any(|m| m == name));
     let installed = [current.model.as_str()].into_iter().chain(MODELS.map(|m| m.name)).find(|m| there(m));
     let model = match installed {
         Some(name) => Some((name.to_string(), 0)),
-        None => model_for(memory).map(|m| (m.name.to_string(), m.download)),
+        None => model_for(machine).map(|m| (m.name.to_string(), m.download)),
     };
-    Look { found, memory, model }
+    let in_use = found.as_ref().is_some_and(|f| current.provider == "ollama" && f.base_url == current.base_url.trim().trim_end_matches('/'))
+        && installed == Some(current.model.as_str());
+    Look { machine, in_use, model, found }
 }
 
 fn answer(state: &HubState, look: &Look) -> Json<Value> {
     Json(json!({
         "ollama": look.found.as_ref().map(|f| &f.base_url),
         "docker": skein_core::auth::in_container(),
-        "memory_bytes": look.memory,
+        "machine": look.machine.to_string(),
+        "threads": look.machine.threads(),
+        "memory_bytes": look.machine.memory(),
+        "in_use": look.in_use,
         "model": look.model.as_ref().map(|m| &m.0),
         "download_bytes": look.model.as_ref().map(|m| m.1),
         "download": *state.model_download.read().unwrap(),
@@ -135,7 +148,7 @@ pub(crate) async fn start(State(state): State<Arc<HubState>>, headers: HeaderMap
         return Err(api_err(StatusCode::CONFLICT, "ERR:NO_OLLAMA", "Ollama does not answer on this server."));
     };
     let Some((model, size)) = look.model.clone() else {
-        return Err(api_err(StatusCode::CONFLICT, "ERR:TOO_SMALL", "This server has too little memory for a model."));
+        return Err(api_err(StatusCode::CONFLICT, "ERR:TOO_SMALL", "This server is too small for a model."));
     };
     {
         let mut download = state.model_download.write().unwrap();
@@ -283,12 +296,18 @@ mod tests {
 
     #[test]
     fn a_machine_gets_the_best_model_that_fits() {
-        // Machines show a little less than their label says.
-        let fits = |gib: f64| model_for(Some((gib * GIB as f64) as u64)).map(|m| m.name);
-        assert_eq!(fits(15.5), Some("gemma4:e2b"));
-        assert_eq!(fits(7.7), Some("qwen3:1.7b"));
-        assert_eq!(fits(3.8), None);
-        assert_eq!(model_for(None).map(|m| m.name), Some("qwen3:1.7b"));
+        let fits = |memory, threads| model_for(&Machine::with(memory, threads)).map(|m| m.name);
+        assert_eq!(fits(16, 8), Some("gemma4:e2b"));
+        assert_eq!(fits(16, 4), Some("qwen3:1.7b"), "a slow processor");
+        assert_eq!((fits(4, 8), fits(16, 2)), (None, None));
         assert!(total_memory().is_none_or(|m| m > GIB / 4));
+    }
+
+    #[test]
+    fn only_this_machine_counts_as_this_server() {
+        assert!(is_here("http://127.0.0.1:11434") && is_here("http://localhost:4000/"));
+        for other in ["http://192.168.1.20:11434", "http://ollama:11434", "https://localhost.example.com", ""] {
+            assert!(!is_here(other), "{other}");
+        }
     }
 }

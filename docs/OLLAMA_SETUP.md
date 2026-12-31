@@ -153,7 +153,7 @@ sudo ufw allow from 172.16.0.0/12 to 172.17.0.1 port 11434 proto tcp
 ```
 
 ### Then open the Hub
-The last step of the setup (later: **Settings → Memory → Let Skein set up the model**) finds Ollama either way, downloads a model that fits the machine, and uses it.
+The last step of the setup (later: **Settings → Memory**, "Ollama", "This server") first checks what the machine can run, then finds Ollama either way, downloads a model that fits the machine, and uses it.
 
 ---
 

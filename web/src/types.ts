@@ -446,6 +446,11 @@ export interface ServerModel {
   /** Where Ollama answers. */
   ollama: string | null;
   docker: boolean;
+  /** Its processor, memory and graphics card, as far as the Hub sees them. */
+  machine: string;
+  threads: number;
+  /** `model` writes the notes already. */
+  in_use: boolean;
   memory_bytes: number | null;
   /** The model that fits this machine, and how much of it is still to be downloaded. */
   model: string | null;

@@ -35,7 +35,7 @@ import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
 import { ComputersPanel } from './ComputersPanel';
 import { EncryptionPanel } from './EncryptionPanel';
-import { ComputerModel, OwnServerModel } from './MemorySetup';
+import { ComputerModel, OWN_SERVER, OwnServerModel } from './MemorySetup';
 import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
 import { SharePanel } from './SharePanel';
@@ -97,7 +97,7 @@ const TTL_OPTIONS = [
 const EFFORTS: ReasoningEffort[] = ['off', 'low', 'medium', 'high'];
 
 const PROVIDERS = [
-  { id: 'ollama', label: 'Ollama, on this machine (recommended)' },
+  { id: 'ollama', label: 'Ollama (recommended)' },
   { id: 'lmstudio', label: 'LM Studio or another address' },
   { id: 'computer', label: 'One of my computers' },
   { id: 'gemini', label: 'Google Gemini' },
@@ -107,6 +107,10 @@ const PROVIDERS = [
   { id: 'opencode', label: 'OpenCode' },
   { id: 'deterministic', label: 'No model, simple rules only' },
 ];
+
+/** Ollama next to the Hub. Every other address is somebody's own choice. */
+const isThisServer = (address: string) =>
+  /^http:\/\/(127\.0\.0\.1|localhost|host\.docker\.internal|ollama|172\.17\.0\.1)(:\d+)?\/?$/.test(address.trim());
 
 function bytesToSlider(bytes: number): number {
   const clamped = Math.max(256 * MIB, Math.min(64 * GIB, bytes));
@@ -309,6 +313,8 @@ export function SettingsPage({
   const [importing, setImporting] = useState(false);
   const [imported, setImported] = useState<MemoryImportCounts | null>(null);
   const [savingMem, setSavingMem] = useState(false);
+  /** Ollama on the server of the Hub or somewhere else. Until somebody chooses, the address says it. */
+  const [ollamaHere, setOllamaHere] = useState<boolean | null>(null);
   const [testingMem, setTestingMem] = useState(false);
   const [memTestResult, setMemTestResult] = useState<MemoryTestResponse | null>(null);
 
@@ -450,13 +456,31 @@ export function SettingsPage({
 
   const preset = memConfig.provider_presets?.[memConfig.provider];
   const onComputer = memConfig.provider === 'computer';
+  const onServer =
+    OWN_SERVER && memConfig.provider === 'ollama' && (ollamaHere ?? isThisServer(memConfig.base_url));
+  // What Skein sets up by itself is saved by itself. The rest of the form belongs to it afterwards.
+  const waitsForSetup =
+    (onComputer && savedMem?.provider !== 'computer') ||
+    (onServer && !(savedMem?.provider === 'ollama' && isThisServer(savedMem.base_url)));
   const keySaved = !!memConfig.api_keys_configured?.[memConfig.provider];
+
+  function selectOllama(here: boolean) {
+    const saved = savedMem?.provider === 'ollama' && isThisServer(savedMem.base_url) === here ? savedMem : null;
+    setOllamaHere(here);
+    setMemTestResult(null);
+    setMemConfig({
+      ...memConfig,
+      base_url: saved?.base_url ?? (here ? 'http://127.0.0.1:11434' : ''),
+      model: saved?.model ?? memConfig.model,
+    });
+  }
 
   function selectProvider(provider: string) {
     const next = memConfig.provider_presets?.[provider];
     const saved = savedMem?.provider === provider ? savedMem : null;
     setApiKey('');
     setMemTestResult(null);
+    setOllamaHere(null);
     setMemConfig({
       ...memConfig,
       provider,
@@ -1289,9 +1313,21 @@ skein doctor --project ${project}`;
                     ))}
                   </select>
                 </Field>
-                {memConfig.provider !== 'deterministic' && (
+                {OWN_SERVER && memConfig.provider === 'ollama' && (
+                  <Field label="Which Ollama">
+                    <select
+                      class="select"
+                      value={onServer ? 'here' : 'custom'}
+                      onChange={(e) => selectOllama((e.target as HTMLSelectElement).value === 'here')}
+                    >
+                      <option value="here">This server, Skein sets it up</option>
+                      <option value="custom">Another address</option>
+                    </select>
+                  </Field>
+                )}
+                {memConfig.provider !== 'deterministic' && !waitsForSetup && (
                   <>
-                    <Field label="Address" hidden={onComputer}>
+                    <Field label="Address" hidden={onComputer || onServer}>
                       <input
                         class="input"
                         value={memConfig.base_url}
@@ -1301,7 +1337,7 @@ skein doctor --project ${project}`;
                         }
                       />
                     </Field>
-                    <Field label="Model" hidden={onComputer}>
+                    <Field label="Model" hidden={onComputer || onServer}>
                       <input
                         class="input"
                         list="memory-models"
@@ -1356,7 +1392,7 @@ skein doctor --project ${project}`;
                 )}
               </div>
 
-              {memConfig.provider !== 'deterministic' && !onComputer && (
+              {memConfig.provider !== 'deterministic' && !onComputer && !onServer && (
                 <div class="field">
                   <label for="byom-key">
                     API key{' '}
@@ -1392,7 +1428,7 @@ skein doctor --project ${project}`;
                 </div>
               )}
 
-              <details hidden={memConfig.provider !== 'ollama'}>
+              <details hidden={memConfig.provider !== 'ollama' || waitsForSetup}>
                 <summary>Advanced</summary>
                 <div class="stack" style="margin-top:12px">
                   <Check on={memConfig.enable_vectors} set={(v) => setMemConfig({ ...memConfig, enable_vectors: v })}>
@@ -1425,7 +1461,7 @@ skein doctor --project ${project}`;
                 <p>The notes are written with {savedMem.model}.</p>
               )}
 
-              <div class="form-save pill-row" hidden={onComputer && savedMem?.provider !== 'computer'}>
+              <div class="form-save pill-row" hidden={waitsForSetup}>
                 <button type="button" class="btn" disabled={testingMem} onClick={() => void runByomTest()}>
                   {testingMem ? 'Testing…' : 'Test'}
                 </button>
@@ -1442,9 +1478,9 @@ skein doctor --project ${project}`;
               </section>
             )}
 
-            {memConfig.provider === 'ollama' && (
+            {onServer && (
               <section class="card stack">
-                <h2 class="card-title">Let Skein set up the model</h2>
+                <h2 class="card-title">Ollama on this server</h2>
                 <OwnServerModel onReady={reloadMemory} />
               </section>
             )}

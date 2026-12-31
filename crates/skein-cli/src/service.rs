@@ -522,10 +522,23 @@ fn upgrade_windows_task_if_needed() -> Result<bool> {
         user: windows_user(),
     };
     let (_, text) = service_file(&spec)?;
+    let old = std::fs::read(&path)?;
     write_service_file(&path, &text)?;
     let file = path.display().to_string();
-    run("schtasks", &["/Create", "/F", "/TN", &windows_task(), "/XML", &file])?;
+    if let Err(e) = run("schtasks", &["/Create", "/F", "/TN", &windows_task(), "/XML", &file]) {
+        // The old task is still there. With its own file next to it, the next update tries again.
+        std::fs::write(&path, old)?;
+        return Err(e);
+    }
     Ok(true)
+}
+
+/// A worker in a visible window is better than none.
+fn upgrade_or_keep() -> bool {
+    upgrade_windows_task_if_needed().unwrap_or_else(|e| {
+        eprintln!("The worker keeps its old task, with a window: {e:#}");
+        false
+    })
 }
 
 /// Off stays off, also after the next login.
@@ -552,7 +565,7 @@ pub fn turn_on() -> Result<()> {
         if needs_windows_task_upgrade() {
             crate::hubs::refuse_while_working(false)?;
             stop()?;
-            upgrade_windows_task_if_needed()?;
+            upgrade_or_keep();
             return start();
         }
         // Somebody may have ended the process by hand.
@@ -562,7 +575,7 @@ pub fn turn_on() -> Result<()> {
         "macos" => run("launchctl", &["enable", &launchd_target()?])?,
         "linux" => run("systemctl", &["--user", "enable", &systemd_unit_name()])?,
         _ => {
-            if !upgrade_windows_task_if_needed()? {
+            if !upgrade_or_keep() {
                 run("schtasks", &["/Change", "/ENABLE", "/TN", &windows_task()])?;
             }
         }
@@ -577,7 +590,7 @@ pub fn restart_if_on(force: bool) -> Result<()> {
     }
     crate::hubs::refuse_while_working(force)?;
     stop()?;
-    let _ = upgrade_windows_task_if_needed()?;
+    upgrade_or_keep();
     start()
 }
 

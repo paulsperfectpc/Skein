@@ -9,6 +9,7 @@ pub mod computer_model;
 pub mod files;
 pub mod full_backup;
 pub(crate) mod guest;
+pub mod machine;
 pub mod mcp_http;
 pub(crate) mod meaning;
 pub(crate) mod memory;
