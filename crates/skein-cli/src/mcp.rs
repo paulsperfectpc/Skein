@@ -434,7 +434,16 @@ async fn dispatch_tool(
     name: &str,
     args: &Value,
 ) -> Result<String> {
-    let project = client.resolve_project(args.get("project").and_then(|v| v.as_str()));
+    let named = args.get("project").and_then(|v| v.as_str());
+    // An agent that the worker started for somebody else stays in the project it was started for. The Hub checks that
+    // too. This is the second wall, because the key here is the key of the whole computer.
+    let for_others = crate::client::wake_env("SKEIN_RUNNER_CHILD").is_some() && crate::client::asked_by().as_deref() != client.cfg.belongs_to();
+    if let (true, Some(started_for), Some(other)) = (for_others, crate::client::wake_env("SKEIN_PROJECT"), named.filter(|p| !p.trim().is_empty())) {
+        if client.resolve_project(Some(other)) != client.resolve_project(Some(&started_for)) {
+            anyhow::bail!("this agent was started for the project `{started_for}` and cannot look into `{other}`");
+        }
+    }
+    let project = client.resolve_project(named);
     let sprint = args
         .get("sprint")
         .and_then(|v| v.as_str())
