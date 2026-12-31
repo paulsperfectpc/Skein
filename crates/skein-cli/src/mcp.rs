@@ -209,7 +209,7 @@ pub async fn run_mcp_server(
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
-                            "content": [{"type": "text", "text": format!("ERROR: {err}")}],
+                            "content": [{"type": "text", "text": format!("ERROR: {err:#}")}],
                             "isError": true
                         }
                     }),

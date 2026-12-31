@@ -33,6 +33,7 @@ When you wake Claude Code, it can use the project's chat, tasks, plan and memory
 3. A woken agent reads the summary of the last session once, not twice.
 4. `skein runner init` in your home folder says what to do instead of opening everything.
 5. A woken agent shares and saves files only inside its project folder.
+6. When the Hub does not answer, an agent sees why, and not only the address.
 
 Your data, settings and connections stay as they are.
 
