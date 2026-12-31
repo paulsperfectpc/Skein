@@ -2915,18 +2915,15 @@ async fn post_wake_activity(
             .tool
             .map(|t| t.trim().chars().take(64).collect::<String>())
             .filter(|t| !t.is_empty());
-        let at = if raw.at.trim().is_empty() {
-            now_s.clone()
-        } else {
-            raw.at
-        };
+        // The Hub's own clock, not the worker's: viewers of a stream see a step when the delay is over, and a
+        // computer whose clock is off would show it earlier, or again after "Hide everything so far".
         clean_steps.push(WakeActivityStep {
             n: raw.n,
             kind,
             tool,
             text,
             done: raw.done,
-            at,
+            at: now_s.clone(),
         });
     }
 
