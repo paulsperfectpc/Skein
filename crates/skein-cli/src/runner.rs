@@ -1199,8 +1199,11 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
 /// An agent starts in the project folder, where everybody in the project can put files. None of them may run in the
 /// place of a program.
 fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
-    if let Some(path) = std::env::var_os("PATH").and_then(|p| absolute_only(&p)) {
-        cmd.env("PATH", path);
+    if let Some(path) = std::env::var_os("PATH") {
+        match absolute_only(&path) {
+            Some(path) => cmd.env("PATH", path),
+            None => cmd.env_remove("PATH"),
+        };
     }
     // cmd.exe looks in the current folder first, and npm installs tools as `.cmd` files that call plain `node`.
     if cfg!(windows) {
@@ -1208,9 +1211,9 @@ fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// An entry such as `.` or an empty one would mean the folder the agent starts in.
+/// An entry such as `.` or an empty one would mean the folder the agent starts in. So would a path without any entry.
 fn absolute_only(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
-    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok()
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok().filter(|p| !p.is_empty())
 }
 
 #[cfg(unix)]
