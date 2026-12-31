@@ -635,35 +635,25 @@ fn viewer_line(link: &ProjectViewerConfig) -> &'static str {
     }
 }
 
-#[derive(Deserialize)]
-struct WatchSnapshotQuery {
-    #[serde(default)]
-    token: Option<String>,
-}
-
 /// The finished answer of each project, and the `updated_at` of the settings it was made with.
 #[derive(Default)]
-pub struct WatchCache(Mutex<HashMap<String, (Instant, String, Bytes)>>);
+pub struct WatchCache(Mutex<HashMap<String, (Instant, String, Bytes, String)>>);
 
 const WATCH_TTL: Duration = Duration::from_secs(3);
 
-/// What viewers of a stream may see (`Cache-Control: public, max-age=3, s-maxage=3`):
+/// What viewers of a stream may see. The link's code comes in the header `X-Skein-Watch`, never in the address,
+/// where proxies write it down. A viewer who has the newest answer already gets `304` and no body:
 /// - chat from after the link was switched on and older than the delay, never memory
 /// - no home folders, addresses or known kinds of keys, and no names of computers
 /// - names of shared files and the steps of agents only if the streamer turned them on
 async fn get_watch_snapshot(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
-    Query(q): Query<WatchSnapshotQuery>,
 ) -> Result<Response, ApiErr> {
-    let from_header = headers.get("x-skein-watch").and_then(|v| v.to_str().ok()).map(str::to_string);
-    // A cache goes by the address, the one in the browser too. Without the token in it, a wrong or
-    // ended link would get the answer of a good one.
-    let cache = if from_header.is_some() { "no-store" } else { "public, max-age=3, s-maxage=3" };
-    let raw_tok = from_header.or(q.token).unwrap_or_default();
+    let raw_tok = headers.get("x-skein-watch").and_then(|v| v.to_str().ok()).unwrap_or_default();
     let Some(viewer) = state
         .db
-        .authenticate_watch_token(&raw_tok)
+        .authenticate_watch_token(raw_tok)
         .map_err(err_500)?
     else {
         return Err(api_err(
@@ -674,26 +664,31 @@ async fn get_watch_snapshot(
     };
 
     // A raid opens the link thousands of times. The answer is made once, while the others wait for it.
-    let body = {
+    let (body, tag) = {
         let mut made = state.watch_cache.0.lock().unwrap_or_else(|e| e.into_inner());
         match made.get(&viewer.project) {
-            Some((at, settings, body)) if at.elapsed() < WATCH_TTL && *settings == viewer.updated_at => body.clone(),
+            Some((at, settings, body, tag)) if at.elapsed() < WATCH_TTL && *settings == viewer.updated_at => (body.clone(), tag.clone()),
             _ => {
-                let body = Bytes::from(watch_snapshot(&state, &viewer).map_err(err_500)?.to_string());
-                made.insert(viewer.project.clone(), (Instant::now(), viewer.updated_at.clone(), body.clone()));
-                body
+                let mut answer = watch_snapshot(&state, &viewer).map_err(err_500)?;
+                // The tag says what is shown, not when it was made: with nothing new it stays the same.
+                let made_at = answer["generated_at"].take();
+                let tag = format!("\"{}\"", &skein_core::security::sha256_hex(answer.to_string().as_bytes())[..32]);
+                answer["generated_at"] = made_at;
+                let body = Bytes::from(answer.to_string());
+                made.insert(viewer.project.clone(), (Instant::now(), viewer.updated_at.clone(), body.clone(), tag.clone()));
+                (body, tag)
             }
         }
     };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, cache),
-        ],
-        body,
-    )
-        .into_response())
+    let same = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(tag.as_str());
+    let head = [(header::CONTENT_TYPE, "application/json".to_string()), (header::CACHE_CONTROL, "no-store".to_string()), (header::ETAG, tag)];
+    Ok(if same { (StatusCode::NOT_MODIFIED, head).into_response() } else { (head, body).into_response() })
 }
+
+/// The longest text of one message for viewers. The chat takes 65,536 characters, and every viewer gets every message.
+const VIEWER_MESSAGE_CHARS: usize = 4000;
+/// The newest steps of one piece of work for viewers.
+const VIEWER_STEPS: usize = 30;
 
 fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Result<Value> {
     let now = Utc::now();
@@ -709,6 +704,31 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
         .map(|s| s.name)
         .unwrap_or_else(|_| project.clone());
 
+    // The names of this Hub's computers, as their owners wrote them and as agents are addressed (`claude@studio`).
+    let computers: Vec<String> = {
+        let mut names: Vec<String> = state
+            .db
+            .list_wake_runners(Some(project))
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|r| {
+                let name = r.name.trim().strip_suffix("-Runner").unwrap_or(r.name.trim()).to_string();
+                [skein_core::skills::slugify(&name), name]
+            })
+            .filter(|n| n.chars().count() >= 3)
+            .collect();
+        names.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        names.dedup();
+        names
+    };
+    let hide: Option<Regex> = (!computers.is_empty())
+        .then(|| Regex::new(&format!("(?i){}", computers.iter().map(|n| regex::escape(n)).collect::<Vec<_>>().join("|"))).ok())
+        .flatten();
+    let viewer_text = |input: &str| match &hide {
+        Some(names) => names.replace_all(&viewer_text(input), "[computer]").into_owned(),
+        None => viewer_text(input),
+    };
+
     let mut msgs = state.db.list_chat_between(project, &from.to_rfc3339(), &until.to_rfc3339(), 100)?;
     state.open(project, msgs.iter_mut().map(|m| &mut m.text));
     let messages: Vec<Value> = msgs
@@ -716,11 +736,16 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
         // Of a message that was moved into a file, only a note for agents is left here.
         .filter(|m| shown(&m.created_at) && m.spilled_handle.is_none())
         .map(|m| {
+            let text = viewer_text(&viewer_message(m));
+            let text = match text.char_indices().nth(VIEWER_MESSAGE_CHARS) {
+                Some((end, _)) => format!("{} …", &text[..end]),
+                None => text,
+            };
             json!({
                 "id": m.id,
                 "sender": viewer_name(&m.sender),
                 "sender_type": m.sender_type,
-                "text": viewer_message(m),
+                "text": text,
                 "created_at": m.created_at
             })
         })
@@ -770,20 +795,22 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
         for w in state.db.list_wake_requests(project, 5)? {
             let mut steps = state.db.list_wake_activity_steps(project, &w.id)?;
             state.open(project, steps.iter_mut().map(|s| &mut s.text));
-            let steps: Vec<Value> = steps
+            let mut steps: Vec<Value> = steps
                 .into_iter()
                 .filter(|s| shown(&s.at))
                 .map(|s| {
                     json!({
                         "n": s.n,
                         "kind": s.kind,
-                        "tool": s.tool,
+                        // For a tool of an MCP server this holds the server's name.
+                        "tool": s.tool.as_deref().map(&viewer_text),
                         "text": viewer_text(&s.text),
                         "done": s.done,
                         "at": s.at
                     })
                 })
                 .collect();
+            steps.drain(..steps.len().saturating_sub(VIEWER_STEPS));
             if !steps.is_empty() {
                 activity.push(json!({ "wake_id": w.id, "agent": viewer_name(&w.target_agent), "steps": steps }));
             }
@@ -809,13 +836,20 @@ fn viewer_name(raw: &str) -> String {
 fn viewer_text(input: &str) -> String {
     static PRIVATE: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| {
         [
-            (r"(?i)/(?:Users|home)/[^/\s'\x22`]+", "~"),
-            (r"(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/\s'\x22`]+", "~"),
-            // The same folder in the names Claude Code gives to its own folders.
-            (r"(?i)-(?:Users|home)-[^-/\s'\x22`]+", "-~"),
+            // A name on Windows may hold spaces, so there it ends at the next slash, quote or line. Too much taken out
+            // is the safe side.
+            (r"(?i)[A-Z]:[\\/]+Users[\\/]+[^\\/'\x22`\r\n]+", "~"),
+            // With either slash: `/home/pat`, and `\\wsl$\Ubuntu\home\pat` as Windows sees it.
+            (r"(?i)[\\/](?:Users|home)[\\/][^\\/\s'\x22`]+", "~"),
+            // The same inside an address.
+            (r"(?i)%2F(?:Users|home)%2F[^%&\s'\x22`]+", "~"),
+            // And in the names Claude Code gives to its own folders, where a dot in the name is a dash too.
+            (r"(?i)-(?:Users|home)-[^/\s'\x22`]+", "-~"),
             (r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+\b", "[email]"),
             (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[address]"),
             (r"(?i)\b(?:[0-9a-f]{1,4}:+){3,7}[0-9a-f]{1,4}\b", "[address]"),
+            // The short form, `2001:db8::1`. Its first part holds a digit, so `db::add` in code stays.
+            (r"(?i)\b[0-9a-f]{0,3}\d[0-9a-f]{0,3}(?::[0-9a-f]{1,4}){0,6}::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?", "[address]"),
         ]
         .map(|(pattern, instead)| (Regex::new(pattern).unwrap(), instead))
         .into()

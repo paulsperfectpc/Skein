@@ -44,6 +44,8 @@ export function WatchRoom() {
     let timer = 0;
     let busy = false;
     let opened = false;
+    // What this page has already. With nothing new the Hub answers 304 and sends nothing again.
+    let have = '';
     async function look() {
       // Opened in the background, it still loads once.
       if (busy || (opened && document.hidden)) return;
@@ -52,11 +54,15 @@ export function WatchRoom() {
       let wait = EVERY_MS;
       try {
         // Without cookies: the owner of the Hub sees here what everybody sees.
-        const res = await fetch('/api/v1/watch/snapshot', { headers: { 'X-Skein-Watch': token }, credentials: 'omit' });
-        if (res.ok) setSeen(await res.json());
-        else wait = LATER_MS;
+        const headers: Record<string, string> = { 'X-Skein-Watch': token, ...(have ? { 'If-None-Match': have } : {}) };
+        const res = await fetch('/api/v1/watch/snapshot', { headers, credentials: 'omit', cache: 'no-store' });
+        const same = res.status === 304;
+        if (res.ok) {
+          have = res.headers.get('ETag') || '';
+          setSeen(await res.json());
+        } else if (!same) wait = LATER_MS;
         if (res.status === 401) setSeen(null);
-        setTrouble(res.ok ? '' : res.status === 401 ? 'off' : 'away');
+        setTrouble(res.ok || same ? '' : res.status === 401 ? 'off' : 'away');
       } catch {
         setTrouble('away');
       }
@@ -118,7 +124,7 @@ export function WatchRoom() {
             {trouble ? 'The Hub does not answer right now. This page keeps trying.' : behind}
           </p>
         </div>
-        <a class="btn btn-sm btn-ghost" href="https://skein.chat/" target="_blank" rel="noopener">
+        <a class="btn btn-sm btn-ghost" href="https://skein.chat/" target="_blank" rel="noopener noreferrer">
           What is Skein?
         </a>
         <button
