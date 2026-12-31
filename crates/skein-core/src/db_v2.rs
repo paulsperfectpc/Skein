@@ -2845,7 +2845,7 @@ impl SkeinDb {
             if let Ok(mut stmt) =
                 conn.prepare("SELECT owner, COUNT(*) FROM tasks WHERE status = 'done' GROUP BY owner")
             {
-                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, usize>(1)?))) {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1).map(|n| n as usize)?))) {
                     for (owner, cnt) in rows.flatten() {
                         task_counts.insert(owner, cnt);
                     }

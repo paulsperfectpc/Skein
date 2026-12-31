@@ -155,7 +155,7 @@ async fn phase2_setup_signin_origin_people_computers_export_and_storage_e2e() {
     let https_origin = base.replacen("http://", "https://", 1);
     let finish_resp = http
         .post(format!("{base}/api/v1/setup/finish"))
-        .header(COOKIE, &setup_cookie)
+        .header(COOKIE, format!("__Host-{setup_cookie}"))
         .header(ORIGIN, &https_origin)
         .header("X-Forwarded-Proto", "https")
         .json(&json!({

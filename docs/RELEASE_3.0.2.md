@@ -13,6 +13,13 @@ A security update for everybody who shares a project with other people. **Please
 7. **Another website cannot use your sign-in** to listen to your computers.
 8. **A restored backup only brings back data.** It no longer decides which key of the new computer is used or where notes are sent. If your memory used a server of its own, Skein asks once after the restore who writes it.
 
+9. **A computer's key only opens the projects it is for,** and only the owner puts a new computer on the list.
+10. **A sign-in with GitHub, Google or Microsoft belongs to the browser that started it.**
+11. **Removing a person stops what still runs for them.** A new password signs your other browsers out.
+12. **Key files lie apart from the data,** in the folder where the Hub already keeps its main key, and other accounts on the computer cannot look into Skein's folders. `admin.key` moves there by itself.
+13. **On Windows, Skein's hooks for Claude Code run again** when Skein lies in a folder without spaces, and a message can no longer change what the desktop notification does.
+14. **Newer building blocks:** the database, the message bus and the program for the icon are up to date.
+
 Your data, settings and connections stay as they are. When your Hub starts with 3.0.2 for the first time, it ends old invite links that still gave more rights than their person has today. Send a new link where you need one.
 
 ## Update
@@ -20,6 +27,10 @@ Your data, settings and connections stay as they are. When your Hub starts with 
 Update your Hub first, then the computers. Old and new versions work together meanwhile.
 
 **Is your computer connected to a Hub of somebody else, and may agents change files there?** Then get a new code in that Hub under **Settings → Computers** and run `skein login` once more. Until then agents there only read.
+
+**Is your Hub still on version 2?** Then connect every computer again after the setup. Keys from the time when the Hub asked nobody who they are no longer work.
+
+**A proxy or a tunnel on the same machine as your Hub in Docker?** Then close the Hub's own port to everybody else. [This page](FRIEND_SHARING_PROXY.md) has the one line for it.
 
 **Your Hub in Docker:** make a backup first (**Settings → Backup and keys**), then run this in the `Skein` folder:
 

@@ -469,7 +469,9 @@ async fn waiting_jobs_only_go_where_they_were_meant_to() {
     let laptop = connect(&sam, "bbbbbbbbbb22").await;
     assert_eq!(check_in(&laptop, "bbbbbbbbbb22").await, ["sam, before"], "Sam's computer is not for what others wrote earlier");
 
-    ask(&robin, "claude", "robin, now").await;
+    ask(&robin, "claude", "robin, anywhere").await;
+    assert_eq!(status("robin, anywhere"), "queued", "Sam's computer is not for what others ask of any computer");
+    ask(&robin, "claude@bbbbbbbbbb22", "robin, now").await;
     assert_eq!(status("robin, now"), "dispatched");
     assert!(check_in(&laptop, "bbbbbbbbbb22").await.contains(&"robin, now".to_string()));
     assert_eq!(owner.call("DELETE", &format!("/api/v1/people/{}", friends[0]), Value::Null).await.0, StatusCode::NO_CONTENT);
