@@ -201,7 +201,7 @@
         $prevEap = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            $offOut = (& "$dir\skein.exe" runner off 2>&1 | Out-String).Trim()
+            $offOut = (& "$dir\skein.exe" runner off 2>&1 | ForEach-Object { $_.ToString().Trim() }) -join ' '
             $offRc = $LASTEXITCODE
         } finally {
             $ErrorActionPreference = $prevEap
@@ -221,7 +221,7 @@
             $prevEap = $ErrorActionPreference
             try {
                 $ErrorActionPreference = 'Continue'
-                $onOut = (& "$dir\skein.exe" runner on 2>&1 | Out-String).Trim()
+                $onOut = (& "$dir\skein.exe" runner on 2>&1 | ForEach-Object { $_.ToString().Trim() }) -join ' '
                 $onRc = $LASTEXITCODE
             } finally {
                 $ErrorActionPreference = $prevEap
