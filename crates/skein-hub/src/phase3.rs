@@ -705,14 +705,13 @@ fn watch_snapshot(state: &HubState, viewer: &ProjectViewerConfig) -> anyhow::Res
         .unwrap_or_else(|_| project.clone());
 
     // The names of this Hub's computers, as their owners wrote them and as agents are addressed (`claude@studio`).
+    // Also those that work in other projects or have no worker: people write about them too.
     let computers: Vec<String> = {
-        let mut names: Vec<String> = state
-            .db
-            .list_wake_runners(Some(project))
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|r| {
-                let name = r.name.trim().strip_suffix("-Runner").unwrap_or(r.name.trim()).to_string();
+        let runners = state.db.list_wake_runners(None)?.into_iter().map(|r| r.name);
+        let mut names: Vec<String> = runners
+            .chain(state.db.list_devices()?.into_iter().filter(|d| !matches!(d.status, skein_core::types::DeviceStatus::Pending)).map(|d| d.device_name))
+            .flat_map(|name| {
+                let name = name.trim().strip_suffix("-Runner").unwrap_or(name.trim()).to_string();
                 [skein_core::skills::slugify(&name), name]
             })
             .filter(|n| n.chars().count() >= 3)

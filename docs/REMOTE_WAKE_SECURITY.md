@@ -33,10 +33,10 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 ### Built-In Security Invariants
 1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Hub cannot override this policy or execute arbitrary shell commands.
    Woken agents may **only read** until you allow changes for a project, see [below](#let-agents-change-files).
-2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` passes prompts directly as `argv` arguments to allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) — never through a shell interpreter.
+2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` starts allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) with a list of arguments and hands the prompt over on standard input or as one argument, never through a shell interpreter.
 3. **A computer belongs to a person:** `skein login <hub> <code>` connects it with a code from **Settings → Computers** that works once, for ten minutes. **Remove** there ends it at once, and removing a person removes their computers.
 4. **Concurrency & Rate Guardrails:** `max_concurrent_wakes` and `wake_timeout_secs` in `runner.toml` prevent runaway wake storms or hung subprocesses.
-5. **Fingerprinted Audit Trail:** Every wake dispatch, runner execution, and rejection is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp`, target agent, and prompt SHA-256.
+5. **Fingerprinted Audit Trail:** Every message that wakes agents, every start that is asked for directly and what the worker reports back is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp` and a SHA-256 of the request.
 
 ---
 
