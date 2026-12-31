@@ -1,4 +1,4 @@
-# Skein Remote Wake & Runner Security Guide (`v3.1.0`)
+# Skein Remote Wake & Runner Security Guide (`v3.1.1`)
 
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
 
@@ -48,10 +48,18 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 skein setup https://<your-hub>
 ```
 
-To open one more folder later, run this inside it:
+To open one more folder later, run this inside it. If your Hub does not have the project yet, it is created there:
 
 ```sh
-skein runner init --project my-app --path "$PWD"
+skein runner init
+```
+
+`skein setup` also asks whether new project folders under your projects folder should be opened by themselves. They start
+with reading, and only a Hub of your own gets them. What was there and stayed closed is left alone:
+
+```sh
+skein runner auto-add ~/Projects         # on. Without a folder it shows what is set
+skein runner auto-add ~/Projects --off   # what is open stays open
 ```
 
 The file then looks like this. It also holds the keys of this computer, so do not share it:
@@ -93,6 +101,9 @@ This counts from the next message, without a restart. The Hub shows no switch fo
 | Codex | Not started: Codex's read-only sandbox can still read files outside the project folder and call configured MCP servers outside the sandbox | Writes only inside the project folder (`--sandbox workspace-write`). **Note:** Codex can still read other readable files on this computer and call MCP servers from `~/.codex/config.toml` |
 | Grok Build (`grok` / `cursor-agent`), Gemini CLI | Not started, because we have not live-tested that they stay with reading | Starts with your tool's normal settings (no `--force`) |
 
+- **Skein's own tools** (the project's chat, tasks, plan, memory and skills) need no "allow" when you wake Claude Code
+  yourself. Two are left out: suggesting a change to the skills always needs your yes, and sharing or saving files works
+  only where the agent may change files, and only inside the project folder.
 - **Guests** can never make an agent change files on your computer, also when this is on. For their messages Claude Code
   starts in its restricted mode, whatever you allow in your own Claude settings: it reads files in the project folder and
   has no commands, no web and no MCP servers. `CLAUDE.md` is a file like any other there: it does not load by itself.

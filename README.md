@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.1.0`
+# Skein `v3.1.1`
 
 ### *Interwoven agent context.*
 
@@ -186,7 +186,7 @@ Skein negotiates capabilities automatically, exposes all **11 MCP tools** over H
 
 ### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
-From 3.1.0, `skein setup` does steps 1, 2 and 4 in one go: it signs you in through your browser, finds your project folders, opens the ones you tick for reading, and starts the worker.
+From 3.1.0, `skein setup` does steps 1, 2 and 4 in one go: it signs you in through your browser, finds your project folders, opens the ones you tick for reading, starts the worker, and checks that every AI tool really reaches Skein.
 
 ```sh
 # 1. Connect this computer. Settings → Computers shows this command with your code
@@ -264,7 +264,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.1.0`)
+## CLI Quick Reference (`v3.1.1`)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -273,13 +273,15 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein setup [hub-url]` | From 3.1.0: sign in, tick project folders, start the worker and connect the AI tools. Safe to run again, it removes nothing |
 | `skein login <hub-url> [code]` | Connect this computer to a Hub. Opens the browser (from 3.1.0), or takes a one-time code from Settings → Computers |
 | `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
+| `skein check [--json]` | From 3.1.1: try the hooks and tools of every connected AI tool, and say how to repair what does not work |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
 | `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
 | `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Hub |
 | `skein invite create\|list\|revoke` | Guest keys for one project, with permissions and an expiry |
 | `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
-| `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH) |
+| `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH). `init` in a project folder also creates the project on your Hub |
+| `skein runner auto-add [folder] [--off]` | From 3.1.1: open new project folders under a folder by themselves, for reading |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
 | `skein runner on\|off` | Switch the installed runner on or off. Off stays off, also after the next login |
 | `skein hub list\|use\|remove\|agents` | The Hubs this computer is signed in to: switch, sign out, see connected agents |
