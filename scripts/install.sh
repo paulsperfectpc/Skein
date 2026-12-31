@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the Skein CLI for the current user on macOS or Linux. No root needed.
 #   curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
-# Options: SKEIN_VERSION=3.0.2  SKEIN_INSTALL_DIR=~/bin  SKEIN_DOWNLOAD_URL=<mirror of a release>
+# Options: SKEIN_VERSION=3.1.0  SKEIN_INSTALL_DIR=~/bin  SKEIN_DOWNLOAD_URL=<mirror of a release>
 set -eu
 
 fail() {
@@ -74,8 +74,7 @@ main() {
   command -v nats-server >/dev/null ||
     echo "Optional: install nats-server for instant delivery. Without it, Skein uses HTTP."
   echo "Start your own Hub: skein up"
-  echo "Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)"
-  echo "Then connect your AI tools: skein install"
+  echo "Or connect to one: skein setup <address>"
 }
 
 main

@@ -1,4 +1,4 @@
-# Skein Remote Wake & Runner Security Guide (`v3.0.2`)
+# Skein Remote Wake & Runner Security Guide (`v3.1.0`)
 
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
 
@@ -42,28 +42,33 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 
 ## 2. Runner Configuration (`~/.skein/runner.toml`)
 
-Generate a starter configuration inside any repository:
+`skein setup` writes this file. It signs you in, asks where your project folders live and opens the ones you tick for reading:
 
 ```sh
-skein connect http://<skein-hub-host>:8787 --nats nats://<skein-hub-host>:4222
+skein setup https://<your-hub>
+```
+
+To open one more folder later, run this inside it:
+
+```sh
 skein runner init --project my-app --path "$PWD"
 ```
 
-Example hardened `~/.skein/runner.toml`:
+The file then looks like this. It also holds the keys of this computer, so do not share it:
 
 ```toml
 [runner]
 name = "Workstation-Primary"
 hub_url = "https://skein.example-mesh.internal"
-nats_url = "nats://100.64.0.10:4222"   # Private mesh or LAN IP only
+nats_url = ""                      # filled in by the Hub, empty when it keeps NATS to itself
 max_concurrent_wakes = 2
-wake_timeout_secs = 600
+inactivity_timeout_secs = 900      # an agent that says nothing for this long is stopped
 allow_gui_notify = true
 
 # Strict local allowlist — any project or agent not listed here is REJECTED!
 [runner.projects.my-app]
 path = "/Users/alex/projects/my-app"
-allowed_agents = ["claude", "gemini", "codex"]
+allowed_agents = ["claude", "codex", "opencode"]
 can_edit = false   # woken agents may read here, not change files
 ```
 
@@ -160,22 +165,23 @@ hand it to a second one that may change files. Allow changes only in projects wh
 >
 > All your own computers use one key for NATS, and it stays the same when you remove a computer. If you opened `4222` in your network, set a new `SKEIN_NATS_TOKEN` after you removed a computer that you no longer trust, and restart NATS and the Hub.
 
-When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), connect your Hub and workstations over an encrypted private overlay mesh:
+When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), connect your Hub and workstations over an encrypted private overlay mesh.
+
+Port `4222` is optional. Without it, the worker keeps a WebSocket open to the Hub's own address, and messages wake your agents just the same.
 
 ### Option A: Tailscale *(Fastest Zero-Config Mesh)*
 1. Install Tailscale on both your Skein Hub VPS and your workstations (macOS, Windows 11/Server, Linux).
 2. Bind Skein Hub & NATS to the VPS Tailscale IP (`100.x.y.z`), or keep `SKEIN_SECURITY_MODE=strict` and publish the Web UI via `tailscale serve --bg 8787` (gives automatic HTTPS!).
-3. Configure `~/.skein/runner.toml` with the private Tailscale MagicDNS name:
-   ```toml
-   hub_url  = "https://skein-hub.<your-tailnet>.ts.net"
-   nats_url = "nats://skein-hub.<your-tailnet>.ts.net:4222"
+3. Connect each workstation with the private Tailscale MagicDNS name:
+   ```sh
+   skein setup https://skein-hub.<your-tailnet>.ts.net
    ```
 4. Lock down VPS UFW/firewall so ports `8787` and `4222` accept traffic **only** on `tailscale0`.
 
 ### Option B: NetBird *(Open-Source, Self-Hostable WireGuard Mesh)*
 1. Join your Skein Hub server and desktops to your NetBird network and create a dedicated group (`skein-nodes`).
 2. Add a NetBird Access Control Policy permitting `skein-nodes → skein-hub` on TCP `8787` (HTTP/WS/MCP) and TCP `4222` (NATS) only.
-3. Point `runner.toml` at the NetBird peer FQDN (`skein-hub.netbird.cloud` or your self-hosted domain) and restrict host firewall rules to interface `wt0`.
+3. Run `skein setup` with the NetBird peer FQDN (`skein-hub.netbird.cloud` or your self-hosted domain) and restrict host firewall rules to interface `wt0`.
 
 ### Option C: Raw WireGuard *(Minimalist Self-Managed VPN)*
 1. Assign a private RFC 6598 / RFC 1918 tunnel subnet (e.g. `10.77.0.0/24`) with the Hub at `10.77.0.1` and each workstation as a separate peer (`10.77.0.2/32`, `10.77.0.3/32`).
@@ -188,7 +194,7 @@ When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), conn
 3. Enable `PersistentKeepalive = 25` on workstation WireGuard peer configs so NAT mappings stay warm for instant wake delivery.
 
 ### Option D: HTTPS / Reverse Proxy Only (No Direct NATS Port)
-If corporate firewalls block port `4222`, put Skein Hub behind Caddy, Nginx, or Traefik with TLS 1.3 and `SKEIN_SECURITY_MODE=strict`. `skein runner` automatically falls back to authenticated HTTPS/SSE polling when NATS TCP `4222` is unreachable!
+If corporate firewalls block port `4222`, put Skein Hub behind Caddy, Nginx, or Traefik with TLS 1.3 and `SKEIN_SECURITY_MODE=strict`. `skein runner` then uses an authenticated WebSocket to the Hub, and plain HTTPS requests when that is not possible either.
 
 ---
 

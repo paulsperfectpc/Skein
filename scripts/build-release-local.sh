@@ -3,9 +3,9 @@
 # and optionally uploads them straight to GitHub Releases via REST API.
 #
 # Examples:
-#   ./scripts/build-release-local.sh --tag v3.0.2
-#   ./scripts/build-release-local.sh --tag v3.0.2 --targets macos
-#   GITHUB_TOKEN=ghp_... ./scripts/build-release-local.sh --tag v3.0.2 --publish
+#   ./scripts/build-release-local.sh --tag v3.1.0
+#   ./scripts/build-release-local.sh --tag v3.1.0 --targets macos
+#   GITHUB_TOKEN=ghp_... ./scripts/build-release-local.sh --tag v3.1.0 --publish
 #
 # Requirements:
 #   - Node 22+ & npm (builds embedded web/dist UI)

@@ -320,7 +320,6 @@
     if ((& "$dir\skein.exe" --help | Out-String) -match '(?m)^\s+setup\b') {
         Write-Host 'Or connect to one: skein setup'
     } else {
-        Write-Host 'Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)'
-        Write-Host 'Then connect your AI tools: skein install'
+        Write-Host 'Or connect to one: skein setup <address>'
     }
 }

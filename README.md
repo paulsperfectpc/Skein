@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.0.2`
+# Skein `v3.1.0`
 
 ### *Interwoven agent context.*
 
@@ -156,7 +156,7 @@ curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/i
 irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
 ```
 
-Both check the download's SHA-256, install for your user only, and need no admin rights. They work once the first `v*` release is published. Then run `skein init` and `skein up`. For instant delivery, also install [`nats-server`](https://nats.io/download/): Skein starts it for you when it is there, and uses HTTP when it is not. Manifests for Scoop, winget, Chocolatey and npx are in [`packaging/`](./packaging).
+Both check the download's SHA-256, install for your user only, and need no admin rights. Then run `skein init` and `skein up`. For instant delivery, also install [`nats-server`](https://nats.io/download/): Skein starts it for you when it is there, and uses HTTP when it is not. Manifests for Scoop, winget, Chocolatey and npx are in [`packaging/`](./packaging).
 
 ### Option D: Build It Yourself
 
@@ -264,7 +264,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.0.2`)
+## CLI Quick Reference (`v3.1.0`)
 
 | Command | Purpose |
 | :--- | :--- |

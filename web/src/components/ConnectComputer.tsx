@@ -6,11 +6,13 @@ import { type ConnectRequest, answerAddress, forgetConnectRequest } from '../uti
 import { GatePage, signInError } from './Gate';
 import { Secret } from './ui';
 
-const SCRIPTS = 'https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts';
+/** The script that belongs to this Hub's version, so a change on `main` never reaches a Hub that is already running. */
+const scripts = (version: string) =>
+  `https://raw.githubusercontent.com/paulsperfectpc/Skein/${/^\d+\.\d+\.\d+$/.test(version) ? `v${version}` : 'main'}/scripts`;
 /** By its full path: a terminal that was open before the installation does not know `skein` yet. */
 const COMMANDS = {
-  unix: (hub: string) => `curl -fsSL ${SCRIPTS}/install.sh | sh && ~/.local/bin/skein setup ${hub}`,
-  windows: (hub: string) => `irm ${SCRIPTS}/install.ps1 | iex; if ($?) { skein setup ${hub} }`,
+  unix: (hub: string, version: string) => `curl -fsSL ${scripts(version)}/install.sh | sh && ~/.local/bin/skein setup ${hub}`,
+  windows: (hub: string, version: string) => `irm ${scripts(version)}/install.ps1 | iex; if ($?) { skein setup ${hub} }`,
 };
 
 /** One line that installs the worker and starts `skein setup`, for the system in front of the person. */
@@ -18,6 +20,14 @@ export function ComputerCommand() {
   const [system, setSystem] = useState<keyof typeof COMMANDS>(/win/i.test(navigator.platform) ? 'windows' : 'unix');
   const [code, setCode] = useState('');
   const [error, setError] = useState('');
+  const [version, setVersion] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.info().then(
+      (info) => setVersion(info.version),
+      () => setVersion(''),
+    );
+  }, []);
 
   async function makeCode() {
     try {
@@ -46,9 +56,11 @@ export function ComputerCommand() {
         {pick('unix', 'Mac or Linux')}
         {pick('windows', 'Windows')}
       </div>
-      <Secret label="Command" value={COMMANDS[system](window.location.origin)}>
-        {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein, opens this Hub in the browser, and asks for the folder with your projects.`}
-      </Secret>
+      {version !== null && (
+        <Secret label="Command" value={COMMANDS[system](window.location.origin, version)}>
+          {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein, opens this Hub in the browser, and asks for the folder with your projects.`}
+        </Secret>
+      )}
       {/^(localhost|127\.|\[::1\])/.test(window.location.hostname) && (
         <small class="quiet">
           This address only works on the computer that runs the Hub. For another one, open this page with the address of
