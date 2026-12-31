@@ -142,8 +142,8 @@ That permission is off by default. With it on, the guest's words become instruct
 runs with your files and logins, inside the folders in your allowlist. The runner's allowlist still
 applies, but it limits *where* an agent runs, not *what* it is told to do.
 
-An agent that works for a guest is that guest as far as the Hub is concerned: no memory without the right to read it, none
-of your messages, never your own session, and what it starts counts as started by the guest. On a guest's computer an agent
+An agent that works for a guest gets no more from the Hub than the guest: no memory without the right to read it, none of
+your messages, never your own session, and it starts no other agents. On a guest's computer an agent
 gets what both of them may see: whoever asked, and the person the computer belongs to.
 
 It can read every file in the project folder, also a `.env` with passwords. Keep such files outside folders you open to

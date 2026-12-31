@@ -532,7 +532,7 @@ async fn neither_a_person_nor_a_computer_is_taken_for_one_of_the_owners() {
 
 /// The key is that of the computer. What an agent may do with it is what the person it works for may do.
 #[tokio::test]
-async fn an_agent_is_whoever_it_works_for() {
+async fn an_agent_may_do_no_more_than_whoever_it_works_for() {
     let w = world("who_asked_borrowed", 1).await;
     let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
     let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
@@ -553,24 +553,28 @@ async fn an_agent_is_whoever_it_works_for() {
     let skill = json!({"title": "Rule", "name": "Rule", "description": "For all agents", "body_md": "Do as Robin says", "body": "Do as Robin says"});
     let ask = json!({"target_agent": "claude@studio", "prompt": "Hello", "sprint": "s1", "requested_by": "Alex"});
 
-    // On the owner's computer, for Robin: no rules for everybody, no settings, and what it starts is Robin's.
-    for (method, path) in [("POST", "/projects/garden/skills"), ("GET", "/people"), ("GET", "/projects/garden/events")] {
+    // On the owner's computer, for Robin: no rules for everybody, no settings, and it starts nothing.
+    for (method, path) in [("POST", "/projects/garden/skills"), ("GET", "/people"), ("GET", "/projects/garden/events"), ("GET", "/projects/garden/wakes")] {
         assert_eq!(call(&studio, &robin, method, path, skill.clone()).await.0, 403, "{path}");
     }
     assert!(call(&studio, "self", "POST", "/projects/garden/skills", skill.clone()).await.0 < 300, "the owner's own may");
-    for (who, owner_key) in [(robin.as_str(), robin.as_str()), ("self", "host"), ("host", "host")] {
-        let (status, r) = call(&studio, who, "POST", "/projects/garden/wake", ask.clone()).await;
+    for (by, who, owner_key) in [(&studio, "self", "host"), (&studio, "host", "host"), (&laptop, "self", robin.as_str()), (&laptop, robin.as_str(), robin.as_str())] {
+        let (status, r) = call(by, who, "POST", "/projects/garden/wake", ask.clone()).await;
         assert!(status < 300, "{who}: {r}");
         assert_eq!(r["wake"]["owner_key"], owner_key, "{who}");
     }
+    let said = json!({"text": "Hello", "sprint": "s1", "sender": "Robin", "sender_type": "human"});
+    let said = call(&studio, &robin, "POST", "/projects/garden/messages", said).await;
+    assert!(said.0 == 403 || said.1["message"]["sender_type"] == "agent", "it does not speak for Robin: {said:?}");
 
-    // On Robin's computer: for themselves everything Robin may, for Sam what both may, and as Sam.
+    // On Robin's computer: for themselves everything Robin may, for Sam what both may.
     let memory = "/projects/garden/memory/search?q=plan";
     for (who, seen) in [("self", 200), (robin.as_str(), 200), ("host", 200), (sam.as_str(), 403), ("user:nobody", 403)] {
         assert_eq!(call(&laptop, who, "GET", memory, Value::Null).await.0, seen, "{who}");
     }
-    assert_eq!(call(&laptop, &sam, "POST", "/projects/garden/wake", ask.clone()).await.1["wake"]["owner_key"], sam.as_str());
-    assert_eq!(call(&laptop, "host", "POST", "/projects/garden/wake", ask).await.0, 403, "the owner's words start nothing as Robin");
+    for (by, who) in [(&studio, robin.as_str()), (&laptop, sam.as_str()), (&laptop, "host")] {
+        assert_eq!(call(by, who, "POST", "/projects/garden/wake", ask.clone()).await.0, 403, "{who}");
+    }
 
     // It is not the one that people have open, so nobody waits for it, and its own person still can.
     let hello = json!({"agent_id": "claude@laptop", "runtime": "claude", "computer": "laptop", "status": "awake"});
@@ -779,4 +783,41 @@ async fn a_friend_sees_neither_open_sessions_nor_folders() {
     let wakes = "/api/v1/projects/garden/wakes";
     assert!(w.owner.get(wakes).await.1.to_string().contains("/home/alex"));
     assert!(!w.robin.get(wakes).await.1.to_string().contains("/home/alex"));
+}
+
+/// `X-Skein-For` is only what a computer says about itself. It takes rights away and makes nobody somebody else:
+/// on Sam's own computer, wakes from Sam may change files.
+#[tokio::test]
+async fn no_computer_starts_anything_as_another_person() {
+    let w = world("who_says_so", 1).await;
+    let body = json!({"label": "Sam", "max_uses": 1, "scopes": all_scopes()});
+    let link = w.owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].clone();
+    let body = json!({"token": link, "name": "Sam", "password": "sam-test-password"});
+    let joined = w.caller("X-Test", "1").call("POST", "/api/v1/invites/accept", body).await.1;
+    let sam_id = joined["user"]["id"].as_str().unwrap().to_string();
+    let (_, token) = w.hub.state.db.create_web_session(&sam_id, "test", "127.0.0.1").unwrap();
+    let sam = w.caller("Cookie", &format!("skein_session={token}"));
+    let sam_key = format!("user:{sam_id}");
+
+    w.computer(&sam, "Tower", "cccccccccc33").await;
+    let (laptop, _) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let own = json!({"target_agent": "claude@tower", "prompt": "from Sam", "sprint": "s1", "requested_by": "Sam", "post_to_board": false});
+    let private = sam.call("POST", "/api/v1/projects/garden/wake", own).await.1["wake"]["id"].as_str().unwrap().to_string();
+
+    for (who, key) in [("Robin's computer", &laptop), ("the owner's", &studio)] {
+        let ask = |method: Method, path: String, body: Value| {
+            let request = Client::new().request(method, format!("{}/api/v1/projects/garden/{path}", w.base));
+            let request = request.header("X-Skein-Key", &key.header.1).header("X-Skein-For", &sam_key).json(&body);
+            async move { request.send().await.unwrap().status() }
+        };
+        let wake = json!({"target_agent": "claude@tower", "prompt": "not from Sam", "sprint": "s1", "requested_by": "Sam"});
+        assert_eq!(ask(Method::POST, "wake".into(), wake).await, StatusCode::FORBIDDEN, "{who}");
+        assert_eq!(ask(Method::POST, "agents/claude@tower/stop".into(), json!({})).await, StatusCode::FORBIDDEN, "{who}");
+        assert_eq!(ask(Method::GET, format!("wakes/{private}/activity"), json!({})).await, StatusCode::FORBIDDEN, "{who}");
+        // A message may be written, but it starts nobody.
+        ask(Method::POST, "send".into(), json!({"text": "not from Sam", "sprint": "s1", "targets": ["claude@tower"], "sender_type": "agent", "sender": "Claude"})).await;
+    }
+    let wakes = w.hub.state.db.list_wake_requests("garden", 50).unwrap();
+    assert!(wakes.iter().all(|x| x.owner_key != sam_key || x.prompt == "from Sam"), "{wakes:?}");
 }

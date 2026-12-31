@@ -418,8 +418,10 @@ pub(crate) fn author(
         let kind = if ctx.is_admin { "human" } else { "guest" };
         return Ok((name, kind.to_string(), Some(ctx.user_id.clone())));
     }
-    // The key of a single agent never speaks for a person, whatever it says.
-    let kind = if ctx.device_fp.starts_with(AGENT_KEY) { "agent" } else { kind };
+    // The key of a single agent never speaks for a person, whatever it says, nor does an agent on the owner's computer
+    // that works for somebody else.
+    let borrowed = guest.is_some() && !is_guest(ctx);
+    let kind = if borrowed || ctx.device_fp.starts_with(AGENT_KEY) { "agent" } else { kind };
     match guest {
         Some(inv) if is_link_guest(ctx) => return Ok((guest_name(ctx, name), "guest".to_string(), Some(owner_key(inv)))),
         // A member's computer: its agents are agents, everything else is the member.
@@ -505,13 +507,14 @@ async fn admit_member(
     let works_for = works_for(&owner_key(&inv), said_for(&parts.headers)).filter(|_| by_key && !worker_route);
     match works_for.as_deref() {
         None => {}
-        // The owner asked. That lends their rights to nobody, and starts nothing in the name of this person.
+        // Somebody else asked. The header is only this computer's word: it takes rights away, but it never makes this
+        // person another one, and nothing is started, neither in their name nor in this person's.
         Some("host") => inv.scopes.can_wake_runners = false,
         Some(who) => {
             let Some(who) = person(state, &project, who) else {
                 return scope_denied("this action").into_response();
             };
-            inv = InviteRecord { scopes: inv.scopes.both(&who.scopes), ..who };
+            inv.scopes = InviteScopes { can_wake_runners: false, ..inv.scopes.both(&who.scopes) };
         }
     }
     let export = method == "GET" && route == "/api/v1/projects/{project}/export";
@@ -524,8 +527,8 @@ async fn admit_member(
     next.run(Request::from_parts(parts, body)).await
 }
 
-/// An agent on the owner's computer uses the owner's key. When it works for somebody else, it is that person as far as
-/// the Hub is concerned: their rights count, and what it starts, they started.
+/// An agent on the owner's computer uses the owner's key. When it works for somebody else, no more than that person's
+/// rights count, and it starts nothing.
 async fn admit_woken_agent(state: &HubState, rule: Rule, route: &str, req: Request, next: Next) -> Response {
     let Some(who) = works_for("host", said_for(req.headers())) else {
         return next.run(req).await;
@@ -546,7 +549,12 @@ async fn admit_woken_agent(state: &HubState, rule: Rule, route: &str, req: Reque
         .and_then(|p| p.iter().find(|(k, _)| *k == "project").map(|(_, v)| v.to_string()))
         .unwrap_or_default();
     match (rule, person(state, &project, &who)) {
-        (Rule::Scope(allowed), Some(inv)) if inv.scopes.can_wake_runners && allowed(&inv.scopes) => {
+        (Rule::Scope(allowed), Some(mut inv)) if inv.scopes.can_wake_runners => {
+            // On that person's own computer their wakes may change files. So an agent never starts one for them.
+            inv.scopes.can_wake_runners = false;
+            if !allowed(&inv.scopes) {
+                return scope_denied("this action").into_response();
+            }
             parts.extensions.insert(Guest(Arc::new(inv)));
             next.run(Request::from_parts(parts, body)).await
         }
