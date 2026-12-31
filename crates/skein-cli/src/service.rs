@@ -35,6 +35,9 @@ fn windows_task() -> String {
 
 struct ServiceSpec {
     exe: String,
+    /// When present on Windows, the scheduled task launches `skein-tray.exe --worker ...`
+    /// (GUI subsystem, zero console window) instead of `powershell.exe -WindowStyle Hidden`.
+    tray_exe: Option<String>,
     /// Only when asked for. Without it the worker follows the Hub in use.
     config: Option<String>,
     log: String,
@@ -45,6 +48,81 @@ struct ServiceSpec {
 
 fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+fn unxml(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&gt;", ">")
+        .replace("&lt;", "<")
+        .replace("&amp;", "&")
+}
+
+/// Quotes one argument for Windows `CommandLineToArgvW` (handles spaces, embedded quotes, and
+/// trailing backslashes losslessly so `std::env::args()` receives the exact original string).
+fn win_arg(v: &str) -> String {
+    let mut out = String::with_capacity(v.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in v.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn quote_command_if_spaces(path: &str) -> String {
+    if path.contains(' ') {
+        format!("\"{path}\"")
+    } else {
+        path.to_string()
+    }
+}
+
+/// Appends any missing entries from `fallback` to the end of `primary` without replacing or
+/// duplicating entries already in `primary`.
+fn merge_windows_path(primary: Option<&str>, fallback: Option<&str>) -> String {
+    let normalize = |entry: &str| {
+        entry
+            .trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in primary.into_iter().flat_map(|s| s.split(';')) {
+        let t = raw.trim();
+        if !t.is_empty() {
+            seen.insert(normalize(t));
+            parts.push(t);
+        }
+    }
+    for raw in fallback.into_iter().flat_map(|s| s.split(';')) {
+        let t = raw.trim();
+        if !t.is_empty() && seen.insert(normalize(t)) {
+            parts.push(t);
+        }
+    }
+    parts.join(";")
 }
 
 fn launchd_plist(s: &ServiceSpec) -> String {
@@ -100,24 +178,44 @@ fn systemd_unit(s: &ServiceSpec) -> String {
 }
 
 fn windows_task_xml(s: &ServiceSpec) -> String {
-    let ps = |v: &str| format!("'{}'", v.replace('\'', "''").replace('"', ""));
-    let env_prefix: String = s
-        .env
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| match *k {
-            // What is installed later is only in the PATH of that day.
-            "PATH" => format!("$env:PATH+={}; ", ps(&format!(";{v}"))),
-            k => format!("$env:{k}={}; ", ps(v)),
-        })
-        .collect();
-    // PowerShell only hides the console window, which would otherwise stay open all day.
-    let args = format!(
-        "-NoProfile -WindowStyle Hidden -Command \"{env_prefix}& {} runner start{}\"",
-        ps(&s.exe),
-        s.config.iter().map(|c| format!(" --config {}", ps(c))).collect::<String>()
-    );
-    let (user, args) = (xml(&s.user), xml(&args));
+    let (command, args) = if let Some(tray) = s.tray_exe.as_deref().filter(|p| !p.trim().is_empty()) {
+        // GUI-subsystem wrapper: opens no console window even when Windows Terminal is the default
+        // terminal (where `powershell.exe -WindowStyle Hidden` leaves a terminal window open).
+        let mut parts = vec!["--worker".to_string()];
+        if let Some((_, home)) = s.env.iter().find(|(k, v)| *k == "SKEIN_HOME" && !v.is_empty()) {
+            parts.push("--home".to_string());
+            parts.push(win_arg(home));
+        }
+        if let Some(config) = s.config.as_deref().filter(|c| !c.is_empty()) {
+            parts.push("--config".to_string());
+            parts.push(win_arg(config));
+        }
+        if let Some((_, path)) = s.env.iter().find(|(k, v)| *k == "PATH" && !v.is_empty()) {
+            parts.push("--append-path".to_string());
+            parts.push(win_arg(path));
+        }
+        (quote_command_if_spaces(tray), parts.join(" "))
+    } else {
+        // Fallback when `skein-tray.exe` is not installed next to `skein.exe`.
+        let ps = |v: &str| format!("'{}'", v.replace('\'', "''").replace('"', ""));
+        let env_prefix: String = s
+            .env
+            .iter()
+            .filter(|(_, v)| !v.is_empty())
+            .map(|(k, v)| match *k {
+                // What is installed later is only in the PATH of that day.
+                "PATH" => format!("$env:PATH+={}; ", ps(&format!(";{v}"))),
+                k => format!("$env:{k}={}; ", ps(v)),
+            })
+            .collect();
+        let args = format!(
+            "-NoProfile -WindowStyle Hidden -Command \"{env_prefix}& {} runner start{}\"",
+            ps(&s.exe),
+            s.config.iter().map(|c| format!(" --config {}", ps(c))).collect::<String>()
+        );
+        ("powershell.exe".to_string(), args)
+    };
+    let (user, command, args) = (xml(&s.user), xml(&command), xml(&args));
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -138,11 +236,101 @@ fn windows_task_xml(s: &ServiceSpec) -> String {
     <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
   </Settings>
   <Actions Context="Author">
-    <Exec><Command>powershell.exe</Command><Arguments>{args}</Arguments></Exec>
+    <Exec><Command>{command}</Command><Arguments>{args}</Arguments></Exec>
   </Actions>
 </Task>
 "#
     )
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LegacyWindowsTask {
+    config: Option<String>,
+    saved_path: Option<String>,
+}
+
+/// Extracts a PowerShell single-quoted string starting at `input[0] == '\''`, unescaping `''`.
+fn parse_ps_single_quoted(input: &str) -> Option<String> {
+    let mut chars = input.chars();
+    if chars.next() != Some('\'') {
+        return None;
+    }
+    let mut out = String::new();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            if chars.clone().next() == Some('\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+/// Recognizes a pre-3.1.1 Windows `runner-task.xml` that still launches `powershell.exe`,
+/// extracting any custom `--config` and saved `PATH` so migration loses nothing.
+fn parse_legacy_windows_task(xml_text: &str) -> Option<LegacyWindowsTask> {
+    let cmd_start = xml_text.find("<Command>")? + "<Command>".len();
+    let cmd_end = cmd_start + xml_text[cmd_start..].find("</Command>")?;
+    let cmd = unxml(xml_text[cmd_start..cmd_end].trim());
+    if !cmd.eq_ignore_ascii_case("powershell.exe") {
+        return None;
+    }
+    let mut out = LegacyWindowsTask::default();
+    if let Some(a_start) = xml_text.find("<Arguments>") {
+        let a_start = a_start + "<Arguments>".len();
+        if let Some(a_rel_end) = xml_text[a_start..].find("</Arguments>") {
+            let args = unxml(&xml_text[a_start..a_start + a_rel_end]);
+            if let Some(idx) = args.find("$env:PATH+=") {
+                if let Some(raw) = parse_ps_single_quoted(&args[idx + "$env:PATH+=".len()..]) {
+                    let trimmed = raw.trim_start_matches(';');
+                    if !trimmed.is_empty() {
+                        out.saved_path = Some(trimmed.to_string());
+                    }
+                }
+            }
+            if let Some(idx) = args.find(" runner start --config ") {
+                let rest = &args[idx + " runner start --config ".len()..];
+                if let Some(cfg) = parse_ps_single_quoted(rest) {
+                    if !cfg.is_empty() {
+                        out.config = Some(cfg);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_task_xml(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let decode_utf16le = |slice: &[u8]| -> String {
+        let units: Vec<u16> = (0..slice.len() / 2)
+            .map(|i| u16::from_le_bytes([slice[i * 2], slice[i * 2 + 1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        return Some(decode_utf16le(&bytes[2..]));
+    }
+    if bytes.len() >= 4 && bytes[1] == 0 && bytes[3] == 0 {
+        return Some(decode_utf16le(&bytes));
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd
 }
 
 /// Where the service definition lives, and its content, on this OS.
@@ -166,8 +354,10 @@ fn service_file(s: &ServiceSpec) -> Result<(PathBuf, String)> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<()> {
-    let out = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    no_window(&mut cmd);
+    let out = cmd
         .output()
         .with_context(|| format!("running {program}"))?;
     if !out.status.success() {
@@ -187,7 +377,14 @@ fn launchd_target() -> Result<String> {
 }
 
 fn definition() -> Result<PathBuf> {
-    let nothing = ServiceSpec { exe: String::new(), config: None, log: String::new(), env: vec![], user: String::new() };
+    let nothing = ServiceSpec {
+        exe: String::new(),
+        tray_exe: None,
+        config: None,
+        log: String::new(),
+        env: vec![],
+        user: String::new(),
+    };
     Ok(service_file(&nothing)?.0)
 }
 
@@ -202,10 +399,32 @@ pub fn is_on() -> bool {
             "macos" => launchd_target().is_ok_and(|t| run("launchctl", &["print", &t]).is_ok()),
             "linux" => run("systemctl", &["--user", "is-enabled", &systemd_unit_name()]).is_ok(),
             // The words of schtasks depend on the language of Windows, its XML does not.
-            _ => Command::new("schtasks").args(["/Query", "/XML", "/TN", &windows_task()]).output().is_ok_and(|o| {
-                o.status.success() && !String::from_utf8_lossy(&o.stdout).replace('\0', "").contains("<Enabled>false</Enabled>")
-            }),
+            _ => {
+                let mut cmd = Command::new("schtasks");
+                cmd.args(["/Query", "/XML", "/TN", &windows_task()]);
+                no_window(&mut cmd);
+                cmd.output().is_ok_and(|o| {
+                    o.status.success() && !String::from_utf8_lossy(&o.stdout).replace('\0', "").contains("<Enabled>false</Enabled>")
+                })
+            }
         }
+}
+
+#[cfg(windows)]
+fn wait_pid_exit(pid: u32, max_wait: Duration) {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+    unsafe {
+        let h = OpenProcess(SYNCHRONIZE, 0, pid);
+        if h != 0 {
+            let _ = WaitForSingleObject(h, max_wait.as_millis().min(u32::MAX as u128) as u32);
+            let _ = CloseHandle(h);
+        }
+    }
 }
 
 /// Stops it until `start`, and waits until it is gone: a new one may not start next to it.
@@ -227,11 +446,22 @@ pub fn stop() -> Result<()> {
         "linux" => run("systemctl", &["--user", "stop", &systemd_unit_name()]),
         _ => {
             let worker_pid = raw_worker_pid();
-            let _ = run("schtasks", &["/End", "/TN", &windows_task()]);
-            // Ending the task ends the PowerShell around the worker, not always the worker itself.
+            let ended = run("schtasks", &["/End", "/TN", &windows_task()]).is_ok();
+            // Ending the task terminates the wrapper (and its Job Object tree), and taskkill
+            // guarantees no worker process from an older PowerShell task stays behind.
             if let Some(pid) = worker_pid {
                 // Windows gives numbers out again, so an old one may be somebody else's program by now.
                 let _ = run("taskkill", &["/T", "/F", "/FI", &format!("PID eq {pid}"), "/FI", "IMAGENAME eq skein.exe"]);
+                #[cfg(windows)]
+                {
+                    wait_pid_exit(pid, Duration::from_secs(5));
+                    // Give the wrapper process and Task Scheduler a beat to mark the task Ready
+                    // so an immediate `start()` is never ignored by MultipleInstancesPolicy=IgnoreNew.
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            } else if ended {
+                // `schtasks /End` returns before Task Scheduler finishes terminating a GUI wrapper (~0.8s).
+                std::thread::sleep(Duration::from_millis(1200));
             }
             forget_worker_state();
             Ok(())
@@ -245,6 +475,57 @@ pub fn start() -> Result<()> {
         "linux" => run("systemctl", &["--user", "start", &systemd_unit_name()]),
         _ => run("schtasks", &["/Run", "/TN", &windows_task()]),
     }
+}
+
+/// True on Windows when an installed pre-3.1.1 task still uses `powershell.exe` and
+/// `skein-tray.exe` is now available next to `skein.exe`.
+fn needs_windows_task_upgrade() -> bool {
+    if !cfg!(windows) || tray_exe().is_err() {
+        return false;
+    }
+    definition()
+        .ok()
+        .and_then(|p| read_task_xml(&p))
+        .and_then(|text| parse_legacy_windows_task(&text))
+        .is_some()
+}
+
+/// Upgrades a pre-3.1.1 Windows `powershell.exe` scheduled task in-place to the windowless
+/// `skein-tray.exe --worker` form without prompting, preserving any custom `--config` and saved PATH.
+fn upgrade_windows_task_if_needed() -> Result<bool> {
+    if !cfg!(windows) {
+        return Ok(false);
+    }
+    let Ok(tray) = tray_exe() else {
+        return Ok(false);
+    };
+    let path = definition()?;
+    let Some(legacy) = read_task_xml(&path).and_then(|text| parse_legacy_windows_task(&text)) else {
+        return Ok(false);
+    };
+    let mut env = service_env();
+    let current_path = env.iter().find(|(k, _)| *k == "PATH").map(|(_, v)| v.clone());
+    let merged_path = merge_windows_path(current_path.as_deref(), legacy.saved_path.as_deref());
+    if !merged_path.is_empty() {
+        if let Some((_, v)) = env.iter_mut().find(|(k, _)| *k == "PATH") {
+            *v = merged_path;
+        } else {
+            env.push(("PATH", merged_path));
+        }
+    }
+    let spec = ServiceSpec {
+        exe: std::env::current_exe()?.display().to_string(),
+        tray_exe: Some(tray.display().to_string()),
+        config: legacy.config,
+        log: skein_home_dir().join("runner.log").display().to_string(),
+        env,
+        user: windows_user(),
+    };
+    let (_, text) = service_file(&spec)?;
+    write_service_file(&path, &text)?;
+    let file = path.display().to_string();
+    run("schtasks", &["/Create", "/F", "/TN", &windows_task(), "/XML", &file])?;
+    Ok(true)
 }
 
 /// Off stays off, also after the next login.
@@ -268,13 +549,23 @@ pub fn turn_on() -> Result<()> {
         return install_service(None, false);
     }
     if is_on() {
+        if needs_windows_task_upgrade() {
+            crate::hubs::refuse_while_working(false)?;
+            stop()?;
+            upgrade_windows_task_if_needed()?;
+            return start();
+        }
         // Somebody may have ended the process by hand.
         return if worker_state().is_some() { Ok(()) } else { stop().and_then(|()| start()) };
     }
     match std::env::consts::OS {
         "macos" => run("launchctl", &["enable", &launchd_target()?])?,
         "linux" => run("systemctl", &["--user", "enable", &systemd_unit_name()])?,
-        _ => run("schtasks", &["/Change", "/ENABLE", "/TN", &windows_task()])?,
+        _ => {
+            if !upgrade_windows_task_if_needed()? {
+                run("schtasks", &["/Change", "/ENABLE", "/TN", &windows_task()])?;
+            }
+        }
     }
     start()
 }
@@ -286,6 +577,7 @@ pub fn restart_if_on(force: bool) -> Result<()> {
     }
     crate::hubs::refuse_while_working(force)?;
     stop()?;
+    let _ = upgrade_windows_task_if_needed()?;
     start()
 }
 
@@ -543,17 +835,32 @@ fn service_env() -> Vec<(&'static str, String)> {
     ["PATH", "SKEIN_HOME"].into_iter().filter_map(|k| std::env::var(k).ok().map(|v| (k, v))).collect()
 }
 
+fn windows_user() -> String {
+    format!(
+        "{}\\{}",
+        std::env::var("USERDOMAIN").unwrap_or_default(),
+        std::env::var("USERNAME").unwrap_or_default()
+    )
+}
+
+fn write_service_file(path: &Path, text: &str) -> Result<()> {
+    // schtasks only accepts the UTF-16 that the XML header declares.
+    let bytes = if cfg!(windows) {
+        "\u{feff}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
+    } else {
+        text.as_bytes().to_vec()
+    };
+    Ok(std::fs::write(path, bytes)?)
+}
+
 pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
     let spec = ServiceSpec {
         exe: std::env::current_exe()?.display().to_string(),
+        tray_exe: tray_exe().ok().map(|p| p.display().to_string()),
         config: config.as_ref().map(std::path::absolute).transpose()?.map(|c| c.display().to_string()),
         log: skein_home_dir().join("runner.log").display().to_string(),
         env: service_env(),
-        user: format!(
-            "{}\\{}",
-            std::env::var("USERDOMAIN").unwrap_or_default(),
-            std::env::var("USERNAME").unwrap_or_default()
-        ),
+        user: windows_user(),
     };
     let config = config.unwrap_or_else(default_runner_config_path);
     let (path, text) = service_file(&spec)?;
@@ -574,13 +881,7 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
         crate::hubs::refuse_while_working(false)?;
         stop()?;
     }
-    // schtasks only accepts the UTF-16 that the XML header declares.
-    let bytes = if cfg!(windows) {
-        "\u{feff}".encode_utf16().chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect()
-    } else {
-        text.into_bytes()
-    };
-    std::fs::write(&path, bytes)?;
+    write_service_file(&path, &text)?;
     let file = path.display().to_string();
     match std::env::consts::OS {
         "macos" => {
@@ -643,6 +944,7 @@ mod tests {
     fn spec() -> ServiceSpec {
         ServiceSpec {
             exe: "/opt/A & B/100%/skein".into(),
+            tray_exe: None,
             config: Some("/home/o'neil/$x/runner.toml".into()),
             log: "/tmp/runner.log".into(),
             env: vec![("PATH", "/a b/bin:/usr/bin".into())],
@@ -663,11 +965,75 @@ mod tests {
         let entry = desktop_entry("/opt/A & B/100%/skein-tray", &[("SKEIN_HOME", r#"/home/sam/$x "y\z"#.into())]);
         assert!(entry.contains(r#"Exec=/usr/bin/env "SKEIN_HOME=/home/sam/\\$x \\"y\\\\z" "/opt/A & B/100%%/skein-tray""#), "{entry}");
 
+        // Without skein-tray.exe next to skein.exe, the legacy PowerShell XML is kept.
         let task = windows_task_xml(&spec());
+        assert!(task.contains("<Command>powershell.exe</Command>"), "{task}");
         assert!(task.contains("<UserId>PC\\Sam &amp; Co</UserId>"));
         assert!(task.contains("InteractiveToken") && task.contains("LogonTrigger"));
         assert!(task.contains("$env:PATH+=';/a b/bin:/usr/bin'; "), "{task}");
         assert!(task.contains("&amp; '/opt/A &amp; B/100%/skein' runner start --config '/home/o''neil/$x/runner.toml'&quot;"), "{task}");
+    }
+
+    #[test]
+    fn windows_task_xml_uses_windowless_tray_worker_when_present() {
+        let mut s = spec();
+        s.tray_exe = Some(r"C:\Program Files\A & B\skein-tray.exe".into());
+        s.config = Some(r"C:\Users\o'neil\my runner.toml".into());
+        s.env = vec![
+            ("PATH", r#"C:\Tools\bin\;"C:\Program Files\Node""#.into()),
+            ("SKEIN_HOME", r"C:\Temp\o'neil & co\".into()),
+        ];
+        let task = windows_task_xml(&s);
+        assert!(
+            task.contains(r"<Command>&quot;C:\Program Files\A &amp; B\skein-tray.exe&quot;</Command>"),
+            "{task}"
+        );
+        assert!(!task.contains("powershell.exe"), "{task}");
+        assert!(task.contains("InteractiveToken") && task.contains("LogonTrigger"));
+        assert!(task.contains("<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>"));
+        assert!(
+            task.contains(
+                r"--worker --home &quot;C:\Temp\o'neil &amp; co\\&quot; --config &quot;C:\Users\o'neil\my runner.toml&quot; --append-path &quot;C:\Tools\bin\;\&quot;C:\Program Files\Node\&quot;&quot;"
+            ),
+            "{task}"
+        );
+
+        // No extra quotes around Command when the path has no spaces.
+        s.tray_exe = Some(r"C:\Skein\skein-tray.exe".into());
+        let plain = windows_task_xml(&s);
+        assert!(plain.contains(r"<Command>C:\Skein\skein-tray.exe</Command>"), "{plain}");
+        assert!(parse_legacy_windows_task(&plain).is_none());
+    }
+
+    #[test]
+    fn parses_legacy_310_windows_task_xml_for_silent_upgrade() {
+        let mut s = spec();
+        s.config = Some(r"C:\Users\o'neil & co\runner.toml".into());
+        s.env = vec![
+            ("PATH", r"C:\Tools & More\bin;C:\Users\o'neil\.local\bin".into()),
+            ("SKEIN_HOME", r"C:\Temp\skein-home".into()),
+        ];
+        let old_xml = windows_task_xml(&s);
+        let parsed = parse_legacy_windows_task(&old_xml).expect("must detect legacy powershell task");
+        assert_eq!(parsed.config.as_deref(), Some(r"C:\Users\o'neil & co\runner.toml"));
+        assert_eq!(
+            parsed.saved_path.as_deref(),
+            Some(r"C:\Tools & More\bin;C:\Users\o'neil\.local\bin")
+        );
+
+        // Default config (no --config) also parses cleanly.
+        s.config = None;
+        let old_default = windows_task_xml(&s);
+        let parsed_default = parse_legacy_windows_task(&old_default).unwrap();
+        assert_eq!(parsed_default.config, None);
+        assert_eq!(
+            parsed_default.saved_path.as_deref(),
+            Some(r"C:\Tools & More\bin;C:\Users\o'neil\.local\bin")
+        );
+
+        // New skein-tray.exe task is NOT flagged for re-upgrade.
+        s.tray_exe = Some(r"C:\Skein\skein-tray.exe".into());
+        assert!(parse_legacy_windows_task(&windows_task_xml(&s)).is_none());
     }
 
     #[test]
@@ -676,6 +1042,10 @@ mod tests {
         s.env.push(("SKEIN_HOME", r"C:\Temp\o'neil\skein-test".into()));
         let task = windows_task_xml(&s);
         assert!(task.contains(r"$env:SKEIN_HOME='C:\Temp\o''neil\skein-test'; "), "{task}");
+
+        s.tray_exe = Some(r"C:\Skein\skein-tray.exe".into());
+        let new_task = windows_task_xml(&s);
+        assert!(new_task.contains(r"--home &quot;C:\Temp\o'neil\skein-test&quot;"), "{new_task}");
 
         assert_eq!(
             windows_tray_run_value(Path::new(r"C:\Skein\skein-tray.exe"), None),

@@ -1194,8 +1194,8 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
 
 #[cfg(windows)]
 pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
-    // CREATE_NEW_PROCESS_GROUP
-    cmd.creation_flags(0x0000_0200);
+    // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW so agents and memory tools never flash a console.
+    cmd.creation_flags(0x0000_0200 | 0x0800_0000);
     no_programs_from_its_folder(cmd);
 }
 
@@ -1259,19 +1259,25 @@ fn kill_process_group_sync(pid: u32) {
 
 #[cfg(windows)]
 pub(crate) fn kill_process_group(pid: u32) {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
         .spawn();
 }
 
 #[cfg(windows)]
 fn kill_process_group_sync(pid: u32) {
+    use std::os::windows::process::CommandExt;
     let _ = std::process::Command::new("taskkill")
         .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
         .status();
 }
 
@@ -3024,9 +3030,17 @@ fn send_os_notification(title: &str, message: &str) -> Result<()> {
     let (program, args, envs) = notification_command_for(std::env::consts::OS, title, message);
     let mut cmd = std::process::Command::new(program);
     cmd.args(&args).envs(envs);
-    if cfg!(target_os = "windows") {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
         let _ = cmd.spawn();
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         let _ = cmd.status();
     }
     Ok(())

@@ -1934,7 +1934,10 @@ fn computer_name() -> String {
         .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
         .or_else(|| {
-            let out = std::process::Command::new("hostname").output().ok()?;
+            let mut cmd = std::process::Command::new("hostname");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            let out = cmd.output().ok()?;
             String::from_utf8(out.stdout).ok()
         })
         .map(|s| s.trim().to_string())
