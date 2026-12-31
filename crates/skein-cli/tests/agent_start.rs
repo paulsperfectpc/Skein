@@ -17,6 +17,8 @@ const AT_CHECK_IN: i64 = 5;
 struct Started {
     args: Vec<String>,
     env: String,
+    /// What the worker wrote for `claude` to read.
+    settings: String,
 }
 
 /// One start for `claude` in the project `garden`, changed by `change`, goes through the worker.
@@ -108,6 +110,7 @@ fn started_with(label: &str, client_toml: &str, worker_env: &[(&str, &str)], sig
     Started {
         args: std::fs::read_to_string(log("args")).unwrap_or_default().lines().map(str::to_string).collect(),
         env: std::fs::read_to_string(log("env")).unwrap_or_default(),
+        settings: std::fs::read_to_string(home.join("claude-for-others.json")).unwrap_or_default(),
     }
 }
 
@@ -127,6 +130,12 @@ fn only_the_person_at_the_computer_lets_agents_change_files() {
     // A friend's words never meet what the owner allowed for themselves in their own Claude settings.
     assert_eq!(asked_by("user:usr_robin", ""), (false, true));
     assert_eq!(asked_by("", ""), (false, true), "who does not say so is not the owner");
+    // Claude takes only the last settings it is given, and ours have the hooks in them.
+    let started = started_with("start_hooks", "", &[], AT_CHECK_IN, |w| w.owner_key = "user:usr_robin".into());
+    let settings: Vec<_> = started.args.iter().filter(|a| a.starts_with("--settings")).collect();
+    assert_eq!(settings.len(), 1, "{:?}", started.args);
+    let settings = started.settings.as_str();
+    assert!(settings.contains("hook session-start") && settings.contains("showThinkingSummaries") && !settings.contains("permissions"), "{settings}");
 
     // On a guest's computer it is the guest, and not the Hub's owner.
     let robins = "is_member = true\nowner_key = \"user:usr_robin\"\n";

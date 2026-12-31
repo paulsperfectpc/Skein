@@ -858,6 +858,19 @@ fn authorize_at_inner(
             if project.is_none() && ctx.device_fp.starts_with(skein_core::security::AGENT_KEY) {
                 return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:PROJECT_FORBIDDEN", "this key is only for one project"));
             }
+            // The rest of the Hub is not in any project. What a worker needs looks at the projects of the key itself,
+            // and invited people have a list of their own (`admit_member`).
+            let for_workers = matches!(
+                path,
+                "/api/v1/info"
+                    | "/api/v1/projects"
+                    | "/api/v1/runners/heartbeat"
+                    | "/api/v1/runners/ws"
+                    | "/api/v1/runners/conversations/status"
+            );
+            if project.is_none() && !ctx.opens_everything() && !is_guest(&ctx) && !for_workers {
+                return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:PROJECT_FORBIDDEN", "this key is only for some projects"));
+            }
             if let Some(p) = project {
                 if !ctx.can_access_project(p) {
                     return Err((
@@ -3061,8 +3074,16 @@ const SQLITE_MAGIC: &[u8] = b"SQLite format 3\0";
 
 async fn enroll_device(
     State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> std::result::Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
+    let raw = serde_json::to_vec(&req).unwrap_or_default();
+    authorize(&state, &headers, &Method::POST, "/api/v1/auth/enroll", &raw, None, true)?;
+    let name = req.device_name.trim();
+    let too_long = [&req.agent_runtime, &req.device_fp, &req.public_nkey].iter().any(|s| s.len() > 200);
+    if name.is_empty() || name.chars().count() > 64 || too_long {
+        return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", "a computer needs a name of 1 to 64 characters"));
+    }
     let rec = state.db.enroll_device(&req).map_err(err_500)?;
     state.emit_event("device", "global", serde_json::to_value(&rec).unwrap_or(json!({})));
     Ok((

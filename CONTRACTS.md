@@ -651,7 +651,7 @@ The Hub never calls a computer. A worker with memory switched on asks the Hub fo
 
 ## 10. v3.0 Phase 2 — Sign-In, Accounts, Computers & Always-On SQLCipher Encryption (LOCKED CONTRACT)
 
-All Phase 2 JSON and OAuth endpoints live under **`/api/v1/...`** so SPA client routes and reverse proxies never collide. All existing computer device keys (`X-Skein-Key` / `X-Skein-Device` / runner wake keys) and existing guest invite tokens (`X-Skein-Invite`) remain **100% backward-compatible**.
+All Phase 2 JSON and OAuth endpoints live under **`/api/v1/...`** so SPA client routes and reverse proxies never collide. Existing guest invite tokens (`X-Skein-Invite`) remain valid. Computer keys (`X-Skein-Key`, `X-Skein-Device`, runner wake keys) remain valid on a Hub that has an owner. The setup that makes the owner ends every key, code and waiting start from before it, because until then the Hub asked nobody who they were: after an update from version 2, connect each computer again.
 
 ### 10.1 Transport, Cookies, Origin Checks & Unauthenticated Surface (Zero Data Leak)
 - **Session cookies:**

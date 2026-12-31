@@ -39,6 +39,8 @@ pub const SETUP_COOKIE_HTTP: &str = "skein_setup";
 pub const SETUP_COOKIE_HTTPS: &str = "__Host-skein_setup";
 pub const GH_FLOW_COOKIE_HTTP: &str = "skein_gh_flow";
 pub const GH_FLOW_COOKIE_HTTPS: &str = "__Host-skein_gh_flow";
+pub const OAUTH_COOKIE_HTTP: &str = "skein_oauth";
+pub const OAUTH_COOKIE_HTTPS: &str = "__Host-skein_oauth";
 
 const MIN_PASSWORD_LEN: usize = 12;
 const MAX_PASSWORD_LEN: usize = 128;
@@ -77,6 +79,10 @@ pub struct PendingOAuthFlow {
     pub actor_user_id: Option<String>,
     pub invite_token: Option<String>,
     pub expires_at: i64,
+    /// The browser that went to the provider, as the hash of its cookie. Empty until then. Only this one may come back.
+    pub browser_hash: String,
+    /// Sent on to the address that the provider sends people back to.
+    pub sent_on: bool,
 }
 
 #[derive(Clone)]
@@ -146,6 +152,20 @@ fn build_set_cookie(https: bool, https_name: &str, http_name: &str, val: &str, m
     let secure = if https { "; Secure" } else { "" };
     let raw = format!("{name}={val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{secure}");
     HeaderValue::from_str(&raw).expect("ASCII cookie value")
+}
+
+/// Notes a sign-in that begins, and forgets those that nobody finished in time.
+fn remember_flow(state: &HubState, id: &str, flow: PendingOAuthFlow) {
+    let now = Utc::now().timestamp();
+    let mut flows = state.auth.oauth_flows.write().unwrap();
+    flows.retain(|_, f| f.expires_at >= now);
+    flows.insert(id.to_string(), flow);
+}
+
+/// The cookie that tells one browser from another while it is at a provider. All its tabs share it.
+fn oauth_browser(headers: &HeaderMap) -> Option<String> {
+    read_cookie(headers, OAUTH_COOKIE_HTTPS, OAUTH_COOKIE_HTTP)
+        .filter(|t| t.len() == 43 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
 }
 
 fn build_clear_cookie(https: bool, https_name: &str, http_name: &str) -> HeaderValue {
@@ -1266,8 +1286,9 @@ async fn test_sign_in_provider(
     let flow_id = format!("tst_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (verifier, _challenge) = generate_pkce_pair();
     let nonce = format!("n_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    state.auth.oauth_flows.write().unwrap().insert(
-        flow_id.clone(),
+    remember_flow(
+        &state,
+        &flow_id,
         PendingOAuthFlow {
             provider: norm_id.to_string(),
             code_verifier: verifier,
@@ -1277,6 +1298,8 @@ async fn test_sign_in_provider(
             actor_user_id: maybe_user.map(|u| u.id),
             invite_token: None,
             expires_at: Utc::now().timestamp() + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         },
     );
     Ok(Json(json!({
@@ -1336,6 +1359,7 @@ async fn oauth_start(
     State(state): State<Arc<HubState>>,
     Path(provider): Path<String>,
     headers: HeaderMap,
+    caller: Option<Extension<CallerInfo>>,
     Query(q): Query<OAuthStartQuery>,
 ) -> Result<Response, ApiErr> {
     let pid = provider.trim().to_ascii_lowercase();
@@ -1391,17 +1415,35 @@ async fn oauth_start(
             actor_user_id: signed_in,
             invite_token: None,
             expires_at: now + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         };
-        state
-            .auth
-            .oauth_flows
-            .write()
-            .unwrap()
-            .insert(state_id.clone(), fl.clone());
+        remember_flow(&state, &state_id, fl.clone());
         (state_id, fl)
     };
 
     let base = effective_base_url(&headers, &state);
+    // The provider sends people back to this address. Opened at another one, such as the one at home, the cookie would
+    // not be there then. Once only: behind a proxy the Hub may never see its own address.
+    let host_of = |url: &str| reqwest::Url::parse(url).ok().map(|u| (u.host_str().unwrap_or_default().to_string(), u.port_or_known_default()));
+    let elsewhere = host_of(&base) != host_of(&hub_base_from_headers(&headers, &state));
+    let browser = oauth_browser(&headers).unwrap_or_else(|| generate_session_token().0);
+    let browser_hash = sha256_hex(browser.as_bytes());
+    {
+        let mut flows = state.auth.oauth_flows.write().unwrap();
+        let Some(noted) = flows.get_mut(&state_key) else {
+            return Err(api_err(StatusCode::BAD_REQUEST, "ERR:CODE_EXPIRED", "OAuth flow expired"));
+        };
+        if noted.browser_hash.is_empty() {
+            if elsewhere && !noted.sent_on {
+                noted.sent_on = true;
+                return Ok(Redirect::temporary(&format!("{base}/api/v1/auth/{norm_id}/start?flow={state_key}")).into_response());
+            }
+            noted.browser_hash = browser_hash;
+        } else if !constant_time_eq(noted.browser_hash.as_bytes(), browser_hash.as_bytes()) {
+            return Err(api_err(StatusCode::FORBIDDEN, "ERR:ORIGIN_MISMATCH", "this sign-in was started in another browser"));
+        }
+    }
     let redirect_uri = format!("{base}/api/v1/auth/{norm_id}/callback");
     let (auth_url_base, _, _, scope) = oauth_endpoints(norm_id, &prov.tenant);
     use sha2::Digest;
@@ -1420,7 +1462,13 @@ async fn oauth_start(
             qp.append_pair("nonce", &flow.nonce);
         }
     }
-    Ok(Redirect::temporary(url.as_str()).into_response())
+    let https = is_https_req(&headers, caller.map(|c| c.0).as_ref(), &state);
+    let mut resp = Redirect::temporary(url.as_str()).into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        build_set_cookie(https, OAUTH_COOKIE_HTTPS, OAUTH_COOKIE_HTTP, &browser, OAUTH_FLOW_TTL_SECS),
+    );
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1444,7 +1492,15 @@ async fn oauth_callback(
     let Some(state_key) = q.state.as_deref() else {
         return Redirect::temporary("/?sign_in_error=ERR:OAUTH_STATE_MISSING").into_response();
     };
-    let flow = state.auth.oauth_flows.write().unwrap().remove(state_key);
+    // Only for the browser that went there. Otherwise a link would sign its reader in as whoever made it.
+    let browser_hash = oauth_browser(&headers).map(|t| sha256_hex(t.as_bytes())).unwrap_or_default();
+    let flow = {
+        let mut flows = state.auth.oauth_flows.write().unwrap();
+        let same = flows.get(state_key).is_some_and(|f| {
+            !f.browser_hash.is_empty() && constant_time_eq(f.browser_hash.as_bytes(), browser_hash.as_bytes())
+        });
+        if same { flows.remove(state_key) } else { None }
+    };
     let Some(flow) = flow.filter(|f| f.provider == norm_id && f.expires_at >= Utc::now().timestamp())
     else {
         return Redirect::temporary("/?sign_in_error=ERR:OAUTH_STATE_EXPIRED").into_response();
@@ -1504,7 +1560,8 @@ async fn oauth_callback(
 
     // Mode 2: Link identity to currently signed-in account
     if flow.mode == "link" {
-        if let Some(uid) = flow.actor_user_id.as_deref() {
+        let signed_in = authenticate_session_cookie(&state, &headers, &Method::GET, false).ok().flatten().map(|(u, _)| u.id);
+        if let Some(uid) = flow.actor_user_id.as_deref().filter(|uid| signed_in.as_deref() == Some(*uid)) {
             if let Err(e) = state.db.link_user_identity(uid, norm_id, &subject, &label) {
                 let code = if e.to_string().contains("ERR:IDENTITY_IN_USE") {
                     "ERR:IDENTITY_IN_USE"
@@ -1851,6 +1908,8 @@ async fn github_device_start(
     };
     let flow_id = format!("ghd_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (bind_tok, bind_hash) = generate_session_token();
+    let now = Utc::now().timestamp();
+    state.auth.gh_device_flows.write().unwrap().retain(|_, f| f.expires_at >= now);
     state.auth.gh_device_flows.write().unwrap().insert(
         flow_id.clone(),
         PendingGhDeviceFlow {
@@ -2064,6 +2123,7 @@ async fn patch_person(
         .replace_user_project_memberships(&id, &req.projects, &ctx.user_id)
         .map_err(err_500)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "person not found"))?;
+    crate::v2_routes::stop_what_lost_its_right(&state, &format!("user:{id}")).await;
     state.emit_event("people_updated", "global", json!({ "person": updated }));
     Ok(Json(json!({ "person": updated })))
 }
@@ -2077,6 +2137,7 @@ async fn delete_person(
     require_owner_session_or_admin(&state, &headers, &Method::DELETE, &path, b"")?;
     match state.db.delete_user(&id) {
         Ok(true) => {
+            crate::v2_routes::stop_what_lost_its_right(&state, &format!("user:{id}")).await;
             state.emit_event("people_updated", "global", json!({ "removed": id }));
             Ok(StatusCode::NO_CONTENT)
         }
@@ -2204,8 +2265,9 @@ async fn accept_invite_oauth(
     let flow_id = format!("inv_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (verifier, _) = generate_pkce_pair();
     let nonce = format!("n_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
-    state.auth.oauth_flows.write().unwrap().insert(
-        flow_id.clone(),
+    remember_flow(
+        &state,
+        &flow_id,
         PendingOAuthFlow {
             provider: norm_id.to_string(),
             code_verifier: verifier,
@@ -2215,6 +2277,8 @@ async fn accept_invite_oauth(
             actor_user_id: None,
             invite_token: Some(req.token),
             expires_at: Utc::now().timestamp() + OAUTH_FLOW_TTL_SECS,
+            browser_hash: String::new(),
+            sent_on: false,
         },
     );
     Ok(Json(json!({

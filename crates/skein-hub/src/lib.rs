@@ -170,7 +170,7 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     .db
                     .list_wake_runners(Some(&dlv.project))
                     .unwrap_or_default();
-                let matched = crate::v2_routes::worker_for(&runners, &rt, &comp);
+                let matched = crate::v2_routes::worker_for(&state, &runners, &rt, &comp, &dlv.owner_key);
                 // Rule 4 (Draft 5): 20s fallback targets an agent that may still be open in a terminal.
                 // Never resume the live transcript in-place: Claude forks (`--resume <id> --fork-session`),
                 // non-Claude tools start fresh, and guest messages always start fresh.

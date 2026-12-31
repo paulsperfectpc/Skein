@@ -21,34 +21,26 @@ pub fn count_tokens(text: &str) -> u64 {
 }
 
 /// Strips `<private>...</private>` blocks and redacts common secret patterns before persistence or NATS publish.
-/// Takes out every <private> block together with the blocks inside it.
+/// Takes out every <private> block together with the blocks inside it. One that is never closed goes on to the end.
 fn strip_private(input: &str) -> String {
     static TAG: OnceLock<Regex> = OnceLock::new();
-    let tag = TAG.get_or_init(|| Regex::new(r"(?i)<(/?)private>").unwrap());
+    let tag = TAG.get_or_init(|| Regex::new(r"(?i)<\s*(/?)\s*private\s*>").unwrap());
     let (mut out, mut kept, mut depth) = (String::new(), 0, 0);
-    let (mut start, mut end) = (0, 0);
     for m in tag.captures_iter(input) {
         let whole = m.get(0).unwrap();
         if m[1].is_empty() {
             if depth == 0 {
-                start = whole.start();
+                out.push_str(&input[kept..whole.start()]);
+                out.push_str(PRIVATE);
             }
             depth += 1;
         } else if depth > 0 {
             depth -= 1;
-            end = whole.end();
-            if depth == 0 {
-                out.push_str(&input[kept..start]);
-                out.push_str(PRIVATE);
-                kept = end;
-            }
+            kept = whole.end();
         }
     }
-    // One block too many was opened: hide up to the last end.
-    if depth > 0 && end > start {
-        out.push_str(&input[kept..start]);
-        out.push_str(PRIVATE);
-        kept = end;
+    if depth > 0 {
+        return out;
     }
     out + &input[kept..]
 }
@@ -451,10 +443,14 @@ mod tests {
         for (input, want) in [
             ("a <private>b</private> c", "a [REDACTED:PRIVATE] c"),
             ("a <Private>b <private>c</private> d</PRIVATE> e", "a [REDACTED:PRIVATE] e"),
-            ("a <private>b <private>c</private> d", "a [REDACTED:PRIVATE] d"),
+            ("a <private>b <private>c</private> d", "a [REDACTED:PRIVATE]"),
+            ("a <private>b, and the end is missing", "a [REDACTED:PRIVATE]"),
+            ("a < private >b</ Private\n> c", "a [REDACTED:PRIVATE] c"),
+            ("a <private>b</private> c <private>d", "a [REDACTED:PRIVATE] c [REDACTED:PRIVATE]"),
+            ("Vec<PrivateKey> and <private-key> stay", "Vec<PrivateKey> and <private-key> stay"),
             ("<private>x</private><private>\n</private>", "[REDACTED:PRIVATE][REDACTED:PRIVATE]"),
             ("the <private> tag, and </private> closes it", "the [REDACTED:PRIVATE] closes it"),
-            ("only </private> or <private> alone", "only </private> or <private> alone"),
+            ("only </private> alone", "only </private> alone"),
         ] {
             assert_eq!(redact_sensitive(input), want);
         }

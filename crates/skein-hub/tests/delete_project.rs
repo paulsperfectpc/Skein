@@ -210,6 +210,7 @@ async fn setup_owner_member_guest_agent(
     // 4. Enrolled & approved agent device API key scoped to "*"
     let enrolled: Value = http
         .post(format!("{base}/api/v1/auth/enroll"))
+        .header("X-Skein-Key", &hub.state.admin_key)
         .json(&json!({
             "device_name": "AgentLaptop",
             "agent_runtime": "claude-code",

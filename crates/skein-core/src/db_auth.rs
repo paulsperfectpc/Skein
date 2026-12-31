@@ -187,6 +187,17 @@ impl SkeinDb {
              VALUES (?1, 'Backup Admin', 'backup', ?2, ?3, ?3)",
             params![backup_id, backup_password_hash, now],
         )?;
+        // Until now the Hub asked nobody who they are. Whoever was there first may have left a key for themselves, or a
+        // start that would wait for the owner's first computer.
+        tx.execute("UPDATE devices SET status = 'revoked', api_key_hash = '', api_key_enc = '', updated_at = ?1", params![now])?;
+        tx.execute("UPDATE wake_runners SET wake_key_enc = '', status = 'offline'", [])?;
+        tx.execute("DELETE FROM computer_codes", [])?;
+        tx.execute(
+            "UPDATE wake_requests SET status = 'failed', updated_at = ?1, result_note = 'From before this Hub was set up'
+             WHERE status IN ('queued', 'dispatched', 'running')",
+            params![now],
+        )?;
+        tx.execute("UPDATE message_deliveries SET fallback_after_epoch = NULL", [])?;
         tx.commit()?;
         Ok(UserSummary {
             id: owner_id,
@@ -813,12 +824,19 @@ impl SkeinDb {
         Ok(user)
     }
 
-    pub fn is_api_key_approved(&self, api_key: &str) -> Result<bool> {
-        Ok(self.conn.lock().unwrap().query_row(
-            "SELECT EXISTS(SELECT 1 FROM devices WHERE api_key_hash = ?1 AND status = 'approved')",
-            params![sha256_hex(api_key.as_bytes())],
-            |r| r.get(0),
-        )?)
+    /// The projects that the key of a computer or an agent opens, `*` for all. `None`: there is no such key any more.
+    pub fn projects_of_api_key(&self, api_key: &str) -> Result<Option<Vec<String>>> {
+        let found: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT projects FROM devices WHERE api_key_hash = ?1 AND status = 'approved'",
+                params![sha256_hex(api_key.as_bytes())],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.map(|projects| serde_json::from_str(&projects).unwrap_or_default()))
     }
 
     /// Whether this computer registered this worker, so one computer cannot act for another.

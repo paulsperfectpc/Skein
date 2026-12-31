@@ -821,3 +821,32 @@ async fn no_computer_starts_anything_as_another_person() {
     let wakes = w.hub.state.db.list_wake_requests("garden", 50).unwrap();
     assert!(wakes.iter().all(|x| x.owner_key != sam_key || x.prompt == "from Sam"), "{wakes:?}");
 }
+
+/// The owner's words go to a friend's computer only when they name it. And with a person goes what runs for them.
+#[tokio::test]
+async fn an_unnamed_start_stays_at_home_and_a_removed_person_leaves_nothing_running() {
+    let w = world("unnamed_and_removed", 1).await;
+    let (_, laptop) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    let ask = |target: &str| json!({"target_agent": target, "prompt": "Hello", "sprint": "s1", "requested_by": "Alex", "post_to_board": false});
+    let unnamed = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("claude")).await.1;
+    assert_eq!(unnamed["wake"]["runner_id"], "", "only Robin's computer is on, so it waits: {unnamed}");
+    let named = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("claude@laptop")).await.1;
+    assert_eq!(named["wake"]["runner_id"], laptop.as_str());
+
+    // Robin asks for any Codex, and the owner's computer takes it later, with a worker from before 3.0.2 that says
+    // nothing about whom it works for.
+    let robin_key = format!("user:{}", w.robin_id);
+    let id = w.robin.call("POST", "/api/v1/projects/garden/wake", ask("gemini")).await.1["wake"]["id"].as_str().unwrap().to_string();
+    let (_, studio) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let db = &w.hub.state.db;
+    assert!(db.claim_wake_request("garden", &id, &studio).unwrap());
+    let running = skein_core::types::UpdateWakeStatusRequest { runner_id: studio.clone(), status: "running".into(), ..Default::default() };
+    db.update_wake_status("garden", &id, &running).unwrap();
+    assert_eq!(db.working_for("garden", "gemini@studio", "host").unwrap(), Some(robin_key.clone()));
+
+    let gone = w.owner.call("DELETE", &format!("/api/v1/people/{}", w.robin_id), json!({})).await;
+    assert_eq!(gone.0, StatusCode::NO_CONTENT);
+    let stopped = db.list_wake_requests("garden", 50).unwrap().into_iter().find(|x| x.id == id).unwrap();
+    assert_eq!(stopped.status, "failed");
+    assert!(db.drain_runner_commands(&studio).unwrap().iter().any(|c| c.action == "stop"), "the owner's computer is told to stop");
+}

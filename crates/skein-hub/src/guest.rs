@@ -743,6 +743,8 @@ pub(crate) enum Relay {
 /// What a live connection may see right now.
 enum Listener {
     Everything,
+    /// A key for some projects: all of these, and nothing that is about the whole Hub.
+    Projects(Vec<String>),
     Only(Vec<InviteRecord>),
     Gone,
 }
@@ -766,13 +768,19 @@ fn listener(state: &HubState, headers: &HeaderMap) -> Listener {
         }
     }
     let open = state.config.read().unwrap().security.mode == SecurityMode::Open && !state.db.has_owner_user().unwrap_or(true);
-    let key_ok = api_key(state, headers).is_some_and(|k| {
-        constant_time_eq(k.as_bytes(), state.admin_key.as_bytes()) || state.db.is_api_key_approved(k).unwrap_or(false)
-    });
-    if open || key_ok {
-        Listener::Everything
-    } else {
-        Listener::Gone
+    if open {
+        return Listener::Everything;
+    }
+    let Some(key) = api_key(state, headers) else {
+        return Listener::Gone;
+    };
+    if constant_time_eq(key.as_bytes(), state.admin_key.as_bytes()) {
+        return Listener::Everything;
+    }
+    match state.db.projects_of_api_key(key) {
+        Ok(Some(projects)) if projects.iter().any(|p| p == "*") => Listener::Everything,
+        Ok(Some(projects)) => Listener::Projects(projects),
+        _ => Listener::Gone,
     }
 }
 
@@ -786,6 +794,7 @@ pub(crate) fn may_open(state: &HubState, headers: &HeaderMap, project: &str) -> 
     match listener(state, headers) {
         Listener::Gone => false,
         Listener::Everything => true,
+        Listener::Projects(own) => own.iter().any(|p| p.eq_ignore_ascii_case(project)),
         Listener::Only(invites) => invites.iter().any(|i| i.project == project),
     }
 }
@@ -796,6 +805,10 @@ pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>
     let invites = match listener(state, headers) {
         Listener::Gone => return Relay::Close,
         Listener::Everything => return Relay::Send(ev),
+        Listener::Projects(own) => {
+            let inside = ev.project != "global" && own.iter().any(|p| p.eq_ignore_ascii_case(&ev.project));
+            return if inside { Relay::Send(ev) } else { Relay::Skip };
+        }
         Listener::Only(invites) => invites,
     };
     let Some(inv) = invites
@@ -984,6 +997,7 @@ pub(crate) async fn revoke_invite(
         .revoke_project_invite(&project, &id)
         .map_err(err_500)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "invite not found"))?;
+    crate::v2_routes::stop_what_lost_its_right(&state, &format!("guest:{}", invite.id)).await;
     state.emit_event("invite_updated", &project, json!({ "invite": invite }));
     state
         .audit(&ctx, "hub", "http", "https", "invite.revoke", &project, id.as_bytes(), 0)

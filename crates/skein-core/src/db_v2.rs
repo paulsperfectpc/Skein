@@ -1605,17 +1605,40 @@ impl SkeinDb {
 
     /// For whom else than the person it belongs to this agent is working right now.
     pub fn working_for(&self, project: &str, agent_id: &str, own_key: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT owner_key FROM wake_requests
-                 WHERE project = ?1 AND LOWER(target_agent_id) = LOWER(?2) AND status = 'running' AND owner_key != ?3 LIMIT 1",
-                params![project, agent_id, own_key],
-                |r| r.get(0),
-            )
-            .optional()?)
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT w.owner_key, w.target_agent_id, w.target_agent, COALESCE(r.name, ''), w.runner_id
+             FROM wake_requests w LEFT JOIN wake_runners r ON r.runner_id = w.runner_id
+             WHERE w.project = ?1 AND w.status = 'running' AND w.owner_key != ?2",
+        )?;
+        let rows = stmt.query_map(params![project, own_key], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?))
+        })?;
+        for row in rows {
+            let (owner, target_id, target, worker, runner_id) = row?;
+            // One that waited for any computer names none. It is the agent on the computer that took it.
+            let id = if target_id.is_empty() {
+                crate::skills::build_agent_id(&canonical_runtime(&target), &crate::types::computer_of(&worker, &runner_id))
+            } else {
+                target_id
+            };
+            if id.eq_ignore_ascii_case(agent_id) {
+                return Ok(Some(owner));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What still runs or waits for this person: project, agent and worker.
+    pub fn open_work_of(&self, owner_key: &str) -> Result<Vec<(String, String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT project, target_agent_id, runner_id FROM wake_requests
+             WHERE owner_key = ?1 AND status IN ('queued', 'dispatched', 'running')
+             UNION SELECT project, agent_id, runner_id FROM agent_conversations WHERE owner_key = ?1 AND state != 'ended'",
+        )?;
+        let rows = stmt.query_map(params![owner_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Notes which session belongs to an open conversation as soon as it starts.

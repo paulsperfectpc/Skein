@@ -720,6 +720,11 @@ impl IdentityContext {
         }
     }
 
+    /// Whether this is no key for some projects only.
+    pub fn opens_everything(&self) -> bool {
+        self.is_admin || self.allowed_projects.iter().any(|p| p == "*")
+    }
+
     pub fn can_access_project(&self, project: &str) -> bool {
         self.is_admin
             || self
@@ -1417,12 +1422,16 @@ impl WakeRunner {
 
     /// The computer in the ids of its agents: `studio` in `claude@studio`.
     pub fn computer(&self) -> String {
-        let s = crate::skills::slugify(self.name.trim().trim_end_matches("-Runner"));
-        if s.is_empty() || s == "skill" {
-            crate::skills::slugify(&self.runner_id)
-        } else {
-            s
-        }
+        computer_of(&self.name, &self.runner_id)
+    }
+}
+
+pub(crate) fn computer_of(worker_name: &str, runner_id: &str) -> String {
+    let s = crate::skills::slugify(worker_name.trim().trim_end_matches("-Runner"));
+    if s.is_empty() || s == "skill" {
+        crate::skills::slugify(runner_id)
+    } else {
+        s
     }
 }
 

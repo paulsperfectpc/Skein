@@ -469,9 +469,34 @@ fn is_worker_for(r: &WakeRunner, runtime: &str, computer: &str) -> bool {
         && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == runtime)
 }
 
-/// The worker that can start this agent now.
-pub(crate) fn worker_for<'a>(runners: &'a [WakeRunner], runtime: &str, computer: &str) -> Option<&'a WakeRunner> {
-    runners.iter().find(|r| r.can_wake() && is_worker_for(r, runtime, computer))
+/// The worker that can start this agent now. A member's computer gets only its own person's words when no computer is
+/// named, as in the queue.
+pub(crate) fn worker_for<'a>(
+    state: &HubState,
+    runners: &'a [WakeRunner],
+    runtime: &str,
+    computer: &str,
+    owner_key: &str,
+) -> Option<&'a WakeRunner> {
+    runners.iter().find(|r| {
+        r.can_wake()
+            && is_worker_for(r, runtime, computer)
+            && (!computer.is_empty() || state.db.member_of_computer(&r.device_fp).is_ok_and(|m| m.is_none_or(|m| m == owner_key)))
+    })
+}
+
+/// Stops what still runs for somebody who may no longer start agents there.
+pub(crate) async fn stop_what_lost_its_right(state: &HubState, owner_key: &str) {
+    let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
+    for (project, agent_id, runner_id) in state.db.open_work_of(owner_key).unwrap_or_default() {
+        if guest::wake_rights(state, &project, owner_key).is_some() {
+            continue;
+        }
+        let conv = state.db.stop_agent_conversation(&project, &agent_id, owner_key, idle_hours).ok().and_then(|(c, _)| c);
+        let conv_id = conv.map(|c| c.id).unwrap_or_default();
+        dispatch_runner_command(state, &project, &agent_id, owner_key, &runner_id, "stop", &conv_id).await;
+        state.emit_event("agents_updated", &project, json!({"agent_id": agent_id, "stopped": true}));
+    }
 }
 
 pub(crate) fn runner_computer_slug(runner: &WakeRunner) -> String {
@@ -1390,6 +1415,17 @@ pub(crate) fn accept_heartbeat(
         req.projects_meta.retain(|p| mine(&p.slug));
         req.name = guest::worker_name(state, &user, &req.name)?;
     }
+    if !ctx.opens_everything() {
+        // A key for some projects reports its own worker, and gets what waits in those projects.
+        if !state.db.runner_belongs_to(&req.runner_id, &ctx.device_fp).map_err(err_500)? {
+            return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this worker belongs to another computer"));
+        }
+        if req.projects.iter().any(|p| p == "*") {
+            req.projects = ctx.allowed_projects.clone();
+        }
+        req.projects.retain(|p| ctx.can_access_project(p));
+        req.projects_meta.retain(|p| ctx.can_access_project(&p.slug));
+    }
     // Never let a runner heartbeat carry or trigger work for deleted projects.
     req.projects
         .retain(|p| !state.db.is_project_deleted(p).unwrap_or(false));
@@ -1646,7 +1682,7 @@ async fn stop_agent_conversation_route(
             let (rt, comp) = parse_agent_id(&agent_id)
                 .unwrap_or_else(|| (canonical_runtime(&agent_id), String::new()));
             let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
-            worker_for(&runners, &rt, &comp).map(|r| r.runner_id.clone())
+            worker_for(&state, &runners, &rt, &comp, &owner_key).map(|r| r.runner_id.clone())
         })
         .unwrap_or_default();
     let conv_id = conv.as_ref().map(|c| c.id.clone());
@@ -1695,6 +1731,9 @@ async fn post_runner_conversation_status(
         false,
     )?;
     guest::member_guest(&state, &headers, &req.project)?;
+    if !ctx.can_access_project(&req.project) {
+        return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:PROJECT_FORBIDDEN", "this key is not for that project"));
+    }
     let member = guest::check_own_runner(&state, &headers, &ctx, &req.runner_id)?;
     let conversation = req.conversation_id.as_deref().unwrap_or_default();
     if member.is_some()
@@ -2212,7 +2251,7 @@ async fn post_send(
             .runner_id
             .as_deref()
             .and_then(|rid| runners.iter().find(|r| r.can_wake() && r.runner_id == rid))
-            .or_else(|| worker_for(&runners, &target.runtime, &target.computer));
+            .or_else(|| worker_for(&state, &runners, &target.runtime, &target.computer, &owner_key));
 
         if target.state == "awake" {
             // Deliver to live session; if unacked within 20s and wakeable, background task falls back to wake.
@@ -2461,7 +2500,7 @@ async fn create_wake(
     }
 
     // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
-    let caller_is_guest = is_guest(&ctx);
+    let caller_is_guest = guest.is_some();
     let owner_key = owner_key_from_guest(guest.as_ref());
     let mut wakes: Vec<WakeRequest> = Vec::new();
     let mut any_matched = false;
@@ -2535,7 +2574,7 @@ async fn create_wake(
             Some((rt, comp)) => (rt.clone(), Some(comp.clone())),
             None => (canonical_runtime(&req.target_agent), None),
         };
-        let matched_runner = worker_for(&runners, &target_rt, target_comp.as_deref().unwrap_or_default());
+        let matched_runner = worker_for(&state, &runners, &target_rt, target_comp.as_deref().unwrap_or_default(), &owner_key);
         any_matched = matched_runner.is_some();
         let target_aid = if parsed.is_some() {
             req.target_agent.clone()
