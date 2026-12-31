@@ -76,7 +76,10 @@ impl FullBackups {
     pub fn new(data_dir: &Path, scratch_dir: &Path) -> Self {
         for dir in [data_dir, scratch_dir] {
             for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                if old.file_name().to_string_lossy().starts_with(UNFINISHED) {
+                let name = old.file_name().to_string_lossy().into_owned();
+                // Up to 3.0.1 an import lay in the data folder as `import-<id>.db`, readable.
+                let older_import = dir == data_dir && name.starts_with("import-") && name.ends_with(".db");
+                if name.starts_with(UNFINISHED) || older_import {
                     let _ = std::fs::remove_dir_all(old.path()).or_else(|_| std::fs::remove_file(old.path()));
                 }
             }

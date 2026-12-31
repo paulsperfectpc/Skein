@@ -256,6 +256,8 @@ async fn an_older_hubs_keys_move_and_its_readable_files_can_go() {
     std::fs::write(data.join("admin.key"), "skn_an-older-admin-key").unwrap();
     std::fs::write(data.join("email_config.json"), "{}").unwrap();
     std::fs::write(data.join(".skein-restore-left-over.db"), "somebody's notes").unwrap();
+    // The name an import had up to 3.0.1.
+    std::fs::write(data.join("import-0f0f0f0f.db"), "somebody's notes").unwrap();
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
     cfg.hub.manage_local_nats = false;
@@ -263,7 +265,7 @@ async fn an_older_hubs_keys_move_and_its_readable_files_can_go() {
     let hub = start_hub(cfg).await.unwrap();
     assert_eq!(hub.state.admin_key, "skn_an-older-admin-key");
     assert!(hub.state.key_dir.join("admin.key").exists() && hub.state.key_dir != data);
-    for gone in ["admin.key", "nats.token", "nats-server.conf", ".skein-restore-left-over.db"] {
+    for gone in ["admin.key", "nats.token", "nats-server.conf", ".skein-restore-left-over.db", "import-0f0f0f0f.db"] {
         assert!(!data.join(gone).exists(), "{gone}");
     }
 
