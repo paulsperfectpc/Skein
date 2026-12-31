@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentName, isMine, mergeSteps, splitMessages, stepText, toAgents, wakeLines } from './chat.ts';
+import { agentName, isMine, mergeSteps, sendHint, splitMessages, stepText, toAgents, wakeLines } from './chat.ts';
 import type { Message, ProjectAgent, UserSummary, WakeRequest } from './types';
 
 let id = 0;
@@ -172,4 +172,20 @@ test('with accounts, only your own messages are yours', () => {
   // The Hub sends a friend's messages with the type `guest`.
   assert.deepEqual([m('usr_2', 'guest'), m('usr_1', 'guest'), m(undefined, 'guest')].map((x) => isMine(x, friend)), [true, false, false]);
   assert.equal(isMine(m('usr_2', 'guest'), owner), false);
+});
+
+test('the line under the message box names who a message starts, and who is turned off', () => {
+  const [claude, codex] = toAgents([
+    agent({ agent_id: 'claude@studio', computer: 'studio', state: 'wakeable' }),
+    agent({ agent_id: 'codex@studio', runtime: 'codex', display_name: 'Codex', computer: 'studio', turned_off: true, mine: true }),
+  ]);
+  assert.equal(sendHint([claude, codex], true, true), 'Starts Claude.');
+  assert.equal(
+    sendHint([codex], false, true),
+    'Codex is turned off and will not be started. Turn them on under Settings, Computers.'
+  );
+  assert.match(sendHint([codex], true, true), /^Starts nobody: Codex is turned off\./);
+  assert.match(sendHint([{ ...codex, mine: false }], false, true), /The owner of the computer can turn them on\.$/);
+  // Somebody who may not start agents is not told that their message starts one.
+  assert.equal(sendHint([claude], false, false), 'Claude will read it later.');
 });

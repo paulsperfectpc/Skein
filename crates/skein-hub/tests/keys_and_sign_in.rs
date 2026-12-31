@@ -112,6 +112,10 @@ async fn a_key_for_one_project_opens_nothing_of_the_whole_hub() {
     }
     let beat = |runner: &str| json!({"runner_id": runner, "name": "Laptop", "os": "macos", "device_fp": "aaaaaaaaaa11",
         "projects": ["*"], "agents": ["claude"], "transport": "http", "status": "online"});
+    // Its owner turned Claude on for both projects: the key is what keeps the other project's work away.
+    for slug in ["garden", "secret"] {
+        hub.hub.state.db.switch_agents("runner-aaaaaaaaaa", slug, &[("claude".to_string(), true)].into()).unwrap();
+    }
     let (status, r) = hub.call(laptop, Method::POST, "/api/v1/runners/heartbeat", beat("runner-aaaaaaaaaa")).await;
     assert_eq!((status, &r["runner"]["projects"]), (StatusCode::OK, &json!(["garden"])), "{r}");
     let waiting = r["pending_wakes"].to_string();

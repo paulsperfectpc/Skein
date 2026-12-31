@@ -395,6 +395,9 @@ pub fn run_runner_init(
             clean_agents.join(", ")
         }
     );
+    if !clean_agents.is_empty() {
+        println!("  {}", skein_core::mem_save::SWITCH_HELP);
+    }
     if clean_agents.is_empty() {
         println!("  No supported agent CLI was found on PATH. Install one and re-run `skein runner init --project {project}`, or pass `--agents`.");
     }
@@ -3155,7 +3158,7 @@ impl OpenHere {
         let agents: BTreeSet<String> = cfg.projects.values().flat_map(|p| &p.allowed_agents).map(|a| canonical_runtime(a)).collect();
         Self {
             projects: cfg.projects.keys().cloned().collect(),
-            meta: cfg.projects.into_iter().map(|(slug, p)| ComputerProjectInfo { slug, can_edit: p.can_edit }).collect(),
+            meta: cfg.projects.into_iter().map(|(slug, p)| ComputerProjectInfo { slug, can_edit: p.can_edit, on: Vec::new() }).collect(),
             agents: agents.into_iter().collect(),
         }
     }

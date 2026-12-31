@@ -167,6 +167,7 @@ pub fn run_runner_auto_add(folder: Option<PathBuf>, off: bool) -> Result<()> {
     cfg.auto_add.insert(root.clone(), seen);
     runner::save_runner_config(&config_path, &cfg)?;
     println!("New project folders in {root} are opened by themselves from now on. Agents can read them, not change files.");
+    println!("{}", skein_core::mem_save::SWITCH_HELP);
     Ok(())
 }
 
@@ -1026,7 +1027,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
         final_count,
         if final_count == 1 { "" } else { "s" }
     );
-    println!("Open {} in your browser to send a message and test waking an agent.", client.cfg.hub_url);
+    println!("{}", skein_core::mem_save::SWITCH_HELP);
+    println!("Then send a message there to try it: {}", client.cfg.hub_url);
     Ok(())
 }
 

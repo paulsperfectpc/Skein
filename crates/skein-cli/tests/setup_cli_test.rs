@@ -281,7 +281,8 @@ async fn setup_find_add_respects_privacy_read_only_and_safe_rerun() {
             .json()
             .await
             .unwrap();
-        heard = agents["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["state"] == "wakeable"));
+        // Its agents are found and off: nobody turned them on for a folder that opened by itself.
+        heard = agents["agents"].as_array().is_some_and(|a| a.iter().any(|a| a["turned_off"] == true && a["state"] == "offline"));
         if heard {
             break;
         }

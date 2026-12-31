@@ -1349,7 +1349,7 @@ impl SkeinDb {
                     COALESCE(r.projects_json, '[]'),
                     d.device_fp, d.projects,
                     r.runner_id IS NOT NULL AND COALESCE(r.wake_key_enc, '') = '',
-                    COALESCE(r.version, '?')
+                    COALESCE(r.version, '?'), d.owner_user_id
              FROM devices d
              LEFT JOIN wake_runners r ON r.device_fp = d.device_fp AND d.device_fp != ''
              LEFT JOIN users u ON u.id = d.owner_user_id
@@ -1373,10 +1373,7 @@ impl SkeinDb {
                 let slugs: Vec<String> = serde_json::from_str(&slugs_s).unwrap_or_default();
                 projects = slugs
                     .into_iter()
-                    .map(|slug| ComputerProjectInfo {
-                        slug,
-                        can_edit: false,
-                    })
+                    .map(|slug| ComputerProjectInfo { slug, can_edit: false, on: Vec::new() })
                     .collect();
             }
             Ok(ComputerInfo {
@@ -1396,13 +1393,39 @@ impl SkeinDb {
                     .and_then(|slugs| serde_json::from_str::<Vec<String>>(&slugs).ok()?.pop()),
                 connect_again: r.get(11)?,
                 old_version: Some(r.get::<_, String>(12)?).filter(|v| v != "?" && !crate::types::knows_who_asked(v)),
+                mine: false,
+                owner_id: r.get(13)?,
             })
         })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
+        drop(stmt);
+        drop(conn);
+        for c in &mut out {
+            // What is turned on is the Hub's to say, whatever the computer reported.
+            let mut on = self.agents_turned_on(&c.runner_id)?;
+            for p in &mut c.projects {
+                p.on = on.remove(&p.slug).unwrap_or_default();
+            }
+        }
         Ok(out)
+    }
+
+    /// The account a worker's computer belongs to. None: it was connected without an account.
+    pub fn owner_of_worker(&self, runner_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT d.owner_user_id FROM devices d JOIN wake_runners r ON r.device_fp = d.device_fp
+                 WHERE r.runner_id = ?1 AND d.device_fp != '' AND d.status = 'approved'",
+                params![runner_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     pub fn computer_owner(&self, id: &str) -> Result<Option<String>> {
@@ -1919,6 +1942,11 @@ fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) ->
     if newest.as_deref() == Some("approved") {
         return Ok(());
     }
+    // Connected again later, it starts with every agent off.
+    conn.execute(
+        "DELETE FROM agent_switches WHERE runner_id IN (SELECT runner_id FROM wake_runners WHERE device_fp = ?1)",
+        params![device_fp],
+    )?;
     conn.execute(
         "UPDATE wake_requests SET status = 'failed', updated_at = ?2,
                 result_note = 'The computer was removed from Skein before the agent finished'
@@ -2121,7 +2149,7 @@ mod tests {
                 &["claude".into(), "gemini".into()],
                 &[ComputerProjectInfo {
                     slug: "default".into(),
-                    can_edit: false,
+                    can_edit: false, on: Vec::new(),
                 }],
                 &master,
             )

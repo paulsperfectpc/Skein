@@ -93,6 +93,7 @@ async fn an_old_computer_says_that_it_has_to_be_connected_again() {
     let again = |id: &str| db.list_computers(None).unwrap().into_iter().find(|c| c.id == id).unwrap().connect_again;
 
     beat(runner.clone()).await;
+    skein_core::test_dir::turn_on_agents(db, "garden"); // its owner did, so only the missing key is in the way
     assert!(again(&old));
     assert_eq!(state_of().await, asleep(true), "a message would wait for ever");
     assert_eq!(send("Are you there?").await["status"], "queued", "nothing is waking there");

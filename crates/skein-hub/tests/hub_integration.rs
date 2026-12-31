@@ -682,6 +682,7 @@ async fn v2_full_lifecycle_handshake_http_mcp_skills_git_and_wake() {
         .await
         .unwrap();
     assert_eq!(hb["runner"]["is_online"], true);
+    skein_core::test_dir::turn_on_agents(&hub.state.db, "alpha"); // as its owner would in the Hub
     let key = http.post(format!("{base}/api/v1/admin/runners/runner-win11/key")).json(&json!({ "name": "Paul-Desktop" }));
     assert!(key.send().await.unwrap().status().is_success());
 
@@ -879,6 +880,7 @@ async fn phase0_strict_default_nats_auth_and_signed_wake_frames() {
         .await
         .unwrap();
     assert!(hb_still_unenrolled["pending_wakes"].as_array().unwrap().is_empty());
+    skein_core::test_dir::turn_on_agents(&hub.state.db, "p0"); // as its owner would in the Hub
 
     // 5. Provision per-runner wake key -> HTTP pickup returns valid SignedWakeFrame
     let key_resp: Value = http

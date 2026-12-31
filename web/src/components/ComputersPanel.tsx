@@ -3,6 +3,7 @@ import { api } from '../api';
 import { agentName } from '../chat';
 import type { Computer } from '../types';
 import { formatTimeAgo } from '../utils';
+import { AgentSwitches } from './AgentSwitches';
 import { ComputerCommand } from './ConnectComputer';
 import { signInError } from './Gate';
 import { ConfirmButton } from './ui';
@@ -46,8 +47,9 @@ export function ComputersPanel({
       <section class="card">
         <h2 class="card-title">Computers and agents</h2>
         <p class="card-subtitle">
-          Agents can only be woken on these computers, in the folders allowed there. An agent you connected from a
-          project has its own key and is in the list too.
+          Skein starts agents only on these computers, in the folders allowed there, and only the agents their owner
+          turned on here. A new computer starts with every agent off. An agent you connected from a project has its
+          own key and is in the list too.
         </p>
         {computers && !computers.length && <div class="empty-state">Nothing is connected yet.</div>}
         <ul class="rows">
@@ -79,9 +81,23 @@ export function ComputersPanel({
                   </small>
                 )}
                 {c.projects.map((p) => (
-                  <small key={p.slug}>
-                    {p.slug}: agents {p.can_edit ? 'can change files' : 'only read files'}
-                  </small>
+                  <div key={p.slug}>
+                    <small>
+                      {p.slug}: agents {p.can_edit ? 'can change files' : 'only read files'}
+                    </small>
+                    {!c.agent_in && c.runner_id && (
+                      <AgentSwitches
+                        runnerId={c.runner_id}
+                        project={p.slug}
+                        found={c.agents}
+                        on={p.on || []}
+                        mine={!!c.mine}
+                        canTurnOff={showOwner}
+                        onChanged={() => void load()}
+                        onError={fail}
+                      />
+                    )}
+                  </div>
                 ))}
               </div>
               <div class="row-actions">

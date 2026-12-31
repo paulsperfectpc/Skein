@@ -13,6 +13,13 @@ export interface Agent {
   reach: Reach;
   /** Its computer has to be connected again before a message starts anything there. */
   connectAgain?: boolean;
+  /** Its computer has it, but messages do not start it until the owner of that computer turns it on. */
+  off?: boolean;
+  /** Nobody chose yet whether messages may start it. */
+  undecided?: boolean;
+  /** On a computer of the person who is signed in. */
+  mine?: boolean;
+  runnerId?: string;
   configured: boolean;
   /** Milliseconds, 0 when it was never seen. */
   lastSeen: number;
@@ -65,6 +72,10 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     computer: a.computer,
     reach: REACH[a.state],
     connectAgain: a.connect_again,
+    off: a.turned_off,
+    undecided: a.undecided,
+    mine: a.mine,
+    runnerId: a.runner_id,
     configured: a.configured && a.enabled,
     lastSeen: Date.parse(a.last_seen_at || '') || 0,
     conversation: a.conversation,
@@ -213,4 +224,25 @@ export function stepText(s: WorkStep): { does: string; what: string } {
   const known = s.text && !tool.startsWith('mcp__') ? TOOLS.find(([names]) => names.test(tool)) : undefined;
   if (known) return { does: known[s.done ? 2 : 1], what: s.text };
   return { does: `${s.done ? 'Used' : 'Using'} ${tool.replace(/^mcp__/, '').replace(/__/g, ' ')}`, what: s.text };
+}
+
+const names = (list: Agent[]) => list.map((a) => a.name).join(', ').replace(/, ([^,]*)$/, ' and $1');
+
+/** Says what pressing Send will do: who is started, and who is not because they are turned off. */
+export function sendHint(targets: Agent[], everyone: boolean, mayStart: boolean): string {
+  const of = (reach: Reach) => targets.filter((a) => a.reach === reach);
+  const wakes = mayStart ? of('wakes') : [];
+  const off = targets.filter((a) => a.off);
+  const later = targets.filter((a) => a.reach !== 'awake' && !wakes.includes(a) && !a.off);
+  const are = (list: Agent[]) => `${names(list)} ${list.length > 1 ? 'are' : 'is'}`;
+  const where = off.every((a) => a.mine) ? 'Turn them on under Settings, Computers.' : 'The owner of the computer can turn them on.';
+  return [
+    wakes.length && `Starts ${names(wakes)}.`,
+    later.length && `${names(later)} will read it later.`,
+    // To everyone, the ones that are off are only named when nobody else gets the message.
+    off.length && !everyone && `${are(off)} turned off and will not be started. ${where}`,
+    off.length && everyone && !wakes.length && !of('awake').length && `Starts nobody: ${are(off)} turned off. ${where}`,
+  ]
+    .filter(Boolean)
+    .join(' ');
 }

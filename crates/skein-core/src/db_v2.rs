@@ -4,8 +4,8 @@
 
 use anyhow::Result;
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, OptionalExtension};
-use std::collections::{BTreeMap, HashSet};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::config::WireTier;
 use crate::db::{normalize_handle, DbError, SkeinDb};
@@ -130,6 +130,15 @@ impl SkeinDb {
                 wake_key_enc     TEXT NOT NULL DEFAULT '',
                 last_heartbeat   TEXT NOT NULL,
                 created_at       TEXT NOT NULL
+            );
+
+            -- Which agents a computer's owner lets messages start, for each project. No row: off.
+            CREATE TABLE IF NOT EXISTS agent_switches (
+                runner_id TEXT NOT NULL,
+                project   TEXT NOT NULL,
+                runtime   TEXT NOT NULL,
+                is_on     INTEGER NOT NULL,
+                PRIMARY KEY (runner_id, project, runtime)
             );
 
             CREATE TABLE IF NOT EXISTS wake_requests (
@@ -468,6 +477,9 @@ impl SkeinDb {
                 presence_status: "offline".to_string(),
                 runner_online: false,
                 connect_again: false,
+                turned_off: false,
+                undecided: false,
+                mine: false,
                 added_at: r.get(6)?,
             })
         })?;
@@ -552,6 +564,9 @@ impl SkeinDb {
                 presence_status: "offline".to_string(),
                 runner_online: false,
                 connect_again: false,
+                turned_off: false,
+                undecided: false,
+                mine: false,
                 added_at: now,
             });
         Ok((agent, added_skills))
@@ -1389,6 +1404,9 @@ impl SkeinDb {
             device_fp: req.device_fp.clone(),
             projects: req.projects.clone(),
             agents: req.agents.clone(),
+            found: req.agents.clone(),
+            undecided: Vec::new(),
+            mine: false,
             transport: req.transport.clone(),
             status: req.status.clone(),
             is_online: true,
@@ -1408,6 +1426,8 @@ impl SkeinDb {
         Ok(())
     }
 
+    /// The workers, all of them or those of one project. For a project, `agents` are only the ones its owner turned on
+    /// there: every way to start an agent reads this list, so this is where the switch decides.
     pub fn list_wake_runners(&self, project_filter: Option<&str>) -> Result<Vec<WakeRunner>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1436,6 +1456,9 @@ impl SkeinDb {
                 device_fp: r.get(3)?,
                 projects: serde_json::from_str(&p_s).unwrap_or_default(),
                 agents: serde_json::from_str(&a_s).unwrap_or_default(),
+                found: Vec::new(),
+                undecided: Vec::new(),
+                mine: false,
                 transport: r.get(6)?,
                 status: if online { status } else { "offline".to_string() },
                 is_online: online,
@@ -1447,7 +1470,8 @@ impl SkeinDb {
         })?;
 
         let mut out = Vec::new();
-        for runner in rows.flatten() {
+        for mut runner in rows.flatten() {
+            runner.found = found_agents(&runner.agents);
             if let Some(proj) = project_filter {
                 let allowed = runner
                     .projects
@@ -1456,10 +1480,44 @@ impl SkeinDb {
                 if !allowed {
                     continue;
                 }
+                let switches = agent_switches(&conn, &runner.runner_id, proj)?;
+                runner.undecided = runner.found.iter().filter(|a| !switches.contains_key(*a)).cloned().collect();
+                runner.agents = runner.found.iter().filter(|a| switches.get(*a) == Some(&true)).cloned().collect();
             }
             out.push(runner);
         }
         Ok(out)
+    }
+
+    /// Whether the owner of this computer lets messages start the agent in the project.
+    pub fn is_agent_on(&self, runner_id: &str, project: &str, runtime: &str) -> Result<bool> {
+        let switches = agent_switches(&self.conn.lock().unwrap(), runner_id, project)?;
+        Ok(switches.get(&canonical_runtime(runtime)) == Some(&true))
+    }
+
+    /// Turns agents on or off for one project. Also notes that somebody decided about them.
+    pub fn switch_agents(&self, runner_id: &str, project: &str, agents: &HashMap<String, bool>) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        for (runtime, on) in agents {
+            conn.execute(
+                "INSERT INTO agent_switches (runner_id, project, runtime, is_on) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(runner_id, project, runtime) DO UPDATE SET is_on = excluded.is_on",
+                params![runner_id, project, canonical_runtime(runtime), on],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The agents that are turned on, for each project of this computer.
+    pub fn agents_turned_on(&self, runner_id: &str) -> Result<HashMap<String, Vec<String>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT project, runtime FROM agent_switches WHERE runner_id = ?1 AND is_on = 1 ORDER BY runtime")?;
+        let mut on: HashMap<String, Vec<String>> = HashMap::new();
+        for row in stmt.query_map(params![runner_id], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))? {
+            let (project, runtime) = row?;
+            on.entry(project).or_default().push(runtime);
+        }
+        Ok(on)
     }
 
     pub fn create_wake_request(
@@ -3802,6 +3860,23 @@ fn member_of_device(conn: &rusqlite::Connection, device_fp: &str) -> Result<Opti
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
+}
+
+/// What a worker may start, by the names the Hub uses. `*` is from before workers listed their programs.
+fn found_agents(allowed: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = if allowed.iter().any(|a| a == "*") {
+        ["claude", "gemini", "codex"].map(String::from).to_vec()
+    } else {
+        allowed.iter().map(|a| canonical_runtime(a)).collect()
+    };
+    found.dedup();
+    found
+}
+
+fn agent_switches(conn: &Connection, runner_id: &str, project: &str) -> Result<HashMap<String, bool>> {
+    let mut stmt = conn.prepare("SELECT runtime, is_on FROM agent_switches WHERE runner_id = ?1 AND project = ?2 COLLATE NOCASE")?;
+    let rows = stmt.query_map(params![runner_id, project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// A wake that waits for a computer is for the one it names. A member's computer also takes no other person's

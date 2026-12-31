@@ -456,6 +456,9 @@ async fn waiting_jobs_only_go_where_they_were_meant_to() {
         let key = as_caller("X-Skein-Key", computer["api_key"].as_str().unwrap().to_string());
         let beat = json!({"runner_id": computer["runner_id"], "name": fp, "os": "linux", "device_fp": fp, "projects": ["garden"],
             "agents": ["claude", "gemini", "codex"], "transport": "http", "status": "online"});
+        // Its owner turned everything on: this is about whose work goes to which computer.
+        let all = ["claude", "gemini", "codex"].map(|a| (a.to_string(), true)).into();
+        db.switch_agents(computer["runner_id"].as_str().unwrap(), "garden", &all).unwrap();
         async move {
             let r = key.call("POST", "/api/v1/runners/heartbeat", beat).await.1;
             let wakes = r["pending_wakes"].as_array().unwrap_or_else(|| panic!("{r}")).clone();

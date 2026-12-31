@@ -825,6 +825,15 @@ pub struct ProjectAgent {
     /// Its computer checks in, but has to be connected again before a message starts anything there.
     #[serde(default)]
     pub connect_again: bool,
+    /// Its computer is there and has the program, but its owner has not turned it on for messages in this project.
+    #[serde(default)]
+    pub turned_off: bool,
+    /// Nobody turned it on or off yet: its owner is asked once.
+    #[serde(default)]
+    pub undecided: bool,
+    /// It runs on a computer of the person who asks, so they can turn it on and off.
+    #[serde(default)]
+    pub mine: bool,
     pub added_at: String,
 }
 
@@ -1409,7 +1418,17 @@ pub struct WakeRunner {
     pub os: String,
     pub device_fp: String,
     pub projects: Vec<String>,
+    /// The agents that messages may start. In the list of one project: those its owner turned on there.
     pub agents: Vec<String>,
+    /// Everything the worker allows on this computer, turned on or not.
+    #[serde(default)]
+    pub found: Vec<String>,
+    /// Those of `found` that nobody turned on or off yet in this project.
+    #[serde(default)]
+    pub undecided: Vec<String>,
+    /// Whether it is the computer of the person who asks. Only they can turn an agent on.
+    #[serde(default)]
+    pub mine: bool,
     pub transport: String,
     pub status: String,
     pub is_online: bool,
@@ -2068,6 +2087,9 @@ pub struct PersonSummary {
 pub struct ComputerProjectInfo {
     pub slug: String,
     pub can_edit: bool,
+    /// The agents that messages may start in this project. Set by the Hub, not by the computer.
+    #[serde(default)]
+    pub on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2093,6 +2115,11 @@ pub struct ComputerInfo {
     /// The version of a worker before 3.0.2: it starts nothing for other people until it is updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub old_version: Option<String>,
+    /// Whether it is the computer of the person who asks. Only they can turn an agent on.
+    #[serde(default)]
+    pub mine: bool,
+    #[serde(skip)]
+    pub owner_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
