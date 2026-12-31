@@ -93,7 +93,9 @@ struct Look {
 async fn look(state: &HubState) -> Look {
     let current = state.config.read().unwrap().memory.clone();
     let own = (current.provider == "ollama").then(|| current.base_url.trim().trim_end_matches('/').to_string());
-    let places = own.into_iter().chain(PLACES.map(String::from)).map(models_at);
+    // The two names mean something only inside a container. Elsewhere any machine in the network can have them.
+    let usual = &PLACES[..if skein_core::auth::in_container() { PLACES.len() } else { 1 }];
+    let places = own.into_iter().chain(usual.iter().map(|p| p.to_string())).map(models_at);
     let found = futures::future::join_all(places).await.into_iter().flatten().next();
 
     static MEMORY: OnceLock<Option<u64>> = OnceLock::new();

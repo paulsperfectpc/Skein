@@ -470,6 +470,9 @@ async fn run(rt: &RunnerRuntime, tool: &MemoryTool, text: &str, dir: &Path) -> R
     let label = tool.with.label();
     for bin in binaries(tool.with.program()) {
         let mut cmd = Command::new(bin);
+        for name in crate::runner::NOT_FOR_AGENTS {
+            cmd.env_remove(name);
+        }
         cmd.current_dir(dir)
             .env(NOTE_ONLY, "1")
             .args(tool.with.arguments(&tool.model))

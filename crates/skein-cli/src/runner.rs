@@ -393,10 +393,12 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
     );
     let client = skein_core::config::ClientConfig::load_or_default();
     if !off && client.belongs_to().is_none() {
-        println!("This Hub does not know yet that this computer is yours. Get a new code under Settings, Computers and run `skein login` once more.");
+        println!("{NOT_KNOWN_AS_YOURS}");
     }
     Ok(())
 }
+
+const NOT_KNOWN_AS_YOURS: &str = "This computer does not know yet that it is yours, so agents only read here, also when you ask. Get a new code in the Hub under Settings, Computers and run `skein login` once more.";
 
 fn normalize_agent_family(raw: &str) -> String {
     let c = canonical_runtime(raw);
@@ -1197,8 +1199,11 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
 /// An agent starts in the project folder, where everybody in the project can put files. None of them may run in the
 /// place of a program.
 fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
-    if let Some(path) = std::env::var_os("PATH").and_then(|p| absolute_only(&p)) {
-        cmd.env("PATH", path);
+    if let Some(path) = std::env::var_os("PATH") {
+        match absolute_only(&path) {
+            Some(path) => cmd.env("PATH", path),
+            None => cmd.env_remove("PATH"),
+        };
     }
     // cmd.exe looks in the current folder first, and npm installs tools as `.cmd` files that call plain `node`.
     if cfg!(windows) {
@@ -1206,9 +1211,9 @@ fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// An entry such as `.` or an empty one would mean the folder the agent starts in.
+/// An entry such as `.` or an empty one would mean the folder the agent starts in. So would a path without any entry.
 fn absolute_only(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
-    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok()
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok().filter(|p| !p.is_empty())
 }
 
 #[cfg(unix)]
@@ -1360,7 +1365,7 @@ fn spellings(folder: &Path) -> Vec<String> {
 }
 
 /// Keys of the worker that no agent needs.
-const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
+pub(crate) const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
 
 fn claude_read_only_env(can_edit: bool) -> Vec<(&'static str, &'static str)> {
     if can_edit {
@@ -3080,6 +3085,9 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    if client.cfg.belongs_to().is_none() {
+        println!("[runner] {NOT_KNOWN_AS_YOURS}");
+    }
     let client = Arc::new(client);
     let cfg = Arc::new(cfg);
     let rt = RunnerRuntime::new(cfg.clone(), path.clone(), hub_dir, client.clone());

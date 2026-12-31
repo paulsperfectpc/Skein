@@ -259,6 +259,7 @@ impl SkeinDb {
             "ALTER TABLE wake_runners ADD COLUMN wake_key_enc TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE wake_runners ADD COLUMN version TEXT NOT NULL DEFAULT '?'", []);
         let _ = conn.execute(
             "ALTER TABLE wake_requests ADD COLUMN target_agent_id TEXT NOT NULL DEFAULT ''",
             [],
@@ -1406,14 +1407,24 @@ impl SkeinDb {
             wake_key_enrolled,
             last_heartbeat: now.clone(),
             created_at: now,
+            version: String::new(),
         })
+    }
+
+    /// Notes what a worker called itself when it checked in.
+    pub fn note_worker_version(&self, runner_id: &str, version: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE wake_runners SET version = ?2 WHERE runner_id = ?1 AND version != ?2",
+            params![runner_id, version],
+        )?;
+        Ok(())
     }
 
     pub fn list_wake_runners(&self, project_filter: Option<&str>) -> Result<Vec<WakeRunner>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT runner_id, name, os, device_fp, projects_json, agents_json,
-                    transport, status, last_heartbeat, created_at, wake_key_enc
+                    transport, status, last_heartbeat, created_at, wake_key_enc, version
              FROM wake_runners r
              -- For an agent on any computer the owner's own come first.
              ORDER BY EXISTS(SELECT 1 FROM devices d JOIN users u ON u.id = d.owner_user_id
@@ -1443,6 +1454,7 @@ impl SkeinDb {
                 wake_key_enrolled: !wake_key_enc.trim().is_empty(),
                 last_heartbeat: hb,
                 created_at: r.get(9)?,
+                version: r.get(11)?,
             })
         })?;
 
@@ -3812,6 +3824,10 @@ fn is_wake_for(w: &WakeRequest, runner: &WakeRunner, member: Option<&(String, St
     }
     let named = crate::skills::parse_agent_id(&w.target_agent_id).map(|(_, computer)| computer);
     if named.as_ref().is_some_and(|c| *c != runner.computer()) {
+        return false;
+    }
+    // What somebody else asked of any computer is for one whose worker is new enough.
+    if named.is_none() && !runner.knows_who_asked() && w.owner_key != member.map_or("host", |(owner, _)| owner) {
         return false;
     }
     member.is_none_or(|(owner, since)| w.owner_key == *owner || (named.is_some() && w.created_at >= *since))
