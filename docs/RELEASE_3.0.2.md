@@ -24,7 +24,7 @@ Your data, settings and connections stay as they are. When your Hub starts with 
 
 ## Update
 
-Update your Hub first, then the computers. Old and new versions work together meanwhile.
+Update your Hub first, then the computers. Old and new versions work together meanwhile. The fixes for messages from friends are only complete when both have 3.0.2, so do not leave a computer out.
 
 **Is your computer connected to a Hub of somebody else, and may agents change files there?** Then get a new code in that Hub under **Settings → Computers** and run `skein login` once more. Until then agents there only read.
 
