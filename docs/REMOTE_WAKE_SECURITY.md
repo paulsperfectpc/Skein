@@ -157,6 +157,8 @@ hand it to a second one that may change files. Allow changes only in projects wh
 ## 4. Private Cloud & VPS Networking (Tailscale, NetBird, WireGuard)
 
 > **Golden Rule:** Never expose the NATS port `4222` or the Hub port `8787` directly to the public internet. To let friends in, see [Open your Hub to friends](./FRIEND_SHARING_PROXY.md).
+>
+> All your own computers use one key for NATS, and it stays the same when you remove a computer. If you opened `4222` in your network, set a new `SKEIN_NATS_TOKEN` after you removed a computer that you no longer trust, and restart NATS and the Hub.
 
 When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), connect your Hub and workstations over an encrypted private overlay mesh:
 

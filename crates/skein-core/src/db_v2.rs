@@ -440,18 +440,6 @@ impl SkeinDb {
         self.get_project_settings(project)
     }
 
-    pub fn get_project_github_token_ref(&self, project: &str) -> Result<String> {
-        let conn = self.conn.lock().unwrap();
-        let val: Option<String> = conn
-            .query_row(
-                "SELECT github_token_ref FROM project_settings WHERE project = ?1",
-                params![project],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(val.unwrap_or_default())
-    }
-
     // ---------- Project Agents Roster (Seamless Carryover) ----------
 
     pub fn list_project_agents(&self, project: &str) -> Result<Vec<ProjectAgent>> {
