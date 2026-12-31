@@ -58,6 +58,7 @@
                 $leaf = [IO.Path]::GetFileName($p.ExecutablePath)
                 if ($leaf -match '^skein-tray\.exe(\.old.*)?$') {
                     $cmd = [string]$p.CommandLine
+                    if ($cmd -match '(?:^|\s)--worker(?:\s|$)') { continue }
                     $homeArg = $null
                     if ($cmd -match '(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|(\S+))') {
                         $homeArg = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }

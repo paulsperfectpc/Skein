@@ -11,11 +11,11 @@ use skein_core::types::{GitBranch, GitCommit, GitPr, GitSnapshotInput};
 use crate::client::SkeinClient;
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args(args);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -224,20 +224,20 @@ fn count_ahead_behind(dir: &Path, base: &str, branch: &str) -> (i64, i64) {
 }
 
 fn collect_gh_open_prs(dir: &Path) -> Vec<GitPr> {
-    let Ok(out) = Command::new("gh")
-        .current_dir(dir)
-        .args([
-            "pr",
-            "list",
-            "--state",
-            "open",
-            "--limit",
-            "20",
-            "--json",
-            "number,title,isDraft,headRefName,baseRefName,author,url,statusCheckRollup,updatedAt",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("gh");
+    cmd.current_dir(dir).args([
+        "pr",
+        "list",
+        "--state",
+        "open",
+        "--limit",
+        "20",
+        "--json",
+        "number,title,isDraft,headRefName,baseRefName,author,url,statusCheckRollup,updatedAt",
+    ]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    let Ok(out) = cmd.output() else {
         return vec![];
     };
     if !out.status.success() {

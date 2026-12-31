@@ -475,10 +475,11 @@ pub fn wake_env(name: &str) -> Option<String> {
 }
 
 pub fn detect_project_slug_from_cwd() -> Option<String> {
-    if let Ok(out) = std::process::Command::new("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-    {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["rev-parse", "--show-toplevel"]);
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+    if let Ok(out) = cmd.output() {
         if out.status.success() {
             let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if let Some(name) = Path::new(&root).file_name().and_then(|s| s.to_str()) {

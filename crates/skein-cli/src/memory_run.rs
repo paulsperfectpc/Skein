@@ -172,6 +172,8 @@ impl MemoryWith {
         for bin in binaries(self.program()) {
             let mut cmd = Command::new(bin);
             cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            #[cfg(windows)]
+            cmd.creation_flags(0x0800_0000);
             if cmd.status().await.is_ok_and(|s| s.success()) {
                 return true;
             }

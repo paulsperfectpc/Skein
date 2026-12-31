@@ -8,6 +8,7 @@ mod tray;
 
 use icon::Look;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -32,14 +33,20 @@ enum Msg {
     Done(Value, Result<String, String>),
 }
 
-/// Runs `skein` and returns what it printed.
-fn skein<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
+/// Finds the sibling `skein` executable next to `skein-tray`.
+fn find_skein_exe() -> Result<PathBuf, String> {
     let here = std::env::current_exe().map_err(|e| e.to_string())?;
     let name = format!("skein{}", std::env::consts::EXE_SUFFIX);
     let mut exe = here.with_file_name(&name);
     if !exe.exists() {
         exe = here.canonicalize().unwrap_or(here).with_file_name(&name); // started through a link
     }
+    Ok(exe)
+}
+
+/// Runs `skein` and returns what it printed.
+fn skein<S: AsRef<str>>(args: &[S]) -> Result<String, String> {
+    let exe = find_skein_exe()?;
     let mut cmd = Command::new(&exe);
     cmd.args(args.iter().map(AsRef::as_ref)).stdin(Stdio::null());
     #[cfg(windows)]
@@ -633,8 +640,232 @@ where
     None
 }
 
+/// Options for windowless worker supervision (`skein-tray --worker [--home <dir>] [--config <file>] [--append-path <path>]`).
+/// In this mode `skein-tray` opens neither an icon nor a window, runs sibling `skein runner start`
+/// with `CREATE_NO_WINDOW`, and exits with the worker's exact exit code so Task Scheduler restarts work.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WorkerArgs {
+    home: Option<String>,
+    config: Option<String>,
+    append_path: Option<String>,
+}
+
+fn parse_worker_args<I, S>(args: I) -> Option<WorkerArgs>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut is_worker = false;
+    let mut out = WorkerArgs::default();
+    let mut iter = args.into_iter().skip(1).map(Into::into);
+    while let Some(arg) = iter.next() {
+        if arg == "--worker" {
+            is_worker = true;
+        } else if arg == "--home" {
+            out.home = iter.next().filter(|v| !v.trim().is_empty());
+        } else if let Some(rest) = arg.strip_prefix("--home=") {
+            if !rest.trim().is_empty() {
+                out.home = Some(rest.to_string());
+            }
+        } else if arg == "--config" {
+            out.config = iter.next().filter(|v| !v.trim().is_empty());
+        } else if let Some(rest) = arg.strip_prefix("--config=") {
+            if !rest.trim().is_empty() {
+                out.config = Some(rest.to_string());
+            }
+        } else if arg == "--append-path" {
+            out.append_path = iter.next().filter(|v| !v.trim().is_empty());
+        } else if let Some(rest) = arg.strip_prefix("--append-path=") {
+            if !rest.trim().is_empty() {
+                out.append_path = Some(rest.to_string());
+            }
+        }
+    }
+    is_worker.then_some(out)
+}
+
+/// Appends saved PATH entries to the end of the current PATH without replacing current entries
+/// or duplicating entries already present. Uses raw separator splitting so Windows PATH entries
+/// containing literal quotes never cause `std::env::join_paths` to fail.
+fn merge_path(current: Option<&str>, saved: &str, sep: char, case_insensitive: bool) -> String {
+    let normalize = |entry: &str| -> String {
+        let mut s = entry.trim().trim_matches('"').trim_end_matches(['\\', '/']).to_string();
+        if case_insensitive {
+            s.make_ascii_lowercase();
+        }
+        s
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut parts: Vec<&str> = Vec::new();
+    for raw in current.into_iter().flat_map(|c| c.split(sep)) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        seen.insert(normalize(trimmed));
+        parts.push(trimmed);
+    }
+    for raw in saved.split(sep) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(normalize(trimmed)) {
+            parts.push(trimmed);
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+/// Keeps the worker child tree bound to this wrapper on Windows so ending the scheduled task
+/// (`schtasks /End`) terminates `skein.exe` and any child processes automatically via the kernel.
+#[cfg(windows)]
+mod worker_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            h_job: isize,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    pub(super) struct WorkerJob(isize);
+
+    impl WorkerJob {
+        pub(super) fn create() -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle == 0 {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const info).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(Self(handle))
+            }
+        }
+
+        pub(super) fn assign(&self, child: &std::process::Child) {
+            unsafe {
+                let _ = AssignProcessToJobObject(self.0, child.as_raw_handle() as isize);
+            }
+        }
+    }
+
+    impl Drop for WorkerJob {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn run_worker(args: WorkerArgs) -> i32 {
+    let Ok(exe) = find_skein_exe() else {
+        return 1;
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.args(["runner", "start"]);
+    if let Some(config) = &args.config {
+        cmd.arg("--config").arg(config);
+    }
+    if let Some(home) = &args.home {
+        cmd.env("SKEIN_HOME", home);
+    }
+    if let Some(saved_path) = &args.append_path {
+        let current = std::env::var("PATH").ok();
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let merged = merge_path(current.as_deref(), saved_path, sep, cfg!(windows));
+        if !merged.is_empty() {
+            cmd.env("PATH", merged);
+        }
+    }
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // CREATE_NO_WINDOW
+
+    #[cfg(windows)]
+    let job = worker_job::WorkerJob::create();
+
+    let Ok(mut child) = cmd.spawn() else {
+        return 1;
+    };
+    #[cfg(windows)]
+    if let Some(ref j) = job {
+        j.assign(&child);
+    }
+
+    let code = match child.wait() {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(_) => 1,
+    };
+    #[cfg(windows)]
+    drop(job);
+    code
+}
+
 fn main() {
-    if let Some(home) = parse_home_arg(std::env::args()) {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(worker) = parse_worker_args(&args) {
+        std::process::exit(run_worker(worker));
+    }
+    if let Some(home) = parse_home_arg(&args) {
         std::env::set_var("SKEIN_HOME", home);
     }
     let state = skein_json(&["hub", "list", "--json"]);
@@ -834,5 +1065,82 @@ mod tests {
         assert_eq!(strip_matching_quotes(r#" "C:\Users\Alex\Projects" "#), r"C:\Users\Alex\Projects");
         assert_eq!(strip_matching_quotes("'/home/alex/code'"), "/home/alex/code");
         assert_eq!(strip_matching_quotes(r"C:\Users\Alex\Projects"), r"C:\Users\Alex\Projects");
+    }
+
+    #[test]
+    fn parses_worker_args_and_leaves_tray_mode_alone() {
+        assert_eq!(parse_worker_args(["skein-tray"]), None);
+        assert_eq!(parse_worker_args(["skein-tray", "--home", r"C:\tmp\h"]), None);
+        assert_eq!(
+            parse_worker_args(["skein-tray", "--worker"]),
+            Some(WorkerArgs::default())
+        );
+        assert_eq!(
+            parse_worker_args([
+                "skein-tray",
+                "--worker",
+                "--home",
+                r"C:\Temp\o'neil & co\",
+                "--config",
+                r"C:\Temp\my runner.toml",
+                "--append-path",
+                r"C:\Tools\bin;C:\Program Files\Node",
+            ]),
+            Some(WorkerArgs {
+                home: Some(r"C:\Temp\o'neil & co\".into()),
+                config: Some(r"C:\Temp\my runner.toml".into()),
+                append_path: Some(r"C:\Tools\bin;C:\Program Files\Node".into()),
+            })
+        );
+        assert_eq!(
+            parse_worker_args([
+                "skein-tray",
+                "--worker",
+                "--home=/tmp/h",
+                "--config=/tmp/c.toml",
+                "--append-path=/a:/b",
+            ]),
+            Some(WorkerArgs {
+                home: Some("/tmp/h".into()),
+                config: Some("/tmp/c.toml".into()),
+                append_path: Some("/a:/b".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn merge_path_appends_saved_at_end_without_replacing_or_duplicating() {
+        // Current entries stay first; missing saved entries are appended at the end.
+        assert_eq!(
+            merge_path(
+                Some(r"C:\Windows\System32;C:\NewTool\"),
+                r"c:\windows\system32\;C:\Users\Alex\.local\bin;" ,
+                ';',
+                true,
+            ),
+            r"C:\Windows\System32;C:\NewTool\;C:\Users\Alex\.local\bin"
+        );
+        // Handles literal quotes in existing Windows PATH entries cleanly.
+        assert_eq!(
+            merge_path(
+                Some(r#""C:\Program Files\Git\cmd";C:\Windows"#),
+                r"C:\Program Files\Git\cmd;C:\Extra Bin",
+                ';',
+                true,
+            ),
+            r#""C:\Program Files\Git\cmd";C:\Windows;C:\Extra Bin"#
+        );
+        assert_eq!(merge_path(None, "/a:/b", ':', false), "/a:/b");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_struct_matches_win32_abi_size() {
+        let expected = if cfg!(target_pointer_width = "64") { 144 } else { 112 };
+        assert_eq!(
+            std::mem::size_of::<worker_job::JobObjectExtendedLimitInformation>(),
+            expected
+        );
+        assert!(worker_job::WorkerJob::create().is_some());
     }
 }

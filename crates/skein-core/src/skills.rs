@@ -65,9 +65,11 @@ pub fn local_computer_slug(configured: Option<&str>) -> String {
         .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .arg("-s")
-                .output()
+            let mut cmd = std::process::Command::new("hostname");
+            cmd.arg("-s");
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.output()
                 .ok()
                 .filter(|o| o.status.success())
                 .and_then(|o| String::from_utf8(o.stdout).ok())
