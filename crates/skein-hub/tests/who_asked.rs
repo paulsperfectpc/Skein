@@ -930,3 +930,27 @@ async fn what_others_wrote_goes_along_as_information_and_cannot_pose_as_the_requ
     assert!(robins.starts_with("- Robin, another person: thanks!"), "{robins}");
     assert!(lines.iter().any(|l| l.starts_with("- Alex: my own note")), "{handoff}");
 }
+
+/// A computer's id stays its own, also after the computer was removed or when it never had a key for starts (version 2):
+/// conversations and waiting starts still name it. Somebody else's computer does not get it.
+#[tokio::test]
+async fn the_id_of_a_computer_goes_to_nobody_elses_computer() {
+    let w = world("who_asked_old_id", 1).await;
+    let connect = async |who: &Caller, name: &str, fp: &str| {
+        let code = who.call("POST", "/api/v1/computers/code", Value::Null).await.1;
+        let body = json!({"code": code["code"], "name": name, "device_fp": fp, "agents": ["claude"], "projects": [{"slug": "garden", "can_edit": true}]});
+        w.caller("X-Test", "1").call("POST", "/api/v1/computers/connect", body).await
+    };
+    let (status, studio) = connect(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    assert_eq!(status, StatusCode::CREATED, "{studio}");
+    let removed = w.owner.call("DELETE", &format!("/api/v1/computers/{}", studio["computer_id"].as_str().unwrap()), Value::Null).await;
+    assert!(removed.0.is_success(), "{removed:?}");
+
+    // Robin's computer names a fingerprint that begins like the one of the owner's old computer.
+    let (status, laptop) = connect(&w.robin, "Laptop", "aaaaaaaaaa99").await;
+    assert!(
+        status == StatusCode::CONFLICT || laptop["runner_id"] != studio["runner_id"],
+        "Robin's computer was connected ({status}) under the id of the owner's old one: {} and {}",
+        laptop["runner_id"], studio["runner_id"]
+    );
+}

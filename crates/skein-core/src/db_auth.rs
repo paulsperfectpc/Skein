@@ -1419,7 +1419,11 @@ impl SkeinDb {
                      OR EXISTS(SELECT 1 FROM wake_runners r
                                WHERE (r.device_fp = ?1 OR r.runner_id = ?2) AND r.wake_key_enc != ''
                                  AND NOT EXISTS(SELECT 1 FROM devices d
-                                                WHERE d.device_fp = r.device_fp AND d.owner_user_id = ?3))",
+                                                WHERE d.device_fp = r.device_fp AND d.owner_user_id = ?3))
+                     -- The id is the start of the fingerprint. Another computer that begins the same would get the id of
+                     -- one that was removed or never had a key for starts, and conversations and waiting starts name it.
+                     OR EXISTS(SELECT 1 FROM wake_runners r
+                               WHERE r.runner_id = ?2 AND r.device_fp != ?1 AND r.device_fp != '')",
                 params![fp, runner_id, owner_user_id],
                 |r| r.get(0),
             )?)
