@@ -416,14 +416,15 @@ async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
         .unwrap();
 
     let snap_delayed = http
-        .get(format!("{base}/api/v1/watch/snapshot?token={watch_tok}"))
+        .get(format!("{base}/api/v1/watch/snapshot"))
+        .header("X-Skein-Watch", &watch_tok)
         .send()
         .await
         .unwrap();
     assert_eq!(snap_delayed.status(), 200);
     assert_eq!(
         snap_delayed.headers().get("cache-control").unwrap().to_str().unwrap(),
-        "public, max-age=3, s-maxage=3"
+        "no-store"
     );
     let delayed_json: Value = snap_delayed.json().await.unwrap();
     assert!(
