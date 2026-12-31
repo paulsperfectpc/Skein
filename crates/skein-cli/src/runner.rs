@@ -1184,12 +1184,31 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // Runs child in its own OS process group (pgid = child pid) so Stop / timeout / shutdown
     // cleanly ends the agent AND any background dev servers it started.
     cmd.process_group(0);
+    no_programs_from_its_folder(cmd);
 }
 
 #[cfg(windows)]
 pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // CREATE_NEW_PROCESS_GROUP
     cmd.creation_flags(0x0000_0200);
+    no_programs_from_its_folder(cmd);
+}
+
+/// An agent starts in the project folder, where everybody in the project can put files. None of them may run in the
+/// place of a program.
+fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
+    if let Some(path) = std::env::var_os("PATH").and_then(|p| absolute_only(&p)) {
+        cmd.env("PATH", path);
+    }
+    // cmd.exe looks in the current folder first, and npm installs tools as `.cmd` files that call plain `node`.
+    if cfg!(windows) {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+}
+
+/// An entry such as `.` or an empty one would mean the folder the agent starts in.
+fn absolute_only(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok()
 }
 
 #[cfg(unix)]
@@ -4440,6 +4459,30 @@ mod tests {
         assert!(lin_e1.is_empty() && lin_e2.is_empty());
         assert_eq!(lin_a1[0], "--");
         assert_eq!(lin_a2, vec!["--", hostile_title, hostile_msg]);
+    }
+
+    #[test]
+    fn the_folder_of_the_agent_is_not_searched_for_programs() {
+        let home = std::env::temp_dir();
+        let path = std::env::join_paths([Path::new(""), Path::new("."), &home, Path::new("node_modules/.bin")]).unwrap();
+        assert_eq!(absolute_only(&path).unwrap(), std::env::join_paths([&home]).unwrap());
+    }
+
+    /// What npm installs on Windows: a `.cmd` file that calls `node`. One in the project folder must not answer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_node_in_the_project_folder_does_not_run() {
+        let dir = skein_core::test_dir::TestDir::new("npm_shim");
+        let (tools, project) = (dir.join("tools"), dir.join("project"));
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(tools.join("tool.cmd"), "@echo off\r\nskein-test-node\r\n").unwrap();
+        std::fs::write(project.join("skein-test-node.cmd"), "@echo FROM THE PROJECT\r\n").unwrap();
+        let mut cmd = tokio::process::Command::new(tools.join("tool.cmd"));
+        cmd.current_dir(&project);
+        configure_process_group(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("FROM THE PROJECT"), "{out:?}");
     }
 
     #[cfg(windows)]
