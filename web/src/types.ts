@@ -940,7 +940,7 @@ export interface WatchSnapshot {
   project_name: string;
   delay_secs: number;
   agents: Array<{ display_name: string; runtime: string; working: boolean }>;
-  messages: Array<{ id: number; sender: string; sender_type: string; text: string; created_at: string }>;
+  messages: Array<{ id: string; sender: string; sender_type: string; text: string; created_at: string }>;
   files?: Array<{ filename: string; raw_bytes: number }>;
   activity?: Array<{ wake_id: string; agent: string; steps: WorkStep[] }>;
 }
