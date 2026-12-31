@@ -200,7 +200,7 @@ fn quote_if_spaces(path: &str) -> String {
     }
 }
 
-fn codex_home_dir(home: &Path) -> PathBuf {
+pub(crate) fn codex_home_dir(home: &Path) -> PathBuf {
     std::env::var("CODEX_HOME")
         .ok()
         .map(|s| s.trim().to_string())
@@ -209,7 +209,7 @@ fn codex_home_dir(home: &Path) -> PathBuf {
         .unwrap_or_else(|| home.join(".codex"))
 }
 
-fn claude_desktop_config_path(home: &Path) -> PathBuf {
+pub(crate) fn claude_desktop_config_path(home: &Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         if let Ok(appdata) = std::env::var("APPDATA") {
@@ -248,7 +248,7 @@ fn claude_desktop_config_path(home: &Path) -> PathBuf {
     }
 }
 
-fn opencode_config_path(home: &Path) -> PathBuf {
+pub(crate) fn opencode_config_path(home: &Path) -> PathBuf {
     home.join(".config").join("opencode").join("opencode.json")
 }
 

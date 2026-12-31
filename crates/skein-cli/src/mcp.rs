@@ -49,7 +49,10 @@ pub async fn run_mcp_server(
         project,
     }));
 
+    let check_mode = crate::check::is_check_mode();
+
     // Background 15-second awake heartbeat task (runs for the exact lifetime of `skein mcp`).
+    // Skipped when `SKEIN_CHECK=1` so setup checks leave no presence or open-app trace.
     let hb_stop = Arc::new(tokio::sync::Notify::new());
     let sent_awake = Arc::new(AtomicBool::new(false));
     let hb_client = SkeinClient {
@@ -65,6 +68,9 @@ pub async fn run_mcp_server(
         let stop_c = hb_stop.clone();
         let sent_c = sent_awake.clone();
         tokio::spawn(async move {
+            if check_mode {
+                return;
+            }
             // Brief initial yield so `initialize` (which carries clientInfo.name) can refine runtime first.
             tokio::select! {
                 _ = stop_c.notified() => return,
@@ -180,7 +186,7 @@ pub async fn run_mcp_server(
                 let snap = identity.read().unwrap().clone();
                 match dispatch_tool(&client, &snap, name, &args).await {
                     Ok(mut text) => {
-                        if client.cfg.mcp_stats_footer {
+                        if !check_mode && client.cfg.mcp_stats_footer {
                             if let Ok(m) = client.get_json("/api/v1/metrics").await {
                                 let saved = m["tokens_saved"].as_u64().unwrap_or(0);
                                 let pct = m["saved_pct"].as_f64().unwrap_or(0.0);
@@ -225,8 +231,10 @@ pub async fn run_mcp_server(
     // `notify_one` also counts when the task is just talking to the Hub. `notify_waiters` would be lost then.
     hb_stop.notify_one();
     let _ = hb_task.await;
-    crate::service::forget_open_app();
-    if sent_awake.load(Ordering::Relaxed) {
+    if !check_mode {
+        crate::service::forget_open_app();
+    }
+    if !check_mode && sent_awake.load(Ordering::Relaxed) {
         let snap = identity.read().unwrap().clone();
         let off_client = SkeinClient {
             cfg: client.cfg.clone(),
