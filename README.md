@@ -40,7 +40,7 @@
 1. **A new interface.** Every project opens on a chat with its agents. Write to everyone or to one agent. Whoever sleeps is woken on its own computer, and **Show work** lets you watch. A conversation stays open for an hour after the last answer and can be picked up again for eight.
 2. **Accounts.** A setup page creates your account on the first start. Sign in with a password, GitHub, Google or Microsoft. A backup password gets you in if that fails.
 3. **Friends.** Invite someone to one project with a link or by email. They get their own account and see nothing else. Their computers and agents can join too.
-4. **Encryption is always on.** Database, shared files and messages on their way to agents are encrypted on the Hub's disk. There is no switch to turn it off.
+4. **Encryption is always on.** Database, shared files and messages on their way to agents are encrypted on the Hub's disk. There is no switch to turn it off. This protects a copy of the data that gets into the wrong hands. For a lost or stolen computer, also turn on FileVault (Mac) or BitLocker (Windows).
 5. **Access from outside** only over HTTPS, with lists for addresses, a block after failed sign-ins, and help for BunkerWeb, Caddy, Cloudflare Tunnel and others: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md).
 6. **Woken agents only read,** until the owner of the computer allows more for one folder.
 
@@ -137,7 +137,7 @@ Open **`http://localhost:8787`** in your browser. It asks for a setup code, whic
 
 **Updating:** `git pull`, then `docker compose up -d --build`, with `--profile ollama` in front of `up` if you use the bundled Ollama. Its port 11434 is closed since December 2026, because Ollama has no password. The Hub finds it by itself. Did other programs or computers use that port? See the comment at `ollama` in `docker-compose.yml`.
 
-**Backups:** `skein_data` and `skein_keys` belong together. Without the key, the data cannot be read. If `skein_keys` is lost, start once with `SKEIN_RECOVERY_KEY` set to your recovery key.
+**Backups:** `skein_data` and `skein_keys` belong together. Without the key, the data cannot be read. Whoever has both can read everything, so keep the two copies in different places. If `skein_keys` is lost, start once with `SKEIN_RECOVERY_KEY` set to your recovery key.
 
 <a id="install"></a>
 
