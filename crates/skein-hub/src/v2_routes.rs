@@ -485,17 +485,22 @@ pub(crate) fn worker_for<'a>(
     })
 }
 
-/// Stops what still runs for somebody who may no longer start agents there.
-pub(crate) async fn stop_what_lost_its_right(state: &HubState, owner_key: &str) {
+/// Stops what still runs for people who may no longer start agents there. Looks at everybody: with one person's rights
+/// also the links end that they came in with, and others may use those.
+pub(crate) async fn stop_what_lost_its_right(state: &HubState) {
     let idle_hours = state.config.read().unwrap().hub.conversation_idle_hours;
-    for (project, agent_id, runner_id) in state.db.open_work_of(owner_key).unwrap_or_default() {
-        if guest::wake_rights(state, &project, owner_key).is_some() {
-            continue;
+    for owner_key in state.db.people_with_open_work().unwrap_or_default() {
+        for (project, agent_id, runner_id) in state.db.open_work_of(&owner_key).unwrap_or_default() {
+            if guest::wake_rights(state, &project, &owner_key).is_some() {
+                continue;
+            }
+            let conv = state.db.stop_agent_conversation(&project, &agent_id, &owner_key, idle_hours).ok().and_then(|(c, _)| c);
+            let conv_id = conv.map(|c| c.id).unwrap_or_default();
+            dispatch_runner_command(state, &project, &agent_id, &owner_key, &runner_id, "stop", &conv_id).await;
+            // Nobody goes on with it, and the next time it is not stopped once more.
+            let _ = state.db.end_conversation(&project, &agent_id, &owner_key, "right_ended");
+            state.emit_event("agents_updated", &project, json!({"agent_id": agent_id, "stopped": true}));
         }
-        let conv = state.db.stop_agent_conversation(&project, &agent_id, owner_key, idle_hours).ok().and_then(|(c, _)| c);
-        let conv_id = conv.map(|c| c.id).unwrap_or_default();
-        dispatch_runner_command(state, &project, &agent_id, owner_key, &runner_id, "stop", &conv_id).await;
-        state.emit_event("agents_updated", &project, json!({"agent_id": agent_id, "stopped": true}));
     }
 }
 
@@ -2250,6 +2255,7 @@ async fn post_send(
         let matched_runner = target
             .runner_id
             .as_deref()
+            .filter(|_| !target.computer.is_empty()) // on any computer: then `worker_for` knows whose may take it
             .and_then(|rid| runners.iter().find(|r| r.can_wake() && r.runner_id == rid))
             .or_else(|| worker_for(&state, &runners, &target.runtime, &target.computer, &owner_key));
 
@@ -2411,7 +2417,7 @@ async fn get_agent_inbox(
     let aid = own.clone().unwrap_or_else(|| guest_name(&ctx, &q.agent_id));
     let mut items = state
         .db
-        .drain_agent_inbox(&project, &aid, &owner_key_from_guest(guest.as_ref()), q.ack && own.is_some())
+        .drain_agent_inbox(&project, &aid, &owner_key_from_guest(guest.as_ref()), false, q.ack && own.is_some())
         .map_err(err_500)?;
     state.open(&project, items.iter_mut().map(|d| &mut d.text));
     Ok(Json(json!({ "deliveries": items })))

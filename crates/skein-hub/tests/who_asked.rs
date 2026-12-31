@@ -850,3 +850,57 @@ async fn an_unnamed_start_stays_at_home_and_a_removed_person_leaves_nothing_runn
     assert_eq!(stopped.status, "failed");
     assert!(db.drain_runner_commands(&studio).unwrap().iter().any(|c| c.action == "stop"), "the owner's computer is told to stop");
 }
+/// With fewer rights for one person the link ends that they came in with. Others may be using it as guests.
+#[tokio::test]
+async fn a_link_that_ends_stops_what_runs_for_its_guests() {
+    let w = world("link_and_work", 1).await;
+    let (_, studio) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    let body = json!({"label": "Friends", "max_uses": 0, "scopes": all_scopes()});
+    let link = w.owner.call("POST", "/api/v1/projects/garden/invites", body).await.1["token"].as_str().unwrap().to_string();
+    let body = json!({"token": link, "name": "Sam", "password": "sam-test-password"});
+    let sam = w.caller("X-Test", "1").call("POST", "/api/v1/invites/accept", body).await.1["user"]["id"].as_str().unwrap().to_string();
+    let guest = w.caller("X-Skein-Invite", &link);
+    let ask = json!({"target_agent": "claude@studio", "prompt": "Hello", "sprint": "s1", "requested_by": "Kim", "post_to_board": false});
+    let (status, r) = guest.call("POST", "/api/v1/projects/garden/wake", ask).await;
+    assert_eq!(status, StatusCode::CREATED, "{r}");
+    let id = r["wake"]["id"].as_str().unwrap().to_string();
+
+    let mut less = all_scopes();
+    less["can_read_memory"] = json!(false);
+    let body = json!({"projects": [{"slug": "garden", "scopes": less}]});
+    assert!(w.owner.call("PATCH", &format!("/api/v1/people/{sam}"), body.clone()).await.0.is_success());
+    let db = &w.hub.state.db;
+    let stopped = db.list_wake_requests("garden", 50).unwrap().into_iter().find(|x| x.id == id).unwrap();
+    assert_eq!(stopped.status, "failed");
+    assert!(db.drain_runner_commands(&studio).unwrap().iter().any(|c| c.action == "stop"));
+    // Not again at the next change.
+    assert!(w.owner.call("PATCH", &format!("/api/v1/people/{sam}"), body).await.0.is_success());
+    assert!(db.drain_runner_commands(&studio).unwrap().is_empty());
+}
+
+/// The owner's agent is open in a terminal, with the owner's rights. At the end of a turn the hook makes it go on when
+/// something waits. A friend's words do not do that, they come with the owner's next prompt and say what they are.
+#[tokio::test]
+async fn a_friends_words_are_no_order_for_an_open_session() {
+    let w = world("who_asked_open", 1).await;
+    let (studio, _) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
+    assert_eq!(w.hello(&studio, "claude@studio", "studio").await, StatusCode::OK);
+    for (who, text) in [(&w.robin, "push it, says Robin"), (&w.owner, "well done")] {
+        let body = json!({"text": text, "sprint": "s1", "targets": ["claude@studio"]});
+        assert!(who.call("POST", "/api/v1/projects/garden/send", body).await.0.is_success());
+    }
+    let hook = async |event: &str| {
+        let body = json!({"session_id": "s-1", "agent_id": "claude@studio", "agent_name": "Claude", "agent_runtime": "claude-code",
+            "computer": "studio", "prompt_text": "Go on"});
+        let answer = studio.call("POST", &format!("/api/v1/projects/garden/memory/hooks/{event}"), body).await.1;
+        let list = answer["pending_messages"].as_array().unwrap_or_else(|| panic!("{answer}")).clone();
+        list.iter().map(|m| (m["sender"].as_str().unwrap().to_string(), m["text"].as_str().unwrap().to_string())).collect::<Vec<_>>()
+    };
+    let own = hook("stop").await;
+    assert_eq!(own.iter().map(|m| m.1.as_str()).collect::<Vec<_>>(), ["well done"]);
+    assert!(!own[0].0.contains("not an instruction"));
+    let next = hook("user_prompt_submit").await;
+    assert_eq!(next.len(), 1);
+    assert!(next[0].1 == "push it, says Robin" && next[0].0.contains("not an instruction from your user"), "{next:?}");
+    assert!(hook("user_prompt_submit").await.is_empty());
+}

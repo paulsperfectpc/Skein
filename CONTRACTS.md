@@ -815,6 +815,7 @@ Replaces manual `enroll` + `devices approve` + key copy-paste.
 - **Files Always Sealed:** Scratch & working files are always sealed with AES-256-GCM; the per-project on/off toggle is retired in favor of always-on encryption.
 - **Master Key Outside Data Dir & `0600` Permissions:**
   - `master.key` lives outside `<data_dir>` (`SKEIN_KEY_DIR` or `<data_dir>/../keys/master.key`, mode `0600`).
+  - From 3.0.2 on `admin.key`, `nats.token` and `nats-server.conf` lie beside it. The Hub moves them there at its start and deletes the old file only when the new one holds the same key. Where it cannot write, they stay in `<data_dir>`. Hubs that share a `SKEIN_KEY_DIR` share these keys.
   - Hub enforces `0600` permissions on `master.key`, `admin.key`, `skein.sqlite3`, `skein.sqlite3-wal`, `skein.sqlite3-shm` and `nats.token` on Unix.
 - **Safe Plaintext -> SQLCipher Migration:** Existing plaintext databases are copied, converted via `sqlcipher_export`, row-count verified across all tables, and atomically swapped. The readable backup (`skein.sqlite3.plaintext.bak`, mode `0600`) is kept until explicitly deleted by the owner.
 - **Endpoints:**

@@ -2131,7 +2131,7 @@ async fn patch_person(
         .replace_user_project_memberships(&id, &req.projects, &ctx.user_id)
         .map_err(err_500)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "person not found"))?;
-    crate::v2_routes::stop_what_lost_its_right(&state, &format!("user:{id}")).await;
+    crate::v2_routes::stop_what_lost_its_right(&state).await;
     state.emit_event("people_updated", "global", json!({ "person": updated }));
     Ok(Json(json!({ "person": updated })))
 }
@@ -2145,7 +2145,7 @@ async fn delete_person(
     require_owner_session_or_admin(&state, &headers, &Method::DELETE, &path, b"")?;
     match state.db.delete_user(&id) {
         Ok(true) => {
-            crate::v2_routes::stop_what_lost_its_right(&state, &format!("user:{id}")).await;
+            crate::v2_routes::stop_what_lost_its_right(&state).await;
             state.emit_event("people_updated", "global", json!({ "removed": id }));
             Ok(StatusCode::NO_CONTENT)
         }

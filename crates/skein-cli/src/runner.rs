@@ -2974,11 +2974,13 @@ async fn handle_runner_command(rt: Arc<RunnerRuntime>, frame: SignedRunnerComman
             return;
         }
     }
-    let key = ConvKey {
-        project: cmd.project.clone(),
-        agent_id: cmd.agent_id.clone(),
-        owner_key: cmd.owner_key.clone(),
+    // A start that named no computer runs here under this computer's name.
+    let agent_id = if cmd.agent_id.contains('@') {
+        cmd.agent_id.clone()
+    } else {
+        build_agent_id(&normalize_agent_family(&cmd.agent_id), &local_computer_slug(Some(&rt.cfg.name)))
     };
+    let key = ConvKey { project: cmd.project.clone(), agent_id, owner_key: cmd.owner_key.clone() };
     println!(
         "[runner] Executing signed `{}` command for {} ({}/{})",
         cmd.action, key.agent_id, key.project, key.owner_key

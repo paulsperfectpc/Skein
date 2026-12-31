@@ -1629,6 +1629,17 @@ impl SkeinDb {
         Ok(None)
     }
 
+    /// The invited people for whom something runs or waits.
+    pub fn people_with_open_work(&self) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT owner_key FROM wake_requests WHERE status IN ('queued', 'dispatched', 'running') AND INSTR(owner_key, ':') > 0
+             UNION SELECT owner_key FROM agent_conversations WHERE state != 'ended' AND INSTR(owner_key, ':') > 0",
+        )?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// What still runs or waits for this person: project, agent and worker.
     pub fn open_work_of(&self, owner_key: &str) -> Result<Vec<(String, String, String)>> {
         let conn = self.conn.lock().unwrap();
@@ -2010,11 +2021,13 @@ impl SkeinDb {
     /// and cancels any waiting queued/dispatched wake so it won't fire redundantly later.
     /// `asks` is `host`, or the invited person whose agent this is: a message to a kind of agent that names no
     /// computer is only for their agents when it is from them, like the wake that waits with it (`is_wake_for`).
+    /// `only_own` leaves what other people wrote where it is.
     pub fn drain_agent_inbox(
         &self,
         project: &str,
         agent_id: &str,
         asks: &str,
+        only_own: bool,
         mark_acked: bool,
     ) -> Result<Vec<DeliveryRecord>> {
         let conn = self.conn.lock().unwrap();
@@ -2029,10 +2042,11 @@ impl SkeinDb {
                AND (LOWER(d.agent_id) = LOWER(?2)
                     OR (INSTR(d.agent_id, '@') = 0 AND LOWER(d.agent_id) = LOWER(?3)))
                AND (?4 = 'host' OR d.owner_key = ?4 OR LOWER(d.agent_id) != LOWER(?3))
+               AND (NOT ?5 OR d.owner_key = ?4)
              ORDER BY d.message_id ASC LIMIT 20",
         )?;
         let items: Vec<DeliveryRecord> = stmt
-            .query_map(params![project, agent_id, rt, asks], |r| {
+            .query_map(params![project, agent_id, rt, asks, only_own], |r| {
                 let att_s: String = r.get(8)?;
                 Ok(DeliveryRecord {
                     id: r.get(0)?,

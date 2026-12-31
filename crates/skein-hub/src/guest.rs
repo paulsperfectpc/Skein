@@ -997,7 +997,7 @@ pub(crate) async fn revoke_invite(
         .revoke_project_invite(&project, &id)
         .map_err(err_500)?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "invite not found"))?;
-    crate::v2_routes::stop_what_lost_its_right(&state, &format!("guest:{}", invite.id)).await;
+    crate::v2_routes::stop_what_lost_its_right(&state).await;
     state.emit_event("invite_updated", &project, json!({ "invite": invite }));
     state
         .audit(&ctx, "hub", "http", "https", "invite.revoke", &project, id.as_bytes(), 0)

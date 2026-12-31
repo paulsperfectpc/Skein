@@ -60,6 +60,9 @@ main() {
     *":$dir:"*) ;;
     *) echo "Add it to your PATH: export PATH=\"$dir:\$PATH\"" ;;
   esac
+  if [ -f "$HOME/Library/LaunchAgents/dev.skein.runner.plist" ] || [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/skein-runner.service" ]; then
+    echo "Skein still runs with the version from before. Restart it: skein runner off && skein runner on"
+  fi
   if [ -f "$dir/skein-tray" ]; then
     echo "Show Skein next to the clock: skein tray"
   fi

@@ -5,7 +5,7 @@ A security update for everybody who shares a project with other people. **Please
 ## Fixed
 
 1. **A friend's message always counts as the friend's.** An agent that starts because of it works with the rights of that person, in a conversation of its own, on every way a message can take.
-2. **For a friend's message, Claude Code only reads the project folder.** What you allowed for yourself in your own Claude settings no longer counts there: no commands, no web, no MCP servers. This needs Claude Code 2.1.358 or newer on that computer.
+2. **For a friend's message, Claude Code only reads the project folder.** What you allowed for yourself in your own Claude settings no longer counts there: no commands, no web, no MCP servers. This needs Claude Code 2.1.358 or newer on that computer. An agent that you have open yourself gets a friend's message with your next prompt, marked as information from somebody else. It no longer goes on working because of it.
 3. **What you take away stays away.** When you give a person fewer rights or remove them from a project, the invite links they came in with end, too.
 4. **An invite link for one person lets one person in.**
 5. **Every computer keeps its own name and its own agents.** When a friend connects a computer with a name you already use, Skein shows it with the person: `Studio (Robin)`. Messages, answers, sessions and notes of the two never mix.

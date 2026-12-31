@@ -493,7 +493,7 @@ async fn dispatch_hub_tool(
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
             if let Ok(Some(own)) = guest::own_inbox(state, headers, ctx, agent) {
                 let asks = guest.map_or_else(|| "host".to_string(), guest::owner_key);
-                let _ = state.db.drain_agent_inbox(&project, &own, &asks, true);
+                let _ = state.db.drain_agent_inbox(&project, &own, &asks, false, true);
             }
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
