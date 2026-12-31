@@ -47,34 +47,26 @@
         $dirFull = [IO.Path]::GetFullPath($dir).TrimEnd('\')
         $dirPrefix = "$dirFull\"
 
-        # Inspect processes running from THIS install folder before swapping files so we only restart
-        # what was actually running here (never touching another SKEIN_INSTALL_DIR).
-        $runningWorkers = @()
+        # Inspect tray icons running from THIS install folder before swapping files so we only restart
+        # icons that were actually running here (preserving --home, never touching another install dir).
         $runningTrays = @()
-        $dirPids = @()
-        $cimOk = $false
         try {
             $dirProcs = @(Get-CimInstance Win32_Process -ErrorAction Stop | Where-Object {
                 $_.ExecutablePath -and $_.ExecutablePath.StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)
             })
-            $cimOk = $true
             foreach ($p in $dirProcs) {
-                $procId = [int]$p.ProcessId
-                $dirPids += $procId
                 $leaf = [IO.Path]::GetFileName($p.ExecutablePath)
-                $cmd = [string]$p.CommandLine
                 if ($leaf -match '^skein-tray\.exe(\.old.*)?$') {
+                    $cmd = [string]$p.CommandLine
                     $homeArg = $null
                     if ($cmd -match '(?:^|\s)--home(?:=|\s+)(?:"([^"]+)"|(\S+))') {
                         $homeArg = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
                     }
-                    $runningTrays += @{ Pid = $procId; HomeArg = $homeArg }
-                } elseif ($leaf -match '^skein\.exe(\.old.*)?$' -and $cmd -match '(?:^|\s)runner\s+start(?:\s|$)') {
-                    $runningWorkers += @{ Pid = $procId }
+                    $runningTrays += @{ Pid = [int]$p.ProcessId; HomeArg = $homeArg }
                 }
             }
         } catch {
-            # WMI/CIM unavailable; fall back to overview + .old lock detection below.
+            # WMI/CIM unavailable; fall back to .old lock detection below without touching any PID.
         }
 
         foreach ($file in $files) {
@@ -177,76 +169,32 @@
 
     Write-Host "Installed $(& "$dir\skein.exe" --version) to $dir\skein.exe"
 
-    # Restart the worker and/or tray icon automatically when they were already running from this folder.
-    $workerRestarted = $false
-    $workerManualNote = $null
+    # A worker that is on reads the program once, when it starts. The new program starts it again, unless an agent is
+    # working right now. A version from before 3.0.2 does not know the command.
+    $skeinHome = if ($env:SKEIN_HOME) {
+        $env:SKEIN_HOME -replace '^~(?=[\\/]|$)', $env:USERPROFILE
+    } else {
+        Join-Path $env:USERPROFILE '.skein'
+    }
+    $workerNotePrinted = $false
     $trayRestarted = $false
-    $overview = $null
     # Native commands with 2>&1 would throw NativeCommandError under $ErrorActionPreference='Stop' in PS 5.1.
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $rawOverview = (& "$dir\skein.exe" hub list --json 2>$null | Out-String).Trim()
-        if ($LASTEXITCODE -eq 0 -and $rawOverview) {
-            $overview = $rawOverview | ConvertFrom-Json
-        }
-    } catch {} finally {
+        $restarted = (& "$dir\skein.exe" runner restart 2>&1 | ForEach-Object { $_.ToString().Trim() }) -join ' '
+        $restartRc = $LASTEXITCODE
+    } finally {
         $ErrorActionPreference = $prevEap
     }
-
-    $serviceOn = ($null -ne $overview) -and ([bool]$overview.on)
-    $overviewPid = if ($null -ne $overview -and $null -ne $overview.worker -and $overview.worker.pid) { [int]$overview.worker.pid } else { 0 }
-    $serviceWorkerInDir = ($overviewPid -gt 0) -and ((-not $cimOk) -or ($dirPids -contains $overviewPid))
-    if ($serviceOn -and $serviceWorkerInDir) {
-        $prevEap = $ErrorActionPreference
-        try {
-            $ErrorActionPreference = 'Continue'
-            $offOut = (& "$dir\skein.exe" runner off 2>&1 | ForEach-Object { $_.ToString().Trim() }) -join ' '
-            $offRc = $LASTEXITCODE
-        } finally {
-            $ErrorActionPreference = $prevEap
+    if ($restartRc -eq 0) {
+        if ($restarted) {
+            Write-Host $restarted
         }
-        if ($offRc -eq 0) {
-            # Wait for and (only if needed) stop ONLY the service's own worker PID; never touch
-            # manual terminal workers or workers started for another SKEIN_HOME.
-            try {
-                $wp = Get-Process -Id $overviewPid -ErrorAction SilentlyContinue
-                if ($wp -and -not $wp.HasExited) {
-                    if (-not $wp.WaitForExit(3000)) {
-                        Stop-Process -Id $overviewPid -Force -ErrorAction SilentlyContinue
-                        $null = $wp.WaitForExit(2000)
-                    }
-                }
-            } catch {}
-            $prevEap = $ErrorActionPreference
-            try {
-                $ErrorActionPreference = 'Continue'
-                $onOut = (& "$dir\skein.exe" runner on 2>&1 | ForEach-Object { $_.ToString().Trim() }) -join ' '
-                $onRc = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $prevEap
-            }
-            if ($onRc -eq 0) {
-                $workerRestarted = $true
-                Write-Host 'Restarted the Skein worker.'
-            } else {
-                $workerManualNote = "Stopped the old worker, but could not start the new one ($onOut). Run: skein runner on"
-            }
-        } else {
-            $workerManualNote = "Could not restart the worker now ($offOut). Restart it when idle: skein runner off; skein runner on"
-        }
-    }
-
-    # Leave any other worker from this folder (manual terminal or another SKEIN_HOME) untouched,
-    # and always print the manual restart note for it even when the service worker was restarted.
-    $otherWorkers = @($runningWorkers | Where-Object { (-not ($serviceOn -and $serviceWorkerInDir)) -or ($_.Pid -ne $overviewPid) })
-    $otherWorkerNote = $null
-    if ($otherWorkers.Count -gt 0) {
-        if ($workerRestarted) {
-            $otherWorkerNote = 'Another Skein worker is running in a terminal window (or for another SKEIN_HOME). Stop it there (Ctrl+C) and start it again to use the new version.'
-        } else {
-            $otherWorkerNote = 'A Skein worker is running in a terminal window. Stop it there (Ctrl+C) and start it again to use the new version.'
-        }
+    } elseif (Test-Path -LiteralPath (Join-Path $skeinHome 'runner-task.xml')) {
+        $workerNotePrinted = $true
+        Write-Host "The worker still runs the version from before: $restarted"
+        Write-Host 'Restart it when your agents are done: skein runner off; skein runner on'
     }
 
     if ($runningTrays.Count -gt 0 -and (Test-Path -LiteralPath "$dir\skein-tray.exe")) {
@@ -301,14 +249,8 @@
         }
     }
 
-    if ($workerManualNote) {
-        Write-Host $workerManualNote
-    }
-    if ($otherWorkerNote) {
-        Write-Host $otherWorkerNote
-    }
-    if (-not $workerManualNote -and -not $otherWorkerNote -and $stillRunning -and -not ($workerRestarted -or $trayRestarted)) {
-        Write-Host 'Restart the worker (skein runner off; skein runner on) and quit and reopen the tray icon to use the new version.'
+    if (-not $workerNotePrinted -and $stillRunning) {
+        Write-Host 'Another Skein process is still running the version from before. Restart any worker running in a terminal (Ctrl+C) or reopen the tray icon to use the new version.'
     }
     if ((Test-Path "$dir\skein-tray.exe") -and -not $trayRestarted) {
         Write-Host 'Show Skein next to the clock: skein tray (on Windows 11, new icons may sit behind the ^ arrow)'
