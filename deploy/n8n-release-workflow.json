@@ -11,27 +11,12 @@
     },
     {
       "parameters": {
-        "httpMethod": "POST",
-        "path": "skein-release-tag",
-        "responseMode": "onReceived",
-        "options": {}
-      },
-      "id": "skein-webhook-trigger",
-      "name": "GitHub Tag Webhook (Optional)",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [220, 440],
-      "notesInFlow": true,
-      "notes": "Point a GitHub repository webhook (Tag creation event) here, OR click Execute Workflow manually."
-    },
-    {
-      "parameters": {
         "assignments": {
           "assignments": [
             {
               "id": "tag-field",
               "name": "tag",
-              "value": "={{ $json.body?.ref ? $json.body.ref.replace('refs/tags/', '') : 'v3.0.2' }}",
+              "value": "v3.0.2",
               "type": "string"
             },
             {
@@ -61,7 +46,7 @@
     {
       "parameters": {
         "authentication": "privateKey",
-        "command": "=set -e\ncd {{ $json.repo_dir }}\ngit fetch origin --tags\ngit checkout {{ $json.tag }}\nGITHUB_TOKEN=\"${SKEIN_GITHUB_TOKEN}\" ./scripts/build-release-local.sh --tag {{ $json.tag }} --targets {{ $json.targets }} --publish"
+        "command": "=set -e\ncd {{ $json.repo_dir }}\ngit fetch origin --tags\ngit checkout '{{ $json.tag }}'\nGITHUB_TOKEN=\"${SKEIN_GITHUB_TOKEN}\" ./scripts/build-release-local.sh --tag '{{ $json.tag }}' --targets '{{ $json.targets }}' --publish"
       },
       "id": "skein-ssh-build",
       "name": "SSH: Build & Publish GitHub Release",
@@ -69,7 +54,7 @@
       "typeVersion": 1,
       "position": [730, 340],
       "notesInFlow": true,
-      "notes": "Select your SSH credential for the Mac/Linux build host. Set SKEIN_GITHUB_TOKEN (fine-grained PAT with Contents: Read & write) on the build host (~/.zshenv or ~/.bashrc) or pass it from n8n credentials."
+      "notes": "Select your SSH credential for the Mac/Linux build host. Pass SKEIN_GITHUB_TOKEN from n8n credentials: a token for this repository only, with one day to live. Never put it into a shell profile, where every program can read it."
     },
     {
       "parameters": {
@@ -94,9 +79,6 @@
   ],
   "connections": {
     "Manual Release Trigger": {
-      "main": [[{ "node": "Set Release Params", "type": "main", "index": 0 }]]
-    },
-    "GitHub Tag Webhook (Optional)": {
       "main": [[{ "node": "Set Release Params", "type": "main", "index": 0 }]]
     },
     "Set Release Params": {

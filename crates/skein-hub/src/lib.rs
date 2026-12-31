@@ -35,7 +35,7 @@ use crate::nats_sidecar::NatsSidecar;
 use crate::server::{spawn_http_server, HubState};
 
 fn load_or_create_sidecar_nats_token(data_dir: &std::path::Path) -> Result<String> {
-    let tok_path = data_dir.join("nats.token");
+    let tok_path = skein_core::auth::key_file(data_dir, "nats.token")?;
     if let Ok(raw) = std::fs::read_to_string(&tok_path) {
         let t = raw.trim();
         if !t.is_empty() {
@@ -44,11 +44,7 @@ fn load_or_create_sidecar_nats_token(data_dir: &std::path::Path) -> Result<Strin
     }
     let tok = generate_nats_token();
     std::fs::write(&tok_path, &tok)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600));
-    }
+    skein_core::auth::enforce_owner_only_perms(&tok_path);
     Ok(tok)
 }
 
@@ -267,8 +263,8 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
             before.display()
         );
     }
-    std::fs::create_dir_all(&data_dir)?;
-    std::fs::create_dir_all(&scratch_dir)?;
+    skein_core::auth::private_dir(&data_dir)?;
+    skein_core::auth::private_dir(&scratch_dir)?;
 
     if cfg.security.mode == SecurityMode::Open {
         warn!(

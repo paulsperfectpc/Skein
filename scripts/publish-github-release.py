@@ -63,10 +63,9 @@ def get_or_create_release(repo: str, tag: str, token: str, draft: bool, prerelea
 
 
 def upload_asset(repo: str, release: dict, path: Path, token: str) -> dict:
-    # Replace existing asset with the same filename so re-runs are 100% idempotent
-    for existing in release.get("assets", []):
-        if existing.get("name") == path.name:
-            gh_request("DELETE", f"{API_BASE}/repos/{repo}/releases/assets/{existing['id']}", token)
+    # People may have it already, and the package managers know its checksum.
+    if any(existing.get("name") == path.name for existing in release.get("assets", [])):
+        sys.exit(f"error: this release already has {path.name}. Make a new version instead of replacing it.")
 
     ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     if path.name.endswith(".txt"):

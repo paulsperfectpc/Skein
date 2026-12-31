@@ -48,7 +48,7 @@ const TICKET: Duration = Duration::from_secs(60);
 const PIECE: usize = 16 * 1024 * 1024;
 /// A large backup over a slow line.
 const RESTORE_SECS: i64 = 24 * 60 * 60;
-const UNFINISHED: &str = ".skein-restore-";
+pub(crate) const UNFINISHED: &str = ".skein-restore-";
 
 pub fn full_backup_router() -> Router<Arc<HubState>> {
     Router::new()
@@ -72,7 +72,7 @@ struct Ticket {
 }
 
 impl FullBackups {
-    /// Also removes what a restore left behind when the Hub was stopped in the middle of it.
+    /// Also removes what a restore or an import left behind when the Hub was stopped in the middle of it.
     pub fn new(data_dir: &Path, scratch_dir: &Path) -> Self {
         for dir in [data_dir, scratch_dir] {
             for old in std::fs::read_dir(dir).into_iter().flatten().flatten() {

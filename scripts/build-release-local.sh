@@ -139,7 +139,12 @@ build_one() {
     if [[ -f "$ROOT/target/$base_target/release/skein-tray" ]]; then
       cp "$ROOT/target/$base_target/release/skein-tray" "$stage/"
     fi
-    tar -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    # Without the name and number of the account that built it.
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+      tar --uid 0 --gid 0 --uname root --gname root -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    else
+      tar --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    fi
     echo "    Packaged $OUT_DIR/$name.tar.gz"
   fi
   rm -rf "$stage"

@@ -336,7 +336,7 @@ fn in_repo(path: &str, folder: &Path) -> String {
 
 fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
     let dir = hub.join("spool");
-    std::fs::create_dir_all(&dir)?;
+    skein_core::auth::private_dir(&dir)?;
     let fname = format!("{}-{}.json", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4());
     let record = json!({ "path": path, "payload": payload });
     std::fs::write(dir.join(fname), serde_json::to_vec(&record)?)?;

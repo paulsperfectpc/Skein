@@ -2992,6 +2992,8 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     // Key and folders come from the same place, or one Hub's key would go to another.
     let hub_dir = hub_home_dir();
     let path = config_path.unwrap_or_else(|| hub_dir.join("runner.toml"));
+    // Keys, waiting notes and the log are nobody else's business on a computer with several accounts.
+    let _ = skein_core::auth::private_dir(&hub_dir);
     let mut client = SkeinClient::from_config(ClientConfig::load_from(&hub_dir));
     if client.invite().is_some() && !path.exists() && !once {
         return idle_as_guest(&client.cfg.hub_url).await;

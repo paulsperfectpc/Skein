@@ -116,6 +116,18 @@ skip this part.
 > Names and defaults come from the documentation and source of BunkerWeb 1.6. Skein has been tested
 > behind an HTTPS proxy that behaves like this, **not yet behind a real BunkerWeb**.
 
+## Is the proxy on the same machine as the Hub in Docker?
+
+Then close the Hub's own port to everybody else, or people can go around the proxy. Docker opens it past the firewall of
+the machine. Put this line into the file `.env` next to `docker-compose.yml`, and start the Hub again with
+`docker compose up -d`:
+
+```sh
+SKEIN_HTTP_PORT=127.0.0.1:8787
+```
+
+From then on your own computers use the address of the proxy, too. The same goes for a tunnel on that machine.
+
 ## Caddy
 
 ```caddyfile

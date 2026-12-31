@@ -29,13 +29,13 @@ This creates `dist/` containing:
 - `skein-macos-x64.tar.gz`
 - `skein-linux-x64.tar.gz` (glibc 2.35+)
 - `skein-linux-arm64.tar.gz` (glibc 2.35+)
-- `skein-windows-x64.zip` (`skein.exe` + `LICENSE` + `README.md`)
+- `skein-windows-x64.zip` (`skein.exe`, `skein-tray.exe`, `WebView2Loader.dll`, `LICENSE` and `README.md`)
 - `SHA256SUMS.txt`
 - `skein-packaging.zip` (Scoop / winget / Chocolatey / npx manifests with real SHA-256 hashes filled in!)
 
 ## 3. Publish to GitHub Releases (Zero Actions, Zero `gh` CLI)
 
-Create a fine-grained GitHub Personal Access Token scoped to your repo with **Contents: Read and write**, then run:
+Create a fine-grained GitHub Personal Access Token for this repository only, with **Contents: Read and write** and one day to live. Whoever has it can change what every new computer installs, so type it for this one command and never put it into a shell profile:
 
 ```sh
 GITHUB_TOKEN=github_pat_... ./scripts/build-release-local.sh --tag v3.0.2 --publish
@@ -47,15 +47,16 @@ Or publish an already-built `dist/` directory:
 GITHUB_TOKEN=github_pat_... python3 scripts/publish-github-release.py v3.0.2 dist/
 ```
 
+A file that a release already has is never replaced. Make a new version instead.
+
 *(Prefer a browser? Drag and drop everything in `dist/` onto `https://github.com/paulsperfectpc/Skein/releases/new?tag=v3.0.2`.)*
 
-Once published, all 1-click installers (`scripts/install.ps1`, `scripts/install.sh`, Scoop, winget, Chocolatey, `npx skein-cli`) immediately pull from that GitHub Release with SHA-256 verification!
+Once published, all 1-click installers (`scripts/install.ps1`, `scripts/install.sh`, Scoop, winget, Chocolatey, `npx @paulsperfectpc/skein`) immediately pull from that GitHub Release with SHA-256 verification!
 
 ## 4. Optional: Automate Releases with n8n
 
 Import [`deploy/n8n-release-workflow.json`](../deploy/n8n-release-workflow.json) into n8n (**Workflows → Import from File**):
 
 1. Open **Set Release Params** and set `repo_dir` to your Mac/Linux build host checkout path (and default `tag` for manual runs).
-2. Open **SSH: Build & Publish GitHub Release** and attach an SSH credential pointing at your build machine (with `SKEIN_GITHUB_TOKEN` exported in its environment or passed via n8n credential/env).
-3. *(Optional)* Add your n8n webhook URL (`/webhook/skein-release-tag`) in GitHub (**Repo Settings → Webhooks → Branch or tag creation**).
-4. Click **Execute Workflow** (or push a `v*` tag) — n8n builds all binaries, writes `SHA256SUMS.txt`, and publishes the GitHub Release automatically!
+2. Open **SSH: Build & Publish GitHub Release** and attach an SSH credential pointing at your build machine and pass `SKEIN_GITHUB_TOKEN` from an n8n credential.
+3. Click **Execute Workflow** — n8n builds all binaries, writes `SHA256SUMS.txt`, and publishes the GitHub Release automatically!

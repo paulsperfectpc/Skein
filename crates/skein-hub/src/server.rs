@@ -509,7 +509,7 @@ fn load_or_create_admin_key(data_dir: &std::path::Path) -> Result<String> {
             return Ok(k.trim().to_string());
         }
     }
-    let key_path = data_dir.join("admin.key");
+    let key_path = skein_core::auth::key_file(data_dir, "admin.key")?;
     if key_path.exists() {
         skein_core::auth::enforce_owner_only_perms(&key_path);
         let raw = std::fs::read_to_string(&key_path)?;
@@ -2984,7 +2984,7 @@ async fn import_claude_mem(
 ) -> std::result::Result<Json<MemoryImportResponse>, ApiErr> {
     // The body is not signed here: HMAC would need the whole file in memory.
     let ctx = authorize(&state, &headers, &Method::POST, "/api/v1/memory/import", b"", None, true)?;
-    let tmp = TempFile(state.data_dir.join(format!("import-{}.db", uuid::Uuid::new_v4())));
+    let tmp = TempFile(state.data_dir.join(format!("{}{}.db", crate::full_backup::UNFINISHED, uuid::Uuid::new_v4())));
     let bytes = receive_upload(&headers, req, &tmp.0)
         .await
         .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_UPLOAD", format!("{e:#}")))?;
@@ -3356,8 +3356,20 @@ async fn serve_ui_asset(
 
 pub(crate) fn serve_ui_path(state: &HubState, rel: &str) -> Response {
     let mut resp = ui_file(state, rel);
-    // No other page may show the Hub in a frame and have people press its buttons unseen.
-    resp.headers_mut().insert(header::X_FRAME_OPTIONS, header::HeaderValue::from_static("DENY"));
+    for (name, value) in [
+        // No other page may show the Hub in a frame and have people press its buttons unseen.
+        (header::X_FRAME_OPTIONS, "DENY"),
+        // Only the page's own programs run. Pictures and styles of an HTML plan may come from elsewhere.
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; \
+             font-src 'self' data: https:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ] {
+        resp.headers_mut().insert(name, header::HeaderValue::from_static(value));
+    }
     resp
 }
 

@@ -844,7 +844,7 @@ async fn async_main() -> Result<()> {
                      Use strict mode before exposing on a shared network."
                 );
             }
-            println!("  Admin key file: {}/admin.key", hub.state.data_dir.display());
+            println!("  Admin key file: {}", skein_core::auth::key_file(&hub.state.data_dir, "admin.key")?.display());
             tokio::signal::ctrl_c().await?;
             hub.server_task.abort();
             drop(hub.sidecar);

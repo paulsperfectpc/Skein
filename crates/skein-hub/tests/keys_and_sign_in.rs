@@ -241,3 +241,67 @@ async fn a_sign_in_ends_in_the_browser_that_began_it() {
     let begun = go(url.replace("http://hub.example", &hub.base), None).await;
     assert!(place(&begun).starts_with(&github) && cookie_of(&begun, "skein_oauth=").is_some());
 }
+
+/// What opens the Hub does not lie beside what it opens. Files of an older version move, and keep their content.
+#[tokio::test]
+async fn an_older_hubs_keys_move_and_its_readable_files_can_go() {
+    let dir = TestDir::made("older_files");
+    let data = dir.join("hub");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("admin.key"), "skn_an-older-admin-key").unwrap();
+    std::fs::write(data.join("email_config.json"), "{}").unwrap();
+    std::fs::write(data.join(".skein-restore-left-over.db"), "somebody's notes").unwrap();
+    let mut cfg = SkeinConfig::default();
+    cfg.hub.http_addr = "127.0.0.1:0".to_string();
+    cfg.hub.manage_local_nats = false;
+    cfg.hub.data_dir = data.display().to_string();
+    let hub = start_hub(cfg).await.unwrap();
+    assert_eq!(hub.state.admin_key, "skn_an-older-admin-key");
+    assert!(hub.state.key_dir.join("admin.key").exists() && hub.state.key_dir != data);
+    for gone in ["admin.key", "nats.token", "nats-server.conf", ".skein-restore-left-over.db"] {
+        assert!(!data.join(gone).exists(), "{gone}");
+    }
+
+    let hub = Hub { base: format!("http://{}", hub.addr), hub, _dir: dir };
+    let admin: Header = Some(("X-Skein-Key", "skn_an-older-admin-key"));
+    let status = "/api/v1/settings/encryption";
+    assert_eq!(hub.call(admin, Method::GET, status, Value::Null).await.1["plaintext_backup_present"], true);
+    let (code, r) = hub.call(admin, Method::POST, &format!("{status}/remove-plaintext"), json!({"confirm": true})).await;
+    assert!(code.is_success(), "{r}");
+    assert!(!data.join("email_config.json").exists());
+    assert_eq!(hub.call(admin, Method::GET, status, Value::Null).await.1["plaintext_backup_present"], false);
+}
+
+#[tokio::test]
+async fn a_new_password_signs_the_other_browsers_out_and_a_planted_cookie_signs_nobody_in() {
+    let hub = Hub::new("new_password", SecurityMode::Strict).await;
+    let (id, here) = hub.owner();
+    let (_, other) = hub.hub.state.db.create_web_session(&id, "somebody else", "127.0.0.1").unwrap();
+    let other = format!("skein_session={other}");
+    let me = |cookie: String| {
+        let hub = &hub;
+        async move { hub.call(Some(("Cookie", &cookie)), Method::GET, "/api/v1/me", Value::Null).await.0 }
+    };
+    assert_eq!(me(other.clone()).await, StatusCode::OK);
+    let body = json!({"current": "owner-test-password", "new": "another-test-password"});
+    let (code, r) = hub.call(Some(("Cookie", &here)), Method::POST, "/api/v1/me/password", body).await;
+    assert!(code.is_success(), "{r}");
+    assert_eq!((me(here.clone()).await, me(other).await), (StatusCode::OK, StatusCode::UNAUTHORIZED));
+
+    // Over HTTPS only the name counts that a neighbouring address cannot set.
+    let over_https = |cookie: String| {
+        let request = Client::new().get(format!("{}/api/v1/me", hub.base)).header("X-Forwarded-Proto", "https").header("Cookie", cookie);
+        async move { request.send().await.unwrap().status() }
+    };
+    assert_eq!(over_https(here.clone()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(over_https(format!("{here}; __Host-{here}")).await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_page_runs_only_its_own_programs() {
+    let hub = Hub::new("page_rules", SecurityMode::Strict).await;
+    let page = Client::new().get(&hub.base).send().await.unwrap();
+    let rules = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(rules.contains("script-src 'self';") && rules.contains("frame-ancestors 'none'"), "{rules}");
+    assert_eq!((page.headers()["referrer-policy"].as_bytes(), page.headers()["x-content-type-options"].as_bytes()), (&b"no-referrer"[..], &b"nosniff"[..]));
+}

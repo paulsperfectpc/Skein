@@ -478,9 +478,7 @@ impl ClientConfig {
 
     pub fn save_to(&self, hub_dir: &Path) -> Result<PathBuf> {
         let p = hub_dir.join("client.toml");
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
+        crate::auth::private_dir(hub_dir)?;
         std::fs::write(&p, toml::to_string_pretty(self)?)?;
         crate::auth::enforce_owner_only_perms(&p);
         Ok(p)

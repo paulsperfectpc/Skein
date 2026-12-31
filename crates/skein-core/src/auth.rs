@@ -155,6 +155,33 @@ pub fn enforce_owner_only_perms(path: &Path) {
 #[cfg(not(unix))]
 pub fn enforce_owner_only_perms(_path: &Path) {}
 
+/// A folder that no other account of this computer can look into. On Windows the place of the folder decides that.
+pub fn private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Not ours, such as a mounted disk: then its owner decides.
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Where a file with a key belongs: beside `master.key`, not beside the data it opens. An older Hub kept it with the
+/// data. Then it moves.
+pub fn key_file(data_dir: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let path = resolve_key_location(data_dir).0.join(name);
+    let old = data_dir.join(name);
+    if old != path && old.is_file() {
+        if !path.exists() {
+            std::fs::copy(&old, &path)?;
+        }
+        std::fs::remove_file(&old)?;
+    }
+    enforce_owner_only_perms(&path);
+    Ok(path)
+}
+
 /// The directory for `master.key`, and whether it is outside the data it protects: `SKEIN_KEY_DIR`, or
 /// `.<name>-keys` next to the data directory. Falls back to the data directory where the key would
 /// otherwise be lost.
@@ -164,13 +191,8 @@ pub fn resolve_key_location(data_dir: &Path) -> (PathBuf, bool) {
         Some(dir) => PathBuf::from(dir.trim()),
         None => data_dir.with_file_name(format!(".{name}-keys")),
     };
-    if std::fs::create_dir_all(&wanted).is_err() || is_lost_with_container(&wanted) {
+    if private_dir(&wanted).is_err() || is_lost_with_container(&wanted) {
         return (data_dir.to_path_buf(), false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&wanted, std::fs::Permissions::from_mode(0o700));
     }
     let outside = !wanted.starts_with(data_dir);
     (wanted, outside)

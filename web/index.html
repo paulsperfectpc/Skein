@@ -4,13 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Skein</title>
-    <script>
-      // Before the first paint, so the page does not flash in the wrong theme.
-      if (matchMedia('(prefers-color-scheme: light)').matches) document.documentElement.dataset.theme = 'light';
-      try {
-        document.documentElement.dataset.theme = localStorage.skein_theme || document.documentElement.dataset.theme;
-      } catch {}
-    </script>
+    <script src="/theme.js"></script>
     <link
       rel="icon"
       type="image/svg+xml"

@@ -124,15 +124,20 @@ impl AuthRuntimeState {
 // Cookie, Origin & Session Helpers
 // =========================================================================
 
+/// Over HTTPS the Hub only sets the `__Host-` name, which no neighbouring address can plant. So only that one counts.
 pub fn read_cookie(headers: &HeaderMap, https_name: &str, http_name: &str) -> Option<String> {
+    let over_https = headers.get("x-forwarded-proto").is_some_and(|p| p.as_bytes().trim_ascii().eq_ignore_ascii_case(b"https"));
+    cookie_named(headers, https_name).or_else(|| if over_https { None } else { cookie_named(headers, http_name) })
+}
+
+fn cookie_named(headers: &HeaderMap, name: &str) -> Option<String> {
     for hdr in headers.get_all(header::COOKIE) {
         let Ok(raw) = hdr.to_str() else { continue };
         for part in raw.split(';') {
             let Some((k, v)) = part.trim().split_once('=') else {
                 continue;
             };
-            let key = k.trim();
-            if key == https_name || key == http_name {
+            if k.trim() == name {
                 let val = v.trim();
                 if !val.is_empty() {
                     return Some(val.to_string());
@@ -1041,7 +1046,7 @@ async fn change_my_password(
     headers: HeaderMap,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<StatusCode, ApiErr> {
-    let (user, _sid) = require_signed_in_user(&state, &headers, &Method::POST)?;
+    let (user, sid) = require_signed_in_user(&state, &headers, &Method::POST)?;
     if req.new.len() < MIN_PASSWORD_LEN || req.new.len() > MAX_PASSWORD_LEN {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
@@ -1066,6 +1071,9 @@ async fn change_my_password(
         .db
         .update_user_password(&user.id, &new_hash)
         .map_err(err_500)?;
+    // Whoever changes it because somebody else is signed in wants that person out.
+    state.db.revoke_other_user_sessions(&user.id, &sid).map_err(err_500)?;
+    sessions_ended(&state);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2512,8 +2520,18 @@ async fn delete_computer(
 // Wave 3: Encryption Settings, Recovery Key Rotation, Export & 64 GB Storage
 // =========================================================================
 
-/// Files an older, unencrypted Hub leaves behind until the owner deletes them.
-const READABLE_LEFTOVERS: [&str; 2] = ["skein.sqlite3.plaintext.bak", "audit.jsonl"];
+/// Files an older, unencrypted Hub leaves behind until the owner deletes them. The settings are in the database now.
+const READABLE_LEFTOVERS: [&str; 9] = [
+    "skein.sqlite3.plaintext.bak",
+    "audit.jsonl",
+    "hub_settings.json",
+    "memory_config.json",
+    "access_policy.json",
+    "email_config.json",
+    "byom_keys.json",
+    "cf_vault.json",
+    "email_vault.json",
+];
 
 async fn get_encryption_settings(
     State(state): State<Arc<HubState>>,

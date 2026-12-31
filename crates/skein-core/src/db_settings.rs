@@ -215,7 +215,7 @@ impl SkeinDb {
                 } else {
                     // A very old Hub kept it readable, and the file stays.
                     let sealed = seal_text(master, &token)?;
-                    let _ = std::fs::write(&path, &sealed);
+                    std::fs::write(&path, &sealed)?;
                     sealed
                 };
                 found.push((format!("{GITHUB_TOKEN}{name}"), sealed.into()));

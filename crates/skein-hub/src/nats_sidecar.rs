@@ -25,7 +25,8 @@ impl NatsSidecar {
         std::fs::create_dir_all(&store_dir)?;
 
         let max_file_store = jetstream_file_store_bytes();
-        let config_path = data_dir.join("nats-server.conf");
+        // It has the key of the store in it, so it is not kept beside the store.
+        let config_path = skein_core::auth::key_file(data_dir, "nats-server.conf")?;
         let escaped_tok = nats_token.replace('\\', "\\\\").replace('"', "\\\"");
         let enc_block = match js_encryption_key.filter(|k| !k.trim().is_empty()) {
             Some(k) => {
@@ -50,11 +51,7 @@ impl NatsSidecar {
             store_dir.display().to_string().replace('\\', "/")
         );
         std::fs::write(&config_path, conf)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600));
-        }
+        skein_core::auth::enforce_owner_only_perms(&config_path);
 
         let bin = find_nats_server_bin()?;
         info!("starting managed nats-server ({}) on 127.0.0.1:{port}", bin.display());

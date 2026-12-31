@@ -170,6 +170,14 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     document.documentElement.setAttribute('data-theme', theme);
   }, [theme]);
 
+  useEffect(() => {
+    if (!isHost()) return;
+    api
+      .getEncryptionStatus()
+      .then((s) => s.plaintext_backup_present && notify('An older version of Skein left a readable copy of your data. You can delete it in Settings, Backup and keys.'))
+      .catch(() => {});
+  }, [notify]);
+
   function toggleTheme() {
     const next = theme === 'dark' ? 'light' : 'dark';
     setTheme(next);

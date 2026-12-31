@@ -433,7 +433,7 @@ impl SkeinDb {
             switch_off_runner(&tx, fp, &now)?;
         }
         tx.execute(
-            "UPDATE devices SET status = 'revoked', updated_at = ?2 WHERE owner_user_id = ?1",
+            "UPDATE devices SET status = 'revoked', api_key_hash = '', api_key_enc = '', updated_at = ?2 WHERE owner_user_id = ?1",
             params![user_id, now],
         )?;
         tx.execute("DELETE FROM computer_codes WHERE owner_user_id = ?1", params![user_id])?;

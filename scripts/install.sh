@@ -28,13 +28,14 @@ main() {
     url="$releases/latest/download"
   fi
   url="${SKEIN_DOWNLOAD_URL:-$url}"
+  case "$url" in https://*) ;; *) fail "SKEIN_DOWNLOAD_URL must start with https://" ;; esac
   dir="${SKEIN_INSTALL_DIR:-$HOME/.local/bin}"
 
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   echo "Downloading $asset"
-  curl -fsSL "$url/$asset" -o "$tmp/$asset" || fail "could not download $url/$asset"
-  curl -fsSL "$url/SHA256SUMS.txt" -o "$tmp/sums" || fail "could not download the checksums"
+  curl --proto '=https' --tlsv1.2 -fsSL "$url/$asset" -o "$tmp/$asset" || fail "could not download $url/$asset"
+  curl --proto '=https' --tlsv1.2 -fsSL "$url/SHA256SUMS.txt" -o "$tmp/sums" || fail "could not download the checksums"
 
   want="$(awk -v f="$asset" '$2 == f || $2 == "*" f { print $1 }' "$tmp/sums")"
   if command -v sha256sum >/dev/null; then
