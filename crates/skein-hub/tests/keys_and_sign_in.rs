@@ -230,6 +230,11 @@ async fn a_sign_in_ends_in_the_browser_that_began_it() {
     flows.write().unwrap().values_mut().for_each(|f| f.expires_at = 0);
     go(start.into(), None).await;
     assert_eq!(flows.read().unwrap().len(), 1);
+    // Anybody can begin one and never come back, so the list has an end.
+    for _ in 0..300 {
+        go(start.into(), None).await;
+    }
+    assert!(flows.read().unwrap().len() <= 100, "{} sign-ins that nobody finished are kept", flows.read().unwrap().len());
 
     // Opened at the address at home, it goes on at the public one, where the provider sends people back to.
     hub.hub.state.access_shield.policy.write().unwrap().public_url = "http://hub.example".into();

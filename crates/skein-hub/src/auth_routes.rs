@@ -159,11 +159,23 @@ fn build_set_cookie(https: bool, https_name: &str, http_name: &str, val: &str, m
     HeaderValue::from_str(&raw).expect("ASCII cookie value")
 }
 
-/// Notes a sign-in that begins, and forgets those that nobody finished in time.
-fn remember_flow(state: &HubState, id: &str, flow: PendingOAuthFlow) {
+/// Anybody can begin a sign-in, so the list of begun ones has an end.
+const OPEN_SIGN_INS: usize = 100;
+
+/// Forgets the sign-ins that nobody finished in time. When the list is full, the one nearest its end goes.
+fn make_room<T>(flows: &mut HashMap<String, T>, ends: impl Fn(&T) -> i64) {
     let now = Utc::now().timestamp();
+    flows.retain(|_, f| ends(f) >= now);
+    while flows.len() >= OPEN_SIGN_INS {
+        let Some(first) = flows.iter().min_by_key(|(_, f)| ends(f)).map(|(id, _)| id.clone()) else { break };
+        flows.remove(&first);
+    }
+}
+
+/// Notes a sign-in that begins.
+fn remember_flow(state: &HubState, id: &str, flow: PendingOAuthFlow) {
     let mut flows = state.auth.oauth_flows.write().unwrap();
-    flows.retain(|_, f| f.expires_at >= now);
+    make_room(&mut flows, |f| f.expires_at);
     flows.insert(id.to_string(), flow);
 }
 
@@ -1916,8 +1928,7 @@ async fn github_device_start(
     };
     let flow_id = format!("ghd_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
     let (bind_tok, bind_hash) = generate_session_token();
-    let now = Utc::now().timestamp();
-    state.auth.gh_device_flows.write().unwrap().retain(|_, f| f.expires_at >= now);
+    make_room(&mut state.auth.gh_device_flows.write().unwrap(), |f| f.expires_at);
     state.auth.gh_device_flows.write().unwrap().insert(
         flow_id.clone(),
         PendingGhDeviceFlow {
