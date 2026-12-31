@@ -16,7 +16,7 @@ A security update for everybody who uses Skein, and most of all for those who sh
 10. **A sign-in with GitHub, Google or Microsoft belongs to the browser that started it.**
 11. **Removing a person stops what still runs for them.** A new password signs your other browsers out.
 12. **Key files are kept apart from the data,** in the folder where the Hub already keeps its main key, and other accounts on the computer cannot look into Skein's folders. `admin.key` moves there by itself.
-13. **On Windows, Skein's hooks for Claude Code run** wherever Skein is installed, and desktop notifications show every message as plain text.
+13. **On Windows, Skein's hooks for Claude Code run** wherever Skein is installed, and desktop notifications show every message as plain text. An agent is always started with the program that is installed on the computer, never with one from the project folder.
 14. **Newer parts:** the database, the message bus and the program for the icon are up to date.
 
 Your data, settings and connections stay as they are.
