@@ -598,8 +598,8 @@ async fn a_computer_of_the_owner_writes_the_notes() {
     worker.abort();
 }
 
-/// Stands in for Ollama: it has no model until one is pulled, and a pull takes a moment.
-async fn fake_ollama() -> String {
+/// Stands in for Ollama: it has no model until one is pulled, and waits mid-pull until the test sees progress.
+async fn fake_ollama(advance: std::sync::Arc<tokio::sync::Notify>) -> String {
     use axum::{body::Body, extract::State, routing::{get, post}, Json, Router};
     use std::sync::{Arc, Mutex};
     let models = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -607,24 +607,37 @@ async fn fake_ollama() -> String {
         .route("/api/tags", get(|State(m): State<Arc<Mutex<Vec<Value>>>>| async move { Json(json!({"models": *m.lock().unwrap()})) }))
         .route(
             "/api/pull",
-            post(|State(m): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
-                let news = futures::stream::unfold(0u64, move |n| {
-                    let (m, name) = (m.clone(), body["model"].clone());
+            post({
+                let advance = advance.clone();
+                move |State(m): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| {
+                    let advance = advance.clone();
                     async move {
-                        let line = match n {
-                            0 => json!({"status": "pulling manifest"}),
-                            1..=5 => json!({"status": "pulling", "digest": "sha256:a", "total": 500, "completed": n * 100}),
-                            6 => {
-                                m.lock().unwrap().push(json!({"name": name}));
-                                json!({"status": "success"})
+                        let news = futures::stream::unfold(0u64, move |n| {
+                            let (m, name, advance) = (m.clone(), body["model"].clone(), advance.clone());
+                            async move {
+                                if n == 2 {
+                                    // Hold halfway until the caller observes progress (probing unreachable Ollama
+                                    // addresses can take ~2s on Windows).
+                                    let _ = tokio::time::timeout(Duration::from_secs(15), advance.notified()).await;
+                                }
+                                let line = match n {
+                                    0 => json!({"status": "pulling manifest"}),
+                                    1..=5 => json!({"status": "pulling", "digest": "sha256:a", "total": 500, "completed": n * 100}),
+                                    6 => {
+                                        m.lock().unwrap().push(json!({"name": name}));
+                                        json!({"status": "success"})
+                                    }
+                                    _ => return None,
+                                };
+                                if n != 1 {
+                                    tokio::time::sleep(Duration::from_millis(20)).await;
+                                }
+                                Some((Ok::<_, std::io::Error>(format!("{line}\n")), n + 1))
                             }
-                            _ => return None,
-                        };
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        Some((Ok::<_, std::io::Error>(format!("{line}\n")), n + 1))
+                        });
+                        Body::from_stream(news)
                     }
-                });
-                Body::from_stream(news)
+                }
             }),
         )
         .route(
@@ -640,7 +653,8 @@ async fn fake_ollama() -> String {
 
 #[tokio::test]
 async fn the_server_downloads_a_model_and_uses_it() {
-    let ollama = fake_ollama().await;
+    let advance = std::sync::Arc::new(tokio::sync::Notify::new());
+    let ollama = fake_ollama(advance.clone()).await;
     let h = new_hub(SecurityMode::Open).await;
     h.hub.state.db.update_saved_settings(|s| s.choose_memory = true).unwrap();
     h.hub.state.config.write().unwrap().memory.provider = "ollama".into();
@@ -659,16 +673,21 @@ async fn the_server_downloads_a_model_and_uses_it() {
     let (st, started) = h.post("/api/v1/memory/server", None, json!({})).await;
     assert_eq!((st.as_u16(), &started["download"]["done"]), (200, &json!(false)), "{started}");
     let mut halfway = false;
-    let done = loop {
+    loop {
         let (_, now) = h.get("/api/v1/memory/server", None).await;
         assert!(now["download"]["error"].is_null(), "{now}");
-        halfway |= (1..500).contains(&now["download"]["completed"].as_u64().unwrap());
+        if (1..500).contains(&now["download"]["completed"].as_u64().unwrap()) {
+            halfway = true;
+            advance.notify_one();
+        }
         if now["download"]["done"] == true {
-            break now;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-    };
+    }
     assert!(halfway, "the progress must be visible");
+    // Re-read after `done` so `/api/tags` reflects the completed pull even if `look()` started before it finished.
+    let (_, done) = h.get("/api/v1/memory/server", None).await;
     assert_eq!(done["download_bytes"], 0, "{done}");
     let (_, cfg) = h.get("/api/v1/memory/config", None).await;
     assert_eq!((&cfg["provider"], &cfg["base_url"], &cfg["model"]), (&json!("ollama"), &json!(ollama), &seen["model"]));

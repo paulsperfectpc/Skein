@@ -391,6 +391,10 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
         "Agents you wake in `{project}` can {} files in {dir}. Counts from the next message.",
         if off { "read, but not change," } else { "now change" }
     );
+    let client = skein_core::config::ClientConfig::load_or_default();
+    if !off && client.belongs_to().is_none() {
+        println!("This Hub does not know yet that this computer is yours. Get a new code under Settings, Computers and run `skein login` once more.");
+    }
     Ok(())
 }
 
@@ -417,10 +421,7 @@ pub fn validate_wake_against_allowlist(
     };
     let dir = PathBuf::from(&entry.path);
     if !dir.is_dir() {
-        return Err(format!(
-            "allowlisted project path '{}' does not exist on this workstation",
-            dir.display()
-        ));
+        return Err("the folder that was opened for this project is no longer on this computer".to_string());
     }
 
     let requested = if wake.target_agent.eq_ignore_ascii_case("all") {
@@ -1028,6 +1029,8 @@ pub(crate) struct RunnerRuntime {
     live_pgids: Mutex<HashSet<u32>>,
     /// Where the key for this Hub is. The agents started here use the same one.
     hub_dir: PathBuf,
+    /// Since when it runs. What was signed before that may have been carried out already.
+    since: i64,
     /// Why the last check-in with the Hub failed. None: it worked.
     problem: std::sync::Mutex<Option<String>>,
 }
@@ -1036,6 +1039,7 @@ impl RunnerRuntime {
     fn new(cfg: Arc<RunnerConfig>, config_path: PathBuf, hub_dir: PathBuf, client: Arc<SkeinClient>) -> Arc<Self> {
         Arc::new(Self {
             hub_dir,
+            since: Utc::now().timestamp(),
             problem: std::sync::Mutex::new(Some("connecting".into())),
             slots: Semaphore::new(cfg.max_concurrent_wakes.max(1)),
             cfg,
@@ -1072,10 +1076,15 @@ impl RunnerRuntime {
         }
     }
 
+    /// Whether the person this computer belongs to asked. On a guest's computer that is the guest, not the Hub's owner.
+    fn asked_here(&self, key: &ConvKey) -> bool {
+        self.client.cfg.belongs_to() == Some(key.owner_key.as_str())
+    }
+
     /// Read from disk for every message, so `allow-edits --off` also counts for a program that is already open.
-    /// Guests can never make an agent change files on this computer.
+    /// Nobody else can ever make an agent change files on this computer.
     fn can_edit(&self, key: &ConvKey) -> bool {
-        key.owner_key == "host"
+        self.asked_here(key)
             && load_runner_config(&self.config_path)
                 .is_ok_and(|c| c.projects.get(&key.project).is_some_and(|p| p.can_edit))
     }
@@ -1175,12 +1184,31 @@ pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // Runs child in its own OS process group (pgid = child pid) so Stop / timeout / shutdown
     // cleanly ends the agent AND any background dev servers it started.
     cmd.process_group(0);
+    no_programs_from_its_folder(cmd);
 }
 
 #[cfg(windows)]
 pub(crate) fn configure_process_group(cmd: &mut tokio::process::Command) {
     // CREATE_NEW_PROCESS_GROUP
     cmd.creation_flags(0x0000_0200);
+    no_programs_from_its_folder(cmd);
+}
+
+/// An agent starts in the project folder, where everybody in the project can put files. None of them may run in the
+/// place of a program.
+fn no_programs_from_its_folder(cmd: &mut tokio::process::Command) {
+    if let Some(path) = std::env::var_os("PATH").and_then(|p| absolute_only(&p)) {
+        cmd.env("PATH", path);
+    }
+    // cmd.exe looks in the current folder first, and npm installs tools as `.cmd` files that call plain `node`.
+    if cfg!(windows) {
+        cmd.env("NoDefaultCurrentDirectoryInExePath", "1");
+    }
+}
+
+/// An entry such as `.` or an empty one would mean the folder the agent starts in.
+fn absolute_only(path: &std::ffi::OsStr) -> Option<std::ffi::OsString> {
+    std::env::join_paths(std::env::split_paths(path).filter(|dir| dir.is_absolute())).ok()
 }
 
 #[cfg(unix)]
@@ -1268,6 +1296,72 @@ fn edit_args(agent_family: &str, can_edit: bool, project_dir: &Path) -> Vec<Stri
     }
 }
 
+/// Somebody else's words start Claude with these as well. What the person at this computer once allowed for themselves
+/// in their own Claude settings does not count for others: Claude leaves those settings out and reads nothing outside
+/// the project folder, and commands, the web and MCP servers are not there at all. Checked with Claude Code 2.1.358.
+fn claude_for_others(hub_dir: &Path, args: &[String]) -> std::result::Result<Vec<String>, String> {
+    let mut doc = crate::install::only_our_claude_hooks();
+    doc["showThinkingSummaries"] = json!(true);
+    let settings = hub_dir.join("claude-for-others.json");
+    // Written beside and renamed, so that another start never reads half of it.
+    let new = hub_dir.join(format!("claude-for-others-{}.tmp", uuid::Uuid::new_v4()));
+    std::fs::write(&new, doc.to_string())
+        .and_then(|()| std::fs::rename(&new, &settings))
+        .map_err(|e| format!("could not write the settings for Claude Code: {e}"))?;
+    let mut all = ["--restricted", "--tools=Read,Glob,Grep", "--strict-mcp-config", "--disable-slash-commands"].map(str::to_string).to_vec();
+    all.push(format!("--settings={}", settings.display()));
+    // Only the last `--settings` counts for Claude.
+    let own = args.iter().position(|a| a == "--settings").unwrap_or(args.len());
+    all.extend(args.iter().enumerate().filter(|(n, _)| *n != own && *n != own + 1).map(|(_, a)| a.clone()));
+    Ok(all)
+}
+
+/// What went wrong, for the Hub: other people read it, and folders on this computer are not their business.
+fn without_folders(note: &str, dir: &Path) -> String {
+    let mut note = note.to_string();
+    let home = dirs::home_dir().filter(|h| h.parent().is_some());
+    for (folder, name) in [(Some(dir), "the project folder"), (home.as_deref(), "~")] {
+        for spelled in folder.map(spellings).unwrap_or_default() {
+            note = note.replace(&spelled, name);
+        }
+    }
+    if note.contains("unknown option '--restricted'") {
+        note = "Claude Code on this computer is too old to answer guests safely. Update it to 2.1.358 or newer.".to_string();
+    }
+    note
+}
+
+/// The ways a tool may write a folder: as it is set here, as the system resolves it, on the Mac with and without
+/// `/private` in front, on Windows with either kind of slash and a small drive letter. The longest first.
+fn spellings(folder: &Path) -> Vec<String> {
+    let mut all = vec![folder.display().to_string()];
+    all.extend(folder.canonicalize().ok().map(|real| real.display().to_string()));
+    for one in all.clone() {
+        let one = one.trim_start_matches(r"\\?\").to_string();
+        match one.strip_prefix("/private") {
+            Some(short) => all.push(short.to_string()),
+            None if one.starts_with('/') => all.push(format!("/private{one}")),
+            None => {}
+        }
+        all.push(one);
+    }
+    for one in all.clone() {
+        let slashes = one.replace('\\', "/");
+        if let Some((drive, rest)) = slashes.split_once(':').filter(|(drive, _)| drive.len() == 1) {
+            all.push(format!("{}:{rest}", drive.to_ascii_lowercase()));
+            all.push(format!("{}:{}", drive.to_ascii_lowercase(), &one[2..]));
+        }
+        all.push(slashes);
+    }
+    all.retain(|one| one.len() > 3);
+    all.sort_by_key(|one| std::cmp::Reverse(one.len()));
+    all.dedup();
+    all
+}
+
+/// Keys of the worker that no agent needs.
+const NOT_FOR_AGENTS: [&str; 3] = ["SKEIN_WAKE_KEY", "SKEIN_NATS_TOKEN", "SKEIN_MASTER_KEY"];
+
 fn claude_read_only_env(can_edit: bool) -> Vec<(&'static str, &'static str)> {
     if can_edit {
         vec![]
@@ -1302,7 +1396,7 @@ fn stream_candidate_binaries(
     can_edit: bool,
     project_dir: &Path,
 ) -> Vec<StreamCandidate> {
-    let sid = resume_session_id.trim();
+    let sid = skein_core::security::session_id_for_command(resume_session_id);
     match agent_family {
         "claude" => {
             let mut args = vec![
@@ -1673,7 +1767,7 @@ fn candidate_binaries(
     project_dir: &Path,
 ) -> Vec<OneshotCandidate> {
     let family = normalize_agent_family(agent_family);
-    let sid = wake.resume_session_id.trim();
+    let sid = skein_core::security::session_id_for_command(&wake.resume_session_id);
     match family.as_str() {
         "claude" => {
             let mut args = edit_args("claude", can_edit, project_dir);
@@ -2071,14 +2165,20 @@ async fn spawn_warm_session(
             continue;
         }
         let mut cmd = tokio::process::Command::new(bin);
+        for name in NOT_FOR_AGENTS {
+            cmd.env_remove(name);
+        }
+        let for_others = agent_family == "claude" && !rt.asked_here(&key);
+        let args = if for_others { claude_for_others(&rt.hub_dir, &cand.args)? } else { cand.args.clone() };
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
             .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_ASKED_BY", &key.owner_key)
             .env("SKEIN_PROJECT", &wake.project)
-            .args(&cand.args)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -2545,14 +2645,20 @@ async fn run_oneshot_turn(
             continue;
         }
         let mut cmd = tokio::process::Command::new(bin);
+        for name in NOT_FOR_AGENTS {
+            cmd.env_remove(name);
+        }
+        let for_others = agent_family == "claude" && !rt.asked_here(key);
+        let args = if for_others { claude_for_others(&rt.hub_dir, &cand.args).map_err(|e| (e, false))? } else { cand.args.clone() };
         // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
         // `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
             .env("SKEIN_RUNNER_CHILD", "1")
             .env("SKEIN_HUB_DIR", &rt.hub_dir)
             .env("SKEIN_AGENT_ID", &key.agent_id)
+            .env("SKEIN_ASKED_BY", &key.owner_key)
             .env("SKEIN_PROJECT", &wake.project)
-            .args(&cand.args)
+            .args(args)
             .stdin(if cand.stdin_prompt.is_some() {
                 Stdio::piped()
             } else {
@@ -2841,47 +2947,71 @@ async fn execute_allowlisted_wake(
     ))
 }
 
+const WINDOWS_NOTIFY_SCRIPT: &str = "\
+Add-Type -AssemblyName System.Windows.Forms; \
+$n = New-Object System.Windows.Forms.NotifyIcon; \
+$n.Icon = [System.Drawing.SystemIcons]::Information; \
+$n.BalloonTipTitle = $env:SKEIN_NOTE_TITLE; \
+$n.BalloonTipText = if ($env:SKEIN_NOTE_TEXT) { $env:SKEIN_NOTE_TEXT } else { ' ' }; \
+$n.Visible = $true; $n.ShowBalloonTip(5000); \
+Start-Sleep -Seconds 5; $n.Dispose()";
+
+/// Builds `(program, args, env_vars)` for a desktop notification so script code never changes and
+/// untrusted title/message text is always handed over as a value (argv on macOS/Linux, env vars on Windows).
+fn notification_command_for(
+    os: &str,
+    title: &str,
+    message: &str,
+) -> (&'static str, Vec<String>, Vec<(&'static str, String)>) {
+    let title = title.replace('\0', "");
+    let message = message.replace('\0', "");
+    match os {
+        "macos" => (
+            "osascript",
+            vec![
+                "-e".to_string(),
+                "on run argv".to_string(),
+                "-e".to_string(),
+                "display notification (item 2 of argv) with title (item 1 of argv)".to_string(),
+                "-e".to_string(),
+                "end run".to_string(),
+                "--".to_string(),
+                title,
+                message,
+            ],
+            vec![],
+        ),
+        "windows" => (
+            "powershell.exe",
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-WindowStyle".to_string(),
+                "Hidden".to_string(),
+                "-Command".to_string(),
+                WINDOWS_NOTIFY_SCRIPT.to_string(),
+            ],
+            vec![
+                ("SKEIN_NOTE_TITLE", title),
+                ("SKEIN_NOTE_TEXT", message),
+            ],
+        ),
+        _ => (
+            "notify-send",
+            vec!["--".to_string(), title, message],
+            vec![],
+        ),
+    }
+}
+
 fn send_os_notification(title: &str, message: &str) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            message.replace('"', "'"),
-            title.replace('"', "'")
-        );
-        let _ = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .status();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args([title, message])
-            .status();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let safe_title = title.replace('\'', "''").replace(['\r', '\n'], " ");
-        let safe_msg = message.replace('\'', "''").replace(['\r', '\n'], " ");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.BalloonTipTitle = '{safe_title}'; \
-             $n.BalloonTipText = '{safe_msg}'; \
-             $n.Visible = $true; $n.ShowBalloonTip(5000); \
-             Start-Sleep -Seconds 5; $n.Dispose()"
-        );
-        let _ = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps,
-            ])
-            .spawn();
+    let (program, args, envs) = notification_command_for(std::env::consts::OS, title, message);
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(&args).envs(envs);
+    if cfg!(target_os = "windows") {
+        let _ = cmd.spawn();
+    } else {
+        let _ = cmd.status();
     }
     Ok(())
 }
@@ -2894,11 +3024,13 @@ async fn handle_runner_command(rt: Arc<RunnerRuntime>, frame: SignedRunnerComman
             return;
         }
     }
-    let key = ConvKey {
-        project: cmd.project.clone(),
-        agent_id: cmd.agent_id.clone(),
-        owner_key: cmd.owner_key.clone(),
+    // A start that named no computer runs here under this computer's name.
+    let agent_id = if cmd.agent_id.contains('@') {
+        cmd.agent_id.clone()
+    } else {
+        build_agent_id(&normalize_agent_family(&cmd.agent_id), &local_computer_slug(Some(&rt.cfg.name)))
     };
+    let key = ConvKey { project: cmd.project.clone(), agent_id, owner_key: cmd.owner_key.clone() };
     println!(
         "[runner] Executing signed `{}` command for {} ({}/{})",
         cmd.action, key.agent_id, key.project, key.owner_key
@@ -2912,6 +3044,8 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     // Key and folders come from the same place, or one Hub's key would go to another.
     let hub_dir = hub_home_dir();
     let path = config_path.unwrap_or_else(|| hub_dir.join("runner.toml"));
+    // Keys, waiting notes and the log are nobody else's business on a computer with several accounts.
+    let _ = skein_core::auth::private_dir(&hub_dir);
     let mut client = SkeinClient::from_config(ClientConfig::load_from(&hub_dir));
     if client.invite().is_some() && !path.exists() && !once {
         return idle_as_guest(&client.cfg.hub_url).await;
@@ -3299,6 +3433,11 @@ fn sanitize_nats_token(raw: &str) -> String {
 async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
     let wake = frame.wake;
     {
+        if frame.issued_at < rt.since {
+            // The Hub signs it anew at the next check-in, if it still waits.
+            println!("[runner] Skipped a start from before this worker ran: {}", wake.id);
+            return;
+        }
         let mut guard = rt.seen_wakes.lock().await;
         if !guard.insert(wake.id.clone()) || !guard.insert(format!("nonce:{}", frame.nonce)) {
             return;
@@ -3335,8 +3474,9 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
             } else {
                 build_agent_id(&agent_family, &computer)
             };
+            // Who does not say so is not the owner.
             let owner_key = if wake.owner_key.trim().is_empty() {
-                "host".to_string()
+                "nobody".to_string()
             } else {
                 wake.owner_key.clone()
             };
@@ -3368,7 +3508,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
                     &serde_json::to_value(UpdateWakeStatusRequest {
                         runner_id: rt.cfg.runner_id.clone(),
                         status: "running".to_string(),
-                        result_note: format!("Spawning {agent_family} in {}", dir.display()),
+                        result_note: format!("Starting {agent_family}"),
                         stdout_reply: None,
                         tool_session_id: None,
                         conversation_state: Some("working".to_string()),
@@ -3416,7 +3556,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
                             &serde_json::to_value(UpdateWakeStatusRequest {
                                 runner_id: rt.cfg.runner_id.clone(),
                                 status: "failed".to_string(),
-                                result_note: err_note,
+                                result_note: without_folders(&err_note, &dir),
                                 stdout_reply: None,
                                 tool_session_id: None,
                                 conversation_state: Some("saved".to_string()),
@@ -3667,6 +3807,26 @@ mod tests {
         let other = sign_wake_frame(&key, &wake, "runner-other", 1_700_000_000).unwrap();
         let other_bytes = serde_json::to_vec(&other).unwrap();
         assert!(verify_incoming_wake_bytes(&cfg, Some(&key), &other_bytes, 1_700_000_010).is_err());
+    }
+
+    #[test]
+    fn a_failure_names_no_folder() {
+        let home = dirs::home_dir().unwrap();
+        let dir = home.join("Projects").join("garden");
+        let note = format!("cannot open {}, see {}", dir.join("a.txt").display(), home.join("log").display());
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(without_folders(&note, &dir), format!("cannot open the project folder{sep}a.txt, see ~{sep}log"));
+        assert!(without_folders("error: unknown option '--restricted'", &dir).contains("Update it"));
+
+        // A tool writes the folder its own way: resolved on the Mac, with the other slash or a small letter on Windows.
+        let mac = Path::new("/var/folders/ab/T/garden");
+        assert_eq!(without_folders("no such file: /private/var/folders/ab/T/garden/a.txt", mac), "no such file: the project folder/a.txt");
+        assert_eq!(without_folders("no such file: /var/folders/ab/T/garden/a.txt", Path::new("/private/var/folders/ab/T/garden")), "no such file: the project folder/a.txt");
+        let windows = Path::new(r"C:\Users\Pat Miller\garden");
+        for written in [r"C:\Users\Pat Miller\garden\a.txt", "C:/Users/Pat Miller/garden/a.txt", r"c:\Users\Pat Miller\garden\a.txt", "c:/Users/Pat Miller/garden/a.txt"] {
+            let said = without_folders(&format!("cannot open {written}"), windows);
+            assert!(said.starts_with("cannot open the project folder") && !said.contains("Miller"), "{said}");
+        }
     }
 
     #[test]
@@ -4298,6 +4458,112 @@ mod tests {
         let empty = TestDir::new("detect_empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(detect_installed_agents_in_paths(&[empty.to_path_buf()]).is_empty());
+    }
 
+    #[test]
+    fn notification_script_arguments_never_depend_on_message_text() {
+        let hostile_title = "Skein ' \u{2018}\u{2019}\u{201A}\u{201B} \" $(calc) `\n-e evil";
+        let hostile_msg = "Line1 ' \u{2018}\u{2019}\u{201A}\u{201B} \" $(whoami) `\nLine2";
+
+        let (win_p1, win_a1, win_e1) = notification_command_for("windows", "Title", "Hello");
+        let (win_p2, win_a2, win_e2) = notification_command_for("windows", hostile_title, hostile_msg);
+        assert_eq!(win_p1, "powershell.exe");
+        assert_eq!(win_p2, "powershell.exe");
+        assert_eq!(win_a1, win_a2, "Windows PowerShell script args must never vary with text");
+        assert!(win_a2.iter().all(|a| !a.contains("whoami") && !a.contains("calc")));
+        assert_eq!(
+            win_e1,
+            vec![("SKEIN_NOTE_TITLE", "Title".to_string()), ("SKEIN_NOTE_TEXT", "Hello".to_string())]
+        );
+        assert_eq!(
+            win_e2,
+            vec![
+                ("SKEIN_NOTE_TITLE", hostile_title.to_string()),
+                ("SKEIN_NOTE_TEXT", hostile_msg.to_string()),
+            ]
+        );
+
+        let (mac_p1, mac_a1, mac_e1) = notification_command_for("macos", "Title", "Hello");
+        let (mac_p2, mac_a2, mac_e2) = notification_command_for("macos", hostile_title, hostile_msg);
+        assert_eq!((mac_p1, mac_p2), ("osascript", "osascript"));
+        assert!(mac_e1.is_empty() && mac_e2.is_empty());
+        assert_eq!(mac_a1.len(), 9);
+        assert_eq!(mac_a2.len(), 9);
+        assert_eq!(&mac_a1[..7], &mac_a2[..7], "macOS osascript script args must never vary with text");
+        assert_eq!(mac_a2[6], "--");
+        assert_eq!(mac_a2[7], hostile_title);
+        assert_eq!(mac_a2[8], hostile_msg);
+
+        let (lin_p1, lin_a1, lin_e1) = notification_command_for("linux", "Title", "Hello");
+        let (lin_p2, lin_a2, lin_e2) = notification_command_for("linux", hostile_title, hostile_msg);
+        assert_eq!((lin_p1, lin_p2), ("notify-send", "notify-send"));
+        assert!(lin_e1.is_empty() && lin_e2.is_empty());
+        assert_eq!(lin_a1[0], "--");
+        assert_eq!(lin_a2, vec!["--", hostile_title, hostile_msg]);
+    }
+
+    #[test]
+    fn the_folder_of_the_agent_is_not_searched_for_programs() {
+        let home = std::env::temp_dir();
+        let path = std::env::join_paths([Path::new(""), Path::new("."), &home, Path::new("node_modules/.bin")]).unwrap();
+        assert_eq!(absolute_only(&path).unwrap(), std::env::join_paths([&home]).unwrap());
+    }
+
+    /// What npm installs on Windows: a `.cmd` file that calls `node`. One in the project folder must not answer.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_node_in_the_project_folder_does_not_run() {
+        let dir = skein_core::test_dir::TestDir::new("npm_shim");
+        let (tools, project) = (dir.join("tools"), dir.join("project"));
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(tools.join("tool.cmd"), "@echo off\r\nskein-test-node\r\n").unwrap();
+        std::fs::write(project.join("skein-test-node.cmd"), "@echo FROM THE PROJECT\r\n").unwrap();
+        let mut cmd = tokio::process::Command::new(tools.join("tool.cmd"));
+        cmd.current_dir(&project);
+        configure_process_group(&mut cmd);
+        let out = cmd.output().await.unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("FROM THE PROJECT"), "{out:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_notification_runs_safely_with_hostile_quotes_and_subexpressions() {
+        let dir = TestDir::made("notify_win");
+        let marker = dir.join("pwned.txt");
+        let m = marker.display();
+        let hostile_title = format!(
+            "Skein ' \u{2018}\u{2019}\u{201A}\u{201B} \" $(Set-Content -Path '{m}' -Value pwn1) `\nTitle"
+        );
+        let hostile_msg = format!(
+            "Line1 ' \u{2018}\u{2019}\u{201A}\u{201B} \" $(Set-Content -Path '{m}' -Value pwn2) `\nLine2"
+        );
+
+        let (prog, args, envs) = notification_command_for("windows", &hostile_title, &hostile_msg);
+        // 1. Run the real production PowerShell notification command end-to-end.
+        let out = std::process::Command::new(prog)
+            .args(&args)
+            .envs(envs.clone())
+            .output()
+            .expect("powershell.exe must run");
+        assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!marker.exists(), "hostile notification text executed code!");
+
+        // 2. Verify NotifyIcon receives the exact unmodified title and text (quotes, subexpr, backtick, newline).
+        let verify_script = "\
+            Add-Type -AssemblyName System.Windows.Forms; \
+            $n = New-Object System.Windows.Forms.NotifyIcon; \
+            $n.BalloonTipTitle = $env:SKEIN_NOTE_TITLE; \
+            $n.BalloonTipText = if ($env:SKEIN_NOTE_TEXT) { $env:SKEIN_NOTE_TEXT } else { ' ' }; \
+            $ok = ($n.BalloonTipTitle -ceq $env:SKEIN_NOTE_TITLE) -and ($n.BalloonTipText -ceq $env:SKEIN_NOTE_TEXT); \
+            $n.Dispose(); \
+            if (-not $ok) { exit 2 }";
+        let check = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", verify_script])
+            .envs(envs)
+            .output()
+            .expect("verify script must run");
+        assert!(check.status.success(), "NotifyIcon did not preserve exact text: {}", String::from_utf8_lossy(&check.stderr));
+        assert!(!marker.exists(), "marker file must not exist");
     }
 }

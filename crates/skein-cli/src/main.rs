@@ -726,6 +726,9 @@ enum RunnerCmd {
     },
     /// Remove the login service
     UninstallService,
+    /// Start the worker again when it is on, so that it runs the program that is installed now. The installer calls
+    /// this after an update. It waits when an agent is working
+    Restart,
     /// Let this computer write the memory notes of the Hub, with an AI tool that is installed here.
     /// Shows what is set without `on` or `off`
     Memory {
@@ -904,7 +907,7 @@ async fn async_main() -> Result<()> {
                      Use strict mode before exposing on a shared network."
                 );
             }
-            println!("  Admin key file: {}/admin.key", hub.state.data_dir.display());
+            println!("  Admin key file: {}", skein_core::auth::key_file(&hub.state.data_dir, "admin.key")?.display());
             tokio::signal::ctrl_c().await?;
             hub.server_task.abort();
             drop(hub.sidecar);
@@ -1308,6 +1311,13 @@ async fn async_main() -> Result<()> {
                 runner::refuse_for_woken_agents()?;
                 service::turn_on()?;
                 println!("The worker is on.");
+            }
+            RunnerCmd::Restart => {
+                runner::refuse_for_woken_agents()?;
+                if service::is_on() {
+                    service::restart_if_on(false)?;
+                    println!("The worker runs the new version now.");
+                }
             }
             RunnerCmd::Off { force } => {
                 runner::refuse_for_woken_agents()?;
@@ -2042,6 +2052,7 @@ async fn run_computer_login(
     ccfg.api_key = Some(api_key);
     ccfg.invite_token = None;
     ccfg.is_member = payload["is_member"].as_bool().unwrap_or(false);
+    ccfg.owner_key = payload["owner_key"].as_str().filter(|_| ccfg.is_member).map(str::to_string);
     ccfg.device_fp = Some(fp);
     ccfg.nkey_seed_path = Some(seed_path.display().to_string());
     ccfg.computer_name = Some(computer_name.clone());

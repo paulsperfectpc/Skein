@@ -8,8 +8,53 @@ use skein_core::{
 };
 use skein_core::test_dir::TestDir;
 use skein_hub::start_hub;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const PATH: &str = "/api/v1/me/background";
+
+/// Sends a request with `Expect: 100-continue` so an early 413/403 rejection on a multi-MB body
+/// returns its full HTTP response cleanly on Windows instead of hitting Winsock WSAECONNABORTED (10053).
+async fn send_expect(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    who: (&str, &str),
+    origin: &str,
+    body: &[u8],
+) -> (StatusCode, String) {
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{}: {}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        who.0,
+        who.1,
+        body.len()
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut sent_body = false;
+    loop {
+        let n = match tcp.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) if !raw.is_empty() => break,
+            Err(e) => panic!("reading {method} {path} response: {e}"),
+        };
+        raw.extend_from_slice(&buf[..n]);
+        if !sent_body && raw.starts_with(b"HTTP/1.1 100 ") {
+            if let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                raw.drain(..split + 4);
+                sent_body = true;
+                let _ = tcp.write_all(body).await;
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let (resp_head, resp_body) = text.split_once("\r\n\r\n").unwrap_or_else(|| panic!("malformed response: {text:?}"));
+    let status = StatusCode::from_u16(resp_head.split_whitespace().nth(1).unwrap().parse().unwrap()).unwrap();
+    let json: Value = serde_json::from_str(resp_body.trim()).unwrap_or_default();
+    (status, json["code"].as_str().unwrap_or_default().to_string())
+}
 
 /// Looks like a JPEG, and has a mark that can be searched for on the disk.
 fn picture(mark: &str, size: usize) -> Vec<u8> {
@@ -115,10 +160,11 @@ async fn a_picture_belongs_to_one_person() {
         let answer = code(send("PUT", PATH, alex.clone(), &base, fake.to_vec()).await).await;
         assert_eq!(answer, (StatusCode::UNSUPPORTED_MEDIA_TYPE, "ERR:NOT_A_PICTURE".to_string()));
     }
-    let answer = code(send("PUT", PATH, alex.clone(), &base, picture("x", 3 * 1024 * 1024 + 1)).await).await;
+    let oversized = picture("x", 3 * 1024 * 1024 + 1);
+    let answer = send_expect(hub.addr, "PUT", PATH, (alex.0, &alex.1), &base, &oversized).await;
     assert_eq!(answer, (StatusCode::PAYLOAD_TOO_LARGE, "ERR:TOO_LARGE".to_string()));
     for method in ["PUT", "DELETE"] {
-        let answer = code(send(method, PATH, alex.clone(), "https://evil.example", of_robin.clone()).await).await;
+        let answer = send_expect(hub.addr, method, PATH, (alex.0, &alex.1), "https://evil.example", &of_robin).await;
         assert_eq!(answer, (StatusCode::FORBIDDEN, "ERR:ORIGIN_MISMATCH".to_string()), "{method}");
     }
     assert_eq!(send("GET", PATH, alex.clone(), &base, vec![]).await.bytes().await.unwrap(), of_alex);

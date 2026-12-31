@@ -3,9 +3,9 @@
 # and optionally uploads them straight to GitHub Releases via REST API.
 #
 # Examples:
-#   ./scripts/build-release-local.sh --tag v3.0.1
-#   ./scripts/build-release-local.sh --tag v3.0.1 --targets macos
-#   GITHUB_TOKEN=ghp_... ./scripts/build-release-local.sh --tag v3.0.1 --publish
+#   ./scripts/build-release-local.sh --tag v3.0.2
+#   ./scripts/build-release-local.sh --tag v3.0.2 --targets macos
+#   GITHUB_TOKEN=ghp_... ./scripts/build-release-local.sh --tag v3.0.2 --publish
 #
 # Requirements:
 #   - Node 22+ & npm (builds embedded web/dist UI)
@@ -139,7 +139,12 @@ build_one() {
     if [[ -f "$ROOT/target/$base_target/release/skein-tray" ]]; then
       cp "$ROOT/target/$base_target/release/skein-tray" "$stage/"
     fi
-    tar -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    # Without the name and number of the account that built it.
+    if tar --version 2>/dev/null | grep -q bsdtar; then
+      tar --uid 0 --gid 0 --uname root --gname root -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    else
+      tar --owner=0 --group=0 --numeric-owner -czf "$OUT_DIR/$name.tar.gz" -C "$stage" .
+    fi
     echo "    Packaged $OUT_DIR/$name.tar.gz"
   fi
   rm -rf "$stage"

@@ -139,8 +139,10 @@ async fn phase2_wave3_full_disk_and_nats_encrypted_and_wrong_key_refuses_start()
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let folder = std::fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(folder, 0o700, "nobody else looks into the data folder");
             for p in [
-                data_dir.join("admin.key"),
+                hub.state.key_dir.join("admin.key"),
                 data_dir.join("skein.sqlite3"),
                 hub.state.key_dir.join("master.key"),
             ] {

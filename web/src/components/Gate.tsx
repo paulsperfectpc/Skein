@@ -329,8 +329,8 @@ function KeyPage() {
         <div>
           <h1 class="card-title">This Hub needs a key</h1>
           <p class="card-subtitle">
-            On the computer that runs the Hub, open the file <code>admin.key</code> in the Hub's data folder
-            and paste its content here. This browser remembers it.
+            On the computer that runs the Hub, open the file <code>admin.key</code> in the Hub's key folder and
+            paste its content here. The Hub prints the place when it starts. This browser remembers the key.
           </p>
         </div>
         <div class="field">

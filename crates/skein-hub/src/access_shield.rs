@@ -11,7 +11,7 @@
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, MatchedPath, Request, State},
-    http::{HeaderMap, Method, StatusCode},
+    http::{HeaderMap, HeaderValue, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -464,6 +464,12 @@ pub(crate) async fn enforce_access_shield(
 
     let policy = state.access_shield.policy.read().unwrap().clone();
     let caller = resolve_caller_info(req.headers(), peer_ip, &policy);
+    // Cookies are set for HTTPS when the Hub's public address says so, also behind a proxy that sends no header about
+    // it. `read_cookie` only has the headers, so it is told here. A caller's own value does not count.
+    req.headers_mut().remove(crate::auth_routes::COOKIES_FOR_HTTPS);
+    if caller.is_https {
+        req.headers_mut().insert(crate::auth_routes::COOKIES_FOR_HTTPS, HeaderValue::from_static("1"));
+    }
     req.extensions_mut().insert(caller.clone());
 
     // Always allow `/healthz` for Docker/Kubernetes/Cloudflare healthchecks

@@ -101,7 +101,7 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
                     )}
                     <ConfirmButton
                       label="Remove"
-                      ask={`${p.name} is signed out at once. Their invite link and computers stop working, too.`}
+                      ask={`${p.name} is signed out at once. Their invite link and computers stop working, too. Any other open invite links you shared still let people in until you withdraw them.`}
                       disabled={busy}
                       onConfirm={() => void act(() => api.removePerson(p.id))}
                     />

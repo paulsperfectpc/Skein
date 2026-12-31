@@ -5,8 +5,8 @@ Zero third-party dependencies (Python 3 stdlib only) and zero GitHub Actions nee
 Works standalone from a terminal OR as the final step of an n8n release workflow.
 
 Usage:
-  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.1 dist/
-  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.1 dist/ --repo owner/repo
+  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.2 dist/
+  GITHUB_TOKEN=ghp_... python3 scripts/publish-github-release.py v3.0.2 dist/ --repo owner/repo
 """
 
 import argparse
@@ -63,10 +63,9 @@ def get_or_create_release(repo: str, tag: str, token: str, draft: bool, prerelea
 
 
 def upload_asset(repo: str, release: dict, path: Path, token: str) -> dict:
-    # Replace existing asset with the same filename so re-runs are 100% idempotent
-    for existing in release.get("assets", []):
-        if existing.get("name") == path.name:
-            gh_request("DELETE", f"{API_BASE}/repos/{repo}/releases/assets/{existing['id']}", token)
+    # People may have it already, and the package managers know its checksum.
+    if any(existing.get("name") == path.name for existing in release.get("assets", [])):
+        sys.exit(f"error: this release already has {path.name}. Make a new version instead of replacing it.")
 
     ctype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     if path.name.endswith(".txt"):
@@ -83,7 +82,7 @@ def upload_asset(repo: str, release: dict, path: Path, token: str) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Upload Skein dist/ assets to GitHub Releases without GitHub Actions.")
-    parser.add_argument("tag", help="Release tag, e.g. v3.0.1")
+    parser.add_argument("tag", help="Release tag, e.g. v3.0.2")
     parser.add_argument("dist_dir", help="Directory containing built archives and SHA256SUMS.txt")
     parser.add_argument("--repo", default=os.environ.get("SKEIN_GITHUB_REPO", "paulsperfectpc/Skein"))
     parser.add_argument("--draft", action="store_true", help="Create as draft release")

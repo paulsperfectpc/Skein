@@ -7,7 +7,7 @@ use std::time::Duration;
 use skein_core::config::{hub_home_dir, ClientConfig};
 use skein_core::guardrails::{redact_sensitive, tidy_event};
 
-use crate::client::{detect_project_slug_from_cwd, wake_env, SkeinClient};
+use crate::client::{asked_by, detect_project_slug_from_cwd, wake_env, SkeinClient};
 
 /// Executes a non-blocking, claude-mem-compatible lifecycle hook (<5ms local path,
 /// tight timeout, automatic offline disk spool + replay on reconnect, Antigravity protojson support,
@@ -181,6 +181,7 @@ pub async fn run_hook(
         "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
         "computer": computer,
         "device_fp": client.device_fp(),
+        "asked_by": asked_by(),
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,
@@ -335,7 +336,7 @@ fn in_repo(path: &str, folder: &Path) -> String {
 
 fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
     let dir = hub.join("spool");
-    std::fs::create_dir_all(&dir)?;
+    skein_core::auth::private_dir(&dir)?;
     let fname = format!("{}-{}.json", chrono::Utc::now().timestamp_millis(), uuid::Uuid::new_v4());
     let record = json!({ "path": path, "payload": payload });
     std::fs::write(dir.join(fname), serde_json::to_vec(&record)?)?;

@@ -522,6 +522,9 @@ pub struct HookEventPayload {
     pub computer: Option<String>,
     #[serde(default)]
     pub device_fp: String,
+    /// For whom a worker started this agent. `host` in the owner's own terminal, nothing from workers before 3.0.2.
+    #[serde(default)]
+    pub asked_by: Option<String>,
     #[serde(default)]
     pub prompt_text: Option<String>,
     /// What the agent said at the end of its turn. The reasons for a decision are often only here.
@@ -715,6 +718,11 @@ impl IdentityContext {
             allow_t3: true,
             is_admin: true,
         }
+    }
+
+    /// Whether this is no key for some projects only.
+    pub fn opens_everything(&self) -> bool {
+        self.is_admin || self.allowed_projects.iter().any(|p| p == "*")
     }
 
     pub fn can_access_project(&self, project: &str) -> bool {
@@ -1411,6 +1419,20 @@ impl WakeRunner {
     pub fn can_wake(&self) -> bool {
         self.is_online && self.wake_key_enrolled
     }
+
+    /// The computer in the ids of its agents: `studio` in `claude@studio`.
+    pub fn computer(&self) -> String {
+        computer_of(&self.name, &self.runner_id)
+    }
+}
+
+pub(crate) fn computer_of(worker_name: &str, runner_id: &str) -> String {
+    let s = crate::skills::slugify(worker_name.trim().trim_end_matches("-Runner"));
+    if s.is_empty() || s == "skill" {
+        crate::skills::slugify(runner_id)
+    } else {
+        s
+    }
 }
 
 /// Cryptographically authenticated wake delivery envelope sent over NATS and HTTP pickup alike.
@@ -1460,7 +1482,7 @@ pub struct WakeRequest {
     pub fork_session: bool,
     #[serde(default)]
     pub conversation_id: String,
-    #[serde(default = "default_owner_host")]
+    #[serde(default)]
     pub owner_key: String,
     #[serde(default)]
     pub handoff_context: String,
@@ -1609,6 +1631,9 @@ pub struct DeliveryRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_after_epoch: Option<i64>,
     pub created_at: String,
+    /// Who asked: `host`, `user:<id>` or `guest:<invite id>`. Empty when nobody knows. Stays in the Hub.
+    #[serde(skip)]
+    pub owner_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1707,6 +1732,23 @@ pub struct InviteScopes {
     pub can_read_plans: bool,
     pub can_read_memory: bool,
     pub can_wake_runners: bool,
+}
+
+impl InviteScopes {
+    /// What both of them may do.
+    pub fn both(&self, other: &Self) -> Self {
+        Self {
+            can_read_board: self.can_read_board && other.can_read_board,
+            can_post_board: self.can_post_board && other.can_post_board,
+            can_claim_tasks: self.can_claim_tasks && other.can_claim_tasks,
+            can_use_scratch: self.can_use_scratch && other.can_use_scratch,
+            can_view_skills: self.can_view_skills && other.can_view_skills,
+            can_view_git: self.can_view_git && other.can_view_git,
+            can_read_plans: self.can_read_plans && other.can_read_plans,
+            can_read_memory: self.can_read_memory && other.can_read_memory,
+            can_wake_runners: self.can_wake_runners && other.can_wake_runners,
+        }
+    }
 }
 
 impl Default for InviteScopes {
