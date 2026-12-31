@@ -6,7 +6,7 @@ Connecting a computer takes one line now, and viewers of a stream can follow you
 
 ### One line connects a computer
 
-The last step of the setup, and **Settings → Computers** later on, show one line for Mac, Linux or Windows. It installs Skein and starts `skein setup`:
+The last step of the setup, and **Settings → Computers** later on, show one line for Mac, Linux or Windows. It installs Skein, with the script that belongs to your Hub's version, and starts `skein setup`:
 
 1. Your browser opens. Sign in and press **Connect this computer**. There is no code to copy.
 2. Skein asks where your project folders live, and shows the projects it finds. You tick the ones that agents may work in. They can read there, and you allow changes for each project yourself.
@@ -37,7 +37,8 @@ Open a project, press **Share**, then turn on **Let viewers watch**. Everybody w
 4. A restored backup brings no viewer link and no sign-in provider that is switched on, and it cannot name anything of the new computer.
 5. An agent never looks for programs in the project folder, however the computer is set up.
 6. A Hub looks for a model on another machine's name only when it runs in a container.
-7. On Windows, tools that npm installed get a message with several lines.
+7. When you sign in through your Skein account, `skein login` shows you the address of the Hub and asks before it connects.
+8. On Windows, tools that npm installed get a message with several lines.
 
 Your data, settings and connections stay as they are.
 
