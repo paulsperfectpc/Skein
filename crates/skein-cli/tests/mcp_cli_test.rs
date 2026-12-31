@@ -190,3 +190,60 @@ fn a_closed_session_ends_also_while_it_says_hello() {
     let _ = session.kill();
     assert!(ended, "it would say hello for ever");
 }
+
+/// An agent that a friend's message started has the key of the whole computer. Its tools stay in the project it was
+/// started for, whatever project the friend asks it to look into. The owner's own agents may go where the owner may.
+#[test]
+fn an_agent_for_somebody_else_stays_in_the_project_it_was_started_for() {
+    // `whose`: what a member's computer has in its settings, nothing for a computer of the owner.
+    let asked_elsewhere = |works_for: &str, whose: &str| {
+        let hub = TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = TestDir::new("mcp_other_project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("client.toml"), format!("hub_url = \"http://{}\"\napi_key = \"skn_test\"\n{whose}", hub.local_addr().unwrap())).unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let note = seen.clone();
+        std::thread::spawn(move || {
+            for conn in hub.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut buf = [0u8; 8192];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                note.lock().unwrap().push(String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string());
+                let _ = conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+            }
+        });
+        // What the worker sets for every agent it starts.
+        let mut tools = Command::new(env!("CARGO_BIN_EXE_skein"))
+            .arg("mcp")
+            .env("SKEIN_HOME", &home)
+            .env("HOME", &home)
+            .env("SKEIN_HUB_DIR", &home)
+            .env("SKEIN_RUNNER_CHILD", "1")
+            .env("SKEIN_PROJECT", "garden")
+            .env("SKEIN_AGENT_ID", "claude@studio")
+            .env("SKEIN_ASKED_BY", works_for)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = tools.stdin.as_mut().unwrap();
+            writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
+            for (id, tool) in [(2, "board_sync"), (3, "plan_read"), (4, "mem_query")] {
+                let call = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": tool, "arguments": {"project": "secret-plans", "query": "anything", "action": "search"}}});
+                writeln!(stdin, "{call}").unwrap();
+            }
+        }
+        let _ = tools.wait_with_output().unwrap();
+        let seen = seen.lock().unwrap();
+        seen.iter().filter(|line| line.contains("/projects/secret-plans/")).count()
+    };
+    assert_eq!(asked_elsewhere("guest:inv_1", ""), 0, "the tools of an agent for a guest asked the Hub for another project");
+    assert_eq!(asked_elsewhere("user:usr_1", ""), 0, "the same for a member");
+    assert!(asked_elsewhere("host", "") > 0, "the owner's own agent reads the owner's other projects");
+    // On a member's own computer it is the member whose agents go where the member may, and the owner's stay.
+    let robins = "is_member = true\nowner_key = \"user:usr_1\"\n";
+    assert!(asked_elsewhere("user:usr_1", robins) > 0, "a member's own agent reads the member's other projects");
+    assert_eq!(asked_elsewhere("host", robins), 0, "the owner's start on a member's computer stays in its project");
+}
