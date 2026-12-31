@@ -74,13 +74,22 @@ pub fn redact_sensitive(input: &str) -> String {
                 Regex::new(r"\bsk-(?:proj-|ant-api\d+-)?[A-Za-z0-9_\-]{20,}\b").unwrap(),
                 "[REDACTED:API_KEY]",
             ),
+            // Skein's own: the key of a computer is `skn_` and hex, with no word in between.
             (
-                Regex::new(r"\bskn_(?:wk|nats|inv)_[A-Za-z0-9]{16,}\b").unwrap(),
+                Regex::new(r"\bskn_[A-Za-z0-9_]{16,}\b").unwrap(),
                 "[REDACTED:SKEIN_KEY]",
             ),
             (
-                Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}\b").unwrap(),
+                Regex::new(r"(?i)\bSKN-RK(?:-[A-Z0-9]{4}){6}\b").unwrap(),
+                "[REDACTED:SKEIN_KEY]",
+            ),
+            (
+                Regex::new(r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{24,}|github_pat_[A-Za-z0-9_]{22,})\b").unwrap(),
                 "[REDACTED:GH_TOKEN]",
+            ),
+            (
+                Regex::new(r"\b(?:(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|whsec_[A-Za-z0-9]{16,}|xox[abeprs]-[A-Za-z0-9\-]{10,})").unwrap(),
+                "[REDACTED:API_KEY]",
             ),
             (
                 Regex::new(r"\bAKIA[0-9A-Z]{16}\b").unwrap(),
@@ -95,7 +104,21 @@ pub fn redact_sensitive(input: &str) -> String {
                 "[REDACTED:JWT]",
             ),
             (
-                Regex::new(r"(?i)\b(api[_-]?key|secret|password|token|authorization)\s*[:=]\s*['\x22]?([A-Za-z0-9_\-\.\/+=]{12,})['\x22]?").unwrap(),
+                Regex::new(r"\b([Bb]earer)\s+[A-Za-z0-9._~+/=\-]{16,}").unwrap(),
+                "$1 [REDACTED]",
+            ),
+            // The password in an address: `postgres://name:password@host`.
+            (
+                Regex::new(r"(?i)\b([a-z][a-z0-9+.\-]*://[^\s:/@]+):[^\s@/]+@").unwrap(),
+                "$1:[REDACTED]@",
+            ),
+            // A name with one of these words in it (`DB_PASSWORD`, `access_token`, `"password"`), then a value.
+            // `tokens` and `tokenizer` are other words and stay.
+            (
+                Regex::new(
+                    r"(?i)\b([A-Za-z0-9_\-]*(?:api[_-]?key|secret|password|passwd|token|authorization)(?:[_-][A-Za-z0-9_\-]*)?)['\x22]?\s*[:=]\s*['\x22]?([A-Za-z0-9_\-\.\/+=]{12,})['\x22]?",
+                )
+                .unwrap(),
                 "$1=[REDACTED]",
             ),
         ]
@@ -464,6 +487,40 @@ mod tests {
         assert!(!scrubbed.contains("abcdefghijklmnopqrstuvwxyz"));
         assert!(scrubbed.contains("[REDACTED:PRIVATE]"));
         assert!(scrubbed.contains("[REDACTED:API_KEY]"));
+    }
+
+    #[test]
+    fn keys_of_skein_and_of_other_services_go() {
+        for (input, gone) in [
+            ("claude mcp add skein --header 'X-Skein-Key: skn_0123456789abcdef0123456789abcdef0123456789abcdef'", "skn_0123"),
+            ("wake key skn_wk_0123456789abcdef0123456789abcdef", "skn_wk_0123"),
+            ("https://hub.example/watch#skn_watch_0123456789abcdef0123456789abcdef", "skn_watch_0123"),
+            ("My recovery key is SKN-RK-AB12-CD34-EF56-GH78-JK90-MN12", "AB12-CD34"),
+            ("typed small: skn-rk-ab12-cd34-ef56-gh78-jk90-mn12", "ab12-cd34"),
+            ("curl -H 'Authorization: Bearer 9f8e7d6c5b4a39281706f5e4d3c2b1a0ffeeddcc' https://api.example", "9f8e7d6c5b4a"),
+            ("export STRIPE_SECRET_KEY=sk_live_AUDITFAKE00000000000000", "AUDITFAKE0000"),
+            ("DB_PASSWORD=hunter2hunter2hunter2 ./start", "hunter2hunter2"),
+            (r#"{"password": "correct-horse-battery"}"#, "correct-horse"),
+            (r#"{"access_token":"0123456789abcdefghij"}"#, "0123456789abc"),
+            ("psql postgres://app:Sup3rS3cretPw@db.internal:5432/prod", "Sup3rS3cretPw"),
+            ("git push with github_pat_11AUDITFAKE00000000000000_abcdefghijklmnop", "11AUDITFAKE"),
+            ("SLACK=xoxb-000000000000-AUDITFAKEAUDITFAKE", "AUDITFAKEAUDIT"),
+            ("whsec_AUDITFAKEAUDITFAKE0000", "AUDITFAKEAUDIT"),
+        ] {
+            let out = redact_sensitive(input);
+            assert!(!out.contains(gone), "{input} became {out}");
+        }
+        // What people write every day stays as it is.
+        for same in [
+            "max_tokens: 100000000000000 and the tokenizer = cl100k_base_long_name",
+            "the skill sk_ab12cd34 and the short skn_abc",
+            "open https://example.com:8080/a@b and http://localhost:3000/@you",
+            "The bearer of the message, Bearer in mind, token by token: secret santa",
+            "git@github.com:paulsperfectpc/Skein.git",
+            "password: string; token?: string",
+        ] {
+            assert_eq!(redact_sensitive(same), same);
+        }
     }
 
     #[test]
