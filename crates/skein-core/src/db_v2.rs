@@ -1456,7 +1456,7 @@ impl SkeinDb {
             if req.status == "started" {
                 conn.execute(
                     "UPDATE wake_requests SET status = 'failed', updated_at = ?1,
-                            result_note = 'The computer or its Skein worker was restarted before the agent finished'
+                            result_note = 'The computer or Skein Connect on it was restarted before the agent finished'
                      WHERE runner_id = ?2 AND status = 'running'",
                     params![now, req.runner_id],
                 )?;
