@@ -356,4 +356,4 @@ Installing again later gives the computer one entry in the Hub, with every agent
 - [Architecture Deep Dive](./docs/ARCHITECTURE.md)
 - [BYOM & Ollama Tuning Guide](./docs/OLLAMA_SETUP.md)
 - [Frozen API, NATS & Schema Contracts](./CONTRACTS.md)
-- [MIT License](./LICENSE)
+- [MIT License](./LICENSE), and [where the logos of other tools come from](./docs/THIRD_PARTY_ICONS.md)
