@@ -339,3 +339,32 @@ async fn the_repo_is_called_by_where_it_lives_or_by_the_word_the_owner_typed() {
     assert_eq!(named(json!({"repo_label": ""})).await.1, "GitLab", "an empty word takes it away again");
     assert_eq!(named(json!({"git_remote_url": "https://code.example.org/team/app.git"})).await, (String::new(), "Repo".to_string()));
 }
+
+#[tokio::test]
+async fn a_computer_signs_itself_out_and_comes_back_as_one_entry_with_every_agent_off() {
+    let w = world("sign_out").await;
+    let (alex_key, alex_pc) = w.computer(&w.alex, "Studio", "fp-studio").await;
+    let (robin_key, _) = w.computer(&w.robin, "Laptop", "fp-laptop").await;
+    assert_eq!(w.switch(&w.alex, &alex_pc, "garden", json!({"claude": true})).await.0, StatusCode::OK);
+    let computers = || async {
+        let (_, list) = w.alex.call("GET", "/api/v1/computers", Value::Null).await;
+        list["computers"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(computers().await.len(), 2);
+
+    // `skein uninstall` on the Studio: its key signs it out. Only its own: nobody is "me" for somebody else.
+    assert_eq!(alex_key.call("DELETE", "/api/v1/computers/me", Value::Null).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(computers().await, ["Laptop"]);
+    let (status, _) = alex_key.call("GET", "/api/v1/projects/garden/agents", Value::Null).await;
+    assert!(matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN), "the key is worth nothing now: {status}");
+    assert!(matches!(alex_key.call("DELETE", "/api/v1/computers/me", Value::Null).await.0, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN));
+    assert_ne!(w.link.call("DELETE", "/api/v1/computers/me", Value::Null).await.0, StatusCode::NO_CONTENT, "a link is no computer");
+    assert_eq!(robin_key.call("GET", "/api/v1/projects/garden/agents", Value::Null).await.0, StatusCode::OK, "the other computer is untouched");
+
+    // Installed again and connected again: one entry, and nothing is turned on.
+    let (_, again) = w.computer(&w.alex, "Studio", "fp-studio").await;
+    let mut now = computers().await;
+    now.sort();
+    assert_eq!(now, ["Laptop", "Studio"]);
+    assert!(w.hub.state.db.agents_turned_on(&again).unwrap().is_empty(), "every agent starts as off");
+}

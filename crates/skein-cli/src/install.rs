@@ -913,6 +913,76 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
     free
 }
 
+/// Takes Skein's hooks and its status line out of the settings of Claude Code. Everything else stays. True when
+/// something of Skein's was in there.
+fn strip_claude_hooks(doc: &mut Value) -> bool {
+    let ours = |command: &Value, end: &str| command.as_str().is_some_and(|c| c.contains("skein") && c.ends_with(end));
+    let mut found = false;
+    if let Some(events) = doc["hooks"].as_object_mut() {
+        for groups in events.values_mut() {
+            let Some(groups) = groups.as_array_mut() else { continue };
+            for group in groups.iter_mut() {
+                if let Some(hooks) = group["hooks"].as_array_mut() {
+                    let before = hooks.len();
+                    hooks.retain(|h| !(ours(&h["command"], " --runtime claude-code") && h["command"].as_str().is_some_and(|c| c.contains(" hook "))));
+                    found |= hooks.len() != before;
+                }
+            }
+            groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+        }
+        events.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
+        if events.is_empty() && found {
+            doc.as_object_mut().map(|d| d.remove("hooks"));
+        }
+    }
+    if ours(&doc["statusLine"]["command"], " statusline") {
+        doc.as_object_mut().map(|d| d.remove("statusLine"));
+        found = true;
+    }
+    found
+}
+
+/// Takes Skein's own entries out of the settings of every AI tool it can set up, and leaves everything else in those
+/// files as it is. With `apply: false` it only says which files have such entries. A file that is no plain JSON or
+/// TOML is left alone, as at the installation.
+pub(crate) fn remove_from_ai_tools(home: &Path, apply: bool) -> Vec<PathBuf> {
+    let mut changed = Vec::new();
+    let gemini = home.join(".gemini");
+    // The file, and where in it Skein's entry is.
+    let in_json: [(PathBuf, &[&str]); 7] = [
+        (home.join(".claude.json"), &["mcpServers", "skein"]),
+        (claude_desktop_config_path(home), &["mcpServers", "skein"]),
+        (home.join(".cursor").join("mcp.json"), &["mcpServers", "skein"]),
+        (gemini.join("settings.json"), &["mcpServers", "skein"]),
+        (gemini.join("config").join("mcp_config.json"), &["mcpServers", "skein"]),
+        (gemini.join("config").join("hooks.json"), &["skein-memory-and-git"]),
+        (opencode_config_path(home), &["mcp", "servers", "skein"]),
+    ];
+    for (path, place) in in_json {
+        let Some(mut doc) = path.is_file().then(|| read_json_or_obj(&path).ok()).flatten() else { continue };
+        let (key, parents) = place.split_last().unwrap();
+        let parent = parents.iter().try_fold(&mut doc, |at, name| at.get_mut(*name));
+        if parent.and_then(Value::as_object_mut).is_some_and(|o| o.remove(*key).is_some()) && (!apply || write_json(&path, &doc).is_ok()) {
+            changed.push(path);
+        }
+    }
+    let claude = home.join(".claude").join("settings.json");
+    if let Some(mut doc) = claude.is_file().then(|| read_json_or_obj(&claude).ok()).flatten() {
+        if strip_claude_hooks(&mut doc) && (!apply || write_json(&claude, &doc).is_ok()) {
+            changed.push(claude);
+        }
+    }
+    for path in [codex_home_dir(home).join("config.toml"), home.join(".grok").join("config.toml")] {
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if let Some(without) = replace_toml_section(&text, "[mcp_servers.skein]", "") {
+            if !apply || std::fs::write(&path, without).is_ok() {
+                changed.push(path);
+            }
+        }
+    }
+    changed
+}
+
 /// A file that is there but cannot be read stays as it is. Starting empty would delete what is in it.
 fn read_json_or_obj(path: &Path) -> Result<Value> {
     let text = match std::fs::read_to_string(path) {
@@ -941,6 +1011,48 @@ fn write_json(path: &Path, doc: &Value) -> Result<()> {
 mod tests {
     use super::*;
     use skein_core::test_dir::TestDir;
+
+    #[test]
+    fn uninstall_takes_out_what_install_put_in_and_nothing_else() {
+        let home = TestDir::made("uninstall_tools");
+        let claude = home.join(".claude/settings.json");
+        let mcp = home.join(".claude.json");
+        let codex = codex_home_dir(&home).join("config.toml");
+        for file in [&claude, &mcp, &codex] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        }
+        // What the person had before Skein came.
+        let mine = json!({"matcher": "Bash", "hooks": [{"type": "command", "command": "my-check.sh"}]});
+        let before = json!({"model": "opus", "hooks": {"PreToolUse": [mine]}});
+        let others = json!({"mcpServers": {"github": {"command": "gh-mcp"}}, "theme": "dark"});
+        let toml_before = "model = \"gpt\"\n\n[mcp_servers.other]\ncommand = \"x\"\n";
+        // Then `skein install`.
+        let mut with = before.clone();
+        assert!(add_claude_hooks(&mut with, "/opt/skein"));
+        write_json(&claude, &with).unwrap();
+        let mut servers = others.clone();
+        servers["mcpServers"]["skein"] = json!({"command": "/opt/skein", "args": ["mcp"]});
+        write_json(&mcp, &servers).unwrap();
+        std::fs::write(&codex, format!("{toml_before}\n[mcp_servers.skein]\ncommand = \"/opt/skein\"\nargs = [\"mcp\"]\n")).unwrap();
+
+        let mut found = remove_from_ai_tools(&home, false);
+        found.sort();
+        assert_eq!(found, { let mut all = vec![claude.clone(), mcp.clone(), codex.clone()]; all.sort(); all }, "only looking");
+        assert_eq!(read_json_or_obj(&claude).unwrap(), with, "and nothing changed yet");
+
+        assert_eq!(remove_from_ai_tools(&home, true).len(), 3);
+        assert_eq!(read_json_or_obj(&claude).unwrap(), before);
+        assert_eq!(read_json_or_obj(&mcp).unwrap(), others);
+        let codex_now = std::fs::read_to_string(&codex).unwrap();
+        assert!(codex_now.contains("[mcp_servers.other]") && codex_now.contains("model = \"gpt\"") && !codex_now.contains("skein"), "{codex_now}");
+        assert!(remove_from_ai_tools(&home, true).is_empty(), "a second time finds nothing");
+
+        // Settings that had nothing but Skein's hooks are left as an empty object, not as a broken file.
+        let mut only_ours = json!({});
+        add_claude_hooks(&mut only_ours, "/opt/skein");
+        assert!(strip_claude_hooks(&mut only_ours));
+        assert_eq!(only_ours, json!({}));
+    }
 
     #[test]
     fn install_keeps_what_belongs_to_the_user() {

@@ -14,6 +14,7 @@ mod memory_run;
 mod runner;
 mod service;
 mod setup;
+mod uninstall;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -155,6 +156,22 @@ enum Commands {
     Invite {
         #[command(subcommand)]
         action: InviteCmd,
+    },
+    /// Take Skein off this computer: the worker, the icon, the program, and its entries in your AI tools. It lists
+    /// what it found and asks first. Your data is kept unless you say otherwise, and a Hub on this computer is never touched
+    Uninstall {
+        /// Only show what would be removed
+        #[arg(long)]
+        dry_run: bool,
+        /// Do not ask. Skein's own settings and keys stay unless --delete-data is given too
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Also delete Skein's own settings and keys on this computer. Never a Hub's data
+        #[arg(long)]
+        delete_data: bool,
+        /// Also while an agent that Skein started is working here
+        #[arg(long)]
+        force: bool,
     },
     /// Auto-wire Skein MCP & hooks into Claude, Codex, OpenCode, Grok Build (Cursor), Antigravity, and Gemini
     Install {
@@ -1085,6 +1102,9 @@ async fn async_main() -> Result<()> {
                     println!("Revoked {id} ({}).", res["invite"]["label"].as_str().unwrap_or("?"));
                 }
             }
+        }
+        Commands::Uninstall { dry_run, yes, delete_data, force } => {
+            uninstall::run(uninstall::Options { dry_run, yes, delete_data, force }).await?;
         }
         Commands::Install {
             claude,

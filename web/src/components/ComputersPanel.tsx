@@ -109,7 +109,7 @@ export function ComputersPanel({
               <div class="row-actions">
                 <ConfirmButton
                   label="Remove"
-                  ask="It loses access at once."
+                  ask="It loses access at once. Skein itself stays on that computer: to take it off there too, type skein uninstall into a terminal on it."
                   onConfirm={() => void api.removeComputer(c.id).then(load).catch(fail)}
                 />
               </div>

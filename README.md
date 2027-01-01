@@ -304,6 +304,8 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ## CLI Quick Reference (`v3.2.0`)
 
+`skein uninstall` takes Skein off a computer again, see [Remove Skein](#remove-skein).
+
 | Command | Purpose |
 | :--- | :--- |
 | `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Hub (+ managed local `nats-server` sidecar) |
@@ -331,6 +333,22 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
 
 ---
+
+## Remove Skein
+
+One command takes Skein off a computer: the worker that starts your agents, the icon next to the clock, the program, and Skein's own entries in the settings of your AI tools. Everything else in those settings stays as it is.
+
+```sh
+skein uninstall --dry-run   # only shows what it found
+skein uninstall             # shows it, asks once, then removes it
+```
+
+- It signs the computer out at your Hub, so its key stops working there. If the Hub does not answer, it says so and goes on: then remove the computer in the Hub under **Settings → Computers**.
+- It asks separately before it deletes Skein's own settings and keys on that computer, and keeps them when you do not say yes. `skein uninstall --yes --delete-data` does both without asking.
+- **A Hub that lives on that computer is never deleted.** Its chats, memory, files and keys stay where they are, and the command says where that is.
+- On Windows the program goes a few seconds after the command ends. If an AI tool that uses Skein is still open, one file stays under an `.old` name until you close the tool.
+
+Installing again later gives the computer one entry in the Hub, with every agent turned off until you turn it on.
 
 ## Documentation & License
 

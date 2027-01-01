@@ -40,6 +40,12 @@ The tab and the settings that said "Repo" now say GitHub, GitLab, Bitbucket, Cod
 
 For GitLab, pull requests are called merge requests. Skein still reads them, and the checks, only from GitHub. For every other place it shows the branches and commits your computers report, and says so.
 
+### Remove Skein with one command
+
+`skein uninstall` takes Skein off a computer: the worker, the icon, the program, and its own entries in the settings of your AI tools, where everything else stays as it is. It shows what it found first, and asks. It signs the computer out at your Hub, so its key stops working.
+
+Your data is asked about separately and kept unless you say yes. A Hub that lives on that computer is never deleted. `skein uninstall --dry-run` only shows the list. If you install again later, the computer comes back as one entry, with every agent off until you turn it on.
+
 ## Fixed
 
 - A prompt to connect an agent could carry a name that only exists between a proxy and the Hub, such as `hub.internal`, instead of the address you use. Behind a proxy the Hub now takes the address from Settings → Access from outside for everything it hands out, unless your own program really came in over the home network, the same computer or Tailscale. If your Hub is behind a proxy, enter its address there once.

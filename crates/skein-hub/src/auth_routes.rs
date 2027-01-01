@@ -2626,6 +2626,17 @@ async fn delete_computer(
 ) -> Result<StatusCode, ApiErr> {
     let path = format!("/api/v1/computers/{id}");
     let not_found = || api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "computer not found");
+    // A computer signs itself out with its own key, as `skein uninstall` does: the key stops working at once. A key
+    // can only do that to itself.
+    if id == "me" {
+        let ctx = authorize(&state, &headers, &Method::DELETE, &path, b"", None, false)?;
+        let own = ctx.device_id.filter(|_| !ctx.is_admin).ok_or_else(not_found)?;
+        if !state.db.revoke_computer(&own).map_err(err_500)? {
+            return Err(not_found());
+        }
+        state.emit_event("computer_updated", "global", json!({ "removed": own }));
+        return Ok(StatusCode::NO_CONTENT);
+    }
     match signed_in_member(&state, &headers, &Method::DELETE)? {
         Some(member) if state.db.computer_owner(&id).map_err(err_500)?.as_deref() != Some(member.id.as_str()) => {
             return Err(not_found());
