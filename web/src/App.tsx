@@ -645,6 +645,21 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     await refreshAgents();
   }
 
+  async function handleSwitch(choice: { agent: Agent; on: boolean }[]) {
+    try {
+      // One call for each computer.
+      for (const runner of new Set(choice.map((c) => c.agent.runnerId || ''))) {
+        const here = choice.filter((c) => c.agent.runnerId === runner);
+        await api.switchAgents(runner, project, Object.fromEntries(here.map((c) => [c.agent.runtime, c.on])));
+      }
+      const started = choice.filter((c) => c.on).map((c) => c.agent.name);
+      notify(started.length ? `Messages may start ${started.join(', ')} now` : 'Messages start none of them', 'ok');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error');
+    }
+    await refreshAgents();
+  }
+
   /** Returns the short names of the files that arrived. */
   async function handleUpload(files: File[]): Promise<string[]> {
     const handles: string[] = [];
@@ -820,6 +835,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               onSelectSprint={setSprint}
               onSend={handleSend}
               onAgent={handleAgent}
+              onSwitch={handleSwitch}
               onUpload={handleUpload}
               onOpenFile={(h) => void openFile(h)}
               onOpenConnect={() => setShowConnectModal(true)}

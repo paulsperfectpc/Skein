@@ -136,6 +136,7 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
     // Wait for runner heartbeat to register online
     let mut online = false;
     for _ in 0..30 {
+        skein_core::test_dir::turn_on_agents(&hub.state.db, "p0-e2e"); // as its owner would in the Hub
         let resp: Value = http
             .get(format!("{base}/api/v1/projects/p0-e2e/runners"))
             .header("X-Skein-Key", &admin_key)

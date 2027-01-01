@@ -62,6 +62,15 @@ impl Drop for Root {
     }
 }
 
+/// Turns on every agent that the computers of a project have, as their owners would in the Hub. For tests of what
+/// happens once an agent is started: call it after the computers checked in.
+pub fn turn_on_agents(db: &crate::db::SkeinDb, project: &str) {
+    for worker in db.list_wake_runners(Some(project)).expect("the workers") {
+        let all = worker.found.iter().map(|agent| (agent.clone(), true)).collect();
+        db.switch_agents(&worker.runner_id, project, &all).expect("the switches");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

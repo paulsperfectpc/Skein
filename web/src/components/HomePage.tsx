@@ -1,7 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type LiveTransportState } from '../api';
-import { type Agent, type ChatMessage, type Reach, wakeLines } from '../chat';
+import { type Agent, type ChatMessage, type Reach, sendHint, wakeLines } from '../chat';
 import { can, guest } from '../guest';
 import type { GitOverview, ScratchObject, Task, TaskStatus, WakeRequest, WorkStep } from '../types';
 import { displayHandle, formatTimeAgo, renderMarkdownSafe } from '../utils';
@@ -33,6 +33,8 @@ interface HomePageProps {
   onSelectSprint: (sprint: string) => void;
   onSend: (msg: OutgoingMessage) => Promise<boolean>;
   onAgent: (agent: Agent, action: 'fresh' | 'stop') => Promise<void>;
+  /** Whether messages may start these agents. Each one counts as decided afterwards. */
+  onSwitch: (choice: { agent: Agent; on: boolean }[]) => Promise<void>;
   onUpload: (files: File[]) => Promise<string[]>;
   onOpenFile: (handle: string) => void;
   onOpenConnect: () => void;
@@ -49,7 +51,11 @@ const REACH_LONG: Record<Reach, string> = {
 };
 
 const reachText = (a: Agent) =>
-  a.connectAgain && a.reach === 'waits'
+  a.off
+    ? a.mine
+      ? 'Turned off. Messages do not start it until you turn it on'
+      : 'Turned off. Only the owner of its computer can let messages start it'
+    : a.connectAgain && a.reach === 'waits'
     ? 'Cannot start. Connect its computer again in Settings, Computers'
     : a.reach === 'wakes' && !can('can_wake_runners')
       ? 'Asleep, reads it at its next start'
@@ -57,6 +63,7 @@ const reachText = (a: Agent) =>
 
 /** Skein cannot see whether a program without a worker is open, only when it last called. */
 function reachShort(a: Agent): string {
+  if (a.off) return 'off';
   if (a.reach === 'waits' && a.connectAgain) return 'connect again';
   if (a.reach === 'waits') return a.lastSeen ? `seen ${formatTimeAgo(a.lastSeen)}` : 'not here yet';
   return a.reach === 'awake' ? 'awake' : 'asleep';
@@ -64,19 +71,6 @@ function reachShort(a: Agent): string {
 
 const names = (list: Agent[]) =>
   list.map((a) => a.name).join(', ').replace(/, ([^,]*)$/, ' and $1');
-
-/** Says what pressing Send will do. */
-function sendHint(targets: Agent[]): string {
-  const of = (reach: Reach) => targets.filter((a) => a.reach === reach);
-  const wakes = can('can_wake_runners') ? of('wakes') : [];
-  const later = targets.filter((a) => a.reach !== 'awake' && !wakes.includes(a));
-  return [
-    wakes.length && `Wakes ${names(wakes)}.`,
-    later.length && `${names(later)} will read it later.`,
-  ]
-    .filter(Boolean)
-    .join(' ');
-}
 
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
@@ -141,7 +135,9 @@ export function HomePage(props: HomePageProps) {
   const lines = wakeLines(wakes, chat, agents);
 
   // Only agents that belong here or can be reached. Past ones are listed in the project settings.
-  const active = agents.filter((a) => a.configured || a.connectAgain || a.reach !== 'waits');
+  const active = agents.filter((a) => a.configured || a.connectAgain || a.off || a.reach !== 'waits');
+  // Agents Skein found on a computer of this person, and nobody chose yet whether messages may start them.
+  const toChoose = agents.filter((a) => a.undecided && a.mine && a.runnerId);
   const targets = active.filter((a) => picked.includes(a.id));
 
   const scroller = useRef<HTMLDivElement>(null);
@@ -170,6 +166,7 @@ export function HomePage(props: HomePageProps) {
               document.querySelector<HTMLElement>('.composer textarea')?.focus();
             }}
             onAct={(action) => props.onAgent(a, action)}
+            onSwitch={(on) => props.onSwitch([{ agent: a, on }])}
           />
         ))}
         <button type="button" class="glance-item quiet" onClick={props.onOpenConnect}>
@@ -204,6 +201,8 @@ export function HomePage(props: HomePageProps) {
           </button>
         </div>
       </div>
+
+      {toChoose.length > 0 && <ChooseAgents key={toChoose.map((a) => a.id).join()} agents={toChoose} onSave={props.onSwitch} />}
 
       {search !== null && (
         <div class="chat-search">
@@ -321,17 +320,64 @@ export function HomePage(props: HomePageProps) {
   );
 }
 
+/** Asks the owner of a computer once which of the agents found there a message may start. None is ticked. */
+function ChooseAgents({ agents, onSave }: { agents: Agent[]; onSave: HomePageProps['onSwitch'] }) {
+  const [on, setOn] = useState<string[]>([]);
+  const [saving, setSaving] = useState(false);
+  return (
+    <form
+      class="choose-agents"
+      onSubmit={(e) => {
+        e.preventDefault();
+        setSaving(true);
+        void onSave(agents.map((agent) => ({ agent, on: on.includes(agent.id) }))).finally(() => setSaving(false));
+      }}
+    >
+      <fieldset class="plain">
+        <legend>
+          <strong>Choose which agents Skein may start</strong>
+          <small>
+            Skein found these on your {new Set(agents.map((a) => a.computer)).size > 1 ? 'computers' : 'computer'}. A
+            message here starts only the ones you tick, and each start uses your plan with that agent. An agent you
+            opened yourself listens either way. You can change this any time under Settings, Computers.
+          </small>
+        </legend>
+        {agents.map((a) => (
+          <label key={a.id} class="switch-row">
+            <input
+              type="checkbox"
+              checked={on.includes(a.id)}
+              onChange={(e) =>
+                setOn((e.target as HTMLInputElement).checked ? [...on, a.id] : on.filter((id) => id !== a.id))
+              }
+            />
+            <span>
+              {a.name}
+              {!a.name.includes(' on ') && a.computer && <span class="quiet"> on {a.computer}</span>}
+            </span>
+          </label>
+        ))}
+      </fieldset>
+      <button type="submit" class="btn btn-primary" disabled={saving}>
+        {saving ? 'Saving…' : on.length ? 'Save' : 'Start none of them'}
+      </button>
+    </form>
+  );
+}
+
 /** An agent and how it is doing. Its menu has everything that is only about this agent. */
 function AgentButton({
   agent: a,
   doing,
   onWrite,
   onAct,
+  onSwitch,
 }: {
   agent: Agent;
   doing?: string;
   onWrite: () => void;
   onAct: (action: 'fresh' | 'stop') => Promise<void>;
+  onSwitch: (on: boolean) => Promise<void>;
 }) {
   const menu = useRef<HTMLDivElement>(null);
   const talk = a.conversation;
@@ -379,6 +425,14 @@ function AgentButton({
         {can('can_post_board') && (
           <button type="button" class="menu-item" onClick={act(onWrite)}>
             <span class="menu-label">Write to {a.name}</span>
+          </button>
+        )}
+        {a.mine && a.runnerId && (a.off || a.reach === 'wakes') && (
+          <button type="button" class="menu-item" onClick={act(() => onSwitch(!!a.off))}>
+            <span class="menu-label">
+              {a.off ? 'Turn on' : 'Turn off'}
+              <small>{a.off ? 'Messages in this project may start it on your computer' : 'Messages no longer start it. You can still open it yourself'}</small>
+            </span>
           </button>
         )}
         {talk && can('can_wake_runners') && (
@@ -709,7 +763,7 @@ function Composer({
             ? 'Not connected to the Hub. Trying again…'
             : busy === 'uploading'
             ? 'Uploading…'
-            : sendHint(everyone ? agents : targets)}
+            : sendHint(everyone ? agents : targets, everyone, can('can_wake_runners'))}
         </span>
         <button
           type="submit"

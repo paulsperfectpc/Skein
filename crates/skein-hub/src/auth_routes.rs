@@ -11,7 +11,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64URL, Engine as _};
 use chrono::Utc;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -496,6 +496,7 @@ pub fn auth_router() -> Router<Arc<HubState>> {
         .route("/api/v1/computers/connect", post(connect_computer))
         .route("/api/v1/computers", get(list_computers))
         .route("/api/v1/computers/{id}", delete(delete_computer))
+        .route("/api/v1/runners/{runner_id}/agents", put(switch_agents))
         // Encryption Settings, Export & 64 GB Storage Summary
         .route("/api/v1/settings/encryption", get(get_encryption_settings))
         .route(
@@ -2524,8 +2525,77 @@ async fn list_computers(
     if member.is_none() {
         require_owner_session_or_admin(&state, &headers, &Method::GET, "/api/v1/computers", b"")?;
     }
-    let computers = state.db.list_computers(member.as_ref().map(|u| u.id.as_str())).map_err(err_500)?;
+    let mut computers = state.db.list_computers(member.as_ref().map(|u| u.id.as_str())).map_err(err_500)?;
+    let me = authenticate_session_cookie(&state, &headers, &Method::GET, false)?.map(|(user, _)| user.id);
+    for c in &mut computers {
+        c.mine = me.as_deref() == Some(c.owner_id.as_str());
+    }
     Ok(Json(json!({ "computers": computers })))
+}
+
+/// Whether this caller may turn an agent on (`on`) or off on that computer. On: only the person whose computer it is,
+/// signed in, in a browser. Off: also the owner of the Hub. Never a key, an invite or another member.
+pub(crate) fn may_switch_agents(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext, runner_id: &str, on: bool) -> bool {
+    // shortcut: a Hub without accounts cannot tell its one person from a key, so everybody there may. Sign-in ends that.
+    if ctx.key_fp == "open" {
+        return true;
+    }
+    let Some(user) = read_session_cookie(headers).and_then(|raw| state.db.authenticate_web_session(&raw).ok().flatten()).map(|(u, _)| u)
+    else {
+        return false;
+    };
+    let owns_hub = user.role == "owner" || user.role == "backup";
+    match state.db.owner_of_worker(runner_id) {
+        Ok(Some(owner)) if !owner.is_empty() => owner == user.id || (!on && owns_hub),
+        // Connected with the Hub's own key, before computers had owners.
+        Ok(_) => owns_hub,
+        Err(_) => false,
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct SwitchAgents {
+    project: String,
+    /// The program, and whether messages may start it.
+    agents: HashMap<String, bool>,
+}
+
+/// Turns agents of one computer on or off for one project. Every agent named counts as decided.
+async fn switch_agents(
+    State(state): State<Arc<HubState>>,
+    Path(runner_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<SwitchAgents>,
+) -> Result<Json<Value>, ApiErr> {
+    let path = format!("/api/v1/runners/{runner_id}/agents");
+    let body = serde_json::to_vec(&req).unwrap_or_default();
+    let ctx = match authenticate_session_cookie(&state, &headers, &Method::PUT, false)? {
+        Some((user, _)) => user_to_identity_context(&user, vec![]),
+        None => authorize(&state, &headers, &Method::PUT, &path, &body, None, true)?,
+    };
+    let workers = state.db.list_wake_runners(Some(&req.project)).map_err(err_500)?;
+    let Some(worker) = workers.iter().find(|r| r.runner_id == runner_id) else {
+        return Err(api_err(StatusCode::NOT_FOUND, "ERR:NOT_FOUND", "this computer does not work in that project"));
+    };
+    let agents: HashMap<String, bool> = req.agents.iter().map(|(a, on)| (skein_core::skills::canonical_runtime(a), *on)).collect();
+    if let Some(unknown) = agents.keys().find(|a| !worker.found.contains(a)) {
+        return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", format!("the computer has no `{unknown}`, or does not allow it")));
+    }
+    for on in [true, false] {
+        if agents.values().any(|v| *v == on) && !may_switch_agents(&state, &headers, &ctx, &runner_id, on) {
+            return Err(api_err(
+                StatusCode::FORBIDDEN,
+                "ERR:NOT_YOUR_COMPUTER",
+                "Only the person whose computer it is can turn an agent on there, signed in to the Hub in a browser.",
+            ));
+        }
+    }
+    state.db.switch_agents(&runner_id, &req.project, &agents).map_err(err_500)?;
+    state.emit_event("agents_updated", &req.project, json!({ "runner_id": runner_id }));
+    state.emit_event("computer_updated", "global", json!({ "runner_id": runner_id }));
+    state.audit(&ctx, "hub", "http", "https", "agents.switch", &req.project, &body, 0).await;
+    let on = state.db.agents_turned_on(&runner_id).map_err(err_500)?.remove(&req.project).unwrap_or_default();
+    Ok(Json(json!({ "runner_id": runner_id, "project": req.project, "on": on })))
 }
 
 async fn delete_computer(

@@ -15,6 +15,10 @@ pub const HISTORY_PAGE: usize = 30;
 /// Stands behind the description of `board_sync` in both servers.
 pub const HISTORY_HELP: &str = "With history=true: the whole chat in full text, also what was written to others, 30 messages a call from `after`. Go on with after=cursor while `more` is true.";
 
+/// Said wherever agents are found on a computer: none of them is started until its owner says so in the Hub.
+pub const SWITCH_HELP: &str =
+    "A message starts none of these agents yet. Turn on the ones Skein may start: open the Hub in your browser, Settings, Computers.";
+
 /// Goes out with the answer of `board_post` and `task_claim_or_update` to an agent that has saved nothing.
 pub const REMINDER: &str = "Nothing of this conversation is in the project's memory yet. Call mem_save now with what was decided, done and left open.";
 

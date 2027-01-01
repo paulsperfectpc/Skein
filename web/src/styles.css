@@ -2339,3 +2339,36 @@ label.icon-btn:focus-within {
     gap: 8px 16px;
   }
 }
+
+/* Which agents a message may start */
+.agent-switches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 4px 0 0;
+  padding: 0;
+  border: 0;
+  font-size: 0.9em;
+}
+
+.agent-switches legend {
+  padding: 0;
+  color: var(--text-dim);
+}
+
+.choose-agents {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  margin: 12px 16px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.choose-agents legend small {
+  display: block;
+  margin: 4px 0 8px;
+  max-width: 70ch;
+}

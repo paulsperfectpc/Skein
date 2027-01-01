@@ -221,6 +221,7 @@ async fn phase1b_two_agents_heartbeat_everyone_send_resume_single_reply_and_dura
 
     let mut claude_wakeable = false;
     for _ in 0..40 {
+        skein_core::test_dir::turn_on_agents(&hub.state.db, project); // as its owner would in the Hub
         let roster: Value = http
             .get(format!("{base}/api/v1/projects/{project}/agents"))
             .header("X-Skein-Key", &admin_key)

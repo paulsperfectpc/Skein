@@ -469,6 +469,24 @@ fn is_worker_for(r: &WakeRunner, runtime: &str, computer: &str) -> bool {
         && r.agents.iter().any(|a| a == "*" || canonical_runtime(a) == runtime)
 }
 
+/// The worker that has this agent and could start it, but whose owner has not turned it on in this project. None also
+/// when another worker for it is turned on.
+pub(crate) fn turned_off_on<'a>(runners: &'a [WakeRunner], runtime: &str, computer: &str) -> Option<&'a WakeRunner> {
+    let runtime = canonical_runtime(runtime);
+    let there = |r: &&WakeRunner| r.can_wake() && (computer.is_empty() || runner_computer_slug(r) == computer);
+    let has = |list: &[String]| list.contains(&runtime);
+    runners.iter().filter(there).find(|r| has(&r.found)).filter(|_| !runners.iter().filter(there).any(|r| has(&r.agents)))
+}
+
+/// What the chat says when a message cannot start an agent because of the switch.
+fn says_turned_off(runner: &WakeRunner, runtime: &str) -> String {
+    format!(
+        "{} on `{}` is turned off, so messages do not start it. The owner of that computer can turn it on under Settings, Computers.",
+        default_display_name(&canonical_runtime(runtime)),
+        runner.computer()
+    )
+}
+
 /// The worker that can start this agent now. A member's computer gets only its own person's words when no computer is
 /// named, as in the queue.
 pub(crate) fn worker_for<'a>(
@@ -596,6 +614,9 @@ pub(crate) fn build_project_roster_for_owner(
             presence_status: "offline".to_string(),
             runner_online: false,
             connect_again: false,
+                turned_off: false,
+                undecided: false,
+                mine: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
         });
 
@@ -672,17 +693,12 @@ pub(crate) fn build_project_roster_for_owner(
         );
     }
 
-    // 2. Online runners -> state = "wakeable" (if not already awake), or known but not to be started
+    // 2. Online runners -> state = "wakeable" for what is turned on (if not already awake), the rest is known but not started
     for r in runners.iter().chain(others.iter().filter(|r| r.is_online)) {
         let comp = runner_computer_slug(r);
-        let r_agents: Vec<String> = if r.agents.iter().any(|a| a == "*") {
-            vec!["claude".to_string(), "gemini".to_string(), "codex".to_string()]
-        } else {
-            r.agents.iter().map(|a| canonical_runtime(a)).collect()
-        };
-        for rt in r_agents {
-            let aid = build_agent_id(&rt, &comp);
-            upsert_entry(aid, rt, comp.clone(), None, None, None, false, Some(r).filter(|r| r.can_wake()));
+        for rt in &r.found {
+            let starts = r.can_wake() && r.agents.contains(rt);
+            upsert_entry(build_agent_id(rt, &comp), rt.clone(), comp.clone(), None, None, None, false, starts.then_some(r));
         }
     }
 
@@ -790,6 +806,11 @@ pub(crate) fn build_project_roster_for_owner(
             }
             a.connect_again =
                 !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
+            if let Some(r) = turned_off_on(&runners, &a.runtime, &a.computer).filter(|_| !a.runner_online && !a.computer.is_empty()) {
+                a.turned_off = true;
+                a.undecided = r.undecided.contains(&a.runtime);
+                a.runner_id = Some(r.runner_id.clone());
+            }
             a
         })
         .collect();
@@ -817,9 +838,13 @@ async fn list_project_agents(
     guest: Option<Extension<Guest>>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/agents");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
     let owner_key = owner_key_from_guest(guest.as_ref());
-    let mut answer = json!({ "agents": build_project_roster_for_owner(&state, &project, &owner_key) });
+    let mut roster = build_project_roster_for_owner(&state, &project, &owner_key);
+    for a in &mut roster {
+        a.mine = a.runner_id.as_deref().is_some_and(|id| crate::auth_routes::may_switch_agents(&state, &headers, &ctx, id, true));
+    }
+    let mut answer = json!({ "agents": roster });
     if guest.is_some() {
         guest::hide_sessions(&mut answer);
     }
@@ -1468,7 +1493,15 @@ pub(crate) fn accept_heartbeat(
     let mut wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
     wakes.retain(|w| !state.db.is_project_deleted(&w.project).unwrap_or(false));
     wakes.retain(|w| {
-        let why = if !guest::may_still_wake(state, w) {
+        let why = if !state.db.is_agent_on(&runner.runner_id, &w.project, &w.target_agent).unwrap_or(false) {
+            let all = state.db.list_wake_runners(Some(&w.project)).unwrap_or_default();
+            let computer = parse_agent_id(&w.target_agent_id).map(|(_, c)| c).unwrap_or_default();
+            match turned_off_on(&all, &w.target_agent, &computer) {
+                _ if w.runner_id == runner.runner_id => says_turned_off(&runner, &w.target_agent),
+                Some(off) => says_turned_off(off, &w.target_agent),
+                None => return false, // For any computer: one where it is turned on takes it.
+            }
+        } else if !guest::may_still_wake(state, w) {
             format!("{} may no longer start agents here", w.requested_by)
         } else if too_old_for(state, &runner, &w.owner_key) {
             update_first(&runner)
@@ -1867,8 +1900,11 @@ async fn list_project_runners(
     headers: HeaderMap,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/runners");
-    let _ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let runners = state.db.list_wake_runners(Some(&project)).map_err(err_500)?;
+    let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
+    let mut runners = state.db.list_wake_runners(Some(&project)).map_err(err_500)?;
+    for r in &mut runners {
+        r.mine = crate::auth_routes::may_switch_agents(&state, &headers, &ctx, &r.runner_id, true);
+    }
     Ok(Json(json!({ "runners": runners })))
 }
 
@@ -2030,6 +2066,24 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
         &handoff_context,
     )?;
 
+    if runner_opt.is_none() {
+        // The one place that says no for every way to start an agent: nothing waits for an agent that is turned off.
+        let runners = state.db.list_wake_runners(Some(project))?;
+        let computer = parse_agent_id(target_agent_id).map(|(_, c)| c).unwrap_or_default();
+        let there = || runners.iter().filter(|r| r.can_wake());
+        let why = if matches!(canon_rt.as_str(), "all" | "everyone" | "*") {
+            // Asked of everyone, with a computer there and nothing turned on.
+            (there().next().is_some() && there().all(|r| r.agents.is_empty())).then(|| {
+                "No agent is turned on for messages in this project. The owner of a computer can turn its agents on under Settings, Computers.".to_string()
+            })
+        } else {
+            turned_off_on(&runners, &canon_rt, &computer).map(|off| says_turned_off(off, &canon_rt))
+        };
+        if let Some(why) = why {
+            end_unstarted(state, &wake, why);
+            return Ok(state.db.get_wake_request(project, &wake.id)?.unwrap_or(wake));
+        }
+    }
     let too_old = runner_opt.filter(|r| too_old_for(state, r, owner));
     if let Some(old) = too_old.filter(|r| r.version != "?") {
         end_unstarted(state, &wake, update_first(old));
@@ -2219,6 +2273,9 @@ async fn post_send(
                         presence_status: "offline".to_string(),
                         runner_online: false,
                         connect_again: false,
+                turned_off: false,
+                undecided: false,
+                mine: false,
                         added_at: String::new(),
                     });
                 }

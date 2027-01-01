@@ -147,7 +147,10 @@ export interface Computer {
   online: boolean;
   last_seen_at: string;
   agents: string[];
-  projects: { slug: string; can_edit: boolean }[];
+  /** `on`: the agents that messages may start in that project. */
+  projects: { slug: string; can_edit: boolean; on?: string[] }[];
+  /** The computer of the person who is signed in. Only they can turn an agent on. */
+  mine?: boolean;
   /** Not a computer but the key of one agent, for this project. */
   agent_in?: string;
   /** From before version 3: its agents are not started until it is connected again. */
@@ -761,6 +764,14 @@ export interface ProjectAgent {
   state: 'awake' | 'wakeable' | 'offline';
   /** Its computer is from before version 3: nothing starts there until it is connected again. */
   connect_again?: boolean;
+  /** Its computer has the program, but the owner of that computer has not turned it on for messages. */
+  turned_off?: boolean;
+  /** Nobody turned it on or off yet. */
+  undecided?: boolean;
+  /** It runs on a computer of the person who is signed in. */
+  mine?: boolean;
+  /** The worker of its computer. */
+  runner_id?: string;
   last_seen_at?: string;
   conversation?: Conversation | null;
   runtime: AgentRuntime;
@@ -934,7 +945,11 @@ export interface WakeRunner {
   os: 'windows' | 'macos' | 'linux' | string;
   device_fp: string;
   projects: string[];
+  /** In the list of one project: the agents that messages may start there. */
   agents: string[];
+  /** Everything the computer has and allows, turned on or not. */
+  found?: string[];
+  mine?: boolean;
   transport: 'nats' | 'wss' | 'http' | string;
   status: 'online' | 'busy' | 'offline' | string;
   is_online?: boolean;

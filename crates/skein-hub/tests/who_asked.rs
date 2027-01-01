@@ -100,6 +100,7 @@ impl World {
         let beat = json!({"runner_id": runner, "name": name, "os": "macos", "device_fp": fp,
             "projects": ["garden"], "agents": ["claude"], "transport": "http", "status": "online"});
         assert!(key.call("POST", "/api/v1/runners/heartbeat", beat).await.0.is_success());
+        skein_core::test_dir::turn_on_agents(&self.hub.state.db, "garden"); // as its owner would in the Hub
         (key, runner)
     }
 
@@ -219,6 +220,8 @@ async fn a_computer_with_a_taken_name_is_known_by_its_person_too() {
 async fn a_message_waits_for_the_computer_it_names() {
     let w = world("who_asked_waiting", 1).await;
     let (laptop, laptop_runner) = w.computer(&w.robin, "Laptop", "bbbbbbbbbb22").await;
+    // Robin lets messages start Codex there. The owner's words still do not go to Robin's computer.
+    w.hub.state.db.switch_agents(&laptop_runner, "garden", &[("codex".to_string(), true)].into()).unwrap();
     let ask = |agent: &str| json!({"target_agent": agent, "prompt": "Go on", "sprint": "s1", "requested_by": "Alex"});
     let named = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("claude@studio")).await.1["wake"].clone();
     let any = w.owner.call("POST", "/api/v1/projects/garden/wake", ask("codex")).await.1["wake"].clone();
@@ -231,6 +234,9 @@ async fn a_message_waits_for_the_computer_it_names() {
         let take = json!({"runner_id": laptop_runner, "status": "running", "result_note": ""});
         assert_eq!(laptop.call("POST", &path, take).await.0, StatusCode::FORBIDDEN);
     }
+    // On Studio both are turned on, or its first check-in would end what waits for it.
+    let both = ["claude", "codex"].map(|a| (a.to_string(), true)).into();
+    w.hub.state.db.switch_agents("runner-aaaaaaaaaa", "garden", &both).unwrap();
     let (studio, runner) = w.computer(&w.owner, "Studio", "aaaaaaaaaa11").await;
     let given = studio.call("POST", "/api/v1/runners/heartbeat", beat(&runner, "Studio", "aaaaaaaaaa11")).await.1;
     let ids: Vec<_> = given["pending_wakes"].as_array().unwrap().iter().map(|f| f["wake"]["id"].clone()).collect();

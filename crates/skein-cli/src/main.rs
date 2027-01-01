@@ -2010,6 +2010,7 @@ async fn run_computer_login(
         .map(|(slug, p)| skein_core::types::ComputerProjectInfo {
             slug: slug.clone(),
             can_edit: p.can_edit,
+            on: Vec::new(),
         })
         .collect();
 

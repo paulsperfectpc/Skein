@@ -33,6 +33,7 @@ import {
 } from '../utils';
 import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
+import { AgentSwitches } from './AgentSwitches';
 import { ComputersPanel } from './ComputersPanel';
 import { EncryptionPanel } from './EncryptionPanel';
 import { ComputerModel, OWN_SERVER, OwnServerModel } from './MemorySetup';
@@ -157,6 +158,7 @@ const TIERS: Array<{ id: WireTier; label: string }> = [
 ];
 
 const REACH = { awake: 'Awake', wakes: 'Asleep, wakes when you send', waits: 'Offline' };
+const TURNED_OFF = 'Turned off: messages do not start it. Its owner changes that under Settings, Computers';
 const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
 
 function Field({ label, hidden, children }: { label: ComponentChildren; hidden?: boolean; children: ComponentChildren }) {
@@ -248,7 +250,8 @@ export function SettingsPage({
   const [savingAgents, setSavingAgents] = useState(false);
 
   // Computers
-  const [computers, setComputers] = useState<WakeRunner[] | null>(null);
+  /** `per`: the same computer as each of its projects sees it, with what is turned on there. */
+  const [computers, setComputers] = useState<(WakeRunner & { per: [string, WakeRunner][] })[] | null>(null);
   const [system, setSystem] = useState<'macos' | 'windows' | 'linux' | 'mesh'>(
     /win/i.test(navigator.platform) ? 'windows' : /linux/i.test(navigator.platform) ? 'linux' : 'macos'
   );
@@ -257,9 +260,13 @@ export function SettingsPage({
   // shortcut: one request per project, until the Hub can list all computers at once.
   async function loadComputers() {
     const lists = await Promise.all(
-      projects.map((p) => api.listRunners(p.slug).then((r) => r.runners || [], () => []))
+      projects.map((p) =>
+        api.listRunners(p.slug).then((r) => (r.runners || []).map((x): [string, WakeRunner] => [p.slug, x]), () => [])
+      )
     );
-    setComputers([...new Map(lists.flat().map((r) => [r.runner_id, r])).values()]);
+    const all = lists.flat();
+    const each = [...new Map(all.map(([, r]) => [r.runner_id, r])).values()];
+    setComputers(each.map((r) => ({ ...r, per: all.filter(([, x]) => x.runner_id === r.runner_id) })));
   }
   const [idleHours, setIdleHours] = useState<number | null>(null);
   const showComputers = section === 'computers' && isHost();
@@ -974,7 +981,8 @@ skein doctor --project ${project}`;
                 <h2 class="card-title">Agents</h2>
                 <p class="card-subtitle">
                   Everyone who works here or ever did. Tasks, files, memory and skills stay when you
-                  switch.
+                  switch. This list only decides who is shown in the chat. Whether a message may start an agent is
+                  set for each computer under Settings, Computers.
                 </p>
               </div>
               <button type="button" class="btn" onClick={onOpenConnect}>
@@ -991,7 +999,7 @@ skein doctor --project ${project}`;
                     {a.here.map((h) => (
                       <small key={h.id}>
                         {h.computer && `${h.computer}: `}
-                        {REACH[h.reach]}
+                        {h.off ? TURNED_OFF : REACH[h.reach]}
                         {h.lastSeen > 0 && `. Last worked here ${formatTimeAgo(h.lastSeen)}`}
                       </small>
                     ))}
@@ -1006,7 +1014,7 @@ skein doctor --project ${project}`;
                       )
                     }
                   >
-                    <span class="visually-hidden">{a.name} </span>Works here
+                    <span class="visually-hidden">{a.name} </span>Show in the chat
                   </Check>
                 </li>
               ))}
@@ -1178,7 +1186,8 @@ skein doctor --project ${project}`;
                 <div>
                   <h2 class="card-title">Computers</h2>
                   <p class="card-subtitle">
-                    Agents can only be woken on these computers, in the folders you allowed there.
+                    Skein starts agents only on these computers, in the folders you allowed there, and only the
+                    agents you turned on here. A new computer starts with every agent off.
                   </p>
                 </div>
                 <button type="button" class="btn" onClick={() => void loadComputers()}>
@@ -1195,10 +1204,20 @@ skein doctor --project ${project}`;
                   <li key={r.runner_id} class="row">
                     <div class="row-main">
                       <span>{r.name}</span>
-                      <small>
-                        {SYSTEMS[r.os] || r.os}, can wake {(r.agents || []).map((a) => agentName(a)).join(', ') || 'nobody'} in{' '}
-                        {(r.projects || []).join(', ') || 'every project'}
-                      </small>
+                      <small>{SYSTEMS[r.os] || r.os}</small>
+                      {r.per.map(([slug, here]) => (
+                        <AgentSwitches
+                          key={slug}
+                          runnerId={r.runner_id}
+                          project={slug}
+                          found={here.found || []}
+                          on={here.agents || []}
+                          mine={!!here.mine}
+                          canTurnOff
+                          onChanged={() => void loadComputers()}
+                          onError={(err) => onNotify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error')}
+                        />
+                      ))}
                     </div>
                     <small class="quiet">
                       {isOnline(r)

@@ -325,6 +325,7 @@ for raw in sys.stdin:
     // Wait for runner to register online
     let mut runner_online = false;
     for _ in 0..200 {
+        skein_core::test_dir::turn_on_agents(&hub.state.db, project); // as its owner would in the Hub
         let r: Value = http
             .get(format!("{base}/api/v1/projects/{project}/agents"))
             .header("X-Skein-Key", &admin_key)

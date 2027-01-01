@@ -515,6 +515,7 @@ async fn admit_member(
             ("GET", "/ws" | "/api/v1/info" | "/api/v1/projects" | "/api/v1/export" | "/api/v1/computers")
                 | ("POST", "/api/v1/computers/code" | "/api/v1/invites/accept")
                 | ("DELETE", "/api/v1/computers/{id}")
+                | ("PUT", "/api/v1/runners/{runner_id}/agents")
         ) || route == "/api/v1/me"
             || route.starts_with("/api/v1/me/")
             || route.starts_with("/api/v1/auth/")

@@ -140,6 +140,7 @@ async fn phase3_runner_ws_proxy_test_smtp_overlaps_and_streamer_viewer_e2e() {
     let welcome: Value = serde_json::from_str(&welcome_raw).unwrap();
     assert_eq!(welcome["type"], "welcome");
     assert_eq!(welcome["runner"]["transport"], "wss");
+    skein_core::test_dir::turn_on_agents(&hub.state.db, "coop"); // as its owner would in the Hub
 
     // Send a chat message -> Hub must instantaneously push SignedWakeFrame over WebSocket (<1s, zero NATS)!
     let send_resp = http
