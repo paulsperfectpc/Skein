@@ -1692,7 +1692,7 @@ async fn async_main() -> Result<()> {
                 } => {
                     let proj = client.resolve_project(project.as_deref());
                     let res = client
-                        .upload_scratch(&proj, &file, task.as_deref(), pin, ttl)
+                        .upload_scratch(&proj, &file, task.as_deref(), pin, ttl, None)
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }

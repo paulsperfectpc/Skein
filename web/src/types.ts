@@ -331,6 +331,10 @@ export interface ScratchObject {
   sha256?: string;
   task_id?: string | null;
   uploader?: string;
+  /** Who sent it and from where, as the Hub knew it from the key. Missing on files from before 3.3 and on those a person added in the browser. */
+  from?: Origin;
+  /** The model of the agent that sent it, when its program said so. */
+  model?: string;
   ttl_secs?: number;
   pinned: boolean;
   created_at: string;

@@ -24,7 +24,11 @@ use futures::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use skein_core::{config::file_too_large, crypto::ENC_BLOB_HEAD, types::ScratchObject};
+use skein_core::{
+    config::file_too_large,
+    crypto::ENC_BLOB_HEAD,
+    types::{IdentityContext, Origin, ScratchObject},
+};
 use tokio::{
     sync::{mpsc, Semaphore, SemaphorePermit},
     time::{timeout, timeout_at, Instant},
@@ -137,11 +141,40 @@ impl Packer {
     }
 }
 
+/// Notes who sent a file and from where. The computer and the person come from the key the call came with, never
+/// from what the call says. What it says only names the agent, and its helper. A person in the browser is not noted:
+/// the file has their name already.
+pub(crate) fn note_sender(state: &HubState, ctx: &IdentityContext, file: &ScratchObject, agent: &str, agent_id: Option<&str>, helper: &str) {
+    if ctx.device_fp.starts_with("web:") {
+        return;
+    }
+    let (computer, person) = state.db.computer_and_person(&ctx.device_fp).ok().flatten().unwrap_or_default();
+    let app = skein_core::skills::build_agent_id(&skein_core::skills::canonical_runtime(agent), crate::mcp_http::OVER_HTTP);
+    let model = [agent_id, Some(app.as_str())].into_iter().flatten().find_map(|id| crate::mcp_http::doing(&file.project, id)).map(|d| d.model).unwrap_or_default();
+    let mut from = Origin {
+        agent: agent.to_string(),
+        // Without a computer it is an app that is connected with a link.
+        how: if computer.is_empty() { "saved" } else { "" }.to_string(),
+        computer,
+        person,
+        helper: skein_core::models::tidy_name(helper),
+    };
+    // Who came with a link has no account. The Hub wrote the name of the link behind the name of the agent.
+    if let Some((agent, link)) = from.agent.strip_suffix(')').and_then(|a| a.rsplit_once(" (guest:")) {
+        (from.agent, from.person) = (agent.to_string(), link.to_string());
+    }
+    let _ = state.db.set_file_origin(&file.handle, &file.project, &from, &model);
+}
+
 #[derive(Clone, Default, Deserialize)]
 pub(crate) struct UploadQuery {
     pub filename: Option<String>,
     pub task_id: Option<String>,
     pub uploader: Option<String>,
+    /// The agent that sends it, as it is known in the list of agents. Only to look up its model.
+    pub agent_id: Option<String>,
+    /// The kind of helper inside the agent that sends it.
+    pub helper: Option<String>,
     pub ttl_secs: Option<u64>,
     pub pin: Option<bool>,
 }
@@ -238,6 +271,7 @@ pub(crate) async fn upload(
             _ => err_500(e),
         })?
     };
+    note_sender(&state, &ctx, &obj, &uploader, q.agent_id.as_deref(), q.helper.as_deref().unwrap_or_default());
     state.announce(&obj).await;
     state.audit_hash(&ctx, &uploader, "http", "nats", "scratch.put", &project, &hash, bytes, 0).await;
     Ok((StatusCode::CREATED, Json(json!({ "object": obj, "handle": obj.handle }))))

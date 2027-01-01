@@ -505,6 +505,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "action": {"type": "string", "enum": ["put", "get", "list"]},
                     "project": {"type": "string"},
                     "filename": {"type": "string"},
@@ -1000,6 +1001,7 @@ async fn dispatch_hub_tool(
                         }
                         let name = filename.unwrap_or("snippet.txt");
                         let obj = state.store_scratch_blob(&project, name, &content, task_id, default_agent, None, pin).await?;
+                        files::note_sender(state, ctx, &obj, default_agent, None, args.get("helper").and_then(|h| h.as_str()).unwrap_or_default());
                         json!({"object": obj, "handle": obj.handle})
                     } else {
                         let filename = filename.ok_or_else(|| anyhow::anyhow!("give the `filename` with its ending, for example plan.pdf"))?;
@@ -1007,6 +1009,7 @@ async fn dispatch_hub_tool(
                             filename: Some(filename.to_string()),
                             task_id,
                             uploader: Some(default_agent.to_string()),
+                            helper: args.get("helper").and_then(|h| h.as_str()).map(str::to_string),
                             pin: Some(pin),
                             ..Default::default()
                         };

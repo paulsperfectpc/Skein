@@ -168,6 +168,15 @@ impl SkeinDb {
                 PRIMARY KEY (runner_id, runtime)
             );
 
+            -- Who sent a file and from where, as the Hub knew it from the key the call came with. A file a person put there
+            -- in the browser, and every file from before 3.3, has no row.
+            CREATE TABLE IF NOT EXISTS file_origins (
+                handle    TEXT PRIMARY KEY,
+                project   TEXT NOT NULL,
+                from_json TEXT NOT NULL,
+                model     TEXT NOT NULL DEFAULT ''
+            );
+
             -- What a person decided about other people who want their agents to work, for each project. No row: ask.
             CREATE TABLE IF NOT EXISTS lending (
                 project TEXT NOT NULL,
@@ -1560,6 +1569,31 @@ impl SkeinDb {
             )?;
         }
         Ok(())
+    }
+
+    /// Notes who sent a file and from where, and with which model where that is known.
+    pub fn set_file_origin(&self, handle: &str, project: &str, from: &Origin, model: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO file_origins (handle, project, from_json, model) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(handle) DO UPDATE SET project = excluded.project, from_json = excluded.from_json, model = excluded.model",
+            params![handle, project, serde_json::to_string(from)?, model],
+        )?;
+        Ok(())
+    }
+
+    /// For the files of a project: who sent each, and the model. Files nobody knows this about are not in it.
+    pub fn file_origins(&self, project: &str) -> Result<HashMap<String, (Origin, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT handle, from_json, model FROM file_origins WHERE project = ?1")?;
+        let rows = stmt.query_map(params![project], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+        let mut all = HashMap::new();
+        for row in rows {
+            let (handle, from, model) = row?;
+            if let Ok(from) = serde_json::from_str(&from) {
+                all.insert(handle, (from, model));
+            }
+        }
+        Ok(all)
     }
 
     /// Notes the model and the effort an agent is started with on one computer. Only words from Skein's own list.

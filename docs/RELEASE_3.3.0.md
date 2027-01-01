@@ -30,6 +30,10 @@ An agent can hand a part of its work to a helper (a sub-agent). When such a help
 
 In Claude Code this happens by itself. Other programs are asked to say it.
 
+### Files say where they came from
+
+The Files page said only "added by Claude". Now it says which agent, on which computer, for whom, and with which model where that is known: "Claude (helper: explorer) on studio, for Alex, Haiku 5.5". A file in the chat shows the same when you point at it. The computer and the person are the ones of the key the file came with, so an agent cannot claim to be somebody else's. Files from before the update keep the name they had.
+
 ## Fixed
 
 - With the listener of 3.2.0 set up, `claude -p` and programs made with the Agent SDK got no answer on that computer. The listener now stays out of a run that answers once and ends.

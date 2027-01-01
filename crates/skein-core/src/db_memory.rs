@@ -87,6 +87,25 @@ impl SkeinDb {
         Ok(all)
     }
 
+    /// The computer a key belongs to and the person who owns it, by the fingerprint the key carries. None for a key
+    /// that is no computer's, such as a link.
+    pub fn computer_and_person(&self, device_fp: &str) -> Result<Option<(String, String)>> {
+        const OWNER: &str = "(SELECT name FROM users WHERE role = 'owner' ORDER BY disabled_at IS NOT NULL, created_at LIMIT 1)";
+        let conn = self.conn.lock().unwrap();
+        Ok(conn
+            .query_row(
+                &format!(
+                    "SELECT d.device_name, COALESCE(CASE d.owner_user_id WHEN '' THEN {OWNER}
+                            ELSE (SELECT name FROM users WHERE id = d.owner_user_id) END, '')
+                     FROM devices d WHERE d.device_fp = ?1 AND d.device_fp != '' AND d.status = 'approved'
+                     ORDER BY d.created_at DESC LIMIT 1"
+                ),
+                params![device_fp],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     /// For whom an agent worked in this session, when that is not the person whose computer it is.
     pub fn set_asked_by(&self, session_id: &str, who: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();

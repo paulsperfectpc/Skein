@@ -2328,6 +2328,20 @@ async fn list_scratch(
         state.db.scratch_usage().map_err(err_500)?.0
     };
     let max_bytes = *state.scratch_max_bytes.read().unwrap();
+    // Who sent each file and from where, for the ones the Hub knows it about.
+    let origins = state.db.file_origins(&project).unwrap_or_default();
+    let objects: Vec<Value> = (objects.iter())
+        .map(|o| {
+            let mut file = json!(o);
+            if let Some((from, model)) = origins.get(&o.handle) {
+                file["from"] = json!(from);
+                if !model.is_empty() {
+                    file["model"] = json!(model);
+                }
+            }
+            file
+        })
+        .collect();
     Ok(Json(json!({
         "objects": objects,
         "used_bytes": used_bytes,
@@ -3073,7 +3087,7 @@ async fn delete_memory(
     let path = format!("/api/v1/projects/{project}/memory/delete");
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), false)?;
     let what: MemoryDelete = serde_json::from_slice(&body)
-        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", &e.to_string()))?;
+        .map_err(|e| api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", e.to_string()))?;
     let may = guest::may_delete_memory(&state, &headers, &ctx, &project)?;
     let own = match &may {
         guest::MayDelete::Everything => None,

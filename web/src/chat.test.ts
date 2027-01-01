@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentName, isMine, madeWith, mergeSteps, modelName, sendHint, splitMessages, stepText, toAgents, wakeLines, whoWrote } from './chat.ts';
+import { addedBy, agentName, isMine, madeWith, mergeSteps, modelName, sendHint, splitMessages, stepText, toAgents, wakeLines, whoWrote } from './chat.ts';
 import type { Message, ProjectAgent, UserSummary, WakeRequest } from './types';
 
 let id = 0;
@@ -26,6 +26,11 @@ test('the memory says who wrote something, and leaves out what nobody knows', ()
   assert.equal(whoWrote({ ...from, computer: '', person: '' }), 'Claude');
   assert.equal(whoWrote(undefined, 'codex'), 'Codex');
   assert.equal(whoWrote({ ...from, helper: 'explorer' }), 'Claude (helper: explorer) on dt, for Paul');
+  // A file says the same, with the model where it is known, and an old one says what it always said.
+  assert.equal(addedBy({ uploader: 'claude', from: { ...from, helper: 'explorer' }, model: 'claude-haiku-5-5' }), 'Claude (helper: explorer) on dt, for Paul, Haiku 5.5');
+  assert.equal(addedBy({ uploader: 'claude', from: { ...from, computer: '', how: 'saved' } }), 'Claude in an app, for Paul');
+  assert.equal(addedBy({ uploader: 'webui' }), 'you');
+  assert.equal(addedBy({ uploader: 'codex' }), 'Codex');
   const [byHelper] = splitMessages([msg({ sender: 'claude', made: { helper: 'explorer' } })], isMe).chat;
   assert.equal(byHelper.sender, 'Claude (helper: explorer)');
 });

@@ -91,6 +91,13 @@ export function whoWrote(from?: Origin, fallback = ''): string {
   return `${withHelper(agentName(from.agent), from.helper)}${where}${from.person && `, for ${from.person}`}`;
 }
 
+/** Who put a file there: "Claude (helper: explorer) on dt, for Paul, Haiku 5.5". A file from before says what is known. */
+export function addedBy(file: { uploader?: string; from?: Origin; model?: string }): string {
+  if (file.from) return [whoWrote(file.from), modelName(file.model)].filter(Boolean).join(', ');
+  if (/^(webui|user|human)$/i.test(file.uploader || '')) return 'you';
+  return agentName(file.uploader?.replace(/^local$/, '') || 'an agent');
+}
+
 /** "Claude (helper: explorer)": a helper inside the agent wrote it. The same words wherever it shows. */
 export const withHelper = (name: string, helper?: string) => (helper ? `${name} (helper: ${helper})` : name);
 

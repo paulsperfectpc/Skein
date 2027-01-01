@@ -1,6 +1,6 @@
 import { useState } from 'preact/hooks';
 import { api } from '../api';
-import { agentName } from '../chat';
+import { addedBy } from '../chat';
 import { isHost } from '../guest';
 import type { ScratchObject } from '../types';
 import { copyText, displayHandle, fileLimit, formatBytes, formatTimeAgo } from '../utils';
@@ -111,7 +111,7 @@ export function FilesPage({
               </button>
               <small>
                 {formatBytes(o.raw_bytes ?? o.size_bytes)}, added by{' '}
-                {/^(webui|user|human)$/i.test(o.uploader || '') ? 'you' : agentName(o.uploader?.replace(/^local$/, '') || 'an agent')}{' '}
+                {addedBy(o)}{' '}
                 {formatTimeAgo(o.created_at)}
               </small>
             </div>

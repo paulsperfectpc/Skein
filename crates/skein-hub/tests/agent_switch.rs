@@ -272,3 +272,32 @@ async fn only_the_owner_of_a_computer_chooses_what_an_agent_starts_with_and_only
     assert_eq!(choose(&w.alex, &alex_pc, json!({"claude": {}})).await.0, StatusCode::OK);
     assert_eq!(w.hub.state.db.agent_models(&alex_pc).unwrap()["claude"], (String::new(), String::new()));
 }
+
+/// Sends a small file as this caller, saying about itself what `says` holds. Gives the file as the list shows it.
+async fn file_from(w: &World, who: &Caller, name: &str, says: &str) -> Value {
+    let url = format!("{}/api/v1/projects/garden/scratch?filename={name}&{says}", w.base);
+    let sent = (who.http.post(url).header(who.header.0, &who.header.1).header("Origin", &w.base)).body(format!("the file {name}")).send().await.unwrap();
+    assert!(sent.status().is_success(), "{name}: {} {}", sent.status(), sent.text().await.unwrap_or_default());
+    let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/scratch", Value::Null).await;
+    list["objects"].as_array().unwrap().iter().find(|o| o["filename"] == name).unwrap_or_else(|| panic!("{name} is not in {list}")).clone()
+}
+
+#[tokio::test]
+async fn a_file_says_which_computer_and_whose_agent_sent_it_by_the_key_and_not_by_what_the_call_says() {
+    let w = world("file_from").await;
+    let (alex_key, _) = w.computer(&w.alex, "Studio", "fp-studio").await;
+    let (robin_key, _) = w.computer(&w.robin, "Laptop", "fp-laptop").await;
+
+    // Claude on the owner's computer, and a helper inside it.
+    let own = file_from(&w, &alex_key, "plan.md", "uploader=Claude&agent_id=claude@studio&helper=explorer").await;
+    assert_eq!(own["from"], json!({"agent": "Claude", "computer": "Studio", "person": "Alex", "how": "", "helper": "explorer"}), "{own}");
+    // On Robin's computer an agent can call itself what it likes: the computer and the person are the key's.
+    let posing = file_from(&w, &robin_key, "notes.md", "uploader=Alex&agent_id=claude@studio").await;
+    assert_eq!((&posing["from"]["computer"], &posing["from"]["person"]), (&json!("Laptop"), &json!("Robin")), "{posing}");
+    // An app with only a link has no computer.
+    let app = file_from(&w, &w.link, "idea.md", "uploader=Claude").await;
+    assert_eq!(app["from"], json!({"agent": "Claude", "computer": "", "person": "Robin", "how": "saved"}), "the link's name stands for the person: {app}");
+    // A person in the browser: the file has their name, as before.
+    let by_hand = file_from(&w, &w.alex, "photo.md", "uploader=webui").await;
+    assert_eq!((by_hand.get("from"), &by_hand["uploader"]), (None, &json!("webui")), "{by_hand}");
+}

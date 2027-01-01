@@ -81,6 +81,7 @@ const TABLES: &[Table] = &[
     all("project_skills"),
     all("skill_revisions"),
     all("plans"),
+    all("file_origins"),
     all("plan_sections"),
     all("tasks"),
     Table { name: "messages", sealed: &["text"], instead: &[] },

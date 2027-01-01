@@ -1,7 +1,7 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type LiveTransportState } from '../api';
-import { type Agent, type ChatMessage, type Reach, sendHint, wakeLines } from '../chat';
+import { addedBy, type Agent, type ChatMessage, type Reach, sendHint, wakeLines } from '../chat';
 import { can, guest } from '../guest';
 import type { GitOverview, ScratchObject, Task, TaskStatus, WakeRequest, WorkStep, Approval, LendAnswer, LendAsk, Lent } from '../types';
 import { displayHandle, formatTimeAgo, renderMarkdownSafe } from '../utils';
@@ -636,12 +636,15 @@ export function Bubble({
           )}
           {m.files.length > 0 && (
             <div class="file-chips">
-              {m.files.map((h) => (
-                <button key={h} type="button" class="file-chip" onClick={() => onOpenFile(h)}>
-                  <Icon name="file" size={15} />
-                  {files.find((f) => displayHandle(f.handle) === h)?.filename || 'Shared file'}
-                </button>
-              ))}
+              {m.files.map((h) => {
+                const file = files.find((f) => displayHandle(f.handle) === h);
+                return (
+                  <button key={h} type="button" class="file-chip" title={file && `Added by ${addedBy(file)}`} onClick={() => onOpenFile(h)}>
+                    <Icon name="file" size={15} />
+                    {file?.filename || 'Shared file'}
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>

@@ -393,6 +393,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "action": {"type": "string", "enum": ["put", "get", "list"]},
                     "project": {"type": "string"},
                     "path": {"type": "string"},
@@ -655,7 +656,7 @@ async fn dispatch_tool(
                     let tid = args.get("task_id").and_then(|v| v.as_str());
                     let pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
                     client
-                        .upload_scratch(&project, Path::new(path), tid, pin, None)
+                        .upload_scratch(&project, Path::new(path), tid, pin, None, Some((&identity.display_name, &identity.agent_id, args.get("helper").and_then(|h| h.as_str()))))
                         .await?
                 }
                 "get" => {

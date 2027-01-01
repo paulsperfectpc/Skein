@@ -300,6 +300,9 @@ impl SkeinClient {
         task_id: Option<&str>,
         pin: bool,
         ttl_secs: Option<u64>,
+        // The agent that sends it: its name, its id in the list of agents, and the helper inside it that did. From a
+        // terminal there is none, and the name from this computer's settings stands for it.
+        sender: Option<(&str, &str, Option<&str>)>,
     ) -> Result<Value> {
         // The Hub refuses it too, but only the page and this client can say so before a long upload.
         let size = std::fs::metadata(file_path).with_context(|| format!("reading {}", file_path.display()))?.len();
@@ -315,9 +318,13 @@ impl SkeinClient {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("artifact.bin");
-        let mut query = vec![("filename", fname.to_string()), ("uploader", self.cfg.agent_name.clone()), ("pin", pin.to_string())];
+        let (uploader, agent_id, helper) = sender.map_or((self.cfg.agent_name.as_str(), None, None), |(name, id, helper)| (name, Some(id), helper));
+        let mut query = vec![("filename", fname.to_string()), ("uploader", uploader.to_string()), ("pin", pin.to_string())];
         query.extend(task_id.map(|t| ("task_id", t.to_string())));
         query.extend(ttl_secs.map(|t| ("ttl_secs", t.to_string())));
+        // So that the Hub can say which model sent it, and whether a helper did. An older Hub ignores both.
+        query.extend(agent_id.map(|id| ("agent_id", id.to_string())));
+        query.extend(helper.map(|h| ("helper", h.to_string())));
         let clean_path = format!("/api/v1/projects/{project}/scratch");
         let headers = self.auth_headers("POST", &clean_path, &data);
         let base = self.cfg.hub_url.trim_end_matches('/');
