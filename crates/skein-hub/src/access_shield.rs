@@ -250,6 +250,9 @@ pub(crate) fn check_agents_allowed(state: &HubState) -> Result<(), ApiErr> {
 
 /// The address the outermost trusted proxy saw. Proxies append on the right, so anything left of the
 /// first unknown address is what the caller wrote themselves.
+/// What a proxy adds to a call. One of them says that the call did not come straight from a program.
+pub(crate) const FORWARDING_HEADERS: [&str; 6] = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "forwarded", "cf-connecting-ip"];
+
 fn forwarded_for(headers: &HeaderMap, trusted: &[String]) -> Option<IpAddr> {
     let entries: Vec<&str> = headers
         .get_all("x-forwarded-for")
@@ -287,7 +290,7 @@ pub fn resolve_caller_info(headers: &HeaderMap, peer_ip: IpAddr, policy: &Access
     }
     .or_else(|| via_trusted_proxy.then(|| forwarded_for(headers, &policy.trusted_proxies)).flatten());
 
-    let forwarded = ["x-forwarded-for", "x-real-ip", "x-forwarded-proto", "x-forwarded-host", "forwarded", "cf-connecting-ip"]
+    let forwarded = FORWARDING_HEADERS
         .iter()
         .any(|h| headers.contains_key(*h));
     let proxied = forwarded || (via_trusted_proxy && !peer_ip.is_loopback());

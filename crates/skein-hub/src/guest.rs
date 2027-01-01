@@ -902,10 +902,12 @@ pub(crate) fn public_base(headers: &HeaderMap, state: &HubState) -> String {
 }
 
 /// A name or number under which this Hub is reached without a proxy in between: on the same computer, in the home
-/// network, over Tailscale.
-fn is_own_network(host: &str) -> bool {
+/// network, over Tailscale. A number or `localhost` can also be what a proxy calls the Hub (`proxy_pass
+/// http://127.0.0.1:8787`), so it only counts when nothing says that a proxy was in between (`proxied`). The names
+/// stay: Tailscale's own proxy adds such headers too.
+fn is_own_network(host: &str, proxied: bool) -> bool {
     let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
-    host == "localhost" || host.ends_with(".local") || host.ends_with(".ts.net") || host.parse::<std::net::IpAddr>().is_ok()
+    host.ends_with(".local") || host.ends_with(".ts.net") || (!proxied && (host == "localhost" || host.parse::<std::net::IpAddr>().is_ok()))
 }
 
 /// The address the person's own programs came in on. That is the one from the call, when it is a real address of this
@@ -915,9 +917,13 @@ pub(crate) fn own_base(headers: &HeaderMap, state: &HubState) -> String {
     let from_call = hub_base_from_headers(headers, state).trim_end_matches('/').to_string();
     let set = state.access_shield.policy.read().unwrap().public_url.trim().trim_end_matches('/').to_string();
     let host_of = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    // Two signs of a proxy, and either is enough: a header only a proxy adds, or a browser that says it is at the
+    // address from the settings.
+    let origin = headers.get(axum::http::header::ORIGIN).and_then(|o| o.to_str().ok()).unwrap_or_default().trim_end_matches('/');
+    let proxied = crate::access_shield::FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) || (!set.is_empty() && origin.eq_ignore_ascii_case(&set));
     match (host_of(&from_call), host_of(&set)) {
         (_, None) => from_call,
-        (Some(called), Some(public)) if called != public && is_own_network(&called) => from_call,
+        (Some(called), Some(public)) if called != public && is_own_network(&called, proxied) => from_call,
         _ => set,
     }
 }

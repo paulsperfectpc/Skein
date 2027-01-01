@@ -32,11 +32,13 @@ impl World {
     /// One call, as it arrives through `via`. `who`: a header that says who calls.
     async fn call(&self, via: Via, who: (&str, &str), method: &str, path: &str, body: Value) -> (StatusCode, String) {
         let scheme = if via.https { "https" } else { "http" };
-        let mut req = (self.http.request(method.parse().unwrap(), format!("{}{path}", self.at)))
-            .header("Host", via.host)
-            // What a browser adds by itself. It names the address the person typed.
-            .header("Origin", format!("{scheme}://{}", via.host))
-            .header(who.0, who.1);
+        // What a browser adds by itself. It names the address the person typed.
+        self.call_from(via, who, method, path, body, ("Origin", &format!("{scheme}://{}", via.host))).await
+    }
+
+    /// The same, with one header chosen by the test in place of the browser's `Origin`.
+    async fn call_from(&self, via: Via, who: (&str, &str), method: &str, path: &str, body: Value, more: (&str, &str)) -> (StatusCode, String) {
+        let mut req = (self.http.request(method.parse().unwrap(), format!("{}{path}", self.at))).header("Host", via.host).header(more.0, more.1).header(who.0, who.1);
         if via.https {
             req = req.header("X-Forwarded-Proto", "https");
         }
@@ -135,6 +137,20 @@ async fn every_prompt_and_link_carries_the_address_the_person_really_uses() {
     // A proxy that keeps the name but does not say that the person used HTTPS.
     let handed = w.handed_out(Via { host: "quiet-otter.example.com", https: false }).await;
     all_say(&handed, public, &["http://quiet-otter"], "behind a proxy that does not pass on https");
+
+    // A proxy that calls the Hub by a number (`proxy_pass http://127.0.0.1:8787`). Two signs say that a proxy was in
+    // between, and either is enough: a header only a proxy adds, or a browser that is at the public address.
+    let inner = Via { host: "127.0.0.1:8787", https: false };
+    let agent = ("X-Skein-Key", w.computer.as_str());
+    let owner = ("Cookie", w.owner.as_str());
+    let app = json!({"project": "garden", "key": true});
+    let (_, prompt) = w.call_from(inner, agent, "GET", "/connect?project=garden", Value::Null, ("X-Forwarded-For", "203.0.113.9")).await;
+    assert!(prompt.contains(public) && !prompt.contains("127.0.0.1"), "a proxy's header: {prompt}");
+    let (status, settings) = w.call_from(inner, owner, "POST", "/api/v1/computers/code", app, ("Origin", public)).await;
+    assert!(status.is_success() && settings.contains(public) && !settings.contains("127.0.0.1"), "a browser at the public address: {settings}");
+    // A program on the Hub's own computer, with neither sign, keeps the address it used.
+    let (_, local) = w.call_from(inner, agent, "GET", "/connect?project=garden", Value::Null, ("Accept", "text/plain")).await;
+    assert!(local.contains("http://127.0.0.1:8787") && !local.contains(public), "{local}");
 
     // The owner at home, while the Hub also has its address for the outside. Their own programs keep the address
     // they came in on, because they run where the owner sits. What is for other people carries the public one.
