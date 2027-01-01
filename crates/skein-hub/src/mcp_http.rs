@@ -33,6 +33,25 @@ use crate::server::{
 pub(crate) const OVER_HTTP: &str = "http-mcp";
 pub(crate) const UNNAMED_APP: &str = "http-mcp-agent";
 
+/// Until when each agent is known to wait for messages: a listener beside an open session, or an app inside `board_wait`.
+fn listeners() -> &'static Mutex<HashMap<(String, String), i64>> {
+    static WAITING: OnceLock<Mutex<HashMap<(String, String), i64>>> = OnceLock::new();
+    WAITING.get_or_init(Default::default)
+}
+
+/// Notes that this agent waits for messages for the next `secs` seconds.
+pub(crate) fn listening(project: &str, agent_id: &str, secs: u64) {
+    let until = chrono::Utc::now().timestamp() + secs as i64;
+    listeners().lock().unwrap().insert((project.to_string(), agent_id.to_lowercase()), until);
+}
+
+/// Whether a message to this agent is heard within seconds. A little longer than it said: between two calls it is
+/// still there.
+pub(crate) fn is_listening(project: &str, agent_id: &str) -> bool {
+    let until = listeners().lock().unwrap().get(&(project.to_string(), agent_id.to_lowercase())).copied();
+    until.is_some_and(|until| chrono::Utc::now().timestamp() <= until + 20)
+}
+
 /// How much of a file an agent gets as text.
 const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
 
@@ -156,7 +175,7 @@ pub(crate) async fn post_mcp(
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 // Claude Code connected by link has no hooks either, so nobody here is told that it records by itself.
-                "instructions": skein_core::mem_save::instructions(false)
+                "instructions": skein_core::mem_save::instructions(false, false)
             }
         }),
         "tools/list" => json!({
@@ -337,7 +356,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "board_wait",
-            "description": "Zero-poll blocking wait until a message for this agent arrives.",
+            "description": skein_core::mem_save::WAIT_HELP,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -723,37 +742,42 @@ async fn dispatch_hub_tool(
             answer
         }
         "board_wait" => {
+            use skein_core::mem_save::{MAX_WAIT_SECS, WAIT_AGAIN, WAIT_SECS};
             let agent = guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
-            let timeout_secs = args
-                .get("timeout_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(20)
-                .min(60);
-
-            let existing = state
-                .messages(&project, Some(&sprint), after, Some(&agent), 20)?;
-            if !existing.is_empty() {
-                json!({"messages": existing, "timed_out": false})
-            } else {
-                let mut rx = state.events_tx.subscribe();
-                let wait_fut = async {
+            let timeout_secs = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(WAIT_SECS).min(MAX_WAIT_SECS);
+            // In the list of agents an app is known as its kind, such as `claude@http-mcp`. People write to that.
+            let app = build_agent_id(&canonical_runtime(&agent), OVER_HTTP);
+            // What the agent wrote itself is no news for it, and wakes nobody.
+            let for_me = |state: &HubState| -> anyhow::Result<Vec<Message>> {
+                let mut found = state.messages(&project, Some(&sprint), after, Some(&agent), 20)?;
+                found.extend(state.messages(&project, Some(&sprint), after, Some(&app), 20)?);
+                found.retain(|m| !m.sender.eq_ignore_ascii_case(&agent));
+                found.sort_by_key(|m| m.id);
+                found.dedup_by_key(|m| m.id);
+                Ok(found)
+            };
+            // Before the first look, so that nothing arrives unseen in between.
+            let mut news = state.events_tx.subscribe();
+            listening(&project, &app, timeout_secs);
+            let until = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+            loop {
+                let found = for_me(state)?;
+                if !found.is_empty() {
+                    break json!({"messages": found, "timed_out": false});
+                }
+                let arrived = async {
                     loop {
-                        if let Ok(ev) = rx.recv().await {
-                            if ev.event_type == "message" && ev.project == project {
-                                let rec = ev.data["recipient"].as_str().unwrap_or("");
-                                if rec.eq_ignore_ascii_case(&agent) || rec.eq_ignore_ascii_case("all") {
-                                    return Some(ev.data);
-                                }
-                            }
-                        } else {
-                            return None;
+                        match news.recv().await {
+                            Ok(ev) if ev.event_type == "message" && ev.project == project => return true,
+                            Ok(_) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return true,
+                            Err(_) => return false,
                         }
                     }
                 };
-                match tokio::time::timeout(Duration::from_secs(timeout_secs), wait_fut).await {
-                    Ok(Some(m)) => json!({"messages": [m], "timed_out": false}),
-                    _ => json!({"messages": [], "timed_out": true}),
+                if !matches!(tokio::time::timeout_at(until, arrived).await, Ok(true)) {
+                    break json!({"messages": [], "timed_out": true, "next": WAIT_AGAIN});
                 }
             }
         }

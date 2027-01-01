@@ -1,3 +1,4 @@
+mod approve;
 mod browser_login;
 mod check;
 mod client;
@@ -7,6 +8,7 @@ mod hooks;
 mod hubs;
 mod hud;
 mod install;
+mod listen;
 mod mcp;
 mod memory_run;
 mod runner;
@@ -237,6 +239,12 @@ enum Commands {
         runtime: Option<String>,
         #[arg(long)]
         format: Option<String>,
+    },
+    /// Whether messages wake the agents you have open here: `on` or `off`. Without a word it says how it is
+    Listen {
+        turn: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
     },
     /// Post a guardrail-checked message to the Skein bus
     Post {
@@ -1336,6 +1344,10 @@ async fn async_main() -> Result<()> {
             }
             RunnerCmd::Restart => {
                 runner::refuse_for_woken_agents()?;
+                // The installer runs this after every update. A Claude Code that is connected gets what is new.
+                if dirs::home_dir().is_some_and(|home| install::add_new_claude_hooks(&home).unwrap_or(false)) {
+                    println!("Claude Code now hears messages from the chat while it is open. Open it again once.");
+                }
                 if service::is_on() {
                     service::restart_if_on(false)?;
                     println!("The worker runs the new version now.");
@@ -1411,6 +1423,26 @@ async fn async_main() -> Result<()> {
                 format.as_deref(),
             )
             .await?;
+        }
+        Commands::Listen { turn, project } => {
+            let project = SkeinClient::load().resolve_project(project.as_deref());
+            let off = listen::off_file(&skein_core::config::hub_home_dir(), &project);
+            match turn.as_deref() {
+                Some("off") => {
+                    std::fs::create_dir_all(off.parent().expect("in a folder"))?;
+                    std::fs::write(&off, "")?;
+                }
+                Some("on") => {
+                    let _ = std::fs::remove_file(&off);
+                }
+                Some(other) => anyhow::bail!("`{other}` is not `on` or `off`"),
+                None => {}
+            }
+            if off.exists() {
+                println!("Messages in `{project}` do not wake the agents you have open on this computer. They read them with your next message. Turn it on again: skein listen on");
+            } else {
+                println!("A message in `{project}` wakes the agent it is for, when you have it open on this computer. It takes effect after the agent's next turn. Turn it off: skein listen off");
+            }
         }
         Commands::Post {
             text,
@@ -2132,7 +2164,7 @@ async fn run_computer_login(
     }
     let init = init_command(&project_slugs(&SkeinClient::from_config(ccfg)).await.unwrap_or_default());
     println!(
-        "Next:\n  1. In the folder of each project: `{init}`. Messages may then start agents there.\n  \
+        "Next:\n  1. In the folder of each project: `{init}`. That opens the folder to this Hub. Which agents a message may start, you choose in the Hub: Settings, Computers.\n  \
          2. `skein runner on`: starts them, now and after every login.\n  \
          3. `skein install`: connects your AI tools to Skein. Open them again afterwards."
     );

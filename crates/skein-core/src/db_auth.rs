@@ -1413,6 +1413,21 @@ impl SkeinDb {
         Ok(out)
     }
 
+    /// The account a computer belongs to, by the fingerprint its key carries. None: connected without an account.
+    pub fn owner_of_device(&self, device_fp: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT owner_user_id FROM devices WHERE device_fp = ?1 AND device_fp != '' AND status = 'approved'
+                 ORDER BY created_at DESC LIMIT 1",
+                params![device_fp],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// The account a worker's computer belongs to. None: it was connected without an account.
     pub fn owner_of_worker(&self, runner_id: &str) -> Result<Option<String>> {
         Ok(self

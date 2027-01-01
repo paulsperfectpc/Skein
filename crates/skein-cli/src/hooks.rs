@@ -137,6 +137,35 @@ pub async fn run_hook(
     let (agent_id, display_name, canon_runtime, computer) =
         client.resolve_agent_identity(runtime_override, None);
 
+    if event.eq_ignore_ascii_case("session-end") {
+        crate::listen::forget(&hub, &session_id);
+    }
+    let who = || {
+        json!({
+            "session_id": session_id,
+            "agent_id": agent_id,
+            "agent_name": display_name,
+            "agent_runtime": runtime_override.unwrap_or(&canon_runtime),
+            "computer": computer,
+            "device_fp": client.device_fp(),
+            "asked_by": asked_by(),
+        })
+    };
+    if event.eq_ignore_ascii_case("permission-request") {
+        return crate::approve::run(client, &hub, &project, &session_id, who(), &raw).await;
+    }
+    if !event.eq_ignore_ascii_case("listen") && !event.to_ascii_lowercase().starts_with("pre") {
+        crate::approve::note_seen(&hub, &session_id); // the session went on
+    }
+    if event.eq_ignore_ascii_case("listen") {
+        // Only for the session a person has open. A helper inside it has the same session, and an agent that Skein
+        // started gets its messages from the worker.
+        if raw.get("agent_id").is_some() || wake_env("SKEIN_RUNNER_CHILD").is_some() {
+            return Ok(());
+        }
+        return crate::listen::run(client, &hub, &project, &session_id, who()).await;
+    }
+
     // Phase 3 Pre-Edit File-Overlap Warning ("Vibe-Coding with Friends"):
     // When fired on `pre-tool` / `PreToolUse` for a Write/Edit tool, warn non-blockingly if another
     // teammate or agent edited the same file recently (and hasn't pushed yet!).

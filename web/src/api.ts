@@ -54,6 +54,7 @@ import type {
   UserPrompt,
   UserSummary,
   ViewerLink,
+  Approval,
   WakeRequest,
   WakeRunner,
   WebSession,
@@ -823,6 +824,11 @@ export const api = {
     ),
 
   // 6.7 Outbound skein runner & Remote Wake
+  /** What agents ask right now: may I use this tool? */
+  listApprovals: (project: string) =>
+    requestJson<{ approvals: Approval[] }>(`/api/v1/projects/${enc(project)}/approvals`),
+  answerApproval: (project: string, id: string, allow: boolean) =>
+    post<{ status: string }>(`/api/v1/projects/${enc(project)}/approvals/${enc(id)}`, { allow }),
   listRunners: (project: string) =>
     requestJson<{ runners: WakeRunner[] }>(`/api/v1/projects/${enc(project)}/runners`),
   listWakes: (project: string, limit = 30) =>

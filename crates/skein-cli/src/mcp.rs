@@ -24,6 +24,8 @@ struct McpIdentity {
     project: String,
     /// Hooks write the memory of this session, so the agent saves only when it is asked to.
     records_itself: bool,
+    /// Skein's listener runs beside this session (`skein hook listen`), so it does not have to wait for messages.
+    is_woken: bool,
     /// One for each run of this server. The Hub makes the memory session of `mem_save` from it.
     conversation: String,
 }
@@ -53,6 +55,7 @@ pub async fn run_mcp_server(
         explicit_runtime,
         project,
         records_itself: false,
+        is_woken: false,
         conversation: uuid::Uuid::new_v4().simple().to_string(),
     }));
 
@@ -154,7 +157,12 @@ pub async fn run_mcp_server(
                     // `skein install` gives these two their hooks together with this server.
                     // shortcut: goes by the name of the app, read its settings when one of them loses its hooks often
                     let lower = cname.to_ascii_lowercase();
-                    identity.write().unwrap().records_itself = lower.contains("claude-code") || lower.contains("antigravity");
+                    {
+                        let mut who = identity.write().unwrap();
+                        who.records_itself = lower.contains("claude-code") || lower.contains("antigravity");
+                        // shortcut: the same guess as for the hooks, only Claude Code has a hook that can wake a session.
+                        who.is_woken = lower.contains("claude-code");
+                    }
                     let should_update = !identity.read().unwrap().explicit_runtime;
                     if should_update {
                         if let Some(detected_rt) = detect_runtime_from_client_info(cname) {
@@ -170,6 +178,10 @@ pub async fn run_mcp_server(
                         }
                     }
                 }
+                let instructions = {
+                    let who = identity.read().unwrap();
+                    skein_core::mem_save::instructions(who.records_itself, who.is_woken)
+                };
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -180,7 +192,7 @@ pub async fn run_mcp_server(
                             "name": "skein",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": skein_core::mem_save::instructions(identity.read().unwrap().records_itself)
+                        "instructions": instructions
                     }
                 })
             }
@@ -323,7 +335,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "board_wait",
-            "description": "Zero-poll blocking NATS wait until a message for this agent arrives (HTTPS auto-fallback).",
+            "description": skein_core::mem_save::WAIT_HELP,
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -579,13 +591,14 @@ async fn dispatch_tool(
                 .get("agent")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&identity.agent_id);
-            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(30);
+            use skein_core::mem_save::{MAX_WAIT_SECS, WAIT_AGAIN, WAIT_SECS};
+            let timeout = args.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(WAIT_SECS).min(MAX_WAIT_SECS);
             match client
                 .wait_for_message(&project, sprint, agent, after, timeout)
                 .await?
             {
                 Some(v) => v,
-                None => json!({"messages": [], "timed_out": true}),
+                None => json!({"messages": [], "timed_out": true, "next": WAIT_AGAIN}),
             }
         }
         "task_claim_or_update" => {

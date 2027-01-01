@@ -615,6 +615,7 @@ pub(crate) fn build_project_roster_for_owner(
             runner_online: false,
             connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
@@ -802,6 +803,7 @@ pub(crate) fn build_project_roster_for_owner(
             }
             a.connect_again =
                 !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
+            a.listening = crate::mcp_http::is_listening(project, &a.agent_id);
             if let Some(r) = turned_off_on(&runners, &a.runtime, &a.computer).filter(|_| !a.runner_online && !a.computer.is_empty()) {
                 a.turned_off = true;
                 a.undecided = r.undecided.contains(&a.runtime);
@@ -2203,6 +2205,16 @@ async fn post_send(
         sender = inv.label.clone(); // this route shows a guest's plain name
     }
 
+    // Written in the Hub's own page by somebody who is signed in. Nothing that comes with a key gets this mark, whatever
+    // it says about itself. A Hub without accounts has only its one person.
+    let checked_person = if ctx.device_fp.starts_with("web:") {
+        ctx.user_id.clone()
+    } else if ctx.key_fp == "open" && sender_type != "agent" {
+        "local".to_string()
+    } else {
+        String::new()
+    };
+
     let roster = build_project_roster_for_owner(&state, &project, &owner_key);
     let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
     let wants_everyone = req.targets.is_empty()
@@ -2270,6 +2282,7 @@ async fn post_send(
                         runner_online: false,
                         connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
                         added_at: String::new(),
@@ -2379,6 +2392,7 @@ async fn post_send(
                     None,
                     fallback_epoch,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             // Publish directly to this agent's NATS subject too so `board_wait` wakes immediately.
@@ -2425,6 +2439,7 @@ async fn post_send(
                     Some(&wake.id),
                     None,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
@@ -2469,6 +2484,7 @@ async fn post_send(
                     wake_id.as_deref(),
                     None,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));

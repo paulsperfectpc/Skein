@@ -2,6 +2,7 @@
 //! BYOM `claude-mem` memory worker, and Phase-5 security enforcement.
 
 pub mod access_shield;
+pub(crate) mod approvals;
 pub mod auth_routes;
 pub mod background;
 pub mod byom;

@@ -39,6 +39,7 @@ import type {
   ScratchObject,
   Task,
   TaskStatus,
+  Approval,
   WakeRequest,
   WorkStep,
   WsEnvelope,
@@ -133,6 +134,8 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
   const [git, setGit] = useState<GitOverview | null>(null);
   const [handshakes, setHandshakes] = useState<HandshakeRecord[]>([]);
   const [wakes, setWakes] = useState<WakeRequest[]>([]);
+  /** Agents that ask whether they may use a tool. */
+  const [approvals, setApprovals] = useState<Approval[]>([]);
   /** Steps of agents at work, by wake. */
   const [work, setWork] = useState<Map<string, WorkStep[]>>(new Map());
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
@@ -249,6 +252,18 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     const timer = window.setInterval(() => void refreshAgents(), 60_000);
     return () => window.clearInterval(timer);
   }, [refreshAgents]);
+
+  const refreshApprovals = useCallback(async () => {
+    if (!can('can_read_board')) return;
+    const res = await api.listApprovals(project).catch(() => null);
+    if (res && current.current.startsWith(`${project}/`)) setApprovals(res.approvals || []);
+  }, [project]);
+  // A new project has other questions, and a question runs out by itself after ten minutes.
+  useEffect(() => {
+    void refreshApprovals();
+    const timer = window.setInterval(() => void refreshApprovals(), 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshApprovals]);
 
   const refreshWakes = useCallback(async () => {
     const res = await api.listWakes(project, 30).catch(() => null);
@@ -434,6 +449,10 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
           } else {
             void refreshWakes();
           }
+          break;
+        }
+        case 'approval_updated': {
+          void refreshApprovals();
           break;
         }
         case 'runner_updated':
@@ -645,6 +664,15 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     await refreshAgents();
   }
 
+  async function handleApproval(asked: Approval, allow: boolean) {
+    try {
+      await api.answerApproval(project, asked.id, allow);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error');
+    }
+    await refreshApprovals();
+  }
+
   async function handleSwitch(choice: { agent: Agent; on: boolean }[]) {
     try {
       // One call for each computer.
@@ -836,6 +864,8 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               onSend={handleSend}
               onAgent={handleAgent}
               onSwitch={handleSwitch}
+              approvals={approvals}
+              onApproval={handleApproval}
               onUpload={handleUpload}
               onOpenFile={(h) => void openFile(h)}
               onOpenConnect={() => setShowConnectModal(true)}

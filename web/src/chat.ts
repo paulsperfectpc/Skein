@@ -15,6 +15,10 @@ export interface Agent {
   connectAgain?: boolean;
   /** Its computer has it, but messages do not start it until the owner of that computer turns it on. */
   off?: boolean;
+  /** It waits for messages right now. */
+  listening?: boolean;
+  /** An app that is connected with only a link. Nothing can wake it, and Skein only knows when it last called. */
+  viaLink?: boolean;
   /** Nobody chose yet whether messages may start it. */
   undecided?: boolean;
   /** On a computer of the person who is signed in. */
@@ -70,7 +74,10 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     name: agentName(a.display_name || a.runtime),
     runtime: runtimeOf(a.runtime),
     computer: a.computer,
-    reach: REACH[a.state],
+    // An app that waits on the board reads a message as fast as an open session.
+    reach: a.listening && a.state === 'offline' ? 'awake' : REACH[a.state],
+    listening: a.listening,
+    viaLink: a.computer.startsWith('http-mcp'),
     connectAgain: a.connect_again,
     off: a.turned_off,
     undecided: a.undecided,

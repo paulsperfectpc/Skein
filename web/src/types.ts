@@ -726,6 +726,8 @@ export interface ProjectAgent {
   connect_again?: boolean;
   /** Its computer has the program, but the owner of that computer has not turned it on for messages. */
   turned_off?: boolean;
+  /** It waits for messages right now, so one is read within seconds. */
+  listening?: boolean;
   /** Nobody turned it on or off yet. */
   undecided?: boolean;
   /** It runs on a computer of the person who is signed in. */
@@ -897,6 +899,22 @@ export interface GitOverview {
   commits: GitCommit[];
   open_prs: GitPr[];
   updated_at: string;
+}
+
+/** An agent asks whether it may use a tool. Only the person whose computer it runs on can answer, once. */
+export interface Approval {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  computer: string;
+  tool: string;
+  /** The exact command or file. Empty for everybody who cannot answer. */
+  detail: string;
+  /** Skein started this agent: it has no window, so without an answer here it is a no. */
+  started: boolean;
+  expires_at_epoch: number;
+  /** The person who is signed in can answer it. */
+  mine: boolean;
 }
 
 export interface WakeRunner {

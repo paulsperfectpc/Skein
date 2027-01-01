@@ -116,6 +116,7 @@ pub(crate) const LEFT_OUT: &[(&str, &str)] = &[
     ("invite_uses", "belongs to project_invites"),
     ("wake_runners", "keys of computers"),
     ("runner_commands", "orders to computers that are not connected any more"),
+    ("approvals", "questions of agents that were open on the old Hub"),
     ("agent_switches", "which agents a computer may start: its owner decides again on the new Hub"),
     ("agent_conversations", "conversations that go on in a tool on a computer"),
     ("agent_handshakes", "how computers were connected"),

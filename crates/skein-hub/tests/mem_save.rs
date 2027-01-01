@@ -260,3 +260,39 @@ async fn a_saved_note_is_sealed_in_an_encrypted_project() {
     let summaries = h.tool(None, None, "mem_query", json!({"action": "summaries"})).await.unwrap();
     assert_eq!(summaries["summaries"][0]["learned"], "Backups go to walrus-topaz", "{summaries}");
 }
+
+/// An app with only a link is woken by nothing, so it waits itself. It hears what is for it and for everyone, not its own
+/// words, and an empty answer tells it to wait again.
+#[tokio::test]
+async fn an_app_that_waits_hears_what_is_for_it_and_is_told_to_wait_again() {
+    let hub = new_hub().await;
+    let (_, hello) = hub.mcp(None, Some("c1"), "initialize", json!({"clientInfo": {"name": "claude-ai"}})).await;
+    let said = hello["result"]["instructions"].as_str().unwrap();
+    assert!(said.contains("open a watch on the board") && said.contains("board_wait"), "{said}");
+
+    let empty = hub.tool(None, Some("c1"), "board_wait", json!({"timeout_secs": 1})).await.unwrap();
+    assert_eq!((&empty["timed_out"], empty["next"].as_str().unwrap().contains("Call board_wait again")), (&json!(true), true), "{empty}");
+    let roster = hub.get(&format!("{P}/agents")).await;
+    let app = roster["agents"].as_array().unwrap().iter().find(|a| a["agent_id"] == "claude@http-mcp").unwrap_or_else(|| panic!("{roster}"));
+    assert_eq!(app["listening"], true, "the chat can say that it listens: {app}");
+
+    // Its own post is no news for it.
+    hub.tool(None, Some("c1"), "board_post", json!({"text": "I am watching the board now."})).await.unwrap();
+    let own = hub.tool(None, Some("c1"), "board_wait", json!({"timeout_secs": 1})).await.unwrap();
+    assert_eq!(own["messages"], json!([]), "{own}");
+
+    // A person writes to everyone, then to the app as the chat lists it. Both end the wait at once.
+    for (targets, text) in [(json!([]), "hello everyone"), (json!(["claude@http-mcp"]), "hello app")] {
+        let last = hub.get(&format!("{P}/messages?limit=200")).await["messages"].as_array().map_or(0, |m| m.last().map_or(0, |m| m["id"].as_i64().unwrap()));
+        let waiting = hub.tool(None, Some("c1"), "board_wait", json!({"timeout_secs": 20, "after": last}));
+        let asked = std::time::Instant::now();
+        let (heard, sent) = tokio::join!(waiting, async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            hub.post(&format!("{P}/send"), None, json!({"text": text, "sprint": "s1", "targets": targets, "sender": "Robin"})).await
+        });
+        assert!(sent.0.is_success(), "{sent:?}");
+        let heard = heard.unwrap();
+        assert_eq!(heard["messages"][0]["text"], text, "{heard}");
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5), "it waited {:?}", asked.elapsed());
+    }
+}

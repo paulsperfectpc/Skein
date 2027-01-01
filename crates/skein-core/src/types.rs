@@ -550,6 +550,9 @@ pub struct HookEventPayload {
     pub files_modified: Vec<String>,
     #[serde(default)]
     pub repo_path: Option<String>,
+    /// Only for `listen`: how long the Hub may hold the call while nothing arrives.
+    #[serde(default)]
+    pub wait_secs: u64,
 }
 
 fn default_agent() -> String {
@@ -828,6 +831,10 @@ pub struct ProjectAgent {
     /// Its computer is there and has the program, but its owner has not turned it on for messages in this project.
     #[serde(default)]
     pub turned_off: bool,
+    /// It waits for messages right now: a message is read within seconds. For an app with only a link this is all the
+    /// Hub knows about it, and without it nobody is listening.
+    #[serde(default)]
+    pub listening: bool,
     /// Nobody turned it on or off yet: its owner is asked once.
     #[serde(default)]
     pub undecided: bool,
@@ -1675,6 +1682,13 @@ pub struct DeliveryRecord {
     /// Who asked: `host`, `user:<id>` or `guest:<invite id>`. Empty when nobody knows. Stays in the Hub.
     #[serde(skip)]
     pub owner_key: String,
+    /// The account that wrote it, signed in, in a browser: `user:<id>`, or `local` on a Hub without accounts. Empty for
+    /// everything that came with a key. Set by the Hub, never taken from the message. Stays in the Hub.
+    #[serde(skip)]
+    pub checked_person: String,
+    /// Written by the person this agent belongs to, in the Hub's own page. Their answer counts like one in the app.
+    #[serde(default)]
+    pub from_your_person: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2081,6 +2095,35 @@ pub struct PersonSummary {
     pub projects: Vec<PersonProjectMembership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<String>,
+}
+
+/// An agent asks whether it may use a tool. Only the person whose computer it runs on can answer, once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Approval {
+    pub id: String,
+    pub project: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub computer: String,
+    /// The computer it runs on, by the key that asked and never by what the call says. Decides who can answer.
+    #[serde(skip)]
+    pub device_fp: String,
+    #[serde(skip)]
+    pub session_id: String,
+    pub tool: String,
+    /// The exact command or file, with secrets taken out. Only for the person who can answer.
+    pub detail: String,
+    /// pending | allowed | denied | expired | closed (answered in the agent's own window, or no longer wanted)
+    pub status: String,
+    /// Skein started this agent, so there is no window to answer in: without an answer here it is a no.
+    pub started: bool,
+    pub created_at: String,
+    pub expires_at_epoch: i64,
+    #[serde(skip)]
+    pub decided_by: String,
+    /// The person who asks can answer it.
+    #[serde(default)]
+    pub mine: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

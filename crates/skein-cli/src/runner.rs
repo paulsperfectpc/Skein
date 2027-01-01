@@ -545,6 +545,10 @@ enum StreamSignal {
     },
 }
 
+/// How long an agent may say nothing while one of its tools runs. Without a running tool the shorter limit of the
+/// settings counts (`inactivity_timeout_secs`).
+const QUIET_TOOL_SECS: u64 = 3 * 3600;
+
 /// Rule 8 ("Show work"): tracks live thinking/tool/text steps for one wake, never capturing
 /// tool outputs or file contents, and buffers changes for <= 1 req/s batched posting to Hub.
 struct ActivityTracker {
@@ -599,6 +603,12 @@ impl ActivityTracker {
         };
         self.all_steps.insert(n, step.clone());
         self.dirty.insert(n, step);
+    }
+
+    /// A tool was started and has not come back. Then silence is no sign that the agent is stuck: a build or a test run
+    /// says nothing for a long time.
+    fn tool_is_running(&self) -> bool {
+        self.all_steps.values().any(|s| s.kind == "tool" && !s.done)
     }
 
     fn alloc_n(&mut self) -> i64 {
@@ -2557,6 +2567,7 @@ async fn run_stream_turn(
     );
 
     let mut deadline = tokio::time::Instant::now() + inactivity;
+    let mut quiet_since = Instant::now();
     // Rule 8: flush step updates to Hub at most once per second while working!
     let mut act_tick = tokio::time::interval(Duration::from_secs(1));
     act_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2585,6 +2596,11 @@ async fn run_stream_turn(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
+                let tool_runs = ws.shared.lock().await.activity.as_ref().is_some_and(ActivityTracker::tool_is_running);
+                if tool_runs && quiet_since.elapsed() < Duration::from_secs(QUIET_TOOL_SECS) {
+                    deadline = tokio::time::Instant::now() + inactivity;
+                    continue;
+                }
                 drop(ws.stdin);
                 kill_process_group(ws.pid);
                 rt.unregister_pgid(ws.pid).await;
@@ -2601,6 +2617,7 @@ async fn run_stream_turn(
                 match sig {
                     Some(StreamSignal::Activity) => {
                         deadline = tokio::time::Instant::now() + inactivity;
+                        quiet_since = Instant::now();
                     }
                     Some(StreamSignal::TurnResult { text, session_id, is_error, error_msg }) => {
                         // Final Rule 8 flush (mark any remaining open steps done before clearing tracker)
@@ -2840,6 +2857,7 @@ async fn run_oneshot_turn(
                 );
 
                 let mut deadline = tokio::time::Instant::now() + inactivity;
+                let mut quiet_since = Instant::now();
                 let mut act_tick = tokio::time::interval(Duration::from_secs(1));
                 act_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let status_res = loop {
@@ -2865,6 +2883,14 @@ async fn run_oneshot_turn(
                             }
                         }
                         _ = tokio::time::sleep_until(deadline) => {
+                            let tool_runs = match &tracker {
+                                Some(tr) => tr.lock().await.tool_is_running(),
+                                None => false,
+                            };
+                            if tool_runs && quiet_since.elapsed() < Duration::from_secs(QUIET_TOOL_SECS) {
+                                deadline = tokio::time::Instant::now() + inactivity;
+                                continue;
+                            }
                             kill_process_group(pid);
                             break Err((
                                 format!("`{bin}` produced no output for {}s (inactivity timeout)", inactivity.as_secs()),
@@ -2873,6 +2899,7 @@ async fn run_oneshot_turn(
                         }
                         Some(()) = act_rx.recv() => {
                             deadline = tokio::time::Instant::now() + inactivity;
+                            quiet_since = Instant::now();
                         }
                         st = child.wait() => {
                             break Ok(st);
@@ -4467,6 +4494,7 @@ mod tests {
                 }
             }),
         );
+        assert!(tr.tool_is_running(), "a quiet agent with a running tool is not stuck");
         // tool_result carries a secret password — MUST NEVER appear in any step!
         tr.ingest(
             StreamProtocol::Claude,
@@ -4479,6 +4507,7 @@ mod tests {
                 }
             }),
         );
+        assert!(!tr.tool_is_running());
         let steps = tr.take_dirty();
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].kind, "thinking");
