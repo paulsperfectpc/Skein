@@ -780,7 +780,7 @@ fn desktop_entry(exe: &str, env: &[(&str, String)]) -> String {
     format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=/usr/bin/env {env}{}\nTerminal=false\n", arg(exe))
 }
 
-fn custom_skein_home() -> Option<PathBuf> {
+pub(crate) fn custom_skein_home() -> Option<PathBuf> {
     (!suffix().is_empty()).then(skein_home_dir)
 }
 

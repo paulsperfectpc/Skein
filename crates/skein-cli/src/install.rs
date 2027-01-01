@@ -503,9 +503,9 @@ fn merge_toml_mcp_server(path: &Path, target: &McpTarget) -> Result<()> {
 
 /// Replaces a top-level `[header]` section (including sub-tables like `[mcp_servers.skein.http_headers]`)
 /// up to the next unrelated `[...]` table header, preserving all surrounding comments and formatting.
-fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<String> {
+/// Where a table and its sub-tables stand in a TOML text: the first line, and the line after the last.
+fn toml_section_lines(lines: &[&str], header: &str) -> Option<(usize, usize)> {
     let prefix = header.strip_suffix(']')?;
-    let lines: Vec<&str> = text.lines().collect();
     let start = lines.iter().position(|l| l.trim() == header)?;
     let mut end = start + 1;
     while end < lines.len() {
@@ -529,6 +529,12 @@ fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<S
             break;
         }
     }
+    Some((start, end))
+}
+
+fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (start, end) = toml_section_lines(&lines, header)?;
     let mut out = String::new();
     for line in &lines[..start] {
         out.push_str(line);
@@ -913,29 +919,56 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
     free
 }
 
-/// Takes Skein's hooks and its status line out of the settings of Claude Code. Everything else stays. True when
-/// something of Skein's was in there.
-fn strip_claude_hooks(doc: &mut Value) -> bool {
-    let ours = |command: &Value, end: &str| command.as_str().is_some_and(|c| c.contains("skein") && c.ends_with(end));
-    let mut found = false;
-    if let Some(events) = doc["hooks"].as_object_mut() {
-        for groups in events.values_mut() {
-            let Some(groups) = groups.as_array_mut() else { continue };
-            for group in groups.iter_mut() {
-                if let Some(hooks) = group["hooks"].as_array_mut() {
-                    let before = hooks.len();
-                    hooks.retain(|h| !(ours(&h["command"], " --runtime claude-code") && h["command"].as_str().is_some_and(|c| c.contains(" hook "))));
-                    found |= hooks.len() != before;
-                }
+/// Whether a command or an entry names this very program file, however its path was written: with `\` or `/`,
+/// doubled as JSON and TOML do, in quotes or not.
+fn names_program(text: &str, program: &str) -> bool {
+    let plain = |s: &str| {
+        let mut out = String::new();
+        for c in s.chars().map(|c| if c == '\\' { '/' } else { c }) {
+            if c != '/' || !out.ends_with('/') {
+                out.push(if cfg!(windows) { c.to_ascii_lowercase() } else { c });
             }
-            groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
         }
-        events.retain(|_, groups| groups.as_array().is_none_or(|g| !g.is_empty()));
-        if events.is_empty() && found {
+        out
+    };
+    let (text, program) = (plain(text), plain(program));
+    !program.is_empty()
+        && text.match_indices(&program).any(|(at, _)| text[at + program.len()..].chars().next().is_none_or(|next| matches!(next, '"' | '\'' | ' ')))
+}
+
+/// Takes Skein's hooks and its status line out of the settings of Claude Code. Everything else stays, also what
+/// looks empty: a missing key is not written, and a group or an event of the person's own that had nothing in it is
+/// theirs. `only`: see `remove_from_ai_tools`. True when something of Skein's was in there.
+fn strip_claude_hooks(doc: &mut Value, only: Option<&str>) -> bool {
+    let ours = |command: &Value, end: &str| {
+        command.as_str().is_some_and(|c| c.contains("skein") && c.ends_with(end) && only.is_none_or(|program| names_program(c, program)))
+    };
+    let mut found = false;
+    // `get_mut`, never `doc["hooks"]`: indexing a value that may be changed puts the key in when it is not there.
+    if let Some(events) = doc.get_mut("hooks").and_then(Value::as_object_mut) {
+        let mut emptied = Vec::new();
+        for (event, groups) in events.iter_mut() {
+            let Some(groups) = groups.as_array_mut() else { continue };
+            let had = groups.len();
+            groups.retain_mut(|group| {
+                let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) else { return true };
+                let before = hooks.len();
+                hooks.retain(|h| !(ours(&h["command"], " --runtime claude-code") && h["command"].as_str().is_some_and(|c| c.contains(" hook "))));
+                found |= hooks.len() != before;
+                hooks.len() == before || !hooks.is_empty()
+            });
+            if groups.is_empty() && had > 0 {
+                emptied.push(event.clone());
+            }
+        }
+        for event in &emptied {
+            events.remove(event);
+        }
+        if events.is_empty() && !emptied.is_empty() {
             doc.as_object_mut().map(|d| d.remove("hooks"));
         }
     }
-    if ours(&doc["statusLine"]["command"], " statusline") {
+    if ours(doc.get("statusLine").and_then(|line| line.get("command")).unwrap_or(&Value::Null), " statusline") {
         doc.as_object_mut().map(|d| d.remove("statusLine"));
         found = true;
     }
@@ -945,7 +978,11 @@ fn strip_claude_hooks(doc: &mut Value) -> bool {
 /// Takes Skein's own entries out of the settings of every AI tool it can set up, and leaves everything else in those
 /// files as it is. With `apply: false` it only says which files have such entries. A file that is no plain JSON or
 /// TOML is left alone, as at the installation.
-pub(crate) fn remove_from_ai_tools(home: &Path, apply: bool) -> Vec<PathBuf> {
+///
+/// `only`: the file of one `skein` program. Then only the entries that start that very program go. That is for a
+/// second installation with a home folder of its own: the person's normal Skein keeps its entries. An entry that
+/// names no program (a link to a Hub) stays then, too.
+pub(crate) fn remove_from_ai_tools(home: &Path, apply: bool, only: Option<&str>) -> Vec<PathBuf> {
     let mut changed = Vec::new();
     let gemini = home.join(".gemini");
     // The file, and where in it Skein's entry is.
@@ -962,18 +999,25 @@ pub(crate) fn remove_from_ai_tools(home: &Path, apply: bool) -> Vec<PathBuf> {
         let Some(mut doc) = path.is_file().then(|| read_json_or_obj(&path).ok()).flatten() else { continue };
         let (key, parents) = place.split_last().unwrap();
         let parent = parents.iter().try_fold(&mut doc, |at, name| at.get_mut(*name));
-        if parent.and_then(Value::as_object_mut).is_some_and(|o| o.remove(*key).is_some()) && (!apply || write_json(&path, &doc).is_ok()) {
+        let Some(parent) = parent.and_then(Value::as_object_mut) else { continue };
+        let is_this = parent.get(*key).is_some_and(|entry| only.is_none_or(|program| names_program(&entry.to_string(), program)));
+        if is_this && parent.remove(*key).is_some() && (!apply || write_json(&path, &doc).is_ok()) {
             changed.push(path);
         }
     }
     let claude = home.join(".claude").join("settings.json");
     if let Some(mut doc) = claude.is_file().then(|| read_json_or_obj(&claude).ok()).flatten() {
-        if strip_claude_hooks(&mut doc) && (!apply || write_json(&claude, &doc).is_ok()) {
+        if strip_claude_hooks(&mut doc, only) && (!apply || write_json(&claude, &doc).is_ok()) {
             changed.push(claude);
         }
     }
     for path in [codex_home_dir(home).join("config.toml"), home.join(".grok").join("config.toml")] {
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let lines: Vec<&str> = text.lines().collect();
+        let Some((start, end)) = toml_section_lines(&lines, "[mcp_servers.skein]") else { continue };
+        if only.is_some_and(|program| !names_program(&lines[start..end].join("\n"), program)) {
+            continue;
+        }
         if let Some(without) = replace_toml_section(&text, "[mcp_servers.skein]", "") {
             if !apply || std::fs::write(&path, without).is_ok() {
                 changed.push(path);
@@ -1035,23 +1079,50 @@ mod tests {
         write_json(&mcp, &servers).unwrap();
         std::fs::write(&codex, format!("{toml_before}\n[mcp_servers.skein]\ncommand = \"/opt/skein\"\nargs = [\"mcp\"]\n")).unwrap();
 
-        let mut found = remove_from_ai_tools(&home, false);
+        let mut found = remove_from_ai_tools(&home, false, None);
         found.sort();
         assert_eq!(found, { let mut all = vec![claude.clone(), mcp.clone(), codex.clone()]; all.sort(); all }, "only looking");
         assert_eq!(read_json_or_obj(&claude).unwrap(), with, "and nothing changed yet");
 
-        assert_eq!(remove_from_ai_tools(&home, true).len(), 3);
+        // A second installation, with a home folder of its own, only takes out what starts that very program.
+        assert!(remove_from_ai_tools(&home, true, Some("/test/skein")).is_empty(), "the normal installation's entries are not its own");
+        assert_eq!(read_json_or_obj(&claude).unwrap(), with);
+        assert_eq!(remove_from_ai_tools(&home, true, None).len(), 3);
         assert_eq!(read_json_or_obj(&claude).unwrap(), before);
         assert_eq!(read_json_or_obj(&mcp).unwrap(), others);
         let codex_now = std::fs::read_to_string(&codex).unwrap();
         assert!(codex_now.contains("[mcp_servers.other]") && codex_now.contains("model = \"gpt\"") && !codex_now.contains("skein"), "{codex_now}");
-        assert!(remove_from_ai_tools(&home, true).is_empty(), "a second time finds nothing");
+        assert!(remove_from_ai_tools(&home, true, None).is_empty(), "a second time finds nothing");
 
         // Settings that had nothing but Skein's hooks are left as an empty object, not as a broken file.
         let mut only_ours = json!({});
         add_claude_hooks(&mut only_ours, "/opt/skein");
-        assert!(strip_claude_hooks(&mut only_ours));
+        assert!(strip_claude_hooks(&mut only_ours, None));
         assert_eq!(only_ours, json!({}));
+        // Nothing is put in that was not there: no `"hooks": null`, which Claude Code may refuse the whole file for.
+        let mut line_only = json!({"model": "opus", "statusLine": {"type": "command", "command": "/opt/skein statusline"}});
+        assert!(strip_claude_hooks(&mut line_only, None));
+        assert_eq!(line_only, json!({"model": "opus"}));
+        // What the person left empty themselves stays as they left it.
+        let theirs = json!({"hooks": {"Stop": [], "PreToolUse": [{"matcher": "Bash"}, {"hooks": []}]}});
+        let mut same = theirs.clone();
+        assert!(!strip_claude_hooks(&mut same, None));
+        assert_eq!(same, theirs);
+
+        // Two installations side by side: the test one takes out its own hooks, status line and servers, and leaves
+        // those of the normal one, also when both stand in the same event.
+        let mut both = json!({});
+        add_claude_hooks(&mut both, "/home/alex/.local/bin/skein");
+        let normal = both.clone();
+        for (event, groups) in normal["hooks"].as_object().unwrap() {
+            let test: Vec<Value> = groups.as_array().unwrap().iter().map(|g| serde_json::from_str(&g.to_string().replace("/home/alex/.local/bin/skein", "\\\"/tmp/try it/skein\\\"")).unwrap()).collect();
+            both["hooks"][event].as_array_mut().unwrap().extend(test);
+        }
+        assert!(strip_claude_hooks(&mut both, Some("/tmp/try it/skein")));
+        assert_eq!(both, normal);
+        assert!(!strip_claude_hooks(&mut both, Some("/home/alex/.local/bin/skein-other")), "a longer name is another program");
+        assert!(names_program(r#"{"command":"C:\\Users\\alex\\Skein\\skein.exe","args":["mcp"]}"#, "C:\\Users\\alex\\Skein\\skein.exe"));
+        assert!(names_program("command = \"/opt/skein\"", "/opt/skein") && !names_program(r#"{"url":"https://hub.example/mcp"}"#, "/opt/skein"));
     }
 
     #[test]

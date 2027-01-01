@@ -344,7 +344,7 @@ skein uninstall             # shows it, asks once, then removes it
 
 - It signs the computer out at your Hub, so its key stops working there. If the Hub does not answer, it says so and goes on: then remove the computer in the Hub under **Settings → Computers**.
 - It asks separately before it deletes Skein's own settings and keys on that computer, and keeps them when you do not say yes. `skein uninstall --yes --delete-data` does both without asking.
-- **A Hub that lives on that computer is never deleted.** Its chats, memory, files and keys stay where they are, and the command says where that is.
+- **A Hub that lives on that computer is never deleted.** Its chats, memory, files and keys stay where they are, and the command says where that is. The Hub is off while Skein is gone, and starts again once Skein is installed again.
 - On Windows the program goes a few seconds after the command ends. If an AI tool that uses Skein is still open, one file stays under an `.old` name until you close the tool.
 
 Installing again later gives the computer one entry in the Hub, with every agent turned off until you turn it on.
