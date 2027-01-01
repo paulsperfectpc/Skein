@@ -347,7 +347,7 @@ skein uninstall             # shows it, asks once, then removes it
 - It signs the computer out at your Skein, so its key stops working there. If Skein Server does not answer, it says so and goes on: then remove the computer in your Skein under **Settings → Computers**.
 - It asks separately before it deletes Skein's own settings and keys on that computer, and keeps them when you do not say yes. `skein uninstall --yes --delete-data` does both without asking.
 - **A Skein Server that lives on that computer is never deleted.** Its chats, memory, files and keys stay where they are, and the command says where that is. It is off while Skein is gone, and starts again once Skein is installed again.
-- On Windows the program goes a few seconds after the command ends. If an AI tool that uses Skein is still open, one file stays under an `.old` name until you close the tool.
+- On Windows the program goes a few seconds after the command ends. If an AI tool that uses Skein is still open, one file stays under an `.old` name. It does nothing. Delete it once the tool is closed, or leave it: a new installation clears it.
 
 Installing again later gives the computer one entry in your Skein, with every agent turned off until you turn it on.
 

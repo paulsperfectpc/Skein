@@ -208,7 +208,7 @@ const WINDOWS_HELPER: &str = "$ErrorActionPreference = 'SilentlyContinue'; Start
 /// Deletes the program. On Windows a program that runs cannot be deleted, and this one runs right now, maybe also
 /// inside an AI tool that is open. It can be renamed, though: so it is out of the way of a new installation at once,
 /// and a helper that outlives this program deletes the files a moment later. What is still open then stays under
-/// its `.old` name until that tool is closed, and the next installation clears it.
+/// its `.old` name, also after that tool is closed, and the next installation clears it.
 fn remove_program(files: &[PathBuf], dir: &Path, shared_folder: bool) -> Vec<PathBuf> {
     let mut left = Vec::new();
     for file in files {
@@ -339,7 +339,7 @@ pub async fn run(options: Options) -> Result<()> {
             } else {
                 println!("The program goes in a few seconds, and {} leaves your PATH. Open terminals have to be opened again to know.", program_dir.display());
             }
-            println!("If an AI tool that uses Skein is still open, one file stays in that folder under an .old name until you close the tool. It does nothing there.");
+            println!("If an AI tool that uses Skein is still open, one file stays in that folder under an .old name. It does nothing there. Delete it once the tool is closed, or leave it: a new installation clears it.");
         } else {
             failed.push(format!("these files could not be deleted: {}", left.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")));
         }
