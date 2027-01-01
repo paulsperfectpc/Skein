@@ -27,6 +27,9 @@ const OWN_FILES: [&str; 8] =
 const OWN_FOLDERS: [&str; 6] = ["spool", "listen", "hubs", "apps", "doing", "sessions"];
 const PROGRAM_FILES: [&str; 5] = ["skein", "skein-tray", "skein.exe", "skein-tray.exe", "WebView2Loader.dll"];
 
+/// On Windows the settings window of the icon keeps its browser data in this folder, next to the program.
+const TRAY_BROWSER_DATA: &str = "skein-tray.exe.WebView2";
+
 /// Everything Skein put on this computer, as far as it is there.
 struct Found {
     service: bool,
@@ -84,7 +87,7 @@ fn look(home_dir: &Path, exe: &Path) -> Found {
 /// Whether a folder holds nothing but Skein's own program files. Only then is it Skein's folder, which may leave the
 /// PATH: in a folder that other programs share (`C:\tools`, `~/.local/bin`) they would no longer be found.
 fn only_skein_lives_in(dir: &Path, program: &[PathBuf]) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().all(|entry| program.contains(&entry.path())))
+    std::fs::read_dir(dir).is_ok_and(|entries| entries.flatten().all(|entry| program.contains(&entry.path()) || entry.file_name() == TRAY_BROWSER_DATA))
 }
 
 /// The program, and what an update may have left beside it.
@@ -194,7 +197,7 @@ fn delete_own_data(found: &Found) -> Vec<PathBuf> {
 /// answer PowerShell turns its question about a folder that is not empty into an error). And it only leaves the PATH
 /// when the folder was Skein's alone.
 const WINDOWS_HELPER: &str = "$ErrorActionPreference = 'SilentlyContinue'; Start-Sleep -Seconds 3; \
-    $env:SKEIN_GONE -split '\\|' | Where-Object { $_ } | ForEach-Object { try { Remove-Item -LiteralPath $_ -Force -ErrorAction Stop } catch {} }; \
+    $env:SKEIN_GONE -split '\\|' | Where-Object { $_ } | ForEach-Object { try { Remove-Item -LiteralPath $_ -Recurse -Force -Confirm:$false -ErrorAction Stop } catch {} }; \
     try { if (-not (Get-ChildItem -LiteralPath $env:SKEIN_GONE_DIR -Force)) { Remove-Item -LiteralPath $env:SKEIN_GONE_DIR -Force -Confirm:$false -ErrorAction Stop } } catch {}; \
     if ($env:SKEIN_GONE_FROM_PATH -eq '1') { try { \
       $key = Get-Item 'HKCU:\\Environment'; $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames'); \
@@ -214,6 +217,10 @@ fn remove_program(files: &[PathBuf], dir: &Path, shared_folder: bool) -> Vec<Pat
         }
         let aside = PathBuf::from(format!("{}.old.{}", file.display(), &uuid::Uuid::new_v4().simple().to_string()[..6]));
         left.push(if std::fs::rename(file, &aside).is_ok() { aside } else { file.clone() });
+    }
+    let browser_data = dir.join(TRAY_BROWSER_DATA);
+    if !files.is_empty() && browser_data.is_dir() && std::fs::remove_dir_all(&browser_data).is_err() {
+        left.push(browser_data); // the window's helpers take a moment to let go of it
     }
     if cfg!(windows) {
         // The paths travel in the environment and never as part of the command, whatever letters a folder has.
@@ -374,7 +381,12 @@ mod tests {
         for name in ["skein.exe", "skein-tray.exe", "WebView2Loader.dll", "skein.exe.old.12ab34"] {
             std::fs::write(own.join(name), "x").unwrap();
         }
+        std::fs::create_dir_all(own.join(TRAY_BROWSER_DATA).join("EBWebView")).unwrap();
         assert!(only_skein_lives_in(&own, &program_files(&own)));
+        if !cfg!(windows) {
+            assert!(remove_program(&program_files(&own), &own, false).is_empty());
+            assert!(!own.exists(), "its own folder goes, with the window's browser data");
+        }
         // The helper never asks and never stops at a folder that is not empty, and touches the PATH only when told.
         assert!(WINDOWS_HELPER.contains("if (-not (Get-ChildItem") && WINDOWS_HELPER.contains("SKEIN_GONE_FROM_PATH -eq '1'"));
         if !cfg!(windows) {
