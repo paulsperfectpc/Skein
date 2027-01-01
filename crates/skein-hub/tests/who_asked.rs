@@ -1287,8 +1287,44 @@ async fn nobody_uses_up_somebody_elses_agents() {
     assert_eq!(choose(&w.robin, "allow").await, StatusCode::OK, "what waits follows the new choice");
     assert_eq!(at_laptop().await, ["for Robin's Claude"]);
 
-    // Without a computer it is the own agent, not the one of the owner.
+    // The OK is for things as they are at the click: not for an agent that was turned off after the card came.
+    let switch = async |who: &Caller, runner: &str, on: bool| {
+        who.call("PUT", &format!("/api/v1/runners/{runner}/agents"), json!({"project": "garden", "agents": {"claude": on}})).await.0
+    };
     assert_eq!(choose(&w.owner, "ask").await, StatusCode::OK);
+    send(&w.robin, "too late", "claude@studio").await;
+    let late = asks(&w.owner).await[0]["id"].clone();
+    assert_eq!(switch(&w.owner, &studio_id, false).await, StatusCode::OK);
+    assert_eq!(answer(&w.owner, &late, "once").await, StatusCode::OK);
+    let wake = w.hub.state.db.get_wake_request("garden", late.as_str().unwrap()).unwrap().unwrap();
+    assert!(wake.status == "failed" && wake.result_note.contains("turned off"), "{wake:?}");
+    assert_eq!(switch(&w.owner, &studio_id, true).await, StatusCode::OK);
+    assert_eq!(at_studio().await, none);
+
+    // Nor for a computer that belongs to somebody else by then: the new owner is asked.
+    send(&w.robin, "whose is it", "claude@studio").await;
+    let card = asks(&w.owner).await[0]["id"].clone();
+    use skein_core::db_lend::LendAnswer::Once;
+    let db = &w.hub.state.db;
+    let wake = db.answer_lend("garden", "host", card.as_str().unwrap(), Once).unwrap().remove(0);
+    assert!(db.ask_to_lend(&wake, "user:gone", &studio_id).unwrap(), "as if it had asked the one before");
+    assert_eq!(db.answer_lend("garden", "user:gone", &wake.id, Once).unwrap().len(), 1);
+    assert_eq!(at_studio().await, none);
+    assert_eq!(asks(&w.owner).await[0]["text"], "whose is it");
+    assert_eq!(answer(&w.owner, &card, "no").await, StatusCode::OK);
+
+    // A message to everyone asks nobody, also when its computer was not known yet as it was written.
+    let all = json!({"text": "hello all", "sprint": "s1", "targets": ["*"]});
+    let (_, sent) = w.robin.call("POST", "/api/v1/projects/garden/send", all).await;
+    let robin = &wake.owner_key;
+    let request = serde_json::from_value(json!({"target_agent": "claude", "prompt": "hello all", "requested_by": "Robin"})).unwrap();
+    let later = db.create_wake_request_v3("garden", &request, "claude@studio", "", "", robin, "").unwrap();
+    db.create_delivery(sent["message"]["id"].as_i64().unwrap(), "garden", "s1", "claude@studio", "queued", Some(&later.id), None, robin, "").unwrap();
+    assert_eq!(at_studio().await, none);
+    assert!(asks(&w.owner).await.is_empty());
+    at_laptop().await;
+
+    // Without a computer it is the own agent, not the one of the owner.
     let (_, made) = w.robin.call("POST", "/api/v1/projects/garden/wake", json!({"target_agent": "claude", "prompt": "any Claude", "sprint": "s1", "requested_by": "Robin"})).await;
     assert_eq!(made["wake"]["target_agent_id"], "claude@laptop", "{made}");
     assert_eq!(at_laptop().await, ["any Claude"]);
@@ -1322,7 +1358,7 @@ async fn an_app_reads_whose_words_it_has_in_front_of_it() {
         let seen = tool(&studio, name, args).await;
         let whose: Vec<&str> = seen[list].as_array().unwrap().iter().map(|m| m["whose"].as_str().unwrap_or("")).collect();
         assert_eq!(whose.len(), 2, "{name}: {seen}");
-        assert_eq!(whose[0], "your own person", "{name}");
+        assert_eq!(whose[0], "an agent of your own person", "{name}");
         assert!(whose[1].starts_with("Robin, another person.") && whose[1].contains("ask your own person"), "{name}: {}", whose[1]);
     }
     // While it waits, too.
@@ -1331,6 +1367,10 @@ async fn an_app_reads_whose_words_it_has_in_front_of_it() {
         post(&laptop, "one more").await;
     });
     assert!(news["messages"][0]["whose"].as_str().unwrap().starts_with("Robin, another person."), "{news}");
+    // What a person wrote is not the same as what one of their agents wrote.
+    w.owner.call("POST", "/api/v1/projects/garden/send", json!({"text": "from me", "sprint": "s1", "targets": ["*"]})).await;
+    let seen = tool(&studio, "board_sync", json!({"history": true})).await;
+    assert_eq!(seen["messages"].as_array().unwrap().last().unwrap()["whose"], "your own person", "{seen}");
     // The program on a computer gets the same, and the choice of its person counts.
     w.owner.call("PUT", "/api/v1/projects/garden/lending", json!({"mode": "allow"})).await;
     let seen = studio.get("/api/v1/projects/garden/messages?sprint=s1&to=claude@studio").await.1;

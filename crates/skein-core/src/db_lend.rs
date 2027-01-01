@@ -192,13 +192,23 @@ impl SkeinDb {
         Ok(stored)
     }
 
-    /// Whose messages these are, by id. Empty for lines of Skein itself and for everything from before version 3.2.
-    pub fn owners_of_messages(&self, ids: impl IntoIterator<Item = i64>) -> Result<HashMap<i64, String>> {
+    /// Whether a message to everyone made this wake.
+    pub fn is_talk(&self, wake_id: &str) -> Result<bool> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM message_deliveries d JOIN messages m ON m.id = d.message_id
+             WHERE d.wake_id = ?1 AND m.recipient = 'Everyone')",
+            params![wake_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whose messages these are, by id, and whether a person wrote them and not an agent. Empty for lines of Skein itself and for everything from before version 3.2.
+    pub fn owners_of_messages(&self, ids: impl IntoIterator<Item = i64>) -> Result<HashMap<i64, (String, bool)>> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT owner_key FROM messages WHERE id = ?1")?;
+        let mut stmt = conn.prepare("SELECT owner_key, sender_type = 'human' FROM messages WHERE id = ?1")?;
         let mut owners = HashMap::new();
         for id in ids {
-            if let Some(owner) = stmt.query_row(params![id], |r| r.get(0)).optional()? {
+            if let Some(owner) = stmt.query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()? {
                 owners.insert(id, owner);
             }
         }

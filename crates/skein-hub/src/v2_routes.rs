@@ -1502,34 +1502,42 @@ pub(crate) fn accept_heartbeat(
     };
     let now = chrono::Utc::now().timestamp();
     let mut wakes = state.db.pending_wakes_for_runner(&runner).unwrap_or_default();
-    wakes.retain(|w| !state.db.is_project_deleted(&w.project).unwrap_or(false));
-    wakes.retain(|w| {
-        let why = if !state.db.is_agent_on(&runner.runner_id, &w.project, &w.target_agent).unwrap_or(false) {
-            let all = state.db.list_wake_runners(Some(&w.project)).unwrap_or_default();
-            let computer = parse_agent_id(&w.target_agent_id).map(|(_, c)| c).unwrap_or_default();
-            match turned_off_on(&all, &w.target_agent, &computer) {
-                _ if w.runner_id == runner.runner_id => says_turned_off(&runner, &w.target_agent),
-                Some(off) => says_turned_off(off, &w.target_agent),
-                None => return false, // For any computer: one where it is turned on takes it.
-            }
-        } else if !guest::may_still_wake(state, w) {
-            format!("{} may no longer start agents here", w.requested_by)
-        } else if too_old_for(state, &runner, &w.owner_key) {
-            update_first(&runner)
-        } else {
-            match lend::check(state, w, &runner) {
-                lend::Lend::Go => return true,
-                lend::Lend::Wait => return false,
-                lend::Lend::No(why) => why,
-            }
-        };
-        end_unstarted(state, w, why);
-        false
+    wakes.retain(|w| match may_start(state, w, &runner) {
+        lend::Lend::Go => true,
+        lend::Lend::Wait => false,
+        lend::Lend::No(why) => {
+            end_unstarted(state, w, why);
+            false
+        }
     });
     let commands = state.db.drain_runner_commands(&runner.runner_id).unwrap_or_default();
     let wakes = wakes.into_iter().filter_map(|w| sign_wake_frame(&key, &wake_for(state, w, &runner), &runner.runner_id, now).ok()).collect();
     let commands = commands.iter().filter_map(|c| sign_runner_command(&key, c, &runner.runner_id, now).ok()).collect();
     Ok((runner, wakes, commands))
+}
+
+/// Whether this computer may start what waited until now. A lot can change while it waits: the agent was turned off, the
+/// person is gone, or the computer belongs to somebody else. So everything that waited goes through here.
+pub(crate) fn may_start(state: &HubState, w: &WakeRequest, runner: &WakeRunner) -> lend::Lend {
+    if state.db.is_project_deleted(&w.project).unwrap_or(false) {
+        return lend::Lend::Wait;
+    }
+    if !state.db.is_agent_on(&runner.runner_id, &w.project, &w.target_agent).unwrap_or(false) {
+        let all = state.db.list_wake_runners(Some(&w.project)).unwrap_or_default();
+        let computer = parse_agent_id(&w.target_agent_id).map(|(_, c)| c).unwrap_or_default();
+        return match turned_off_on(&all, &w.target_agent, &computer) {
+            _ if w.runner_id == runner.runner_id => lend::Lend::No(says_turned_off(runner, &w.target_agent)),
+            Some(off) => lend::Lend::No(says_turned_off(off, &w.target_agent)),
+            None => lend::Lend::Wait, // For any computer: one where it is turned on takes it.
+        };
+    }
+    if !guest::may_still_wake(state, w) {
+        return lend::Lend::No(format!("{} may no longer start agents here", w.requested_by));
+    }
+    if too_old_for(state, runner, &w.owner_key) {
+        return lend::Lend::No(update_first(runner));
+    }
+    lend::check(state, w, runner)
 }
 
 /// A worker before 3.0.2 starts an agent with the rights of its own person, whoever asked. So it only gets what that

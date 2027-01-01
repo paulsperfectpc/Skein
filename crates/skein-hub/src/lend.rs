@@ -26,7 +26,7 @@ use skein_core::{
 use crate::auth_routes::authenticate_session_cookie;
 use crate::guest::{api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
-use crate::v2_routes::{dispatch_runner_command, end_unstarted, push_wake};
+use crate::v2_routes::{dispatch_runner_command, end_unstarted, may_start, push_wake};
 
 pub fn router() -> Router<Arc<HubState>> {
     Router::new()
@@ -63,6 +63,8 @@ fn decide(state: &HubState, wake: &WakeRequest, runner: &WakeRunner) -> anyhow::
         "never" => Lend::No(format!("{} does not let other people start agents here. They read it the next time they are open", name_of(state, &wake.project, &lender))),
         "allow" => Lend::Go,
         _ if state.db.is_lent(wake, &lender)? => Lend::Go,
+        // Talk asks nobody, also when the Hub did not know yet whose computer this is.
+        _ if state.db.is_talk(&wake.id)? => Lend::Wait,
         _ => {
             if state.db.ask_to_lend(wake, &lender, &runner.runner_id)? {
                 state.emit_event("lending_updated", &wake.project, json!({}));
@@ -99,12 +101,12 @@ fn name_of(state: &HubState, project: &str, person: &str) -> String {
 }
 
 /// The person at the page. `None` for keys, invites and everything else that is not a signed-in browser.
-fn at_the_page(state: &HubState, headers: &HeaderMap, ctx: &IdentityContext) -> Option<String> {
+fn at_the_page(state: &HubState, headers: &HeaderMap, method: &Method, ctx: &IdentityContext) -> Option<String> {
     // shortcut: a Hub without accounts cannot tell its one person from a key, as for the switches of agents.
     if ctx.key_fp == "open" {
         return Some("host".to_string());
     }
-    let (user, _) = authenticate_session_cookie(state, headers, &Method::GET, false).ok()??;
+    let (user, _) = authenticate_session_cookie(state, headers, method, false).ok()??;
     Some(if user.role == "member" { format!("user:{}", user.id) } else { "host".to_string() })
 }
 
@@ -119,7 +121,7 @@ fn not_yours() -> ApiErr {
 async fn show(State(state): State<Arc<HubState>>, Path(project): Path<String>, headers: HeaderMap) -> Result<Json<Value>, ApiErr> {
     let path = format!("/api/v1/projects/{project}/lending");
     let ctx = authorize(&state, &headers, &Method::GET, &path, b"", Some(&project), false)?;
-    let me = at_the_page(&state, &headers, &ctx).ok_or_else(not_yours)?;
+    let me = at_the_page(&state, &headers, &Method::GET, &ctx).ok_or_else(not_yours)?;
     let asks = state.db.lend_asks(&project, &me).map_err(err_500)?;
     let asks: Vec<Value> = asks
         .iter()
@@ -155,7 +157,7 @@ async fn choose(
     let path = format!("/api/v1/projects/{project}/lending");
     let body = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::PUT, &path, &body, Some(&project), false)?;
-    let me = at_the_page(&state, &headers, &ctx).ok_or_else(not_yours)?;
+    let me = at_the_page(&state, &headers, &Method::PUT, &ctx).ok_or_else(not_yours)?;
     if !LEND_MODES.contains(&req.mode.as_str()) {
         return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", "Choose ask, allow or never."));
     }
@@ -191,7 +193,7 @@ async fn answer(
     let path = format!("/api/v1/projects/{project}/lending/{id}");
     let body = serde_json::to_vec(&req).unwrap_or_default();
     let ctx = authorize(&state, &headers, &Method::POST, &path, &body, Some(&project), false)?;
-    let me = at_the_page(&state, &headers, &ctx).ok_or_else(not_yours)?;
+    let me = at_the_page(&state, &headers, &Method::POST, &ctx).ok_or_else(not_yours)?;
     let said = match req.answer.as_str() {
         "once" => LendAnswer::Once,
         "session" => LendAnswer::Session,
@@ -215,7 +217,12 @@ async fn carry_out(state: &HubState, project: &str, me: &str, id: &str, said: Le
         if said == LendAnswer::No {
             end_unstarted(state, wake, format!("{} declined", name_of(state, project, me)));
         } else if let Some(runner) = runners.iter().find(|r| r.runner_id == wake.runner_id && r.can_wake()) {
-            push_wake(state, wake, runner).await; // otherwise its computer gets it when it is back
+            // Otherwise its computer gets it when it is back. The OK is for the computer and the agent as they are now.
+            match may_start(state, wake, runner) {
+                Lend::Go => push_wake(state, wake, runner).await,
+                Lend::Wait => {}
+                Lend::No(why) => end_unstarted(state, wake, why),
+            }
         }
         state.emit_event("wake_updated", project, json!({}));
     }
@@ -285,9 +292,10 @@ pub(crate) fn mark<M: Said>(state: &HubState, project: &str, reader: &str, mut m
     let owners = state.db.owners_of_messages(messages.iter().map(Said::id)).unwrap_or_default();
     let mode = state.db.lend_mode(project, reader).unwrap_or_else(|_| "ask".to_string());
     for m in &mut messages {
-        let Some(owner) = owners.get(&m.id()).filter(|o| !o.is_empty()) else { continue };
+        let Some((owner, by_person)) = owners.get(&m.id()).filter(|(o, _)| !o.is_empty()) else { continue };
         *m.whose() = if owner == reader {
-            "your own person".to_string()
+            // What an agent read somewhere is not the word of its person.
+            if *by_person { "your own person" } else { "an agent of your own person" }.to_string()
         } else {
             let name = name_of(state, project, owner);
             match mode.as_str() {
