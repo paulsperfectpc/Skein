@@ -2757,7 +2757,7 @@ async fn handle_memory_hook(
     // What it does right now, for the pages: a prompt or a tool means work, the end of a turn means idle.
     let lower = event.to_ascii_lowercase();
     let works = (!lower.contains("end")).then(|| !(lower.starts_with("stop") || lower.contains("start")));
-    if crate::mcp_http::note_doing(&project, &hook_agent_id, works) {
+    if crate::mcp_http::note_doing(&project, &hook_agent_id, works, payload.model.as_deref(), payload.effort.as_deref()) {
         let activity = works.map(|w| if w { "working" } else { "idle" });
         state.emit_event("agents_updated", &project, json!({ "agent_id": hook_agent_id, "activity": activity }));
     }

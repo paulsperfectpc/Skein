@@ -621,6 +621,8 @@ pub(crate) fn build_project_roster_for_owner(
                 listening: false,
                 undecided: false,
                 activity: None,
+                model: String::new(),
+                effort: String::new(),
                 mine: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
         });
@@ -815,8 +817,12 @@ pub(crate) fn build_project_roster_for_owner(
             a.connect_again =
                 !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
             a.listening = crate::mcp_http::is_listening(project, &a.agent_id);
+            let said = crate::mcp_http::doing(project, &a.agent_id);
+            if let Some(said) = &said {
+                (a.model, a.effort) = (said.model.clone(), said.effort.clone());
+            }
             a.activity = crate::mcp_http::activity(
-                crate::mcp_http::doing(project, &a.agent_id),
+                said.map(|d| (d.working, d.at)),
                 now,
                 a.computer == OVER_HTTP,
                 a.state == "awake",
@@ -1579,6 +1585,13 @@ fn wake_for(state: &HubState, mut wake: WakeRequest, runner: &WakeRunner) -> Wak
         let member = member.ok().flatten().unwrap_or_default();
         wake.handoff_context = build_conversation_handoff(state, &wake.project, &[&wake.owner_key, &member]);
     }
+    // What the owner of this computer chose to start the agent with. The worker checks it against its own list.
+    if runner.takes_a_model() {
+        let chosen = state.db.agent_models(&runner.runner_id).unwrap_or_default();
+        if let Some((model, effort)) = chosen.get(&canonical_runtime(&wake.target_agent)) {
+            (wake.model, wake.effort) = (model.clone(), effort.clone());
+        }
+    }
     wake
 }
 
@@ -2334,6 +2347,8 @@ async fn post_send(
                 listening: false,
                 undecided: false,
                 activity: None,
+                model: String::new(),
+                effort: String::new(),
                 mine: false,
                         added_at: String::new(),
                     });

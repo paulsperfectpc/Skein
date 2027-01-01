@@ -47,6 +47,8 @@ fn started_with(label: &str, client_toml: &str, worker_env: &[(&str, &str)], sig
         conversation_id: "conv_1".into(),
         owner_key: "host".into(),
         handoff_context: String::new(),
+        model: String::new(),
+        effort: String::new(),
         status: "queued".into(),
         result_note: String::new(),
         created_at: String::new(),
@@ -142,6 +144,24 @@ fn only_the_person_at_the_computer_lets_agents_change_files() {
     assert_eq!(asked_by("user:usr_robin", robins), (true, false));
     assert_eq!(asked_by("host", robins), (false, true));
     assert_eq!(asked_by("host", "is_member = true\n"), (false, true), "connected before the Hub said who it belongs to");
+}
+
+/// The owner of the computer chose a model and an effort in the Hub. Only words the worker knows become options.
+#[test]
+fn an_agent_starts_with_the_model_its_owner_chose_and_with_nothing_else_the_hub_says() {
+    let pair = |started: &Started, option: &str| {
+        let at = started.args.iter().position(|a| a == option)?;
+        started.args.get(at + 1).cloned()
+    };
+    let chosen = started_with("start_model", "", &[], AT_CHECK_IN, |w| (w.model, w.effort) = ("haiku".into(), "low".into()));
+    assert_eq!((pair(&chosen, "--model"), pair(&chosen, "--effort")), (Some("haiku".into()), Some("low".into())), "{:?}", chosen.args);
+    let none = started_with("start_no_model", "", &[], AT_CHECK_IN, |_| {});
+    assert!(!none.args.is_empty() && pair(&none, "--model").is_none() && pair(&none, "--effort").is_none(), "{:?}", none.args);
+    let made_up = started_with("start_bad_model", "", &[], AT_CHECK_IN, |w| {
+        (w.model, w.effort) = ("opus --dangerously-skip-permissions".into(), "high\n--add-dir=/".into())
+    });
+    assert!(!made_up.args.is_empty(), "it still starts, as the program decides itself");
+    assert!(!made_up.args.iter().any(|a| a.contains("dangerously") || a.contains("add-dir") || a == "--model" || a == "--effort"), "{:?}", made_up.args);
 }
 
 #[test]

@@ -228,6 +228,9 @@ pub async fn run_hook(
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,
+        // Newer programs say with each hook which model they run, as a name or as `{"id": ...}`.
+        "model": raw["model"].as_str().or(raw["model"]["id"].as_str()),
+        "effort": raw["effort"]["level"].as_str().or(raw["effort"].as_str()),
         "tool_input": tool_input,
         "tool_output": tool_output,
         "is_error": event.contains("failure") || raw.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false),

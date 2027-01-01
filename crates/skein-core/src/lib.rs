@@ -14,6 +14,7 @@ pub mod db_v2;
 pub mod guardrails;
 pub mod db_approvals;
 pub mod mem_save;
+pub mod models;
 pub mod project_import;
 pub mod security;
 pub mod skills;

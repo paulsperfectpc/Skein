@@ -49,7 +49,12 @@ fn hook(wait_secs: u64) -> Value {
 }
 
 /// A strict Hub with the owner Alex, Robin who may start agents, and Alex's computer Studio with Claude open on it.
+/// The Hubs of these tests run in one program, and share what a Hub keeps in memory for an agent by its name: how
+/// often it was woken in a row, and what it does. So the tests take turns.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct World {
+    _alone: tokio::sync::MutexGuard<'static, ()>,
     _hub: RunningHub,
     _dir: TestDir,
     alex: Caller,
@@ -58,6 +63,7 @@ struct World {
 }
 
 async fn world(label: &str) -> World {
+    let alone = ONE_AT_A_TIME.lock().await;
     let dir = TestDir::new(label);
     let mut cfg = SkeinConfig::default();
     cfg.hub.http_addr = "127.0.0.1:0".to_string();
@@ -89,7 +95,7 @@ async fn world(label: &str) -> World {
     let (status, c) = as_caller("X-Test", "1".into()).call("POST", "/api/v1/computers/connect", body).await;
     assert_eq!(status, StatusCode::CREATED, "{c}");
     let studio = as_caller("X-Skein-Key", c["api_key"].as_str().unwrap().to_string());
-    World { _hub: hub, _dir: dir, alex, robin, studio }
+    World { _alone: alone, _hub: hub, _dir: dir, alex, robin, studio }
 }
 
 async fn say(who: &Caller, extra: Value, text: &str) {
@@ -178,7 +184,9 @@ async fn the_list_of_agents_says_who_works_who_is_idle_and_who_needs_an_ok() {
         let agents = list["agents"].as_array().unwrap().clone();
         agents.into_iter().find(|a| a["agent_id"] == "claude@studio").unwrap()["activity"].clone()
     };
-    // Open and listening, but its hooks said nothing yet: Skein does not guess.
+    // Open and listening, but its hooks said nothing yet: Skein does not guess. (The end of a session forgets what
+    // an earlier test in this program left behind.)
+    said("session-end").await;
     said("listen").await;
     assert_eq!(doing().await, Value::Null);
     said("user-prompt").await;
@@ -194,6 +202,25 @@ async fn the_list_of_agents_says_who_works_who_is_idle_and_who_needs_an_ok() {
     assert_eq!(doing().await, "working");
     said("stop").await;
     assert_eq!(doing().await, "idle");
+
+    // Its program says with its hooks which model it runs. The list shows it, and what the agent writes carries it.
+    let mut with_model = hook(0);
+    with_model["model"] = json!("claude-haiku-5-5");
+    with_model["effort"] = json!("medium");
+    assert!(w.studio.call("POST", &format!("{hooks}/user-prompt"), with_model).await.0.is_success());
+    said("post-tool").await; // a hook without the model changes nothing about it
+    let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/agents", Value::Null).await;
+    let claude = list["agents"].as_array().unwrap().iter().find(|a| a["agent_id"] == "claude@studio").unwrap().clone();
+    assert_eq!((&claude["model"], &claude["effort"]), (&json!("claude-haiku-5-5"), &json!("medium")), "{claude}");
+    let post = json!({"sprint": "s1", "sender": "Claude", "sender_agent_id": "claude@studio", "sender_type": "agent", "recipient": "User", "kind": "reply", "text": "Done."});
+    let (status, posted) = w.studio.call("POST", "/api/v1/projects/garden/messages", post).await;
+    assert!(status.is_success(), "{posted}");
+    let (_, chat) = w.alex.call("GET", "/api/v1/projects/garden/messages?sprint=s1&after=0&limit=50", Value::Null).await;
+    let messages = chat["messages"].as_array().or(chat.as_array()).unwrap().clone();
+    let done = messages.iter().find(|m| m["text"] == "Done.").unwrap();
+    assert_eq!(done["made"], json!({"model": "claude-haiku-5-5", "effort": "medium"}), "{done}");
+    assert!(messages.iter().filter(|m| m["sender_type"] == "human").all(|m| m.get("made").is_none()), "people have no model");
+
     said("session-end").await;
     assert_eq!(doing().await, Value::Null);
 }

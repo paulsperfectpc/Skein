@@ -321,6 +321,9 @@ export const api = {
   /** Whether messages may start these agents on that computer, in one project. Only its owner can turn one on. */
   switchAgents: (runnerId: string, project: string, agents: Record<string, boolean>) =>
     send<{ on: string[] }>('PUT', `/api/v1/runners/${enc(runnerId)}/agents`, { project, agents }),
+  /** With which model and effort Skein starts an agent on that computer. Only its owner, and only words from the list. */
+  startWith: (runnerId: string, project: string, agent: string, model: string, effort: string) =>
+    send<unknown>('PUT', `/api/v1/runners/${enc(runnerId)}/agents`, { project, start_with: { [agent]: { model, effort } } }),
 
   // 5.2 Projects & Sprints
   listProjects: () => requestJson<{ projects: Project[] }>('/api/v1/projects'),

@@ -98,6 +98,9 @@ pub struct Message {
     /// one who is. The Hub writes it with the answer, see `lend.rs`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub whose: String,
+    /// How an agent made it, as far as the Hub knew when it arrived. Missing on what people wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub made: Option<Made>,
 }
 
 fn default_chat_audience() -> String {
@@ -121,6 +124,25 @@ pub struct MessageIndexItem {
     /// As in `Message`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub whose: String,
+}
+
+/// What the Hub knows about how an agent made a message or a file. Every part is left out when nobody knows it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Made {
+    /// The model, as its program names it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    /// A helper inside the agent wrote it, and this is its kind.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub helper: String,
+}
+
+impl Made {
+    pub fn is_empty(&self) -> bool {
+        self == &Made::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,6 +567,11 @@ pub struct HookEventPayload {
     pub last_assistant_message: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// The model and the effort of the session, where the program says them with its hooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     #[serde(default)]
     pub tool_input: Option<serde_json::Value>,
     #[serde(default)]
@@ -877,6 +904,11 @@ pub struct ProjectAgent {
     /// Nobody turned it on or off yet: its owner is asked once.
     #[serde(default)]
     pub undecided: bool,
+    /// The model and the effort it runs with, as its program said it. Left out when nobody knows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
     /// What it does right now: `working`, `idle` or `needs_ok` (it asked its person for an OK). Missing when Skein
     /// does not know, which is the normal case for an app with only a link that did not call in the last minute.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1499,7 +1531,18 @@ pub(crate) fn knows_who_asked(version: &str) -> bool {
     version.is_empty() || (parts.next(), parts.next(), parts.next()) >= (Some(3), Some(0), Some(2))
 }
 
+pub(crate) fn takes_a_model(version: &str) -> bool {
+    let mut parts = version.split(['.', '-', '+']).map(|n| n.parse::<u32>().unwrap_or(0));
+    (parts.next(), parts.next()) >= (Some(3), Some(3))
+}
+
 impl WakeRunner {
+    /// A worker from 3.3 on starts an agent with the model and the effort its owner chose. An older one would not
+    /// accept a wake that names them. Here a worker that says no version is an old one.
+    pub fn takes_a_model(&self) -> bool {
+        takes_a_model(&self.version)
+    }
+
     /// A worker before 3.0.2 gives an agent the rights of its own person, whoever asked.
     pub fn knows_who_asked(&self) -> bool {
         knows_who_asked(&self.version)
@@ -1577,6 +1620,11 @@ pub struct WakeRequest {
     pub owner_key: String,
     #[serde(default)]
     pub handoff_context: String,
+    /// What the owner of the computer chose to start this agent with. The worker takes only words from its own list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
     pub status: String, // queued | dispatched | running | completed | failed | rejected
     pub result_note: String,
     pub created_at: String,
@@ -2206,6 +2254,21 @@ pub struct ComputerInfo {
     pub mine: bool,
     #[serde(skip)]
     pub owner_id: String,
+    /// The agents Skein can start with a chosen model or effort on this computer. Empty for a worker before 3.3.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_with: Vec<StartChoice>,
+    #[serde(skip)]
+    pub version: String,
+}
+
+/// What an agent can be started with on a computer, and what its owner chose. Empty words: as the program decides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StartChoice {
+    pub agent: String,
+    pub models: Vec<String>,
+    pub efforts: Vec<String>,
+    pub model: String,
+    pub effort: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

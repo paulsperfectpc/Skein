@@ -54,8 +54,18 @@ pub(crate) fn is_listening(project: &str, agent_id: &str) -> bool {
     until.is_some_and(|until| chrono::Utc::now().timestamp() <= until + 20)
 }
 
-/// By project and agent: it works (or is idle), and since when.
-type Doings = HashMap<(String, String), (bool, i64)>;
+/// What an agent said about itself last.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Doing {
+    pub working: bool,
+    pub at: i64,
+    /// As its program names them. Empty when it never said.
+    pub model: String,
+    pub effort: String,
+}
+
+/// By project and agent.
+type Doings = HashMap<(String, String), Doing>;
 
 /// What an agent's own program said last: whether it works, and when. The hooks say it for a session, and a call says
 /// it for an app with a link. shortcut: forgotten when the Hub restarts, the next hook or call says it again.
@@ -70,17 +80,30 @@ const LINK_WORKS_SECS: i64 = 60;
 /// shortcut: one tool that runs longer shows nothing for the rest of its run, let the hooks give a sign of life then.
 const HOOK_QUIET_SECS: i64 = 30 * 60;
 
-/// Notes what an agent does: it works, it is idle, or (`None`) its session ended. True when the pages have to know.
-pub(crate) fn note_doing(project: &str, agent_id: &str, working: Option<bool>) -> bool {
+/// Notes what an agent does: it works, it is idle, or (`None`) its session ended. And its model and effort, when it
+/// says them: what it said before stays until it says something else. True when the pages have to know.
+pub(crate) fn note_doing(project: &str, agent_id: &str, working: Option<bool>, model: Option<&str>, effort: Option<&str>) -> bool {
     let key = (project.to_string(), agent_id.to_lowercase());
     let now = chrono::Utc::now().timestamp();
     let mut doings = doings().lock().unwrap();
     let Some(working) = working else { return doings.remove(&key).is_some() };
-    doings.insert(key, (working, now)).is_none_or(|(was, at)| was != working || now - at > LINK_WORKS_SECS)
+    let before = doings.get(&key).cloned();
+    let tidy = |said: Option<&str>, was: Option<&String>| {
+        said.map(skein_core::models::tidy_name).filter(|s| !s.is_empty()).or(was.cloned()).unwrap_or_default()
+    };
+    let new = Doing {
+        working,
+        at: now,
+        model: tidy(model, before.as_ref().map(|b| &b.model)),
+        effort: tidy(effort, before.as_ref().map(|b| &b.effort)),
+    };
+    let changed = before.is_none_or(|b| b.working != working || now - b.at > LINK_WORKS_SECS || b.model != new.model || b.effort != new.effort);
+    doings.insert(key, new);
+    changed
 }
 
-pub(crate) fn doing(project: &str, agent_id: &str) -> Option<(bool, i64)> {
-    doings().lock().unwrap().get(&(project.to_string(), agent_id.to_lowercase())).copied()
+pub(crate) fn doing(project: &str, agent_id: &str) -> Option<Doing> {
+    doings().lock().unwrap().get(&(project.to_string(), agent_id.to_lowercase())).cloned()
 }
 
 /// `working`, `idle` or `needs_ok`, or nothing where Skein does not know. Never a guess: an app with a link is not
@@ -383,6 +406,9 @@ fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Respo
     resp
 }
 
+/// An app with only a link has no other way to say it. The same word in every tool that takes it.
+const MODEL_HELP: &str = "Optional: the model you run as, such as claude-opus-5-6. People then see it next to your name.";
+
 pub fn tool_definitions() -> Value {
     let mut tools = json!([
         {
@@ -395,7 +421,8 @@ pub fn tool_definitions() -> Value {
                     "sprint": {"type": "string"},
                     "after": {"type": "integer"},
                     "agent": {"type": "string"},
-                    "history": {"type": "boolean"}
+                    "history": {"type": "boolean"},
+                    "model": {"type": "string", "description": MODEL_HELP}
                 }
             }
         },
@@ -405,6 +432,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "model": {"type": "string", "description": MODEL_HELP},
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "sender": {"type": "string"},
@@ -615,7 +643,8 @@ async fn dispatch_hub_tool(
     // Waiting for a message is not work, every other call is.
     if name != "board_wait" {
         let app = build_agent_id(&canonical_runtime(&guest_name(ctx, default_agent)), OVER_HTTP);
-        if note_doing(&project, &app, Some(true)) {
+        // An app cannot be asked for its model, so it may say it with any call.
+        if note_doing(&project, &app, Some(true), args.get("model").and_then(|m| m.as_str()), None) {
             state.emit_event("agents_updated", &project, json!({ "agent_id": app, "activity": "working" }));
         }
     }

@@ -505,6 +505,8 @@ function AgentButton({
           {doing ? `${doing[0].toUpperCase()}${doing.slice(1)}` : !a.activity && talk?.state === 'ready' ? 'Ready, answers right away' : reachText(a)}
           {a.computer && ` (${a.computer})`}.
           {!doing && a.reach !== 'awake' && a.lastSeen > 0 && ` Last worked here ${formatTimeAgo(a.lastSeen)}.`}
+          {a.runsWith && ` Runs with ${a.runsWith}.`}
+          {a.runsWith && a.mine && !talk && ' To change that, use its own window, in Claude Code with /model.'}
         </p>
         {running.length > 0 && (
           <p class="menu-note">
@@ -618,6 +620,7 @@ export function Bubble({
             )}
             <strong class={m.mine ? 'visually-hidden' : ''}>{m.mine ? 'You' : m.sender}</strong>
             {m.to.length > 0 && <span class="quiet">to {m.to.join(', ')}</span>}
+            {m.madeWith && <span class="quiet">{m.madeWith}</span>}
             <time class="quiet" dateTime={new Date(m.at).toISOString()}>
               {time(m.at)}
             </time>

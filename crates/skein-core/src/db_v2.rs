@@ -159,6 +159,15 @@ impl SkeinDb {
                 PRIMARY KEY (runner_id, project, runtime)
             );
 
+            -- What the owner of a computer chose to start an agent with there. No row, or empty: as the program decides.
+            CREATE TABLE IF NOT EXISTS agent_models (
+                runner_id TEXT NOT NULL,
+                runtime   TEXT NOT NULL,
+                model     TEXT NOT NULL DEFAULT '',
+                effort    TEXT NOT NULL DEFAULT '',
+                PRIMARY KEY (runner_id, runtime)
+            );
+
             -- What a person decided about other people who want their agents to work, for each project. No row: ask.
             CREATE TABLE IF NOT EXISTS lending (
                 project TEXT NOT NULL,
@@ -518,6 +527,8 @@ impl SkeinDb {
                 listening: false,
                 undecided: false,
                 activity: None,
+                model: String::new(),
+                effort: String::new(),
                 mine: false,
                 added_at: r.get(6)?,
             })
@@ -607,6 +618,8 @@ impl SkeinDb {
                 listening: false,
                 undecided: false,
                 activity: None,
+                model: String::new(),
+                effort: String::new(),
                 mine: false,
                 added_at: now,
             });
@@ -1549,6 +1562,26 @@ impl SkeinDb {
         Ok(())
     }
 
+    /// Notes the model and the effort an agent is started with on one computer. Only words from Skein's own list.
+    pub fn set_agent_model(&self, runner_id: &str, runtime: &str, model: &str, effort: &str) -> Result<()> {
+        let runtime = crate::skills::canonical_runtime(runtime);
+        anyhow::ensure!(crate::models::is_choice(&runtime, model, effort), "ERR:BAD_REQUEST");
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO agent_models (runner_id, runtime, model, effort) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(runner_id, runtime) DO UPDATE SET model = excluded.model, effort = excluded.effort",
+            params![runner_id, runtime, model, effort],
+        )?;
+        Ok(())
+    }
+
+    /// What each agent of this computer is started with: the program, then (model, effort).
+    pub fn agent_models(&self, runner_id: &str) -> Result<HashMap<String, (String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT runtime, model, effort FROM agent_models WHERE runner_id = ?1")?;
+        let rows = stmt.query_map(params![runner_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The agents that are turned on, for each project of this computer.
     pub fn agents_turned_on(&self, runner_id: &str) -> Result<HashMap<String, Vec<String>>> {
         let conn = self.conn.lock().unwrap();
@@ -1657,6 +1690,8 @@ impl SkeinDb {
             conversation_id: conversation_id.to_string(),
             owner_key: owner.to_string(),
             handoff_context: handoff_context.to_string(),
+            model: String::new(),
+            effort: String::new(),
             status: status.to_string(),
             result_note: String::new(),
             created_at: now.clone(),
@@ -3959,6 +3994,8 @@ fn row_to_wake(r: &rusqlite::Row<'_>) -> rusqlite::Result<WakeRequest> {
         conversation_id: r.get(10)?,
         owner_key: r.get(11)?,
         handoff_context: r.get(12)?,
+        model: String::new(),
+        effort: String::new(),
         status: r.get(13)?,
         result_note: r.get(14)?,
         created_at: r.get(15)?,

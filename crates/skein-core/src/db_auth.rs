@@ -1395,6 +1395,8 @@ impl SkeinDb {
                 old_version: Some(r.get::<_, String>(12)?).filter(|v| v != "?" && !crate::types::knows_who_asked(v)),
                 mine: false,
                 owner_id: r.get(13)?,
+                start_with: Vec::new(),
+                version: r.get(12)?,
             })
         })?;
         let mut out = Vec::new();
@@ -1408,6 +1410,18 @@ impl SkeinDb {
             let mut on = self.agents_turned_on(&c.runner_id)?;
             for p in &mut c.projects {
                 p.on = on.remove(&p.slug).unwrap_or_default();
+            }
+            if crate::types::takes_a_model(&c.version) {
+                let mut chosen = self.agent_models(&c.runner_id)?;
+                let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+                c.start_with = (c.agents.iter())
+                    .map(|agent| (agent, crate::models::choices(agent)))
+                    .filter(|(_, (models, efforts))| !models.is_empty() || !efforts.is_empty())
+                    .map(|(agent, (models, efforts))| {
+                        let (model, effort) = chosen.remove(&crate::skills::canonical_runtime(agent)).unwrap_or_default();
+                        StartChoice { agent: agent.clone(), models: words(models), efforts: words(efforts), model, effort }
+                    })
+                    .collect();
             }
         }
         Ok(out)
@@ -1958,6 +1972,10 @@ fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) ->
         return Ok(());
     }
     // Connected again later, it starts with every agent off.
+    conn.execute(
+        "DELETE FROM agent_models WHERE runner_id IN (SELECT runner_id FROM wake_runners WHERE device_fp = ?1)",
+        [device_fp],
+    )?;
     conn.execute(
         "DELETE FROM agent_switches WHERE runner_id IN (SELECT runner_id FROM wake_runners WHERE device_fp = ?1)",
         params![device_fp],

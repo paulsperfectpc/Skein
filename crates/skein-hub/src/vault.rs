@@ -62,6 +62,16 @@ impl HubState {
             let _no_rotation = self.dek_lock.read().unwrap();
             insert(&self.seal(project, text)?)?
         };
+        // With which model an agent wrote it, as far as its program said. An app with a link is known by its kind.
+        if created && msg.sender_type == "agent" {
+            let app = skein_core::skills::build_agent_id(&skein_core::skills::canonical_runtime(&msg.sender), crate::mcp_http::OVER_HTTP);
+            let said = [msg.sender_agent_id.as_deref(), Some(app.as_str())].into_iter().flatten().find_map(|id| crate::mcp_http::doing(project, id));
+            let made = said.map(|d| skein_core::types::Made { model: d.model, effort: d.effort, helper: String::new() }).filter(|m| !m.is_empty());
+            if let Some(made) = made {
+                let _ = self.db.mark_message(msg.id, &made);
+                msg.made = Some(made);
+            }
+        }
         if created {
             if let Some(nats) = &self.nats {
                 let _ = nats.publish_board_msg(&msg).await;

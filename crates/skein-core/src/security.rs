@@ -36,6 +36,14 @@ fn wake_canonical_bytes(
     nonce: &str,
     wake: &crate::types::WakeRequest,
 ) -> Result<Vec<u8>> {
+    // A wake that names a model is signed with it. One that names none is signed as before 3.3, so that an older
+    // worker and an older Hub still understand each other.
+    if !wake.model.is_empty() || !wake.effort.is_empty() {
+        let old = crate::types::WakeRequest { model: String::new(), effort: String::new(), ..wake.clone() };
+        let mut bytes = wake_canonical_bytes(v, runner_id, issued_at, nonce, &old)?;
+        bytes.extend(serde_json::to_vec(&("start with", &wake.model, &wake.effort))?);
+        return Ok(bytes);
+    }
     Ok(serde_json::to_vec(&(
         v,
         runner_id,
@@ -448,6 +456,8 @@ mod tests {
             conversation_id: "conv_1".into(),
             owner_key: "host".into(),
             handoff_context: "".into(),
+            model: String::new(),
+            effort: String::new(),
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "2026-12-27T00:00:00Z".into(),
@@ -475,6 +485,19 @@ mod tests {
         let mut unsigned = frame.clone();
         unsigned.sig.clear();
         assert!(verify_wake_frame(&key, "runner-mac1", &unsigned, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+
+        // The model an agent starts with is signed too, so nobody on the way can name one or swap it.
+        let mut named = frame.clone();
+        named.wake.model = "opus".into();
+        assert!(verify_wake_frame(&key, "runner-mac1", &named, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err());
+        let with_model = crate::types::WakeRequest { model: "haiku".into(), effort: "low".into(), ..wake.clone() };
+        let chosen = sign_wake_frame(&key, &with_model, "runner-mac1", 1_700_000_000).unwrap();
+        assert!(verify_wake_frame(&key, "runner-mac1", &chosen, 1_700_000_010, WAKE_MAX_AGE_SECS).is_ok());
+        for change in [("opus", "low"), ("haiku", "max"), ("", "")] {
+            let mut swapped = chosen.clone();
+            (swapped.wake.model, swapped.wake.effort) = (change.0.into(), change.1.into());
+            assert!(verify_wake_frame(&key, "runner-mac1", &swapped, 1_700_000_010, WAKE_MAX_AGE_SECS).is_err(), "{change:?}");
+        }
     }
 
     #[test]

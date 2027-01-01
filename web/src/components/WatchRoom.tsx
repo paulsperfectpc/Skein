@@ -26,6 +26,7 @@ const toChat = (m: WatchSnapshot['messages'][number]): ChatMessage => {
     cutHandle: '',
     files: [],
     at: Date.parse(m.created_at) || 0,
+    madeWith: '', // viewers see the words, not how they were made
   };
 };
 

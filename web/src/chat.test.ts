@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { agentName, isMine, mergeSteps, sendHint, splitMessages, stepText, toAgents, wakeLines, whoWrote } from './chat.ts';
+import { agentName, isMine, madeWith, mergeSteps, modelName, sendHint, splitMessages, stepText, toAgents, wakeLines, whoWrote } from './chat.ts';
 import type { Message, ProjectAgent, UserSummary, WakeRequest } from './types';
 
 let id = 0;
@@ -141,6 +141,18 @@ test('wake lines show only the latest state, and forget wakes that never reporte
     lines(wake({ status: 'completed' }), wake({ status: 'running', created_at: '2026-12-27T11:50:00Z' })),
     []
   );
+});
+
+test('a model is shown as people call it, and what nobody knows is left out', () => {
+  assert.equal(modelName('claude-haiku-5-5'), 'Haiku 5.5');
+  assert.equal(modelName('claude-opus-5-6-20261101'), 'Opus 5.6');
+  assert.equal(modelName('claude-fable-5'), 'Fable 5');
+  assert.equal(modelName('gpt-5.2-codex'), 'gpt-5.2-codex');
+  assert.equal(madeWith({ model: 'claude-haiku-5-5', effort: 'medium' }), 'Haiku 5.5, medium effort');
+  assert.equal(madeWith({ effort: 'high' }), 'high effort');
+  assert.equal(madeWith(undefined), '');
+  const [claude] = toAgents([agent({ agent_id: 'claude@a', model: 'claude-sonnet-5-6' })]);
+  assert.equal(claude.runsWith, 'Sonnet 5.6');
 });
 
 test('an open session that says it works gets the same line, and only one', () => {

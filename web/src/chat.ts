@@ -19,6 +19,8 @@ export interface Agent {
   listening?: boolean;
   /** What it does right now, as its own program said it. Missing when nobody knows. */
   activity?: 'working' | 'idle' | 'needs_ok';
+  /** "Haiku 5.5, medium effort", as its program said. Empty when nobody knows. */
+  runsWith: string;
   /** An app that is connected with only a link. Nothing can wake it, and Skein only knows when it last called. */
   viaLink?: boolean;
   /** Nobody chose yet whether messages may start it. */
@@ -51,7 +53,20 @@ export interface ChatMessage {
   cutHandle: string;
   files: string[];
   at: number;
+  /** With what an agent wrote it: "Haiku 5.5, medium effort". Empty when the Hub did not know. */
+  madeWith: string;
 }
+
+/** "claude-haiku-5-5" is what a program calls its model, "Haiku 5.5" is what people call it. Other names stay. */
+export function modelName(id = ''): string {
+  const claude = id.match(/^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{6,})?$/);
+  if (!claude) return id;
+  return `${claude[1][0].toUpperCase()}${claude[1].slice(1)} ${claude[2]}${claude[3] ? `.${claude[3]}` : ''}`;
+}
+
+/** Model and effort in a few words, and nothing for what nobody knows. */
+export const madeWith = (made?: { model?: string; effort?: string }) =>
+  [modelName(made?.model), made?.effort && `${made.effort} effort`].filter(Boolean).join(', ');
 
 export const runtimeOf = (name: string) => runtimeMeta(name).id;
 export const isPerson = (m: Message) => m.sender_type === 'human' || m.sender_type === 'guest';
@@ -89,6 +104,7 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     reach: a.listening && a.state === 'offline' ? 'awake' : REACH[a.state],
     listening: a.listening,
     activity: a.activity,
+    runsWith: madeWith(a),
     viaLink: a.computer.startsWith('http-mcp'),
     connectAgain: a.connect_again,
     off: a.turned_off,
@@ -176,6 +192,7 @@ export function splitMessages(
         (h) => h !== cutHandle
       ),
       at: Date.parse(m.created_at) || 0,
+      madeWith: madeWith(m.made),
     });
   });
   return { chat, internal };

@@ -288,9 +288,16 @@ async fn an_app_that_waits_hears_what_is_for_it_and_is_told_to_wait_again() {
     let roster = hub.get(&format!("{P}/agents")).await;
     let app = roster["agents"].as_array().unwrap().iter().find(|a| a["agent_id"] == "claude@http-mcp").unwrap_or_else(|| panic!("{roster}"));
     assert_eq!(app["listening"], true, "the chat can say that it listens: {app}");
+    assert_eq!(app.get("model"), None, "nobody knows its model: {app}");
+    assert!(said.contains("pass `model`"), "an app is asked to say its model: {said}");
 
-    // Its own post is no news for it.
-    hub.tool(None, Some("c1"), "board_post", json!({"text": "I am watching the board now."})).await.unwrap();
+    // Its own post is no news for it. It names its model with it: the list and the message show that, as plain words.
+    hub.tool(None, Some("c1"), "board_post", json!({"text": "I am watching the board now.", "model": "claude-opus-5-6 <b>"})).await.unwrap();
+    let roster = hub.get(&format!("{P}/agents")).await;
+    let app = roster["agents"].as_array().unwrap().iter().find(|a| a["agent_id"] == "claude@http-mcp").unwrap().clone();
+    assert_eq!((&app["activity"], &app["model"]), (&json!("working"), &json!("claude-opus-5-6 b")), "{app}");
+    let posted = hub.get(&format!("{P}/messages?limit=200")).await["messages"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(posted["made"], json!({"model": "claude-opus-5-6 b"}), "{posted}");
     let own = hub.tool(None, Some("c1"), "board_wait", json!({"timeout_secs": 1})).await.unwrap();
     assert_eq!(own["messages"], json!([]), "{own}");
 

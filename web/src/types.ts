@@ -157,6 +157,25 @@ export interface Computer {
   connect_again?: boolean;
   /** Set when its Skein is too old to start agents for other people. */
   old_version?: string;
+  /** Agents that Skein can start with a chosen model or effort there. Missing when its Skein is older than 3.3. */
+  start_with?: StartChoice[];
+}
+
+/** What an agent can be started with on a computer, and what its owner chose. An empty word: as the program decides. */
+export interface StartChoice {
+  agent: string;
+  models: string[];
+  efforts: string[];
+  model: string;
+  effort: string;
+}
+
+/** How an agent made a message, as far as the Hub knew. */
+export interface Made {
+  model?: string;
+  effort?: string;
+  /** A helper inside the agent wrote it, and this is its kind. */
+  helper?: string;
 }
 
 export interface DeviceSignIn {
@@ -219,6 +238,8 @@ export interface Message {
   reply_to?: number | string | null;
   request_id?: string | null;
   created_at: string;
+  /** Only on what an agent wrote, and only what the Hub knew then. */
+  made?: Made;
 }
 
 export interface SendPayload {
@@ -770,6 +791,9 @@ export interface ProjectAgent {
   listening?: boolean;
   /** What it does right now. Missing when the Hub does not know, it never guesses. */
   activity?: 'working' | 'idle' | 'needs_ok';
+  /** The model and the effort it runs with, as its program said. Missing when nobody knows. */
+  model?: string;
+  effort?: string;
   /** Nobody turned it on or off yet. */
   undecided?: boolean;
   /** It runs on a computer of the person who is signed in. */

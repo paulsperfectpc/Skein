@@ -3,7 +3,7 @@ import { api } from '../api';
 import { agentName } from '../chat';
 import type { Computer } from '../types';
 import { formatTimeAgo } from '../utils';
-import { AgentSwitches } from './AgentSwitches';
+import { AgentSwitches, StartWith } from './AgentSwitches';
 import { ComputerCommand } from './ConnectComputer';
 import { signInError } from './Gate';
 import { LendSettings } from './Lending';
@@ -102,6 +102,9 @@ export function ComputersPanel({
                     )}
                   </div>
                 ))}
+                {c.mine && !c.agent_in && c.runner_id && c.projects.length > 0 && (c.start_with || []).length > 0 && (
+                  <StartWith runnerId={c.runner_id} project={c.projects[0].slug} choices={c.start_with || []} onChanged={() => void load()} onError={fail} />
+                )}
               </div>
               <div class="row-actions">
                 <ConfirmButton

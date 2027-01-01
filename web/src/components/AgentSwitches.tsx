@@ -1,5 +1,59 @@
 import { api } from '../api';
 import { agentName } from '../chat';
+import type { StartChoice } from '../types';
+
+const EFFORT: Record<string, string> = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum' };
+const word = (w: string) => EFFORT[w] || `${w[0].toUpperCase()}${w.slice(1)}`;
+
+/** For one computer: with which model and effort Skein starts an agent there. Only for the owner of the computer. */
+export function StartWith({
+  runnerId,
+  project,
+  choices,
+  onChanged,
+  onError,
+}: {
+  runnerId: string;
+  /** Any project the computer works in: the Hub looks the computer up there. */
+  project: string;
+  choices: StartChoice[];
+  onChanged: () => void;
+  onError: (err: unknown) => void;
+}) {
+  const save = (c: StartChoice, change: Partial<StartChoice>) =>
+    void api.startWith(runnerId, project, c.agent, change.model ?? c.model, change.effort ?? c.effort).then(onChanged).catch(onError);
+  const pick = (c: StartChoice, what: 'model' | 'effort', list: string[]) =>
+    list.length > 0 && (
+      <label class="switch-row">
+        <span>
+          {agentName(c.agent)} {what}
+        </span>
+        <select class="input" value={c[what]} onChange={(e) => save(c, { [what]: (e.target as HTMLSelectElement).value })}>
+          <option value="">As {agentName(c.agent)} decides</option>
+          {list.map((w) => (
+            <option key={w} value={w}>
+              {word(w)}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  return (
+    <fieldset class="agent-switches">
+      <legend>When a message starts an agent here, it runs with</legend>
+      {choices.map((c) => (
+        <div key={c.agent} class="start-with">
+          {pick(c, 'model', c.models)}
+          {pick(c, 'effort', c.efforts)}
+        </div>
+      ))}
+      <small>
+        This counts from the next start. An agent that is open already keeps what it has until you press "Start fresh" in its menu. One you
+        opened yourself is changed in its own window, in Claude Code with /model.
+      </small>
+    </fieldset>
+  );
+}
 
 /** For one computer in one project: which agents a message may start. Only the owner of the computer can turn one on. */
 export function AgentSwitches({

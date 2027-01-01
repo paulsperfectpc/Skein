@@ -75,10 +75,12 @@ pub fn instructions(records_itself: bool, is_woken: bool) -> String {
          asking first: call `mem_save` right after each decision, each finished step and each solved problem, in the same \
          turn, and once more before the conversation ends. What you do not save, the next agent will not know."
     };
+    // An app that is not recorded has no hooks, so nobody but itself can say which model it is.
+    let model = if records_itself { "" } else { "- When you call `board_sync` or `board_post`, pass `model` with the name of the model you run as, if you know it.\n" };
     format!(
         "Skein is the shared board and memory of this project. Other people and agents work in it too, on other computers.\n\
          - Before you answer a question about the project or start work, look into the memory: `mem_query` with action=search.\n\
-         {saving}\n\
+         {saving}\n{model}\
          - {listening}\n\
          - {answers}\n\
          - When the person says \"save this\" or \"save the chat so far to memory\", go through the whole conversation from its \

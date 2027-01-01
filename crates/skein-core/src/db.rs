@@ -450,6 +450,7 @@ impl SkeinDb {
         );
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN wake_id TEXT", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN made_json TEXT", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''", []);
         if added_msg_audience {
             let _ = conn.execute(
@@ -1028,7 +1029,7 @@ impl SkeinDb {
         if let Some(req_id) = request_id {
             if let Some(existing) = conn
                 .query_row(
-                    "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+                    "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at, made_json
                      FROM messages WHERE request_id = ?1",
                     params![req_id],
                     Self::row_to_message,
@@ -1070,7 +1071,7 @@ impl SkeinDb {
         )?;
         let id = conn.last_insert_rowid();
         let msg = conn.query_row(
-            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at, made_json
              FROM messages WHERE id = ?1",
             params![id],
             Self::row_to_message,
@@ -1142,6 +1143,13 @@ impl SkeinDb {
         Ok(in_invites != 0)
     }
 
+    /// Notes how an agent made a message: its model, its effort, the helper that wrote it.
+    pub fn mark_message(&self, id: i64, made: &Made) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE messages SET made_json = ?2 WHERE id = ?1", params![id, serde_json::to_string(made)?])?;
+        Ok(())
+    }
+
     fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<Message> {
         let said: String = r.get(4)?;
         let tier_s: String = r.get(10)?;
@@ -1173,6 +1181,7 @@ impl SkeinDb {
             request_id: r.get(20)?,
             created_at: r.get(21)?,
             whose: String::new(),
+            made: r.get::<_, Option<String>>(22)?.and_then(|m| serde_json::from_str(&m).ok()),
         })
     }
 
@@ -1198,7 +1207,7 @@ impl SkeinDb {
     ) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at, made_json
              FROM messages WHERE project = ?1 AND id > ?2",
         );
         let mut values: Vec<rusqlite::types::Value> = vec![
@@ -1239,7 +1248,7 @@ impl SkeinDb {
     pub fn list_chat_between(&self, project: &str, from: &str, until: &str, limit: usize) -> Result<Vec<Message>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at
+            "SELECT id, project, sprint, sender, sender_agent_id, sender_type, recipient, kind, tag, task_id, tier, text, audience, attachments_json, wake_id, conversation_id, spilled_handle, tokens_actual, tokens_saved, reply_to, request_id, created_at, made_json
              FROM (SELECT * FROM messages WHERE project = ?1 ORDER BY id DESC LIMIT 500)
              WHERE audience = 'chat' AND sender_type != 'system' AND created_at >= ?2 AND created_at <= ?3
              ORDER BY id DESC LIMIT ?4",

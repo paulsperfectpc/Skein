@@ -184,6 +184,8 @@ async fn phase0_e2e_refuses_handmade_wake_frame_and_keyless_post_wake() {
             conversation_id: "".into(),
             owner_key: "host".into(),
             handoff_context: "".into(),
+            model: String::new(),
+            effort: String::new(),
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "".into(),

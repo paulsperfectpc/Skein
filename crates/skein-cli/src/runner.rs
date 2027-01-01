@@ -1399,6 +1399,14 @@ fn own_tools(can_edit: bool) -> String {
     format!("--allowedTools={}", tools.iter().map(|t| format!("mcp__skein__{t}")).collect::<Vec<_>>().join(","))
 }
 
+/// The model and the effort the owner of this computer chose in the Hub, in front of the other options. Only words
+/// from Skein's own list get here (`launch_args`), whatever the Hub sent.
+fn with_choice(agent_family: &str, wake: &WakeRequest, args: Vec<String>) -> Vec<String> {
+    let mut chosen = skein_core::models::launch_args(agent_family, &wake.model, &wake.effort);
+    chosen.extend(args);
+    chosen
+}
+
 /// What Claude is started with besides its usual options, depending on who asked.
 fn claude_args(rt: &RunnerRuntime, key: &ConvKey, can_edit: bool, args: &[String]) -> std::result::Result<Vec<String>, String> {
     if !rt.asked_here(key) {
@@ -2269,6 +2277,7 @@ async fn spawn_warm_session(
             cmd.env_remove(name);
         }
         let args = if agent_family == "claude" { claude_args(&rt, &key, can_edit, &cand.args)? } else { cand.args.clone() };
+        let args = with_choice(agent_family, wake, args);
         // Do NOT pin SKEIN_WAKE_ID onto a long-lived warm process: turn 2+ posts would inherit turn 1's ID.
         // Instead mark SKEIN_RUNNER_CHILD=1 so `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -2763,6 +2772,7 @@ async fn run_oneshot_turn(
         } else {
             cand.args.clone()
         };
+        let args = with_choice(agent_family, wake, args);
         // Do NOT pin SKEIN_WAKE_ID onto a child process; mark SKEIN_RUNNER_CHILD=1 so
         // `skein runner allow-edits` still refuses self-escalation.
         cmd.current_dir(dir)
@@ -3886,6 +3896,8 @@ mod tests {
             conversation_id: "conv_1".into(),
             owner_key: "host".into(),
             handoff_context: "".into(),
+            model: String::new(),
+            effort: String::new(),
             status: "dispatched".into(),
             result_note: "".into(),
             created_at: "".into(),

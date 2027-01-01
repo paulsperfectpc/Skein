@@ -215,3 +215,60 @@ async fn a_computer_that_is_connected_again_starts_with_every_agent_off() {
     assert_eq!(again, runner, "one entry, not two");
     assert!(w.hub.state.db.agents_turned_on(&runner).unwrap().is_empty());
 }
+
+/// What the worker of this version gets to start: the program, and the model and effort it is to start with.
+async fn starts_for(w: &World, key: &Caller, runner: &str, version: &str) -> Vec<(String, String, String)> {
+    let beat = json!({"runner_id": runner, "name": "Studio", "os": "macos", "device_fp": "fp-studio",
+        "projects": ["garden"], "agents": PROGRAMS, "transport": "http", "status": "online"});
+    let answer: Value = (key.http.post(format!("{}/api/v1/runners/heartbeat", w.base)).header(key.header.0, &key.header.1))
+        .header("User-Agent", format!("skein/{version}"))
+        .json(&beat)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let wakes = answer["pending_wakes"].as_array().cloned().unwrap_or_default();
+    wakes.iter().map(|f| (text(&f["wake"]["target_agent"]), text(&f["wake"]["model"]), text(&f["wake"]["effort"]))).collect()
+}
+
+#[tokio::test]
+async fn only_the_owner_of_a_computer_chooses_what_an_agent_starts_with_and_only_from_the_list() {
+    let w = world("switch_model").await;
+    let (alex_key, alex_pc) = w.computer(&w.alex, "Studio", "fp-studio").await;
+    let (robin_key, robin_pc) = w.computer(&w.robin, "Laptop", "fp-laptop").await;
+    let choose = |who: &Caller, pc: &str, with: Value| {
+        let (http, base, header, path) = (who.http.clone(), who.base.clone(), who.header.clone(), format!("/api/v1/runners/{pc}/agents"));
+        async move { Caller { http, base, header }.call("PUT", &path, json!({"project": "garden", "start_with": with})).await }
+    };
+    let opus = json!({"claude": {"model": "opus", "effort": "high"}});
+
+    // Not the owner of the Hub on somebody else's computer, not a member on the owner's, not a key, not a link.
+    for (who, pc) in [(&w.alex, &robin_pc), (&w.robin, &alex_pc), (&robin_key, &robin_pc), (&alex_key, &alex_pc), (&w.link, &robin_pc)] {
+        let (status, answer) = choose(who, pc, opus.clone()).await;
+        assert!(matches!(status, StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED), "{} {status} {answer}", who.header.0);
+    }
+    // Only words from Skein's list, and only for a program that has one.
+    for no in [json!({"claude": {"model": "opus --dangerously-skip-permissions"}}), json!({"claude": {"effort": "highest"}}), json!({"codex": {"effort": "high"}})] {
+        assert_eq!(choose(&w.alex, &alex_pc, no.clone()).await.0, StatusCode::BAD_REQUEST, "{no}");
+    }
+    assert!(w.hub.state.db.agent_models(&alex_pc).unwrap().is_empty() && w.hub.state.db.agent_models(&robin_pc).unwrap().is_empty());
+    assert_eq!(choose(&w.alex, &alex_pc, opus).await.0, StatusCode::OK);
+
+    // A worker from 3.3 on gets it with the start. An older one would not accept such a start, so it gets none.
+    assert_eq!(w.switch(&w.alex, &alex_pc, "garden", json!({"claude": true})).await.0, StatusCode::OK);
+    w.say(&w.alex, json!(["claude@studio"]), "Please look at the readme.").await;
+    assert_eq!(starts_for(&w, &alex_key, &alex_pc, "3.2.0").await, [("claude".to_string(), String::new(), String::new())]);
+    assert_eq!(starts_for(&w, &alex_key, &alex_pc, "3.3.0").await, [("claude".to_string(), "opus".to_string(), "high".to_string())]);
+    // The page learns what can be chosen and what is, once the worker is new enough.
+    let (_, list) = w.alex.call("GET", "/api/v1/computers", Value::Null).await;
+    let studio = list["computers"].as_array().unwrap().iter().find(|c| c["runner_id"] == alex_pc.as_str()).unwrap();
+    assert_eq!((&studio["start_with"][0]["agent"], &studio["start_with"][0]["model"], &studio["start_with"][0]["effort"]), (&json!("claude"), &json!("opus"), &json!("high")), "{studio}");
+    assert_eq!(studio["start_with"].as_array().unwrap().len(), 1, "no list for Codex and Gemini: {studio}");
+    assert!(studio["start_with"][0]["models"].as_array().unwrap().contains(&json!("haiku")));
+    // As the program decides again.
+    assert_eq!(choose(&w.alex, &alex_pc, json!({"claude": {}})).await.0, StatusCode::OK);
+    assert_eq!(w.hub.state.db.agent_models(&alex_pc).unwrap()["claude"], (String::new(), String::new()));
+}

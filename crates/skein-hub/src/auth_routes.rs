@@ -2554,10 +2554,22 @@ pub(crate) fn may_switch_agents(state: &HubState, headers: &HeaderMap, ctx: &Ide
 }
 
 #[derive(Deserialize, Serialize)]
+struct StartWith {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    effort: String,
+}
+
+#[derive(Deserialize, Serialize)]
 struct SwitchAgents {
     project: String,
     /// The program, and whether messages may start it.
+    #[serde(default)]
     agents: HashMap<String, bool>,
+    /// The program, and the model and effort Skein starts it with on this computer. Empty: as the program decides.
+    #[serde(default)]
+    start_with: HashMap<String, StartWith>,
 }
 
 /// Turns agents of one computer on or off for one project. Every agent named counts as decided.
@@ -2588,6 +2600,21 @@ async fn switch_agents(
                 "ERR:NOT_YOUR_COMPUTER",
                 "Only the person whose computer it is can turn an agent on there, signed in to the Hub in a browser.",
             ));
+        }
+    }
+    // With which model and effort an agent starts there is for the owner of the computer alone, like turning it on.
+    if !req.start_with.is_empty() {
+        if !may_switch_agents(&state, &headers, &ctx, &runner_id, true) {
+            return Err(api_err(StatusCode::FORBIDDEN, "ERR:NOT_YOUR_COMPUTER", "Only the person whose computer it is can choose how an agent starts there."));
+        }
+        for (program, with) in &req.start_with {
+            let program = skein_core::skills::canonical_runtime(program);
+            if !worker.found.contains(&program) || !skein_core::models::is_choice(&program, &with.model, &with.effort) {
+                return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BAD_REQUEST", format!("`{program}` cannot be started with that here")));
+            }
+        }
+        for (program, with) in &req.start_with {
+            state.db.set_agent_model(&runner_id, program, &with.model, &with.effort).map_err(err_500)?;
         }
     }
     state.db.switch_agents(&runner_id, &req.project, &agents).map_err(err_500)?;

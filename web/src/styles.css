@@ -2351,6 +2351,20 @@ label.icon-btn:focus-within {
   font-size: 0.9em;
 }
 
+.start-with {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+}
+
+.start-with select {
+  width: auto;
+}
+
+.start-with .switch-row {
+  align-items: center;
+}
+
 .agent-switches legend {
   padding: 0;
   color: var(--text-dim);

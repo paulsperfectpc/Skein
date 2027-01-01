@@ -1346,6 +1346,7 @@ impl SkeinDb {
                 request_id: r.get(20)?,
                 created_at: r.get(21)?,
                 whose: String::new(),
+                made: None,
             })
         })?;
         let mut out = Vec::new();
