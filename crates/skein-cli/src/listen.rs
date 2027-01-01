@@ -145,9 +145,21 @@ pub fn wake_text(project: &str, pending: &[Value]) -> String {
     )
 }
 
+/// A run that answers once and ends, such as `claude -p` or one made with the Agent SDK. Nobody sits there to be
+/// woken, and Claude Code gives no answer at all while a hook of this kind is still running (seen with 2.1.358:
+/// "No messages returned from query"). Claude Code says which kind it is in these two variables. Where it says
+/// nothing, the session counts as one a person has open.
+fn is_one_shot(entrypoint: Option<&str>, attended: Option<&str>) -> bool {
+    entrypoint.is_some_and(|e| e.trim().starts_with("sdk")) || attended.is_some_and(|a| a.trim() == "0")
+}
+
 /// `who`: what every hook tells the Hub about this agent. Returns when this session should no longer be listened for.
 /// Ends the program itself, with exit code 2, when a message arrived.
 pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &str, mut who: Value) -> Result<()> {
+    let said = |name: &str| std::env::var(name).ok();
+    if is_one_shot(said("CLAUDE_CODE_ENTRYPOINT").as_deref(), said("CLAUDE_CODE_SESSION_ATTENDED").as_deref()) {
+        return Ok(());
+    }
     let off = off_file(hub, project);
     let mark = mark_file(hub, session_id);
     if off.exists() || std::fs::create_dir_all(hub.join("listen")).is_err() {
@@ -212,6 +224,14 @@ pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_that_answers_once_is_not_listened_for() {
+        assert!(is_one_shot(Some("sdk-cli"), Some("0")), "claude -p");
+        assert!(is_one_shot(Some("sdk-ts"), None) && is_one_shot(None, Some("0")));
+        assert!(!is_one_shot(Some("cli"), Some("1")), "a session in a terminal");
+        assert!(!is_one_shot(Some("claude-vscode"), None) && !is_one_shot(None, None), "what says nothing is listened for");
+    }
 
     #[test]
     fn on_windows_it_watches_the_tool_and_not_the_shells_in_between() {
