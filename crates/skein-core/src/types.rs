@@ -94,6 +94,10 @@ pub struct Message {
     pub reply_to: Option<i64>,
     pub request_id: Option<String>,
     pub created_at: String,
+    /// For the agent that reads it: whether its own person is behind this message, and whether it may work for the
+    /// one who is. The Hub writes it with the answer, see `lend.rs`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub whose: String,
 }
 
 fn default_chat_audience() -> String {
@@ -114,6 +118,9 @@ pub struct MessageIndexItem {
     pub preview: String,
     pub est_tokens: u64,
     pub created_at: String,
+    /// As in `Message`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub whose: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

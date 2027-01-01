@@ -141,6 +141,24 @@ impl SkeinDb {
                 PRIMARY KEY (runner_id, project, runtime)
             );
 
+            -- What a person decided about other people who want their agents to work, for each project. No row: ask.
+            CREATE TABLE IF NOT EXISTS lending (
+                project TEXT NOT NULL,
+                person  TEXT NOT NULL,
+                mode    TEXT NOT NULL,
+                PRIMARY KEY (project, person)
+            );
+
+            -- A wake that waits for that person's OK, and the answer: once, session, no, ended.
+            CREATE TABLE IF NOT EXISTS lend_asks (
+                wake_id         TEXT PRIMARY KEY,
+                project         TEXT NOT NULL,
+                lender          TEXT NOT NULL,
+                conversation_id TEXT NOT NULL DEFAULT '',
+                answer          TEXT NOT NULL DEFAULT '',
+                answered_epoch  INTEGER NOT NULL DEFAULT 0
+            );
+
             CREATE TABLE IF NOT EXISTS wake_requests (
                 id                TEXT PRIMARY KEY,
                 project           TEXT NOT NULL,
@@ -1691,7 +1709,7 @@ impl SkeinDb {
     pub fn people_with_open_work(&self) -> Result<Vec<String>> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT owner_key FROM wake_requests WHERE status IN ('queued', 'dispatched', 'running') AND INSTR(owner_key, ':') > 0
+            "SELECT owner_key FROM wake_requests WHERE status IN ('asking', 'queued', 'dispatched', 'running') AND INSTR(owner_key, ':') > 0
              UNION SELECT owner_key FROM agent_conversations WHERE state != 'ended' AND INSTR(owner_key, ':') > 0",
         )?;
         let rows = stmt.query_map([], |r| r.get(0))?;
@@ -1703,7 +1721,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT project, target_agent_id, runner_id FROM wake_requests
-             WHERE owner_key = ?1 AND status IN ('queued', 'dispatched', 'running')
+             WHERE owner_key = ?1 AND status IN ('asking', 'queued', 'dispatched', 'running')
              UNION SELECT project, agent_id, runner_id FROM agent_conversations WHERE owner_key = ?1 AND state != 'ended'",
         )?;
         let rows = stmt.query_map(params![owner_key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -2546,7 +2564,7 @@ impl SkeinDb {
         conn.execute(
             "UPDATE wake_requests
              SET status = 'failed', result_note = 'Conversation ended', updated_at = ?1
-             WHERE project = ?2 AND conversation_id = ?3 AND status IN ('queued', 'dispatched', 'running')",
+             WHERE project = ?2 AND conversation_id = ?3 AND status IN ('asking', 'queued', 'dispatched', 'running')",
             params![now_s, project, conv.id],
         )?;
         conv.state = "ended".to_string();
@@ -2575,7 +2593,7 @@ impl SkeinDb {
             "UPDATE wake_requests
              SET status = 'failed', result_note = 'Stopped by user', updated_at = ?1
              WHERE project = ?2 AND LOWER(target_agent_id) = LOWER(?3) AND owner_key = ?4
-               AND status IN ('queued', 'dispatched', 'running')",
+               AND status IN ('asking', 'queued', 'dispatched', 'running')",
             params![now_s, project, agent_id, owner],
         )?;
         let cur: Option<AgentConversationRecord> = conn

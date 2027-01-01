@@ -109,7 +109,7 @@ async fn guests_reach_only_their_project_in_open_mode() {
     let h = new_hub(SecurityMode::Open).await;
     let (_, full) = h.invite("proj-a", all_scopes()).await;
     let (_, bare) = h.invite("proj-a", no_scopes()).await;
-    let public = ["/", "/{*path}", "/healthz", "/join/{token}"];
+    let public = ["/", "/{*path}", "/healthz", "/join/{token}", "/api/v1/file-links/{token}"];
     let any_guest = ["/connect", "/mcp", "/ws", "/api/v1/handshake", "/api/v1/guest/session"];
 
     for (method, route) in all_routes() {

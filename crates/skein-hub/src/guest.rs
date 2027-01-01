@@ -73,7 +73,8 @@ enum Rule {
 fn rule(method: &Method, route: &str) -> Rule {
     use Rule::*;
     match route {
-        "/" | "/{*path}" | "/healthz" | "/join" | "/join/{token}" | "/watch" | "/api/v1/watch/snapshot" => {
+        // A file link carries its own rights, see `files::link`.
+        "/" | "/{*path}" | "/healthz" | "/join" | "/join/{token}" | "/watch" | "/api/v1/watch/snapshot" | "/api/v1/file-links/{token}" => {
             return Public
         }
         "/connect" | "/mcp" | "/ws" | "/api/v1/handshake" | "/api/v1/guest/session" => return AnyGuest,
@@ -88,7 +89,8 @@ fn rule(method: &Method, route: &str) -> Rule {
         ("GET", "overlaps") => Scope(|s| s.can_view_git),
         ("POST", "deliveries/{id}/ack") => Scope(|s| s.can_read_board),
         ("POST", "messages" | "send") => Scope(|s| s.can_post_board),
-        ("GET", "events") | ("POST", "presence/heartbeat") => AnyGuest,
+        // What a person decides about their own agents. The route itself wants a signed-in browser.
+        ("GET", "events") | ("POST", "presence/heartbeat") | ("GET" | "PUT", "lending") | ("POST", "lending/{id}") => AnyGuest,
         ("GET", "tasks") => Scope(|s| s.can_read_board || s.can_claim_tasks),
         ("POST", "tasks") | ("PATCH" | "POST", "tasks/{task_id}") => Scope(|s| s.can_claim_tasks),
         ("GET" | "POST", "scratch") | ("GET", "scratch/{handle}") => Scope(|s| s.can_use_scratch),
@@ -865,6 +867,7 @@ pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>
         "skill_updated" => s.can_view_skills,
         "git_updated" => s.can_view_git,
         "wake_updated" | "runner_updated" => s.can_wake_runners,
+        "lending_updated" => true, // says nothing, the page asks again
         "agent_activity" => {
             s.can_wake_runners && ev.data.get("owner_key").and_then(|v| v.as_str()) == Some(owner_key(inv).as_str())
         }

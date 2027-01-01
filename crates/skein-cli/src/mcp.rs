@@ -170,6 +170,10 @@ pub async fn run_mcp_server(
                         }
                     }
                 }
+                let mut told = skein_core::mem_save::instructions(identity.read().unwrap().records_itself);
+                if std::env::var("SKEIN_WAKE_ID").is_err() {
+                    told = format!("{told}\n{}", skein_core::mem_save::OTHER_PEOPLE);
+                }
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
@@ -180,7 +184,7 @@ pub async fn run_mcp_server(
                             "name": "skein",
                             "version": env!("CARGO_PKG_VERSION")
                         },
-                        "instructions": skein_core::mem_save::instructions(identity.read().unwrap().records_itself)
+                        "instructions": told
                     }
                 })
             }
@@ -368,7 +372,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "scratch_put_get",
-            "description": "Upload or download files/patches via the flexible NATS Object Store scratch pool (zero git bloat).",
+            "description": "Share any file with the project (text, pictures, PDF, Word, zip, anything), list the files, or get one. put: `path`. get: `output_path` saves the file there; without it you get the start of a text file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -644,8 +648,14 @@ async fn dispatch_tool(
                         std::fs::write(out, &bytes)?;
                         json!({"saved_to": out, "bytes": bytes.len()})
                     } else {
-                        let preview = String::from_utf8_lossy(&bytes);
-                        json!({"handle": handle, "bytes": bytes.len(), "text": preview.chars().take(4000).collect::<String>()})
+                        match std::str::from_utf8(&bytes) {
+                            Ok(text) if !text.contains('\0') => {
+                                let start: String = text.chars().take(4000).collect();
+                                let whole = start.len() == text.len();
+                                json!({"handle": handle, "bytes": bytes.len(), "text": start, "whole_file": whole})
+                            }
+                            _ => json!({"handle": handle, "bytes": bytes.len(), "note": "This is not a text file. Call again with output_path to save it, then open it from there."}),
+                        }
                     }
                 }
                 other => anyhow::bail!("unknown scratch action '{other}'"),

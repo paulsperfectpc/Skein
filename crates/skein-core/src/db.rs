@@ -450,6 +450,7 @@ impl SkeinDb {
         );
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN wake_id TEXT", []);
         let _ = conn.execute("ALTER TABLE messages ADD COLUMN conversation_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE messages ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''", []);
         if added_msg_audience {
             let _ = conn.execute(
                 "UPDATE messages SET audience = 'internal'
@@ -1171,6 +1172,7 @@ impl SkeinDb {
             reply_to: r.get(19)?,
             request_id: r.get(20)?,
             created_at: r.get(21)?,
+            whose: String::new(),
         })
     }
 
@@ -1269,6 +1271,7 @@ impl SkeinDb {
                 preview: preview_words(&m.text, 10),
                 est_tokens: m.tokens_actual,
                 created_at: m.created_at,
+                whose: String::new(),
             })
             .collect())
     }

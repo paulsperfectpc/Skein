@@ -34,6 +34,7 @@ use skein_core::{
 
 use crate::access_shield::CallerInfo;
 use crate::guest::{self, api_err, guest_name, is_guest, Guest};
+use crate::lend;
 use crate::mcp_http::{get_mcp_info, post_mcp, OVER_HTTP, UNNAMED_APP};
 use crate::server::{authorize, err_500, HubState, MAX_CHAT_CHARS};
 
@@ -496,11 +497,13 @@ pub(crate) fn worker_for<'a>(
     computer: &str,
     owner_key: &str,
 ) -> Option<&'a WakeRunner> {
-    runners.iter().find(|r| {
-        r.can_wake()
-            && is_worker_for(r, runtime, computer)
-            && (!computer.is_empty() || state.db.member_of_computer(&r.device_fp).is_ok_and(|m| m.is_none_or(|m| m == owner_key)))
-    })
+    let able = || runners.iter().filter(|r| r.can_wake() && is_worker_for(r, runtime, computer));
+    if !computer.is_empty() {
+        return able().next();
+    }
+    let whose = |r: &WakeRunner| state.db.member_of_computer(&r.device_fp).map(|m| m.unwrap_or_else(|| "host".to_string()));
+    // Their own agent before one of the owner of the Hub.
+    able().find(|r| whose(r).is_ok_and(|w| w == owner_key)).or_else(|| able().find(|r| whose(r).is_ok_and(|w| w == "host")))
 }
 
 /// Stops what still runs for people who may no longer start agents there. Looks at everybody: with one person's rights
@@ -1506,7 +1509,11 @@ pub(crate) fn accept_heartbeat(
         } else if too_old_for(state, &runner, &w.owner_key) {
             update_first(&runner)
         } else {
-            return true;
+            match lend::check(state, w, &runner) {
+                lend::Lend::Go => return true,
+                lend::Lend::Wait => return false,
+                lend::Lend::No(why) => why,
+            }
         };
         end_unstarted(state, w, why);
         false
@@ -1529,7 +1536,7 @@ fn update_first(runner: &WakeRunner) -> String {
 }
 
 /// Ends a wake that is not handed to a computer. The chat shows the reason.
-fn end_unstarted(state: &HubState, wake: &WakeRequest, why: String) {
+pub(crate) fn end_unstarted(state: &HubState, wake: &WakeRequest, why: String) {
     let refused = UpdateWakeStatusRequest { status: "failed".into(), runner_id: wake.runner_id.clone(), result_note: why, ..Default::default() };
     let _ = state.db.update_wake_status(&wake.project, &wake.id, &refused);
     state.emit_event("wake_updated", &wake.project, json!({}));
@@ -1776,6 +1783,8 @@ async fn stop_agent_conversation_route(
         conv_id.as_deref().unwrap_or(""),
     )
     .await;
+    // Whose agent it is also stops what it does for others.
+    let stopped_others = lend::stop_lent(&state, &project, &agent_id, &owner_key).await;
 
     state.emit_event(
         "agents_updated",
@@ -1786,7 +1795,7 @@ async fn stop_agent_conversation_route(
         .audit(&ctx, &owner_key, "http", "https", "agent.stop", &project, agent_id.as_bytes(), 0)
         .await;
     Ok(Json(json!({
-        "stopped": conv.is_some() || cancelled_wakes > 0 || runner_notified,
+        "stopped": conv.is_some() || cancelled_wakes > 0 || runner_notified || stopped_others,
         "agent_id": agent_id,
         "conversation_id": conv_id,
         "cancelled_wakes": cancelled_wakes,
@@ -2091,34 +2100,42 @@ pub(crate) async fn dispatch_signed_wake_for_agent(
     }
     // One that has not said its version since this Hub started to ask gets it with its next check-in, or never.
     if let Some(runner) = runner_opt.filter(|_| too_old.is_none()) {
-        match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
-            Ok(Some(wake_key)) => {
-                let now = chrono::Utc::now().timestamp();
-                if let Ok(frame) = sign_wake_frame(&wake_key, &wake_for(state, wake.clone(), runner), &runner.runner_id, now) {
-                    if let Some(nats) = &state.nats {
-                        let _ = nats.publish_wake_request(&frame).await;
-                    }
-                    // Phase 3: instant push to remote/Cloudflare/BunkerWeb runners over `/api/v1/runners/ws`!
-                    state.runner_streams.push_wake(&runner.runner_id, &frame);
-                }
-            }
-            Ok(None) => {
-                tracing::warn!(
-                    "skipping wake push for {}: runner '{}' has no enrolled wake key",
-                    wake.id,
-                    runner.runner_id
-                );
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "failed loading wake key for runner '{}': {e:#}",
-                    runner.runner_id
-                );
+        match lend::check(state, &wake, runner) {
+            lend::Lend::Go => push_wake(state, &wake, runner).await,
+            lend::Lend::Wait => return Ok(state.db.get_wake_request(project, &wake.id)?.unwrap_or(wake)),
+            lend::Lend::No(why) => {
+                end_unstarted(state, &wake, why);
+                return Ok(state.db.get_wake_request(project, &wake.id)?.unwrap_or(wake));
             }
         }
     }
     state.emit_event("wake_updated", project, serde_json::to_value(&wake).unwrap_or(json!({})));
     Ok(wake)
+}
+
+/// Hands a wake to its computer right away. Without a line to it, the computer gets it with its next check-in.
+pub(crate) async fn push_wake(state: &HubState, wake: &WakeRequest, runner: &WakeRunner) {
+    match state.db.get_runner_wake_key(&runner.runner_id, &state.master_key) {
+        Ok(Some(wake_key)) => {
+            let now = chrono::Utc::now().timestamp();
+            if let Ok(frame) = sign_wake_frame(&wake_key, &wake_for(state, wake.clone(), runner), &runner.runner_id, now) {
+                if let Some(nats) = &state.nats {
+                    let _ = nats.publish_wake_request(&frame).await;
+                }
+                // Phase 3: instant push to remote/Cloudflare/BunkerWeb runners over `/api/v1/runners/ws`!
+                state.runner_streams.push_wake(&runner.runner_id, &frame);
+            }
+        }
+        Ok(None) => {
+            tracing::warn!("skipping wake push for {}: runner '{}' has no enrolled wake key", wake.id, runner.runner_id);
+        }
+        Err(e) => tracing::warn!("failed loading wake key for runner '{}': {e:#}", runner.runner_id),
+    }
+}
+
+/// How a message stands whose wake was just made. One that starts nobody now stays for the agent to read later.
+pub(crate) fn delivery_status(wake: &WakeRequest) -> &'static str {
+    if wake.status == "dispatched" { "waking" } else { "queued" }
 }
 
 /// Formats a wake prompt so attached file handles (and filenames when known) are always
@@ -2330,6 +2347,7 @@ async fn post_send(
                 req.reply_to,
                 request_id.as_deref(),
             )
+            .and_then(|stored| state.db.note_owner(&owner_key, stored))
         })
         .await
         .map_err(err_500)?;
@@ -2425,7 +2443,7 @@ async fn post_send(
                     &project,
                     &req.sprint,
                     &target.agent_id,
-                    "waking",
+                    delivery_status(&wake),
                     Some(&wake.id),
                     None,
                     &owner_key,
@@ -2573,6 +2591,7 @@ async fn create_wake(
         || req.target_agent.eq_ignore_ascii_case("everyone")
         || req.target_agent.trim() == "*";
 
+    let owner_key = owner_key_from_guest(guest.as_ref());
     // Optionally post human callout right into the NATS board feed too (never cut at 280 chars!).
     let mut posted_msg: Option<Message> = None;
     if req.post_to_board {
@@ -2602,6 +2621,7 @@ async fn create_wake(
                     None,
                     None,
                 )
+                .and_then(|stored| state.db.note_owner(&owner_key, stored))
             })
             .await;
         if let Ok((_is_new, msg)) = stored {
@@ -2612,7 +2632,6 @@ async fn create_wake(
 
     // Fan out cleanly when target_agent is "all"/"*" across every online runner & allowlisted agent!
     let caller_is_guest = guest.is_some();
-    let owner_key = owner_key_from_guest(guest.as_ref());
     let mut wakes: Vec<WakeRequest> = Vec::new();
     let mut any_matched = false;
     if is_all {
@@ -2934,6 +2953,7 @@ async fn update_wake_status(
                             None,
                             Some(&req_id),
                         )
+                        .and_then(|stored| state.db.note_owner(&wake.owner_key, stored))
                     })
                     .await
                 {

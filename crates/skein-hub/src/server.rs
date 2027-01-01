@@ -67,6 +67,7 @@ pub struct HubState {
     pub presence: RwLock<HashMap<(String, String), PresenceEntry>>,
     pub scratch_max_bytes: RwLock<u64>,
     pub(crate) transfers: Transfers,
+    pub(crate) file_links: files::FileLinks,
     pub(crate) full_backup: FullBackups,
     pub scratch_ttl_secs: RwLock<u64>,
     pub data_dir: PathBuf,
@@ -131,6 +132,7 @@ impl HubState {
             presence: RwLock::new(HashMap::new()),
             scratch_max_bytes: RwLock::new(scratch_max_bytes),
             transfers: Transfers::new(max_file_bytes),
+            file_links: Default::default(),
             full_backup: FullBackups::new(&data_dir, &scratch_dir),
             scratch_ttl_secs: RwLock::new(scratch_ttl_secs),
             data_dir,
@@ -579,6 +581,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(files::download).delete(delete_scratch),
         )
         .route(
+            "/api/v1/file-links/{token}",
+            get(files::fetch_by_link).put(files::send_by_link).post(files::send_by_link),
+        )
+        .route(
             "/api/v1/projects/{project}/scratch/{handle}/pin",
             patch(pin_scratch),
         )
@@ -665,6 +671,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         // v3.0 Phase 2 Sign-In, Accounts, Providers, People, Computers, Encryption & Export
         .merge(crate::auth_routes::auth_router())
         .merge(crate::project_import::router())
+        .merge(crate::lend::router())
         .merge(crate::background::background_router())
         .merge(crate::full_backup::full_backup_router())
         // Core-Unified Access Shield & Cloudflare Security API Controls (Self-Host + Skein Cloud)
@@ -1525,6 +1532,7 @@ async fn list_messages(
     State(state): State<Arc<HubState>>,
     Path(project): Path<String>,
     headers: HeaderMap,
+    guest: Option<axum::Extension<guest::Guest>>,
     Query(q): Query<MessagesQuery>,
 ) -> std::result::Result<Json<Value>, (StatusCode, Json<Value>)> {
     let path = format!("/api/v1/projects/{project}/messages");
@@ -1556,6 +1564,7 @@ async fn list_messages(
                 preview: skein_core::guardrails::preview_words(&m.text, 10),
                 est_tokens: m.tokens_actual,
                 created_at: m.created_at,
+                whose: String::new(),
             })
             .collect();
         return Ok(Json(json!({ "messages": items, "cursor": cursor, "mode": "index" })));
@@ -1571,6 +1580,11 @@ async fn list_messages(
             limit,
         )
         .map_err(err_500)?;
+    let msgs = match to {
+        // An agent reads what is for it. The page shows the names anyway.
+        Some(_) => crate::lend::mark(&state, &project, &guest.map_or_else(|| "host".to_string(), |g| guest::owner_key(&g.0 .0)), msgs),
+        None => msgs,
+    };
     Ok(Json(json!({ "messages": msgs, "cursor": cursor, "mode": "full" })))
 }
 
@@ -1736,6 +1750,7 @@ async fn post_message(
         }
     };
 
+    let owner = guest.as_ref().map_or_else(|| "host".to_string(), |g| guest::owner_key(&g.0 .0));
     let (created, msg) = state
         .store_message(&project, &final_text, |text| {
             state.db.insert_message_v3(
@@ -1759,6 +1774,7 @@ async fn post_message(
                 req.reply_to,
                 req.request_id.as_deref(),
             )
+            .and_then(|stored| state.db.note_owner(&owner, stored))
         })
         .await
         .map_err(err_500)?;
@@ -1832,8 +1848,8 @@ async fn sync_snapshot(
     let after = q.after.unwrap_or(0);
     let inbox = q.agent.as_deref().map(|a| guest::own_inbox(&state, &headers, &ctx, a)).transpose()?.flatten();
     let inv = guest.as_ref().map(|g| &*g.0 .0);
+    let asks = inv.map_or_else(|| "host".to_string(), guest::owner_key);
     if let Some(ref ag) = inbox {
-        let asks = inv.map_or_else(|| "host".to_string(), guest::owner_key);
         let _ = state.db.drain_agent_inbox(&project, ag, &asks, false, true);
     }
     let tasks = state
@@ -1843,6 +1859,7 @@ async fn sync_snapshot(
     let unread_index = state
         .message_index(&project, Some(&sprint), after, agent.as_deref(), 50)
         .map_err(err_500)?;
+    let unread_index = crate::lend::mark(&state, &project, &asks, unread_index);
     let cursor = state.db.max_message_id(&project).unwrap_or(0);
     let presence = current_presence_for_project(&state, &project, inv);
 

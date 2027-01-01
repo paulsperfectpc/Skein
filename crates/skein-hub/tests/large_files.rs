@@ -272,3 +272,58 @@ async fn guests_keep_their_smaller_room_and_agents_get_the_start() {
     assert!(text.contains("only the start of 4000000 bytes"), "{}", &text[text.len().saturating_sub(400)..]);
     assert!(text.len() < 2_300_000);
 }
+
+/// An app that is connected with only a link shares a file of any kind, and gets it back as it was.
+#[tokio::test]
+async fn an_app_over_a_link_shares_any_file() {
+    use base64::Engine as _;
+    let h = hub(|_| {}).await;
+    let admin = h.hub.state.admin_key.clone();
+    let invites = format!("{}/api/v1/projects/ferry/invites", h.base);
+    let made: Value = Client::new().post(&invites).header("X-Skein-Key", &admin).json(&json!({"label": "Kai"})).send().await.unwrap().json().await.unwrap();
+    let (guest, guest_id) = (made["token"].as_str().unwrap().to_string(), made["invite"]["id"].as_str().unwrap().to_string());
+
+    let call = |header: &'static str, key: String, args: Value| {
+        let url = format!("{}/mcp?project=ferry", h.base);
+        async move {
+            let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "scratch_put_get", "arguments": args}});
+            let answer: Value = Client::new().post(url).header(header, key).json(&call).send().await.unwrap().json().await.unwrap();
+            let parts = answer["result"]["content"].as_array().cloned().unwrap_or_else(|| panic!("{answer}"));
+            let text: Value = serde_json::from_str(parts[0]["text"].as_str().unwrap()).unwrap_or_else(|_| parts[0]["text"].clone());
+            (text, parts.get(1).cloned())
+        }
+    };
+    let send = |url: &str, body: Vec<u8>| Client::new().put(url.to_string()).body(body).send();
+    let zip = [b"PK\x03\x04\0\xff".as_slice(), &noise(300_000, 5)].concat();
+
+    for (header, key) in [("X-Skein-Key", admin.clone()), ("X-Skein-Invite", guest.clone())] {
+        let (asked, _) = call(header, key.clone(), json!({"action": "put", "filename": "site.zip"})).await;
+        let link = asked["upload_url"].as_str().unwrap_or_else(|| panic!("{asked}")).to_string();
+        let sent = send(&link, zip.clone()).await.unwrap();
+        assert_eq!(sent.status(), StatusCode::CREATED);
+        let sent: Value = sent.json().await.unwrap();
+        assert_eq!(sent["object"]["filename"], "site.zip");
+        assert_eq!(send(&link, zip.clone()).await.unwrap().status(), StatusCode::NOT_FOUND, "a link is for one file");
+
+        let (got, picture) = call(header, key, json!({"action": "get", "handle": sent["handle"]})).await;
+        assert!(got.get("content").is_none() && picture.is_none(), "no broken characters: {got}");
+        let back = reqwest::get(got["download_url"].as_str().unwrap()).await.unwrap();
+        assert_eq!(back.bytes().await.unwrap().as_ref(), zip);
+    }
+
+    // A small picture goes in and comes back as a picture, text stays text.
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &noise(2_000, 9)].concat();
+    let coded = base64::engine::general_purpose::STANDARD.encode(&png);
+    let (put, _) = call("X-Skein-Key", admin.clone(), json!({"action": "put", "filename": "map.png", "content_base64": coded})).await;
+    let (_, picture) = call("X-Skein-Key", admin.clone(), json!({"action": "get", "handle": put["handle"]})).await;
+    assert_eq!(picture.unwrap(), json!({"type": "image", "data": coded, "mimeType": "image/png"}));
+    let (put, _) = call("X-Skein-Key", admin.clone(), json!({"action": "put", "content": "Grüße"})).await;
+    assert_eq!(call("X-Skein-Key", admin.clone(), json!({"action": "get", "handle": put["handle"]})).await.0["content"], "Grüße");
+
+    // A link ends with the invite it came from, and nobody guesses one.
+    let (asked, _) = call("X-Skein-Invite", guest.clone(), json!({"action": "put", "filename": "late.pdf"})).await;
+    let gone = Client::new().post(format!("{invites}/{guest_id}/revoke")).header("X-Skein-Key", &admin).send().await.unwrap();
+    assert!(gone.status().is_success(), "{}", gone.status());
+    assert_eq!(send(asked["upload_url"].as_str().unwrap(), zip.clone()).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(send(&format!("{}/api/v1/file-links/{}", h.base, "0".repeat(64)), zip).await.unwrap().status(), StatusCode::NOT_FOUND);
+}

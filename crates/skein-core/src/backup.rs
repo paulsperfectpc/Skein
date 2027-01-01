@@ -88,7 +88,7 @@ const TABLES: &[Table] = &[
     Table {
         name: "wake_requests",
         sealed: &[],
-        instead: &[("status", "CASE WHEN status IN ('queued', 'dispatched', 'running') THEN 'failed' ELSE status END")],
+        instead: &[("status", "CASE WHEN status IN ('asking', 'queued', 'dispatched', 'running') THEN 'failed' ELSE status END")],
     },
     Table { name: "wake_activity_steps", sealed: &["text"], instead: &[] },
     Table { name: "sessions", sealed: &["initial_prompt"], instead: &[] },
@@ -117,6 +117,8 @@ pub(crate) const LEFT_OUT: &[(&str, &str)] = &[
     ("wake_runners", "keys of computers"),
     ("runner_commands", "orders to computers that are not connected any more"),
     ("agent_switches", "which agents a computer may start: its owner decides again on the new Hub"),
+    ("lending", "who may use whose agents: everybody is asked again on the new Hub"),
+    ("lend_asks", "belongs to lending"),
     ("agent_conversations", "conversations that go on in a tool on a computer"),
     ("agent_handshakes", "how computers were connected"),
     ("message_deliveries", "what still had to be brought to an agent"),

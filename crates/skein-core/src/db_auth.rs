@@ -199,7 +199,7 @@ impl SkeinDb {
         tx.execute("DELETE FROM computer_codes", [])?;
         tx.execute(
             "UPDATE wake_requests SET status = 'failed', updated_at = ?1, result_note = 'From before this Hub was set up'
-             WHERE status IN ('queued', 'dispatched', 'running')",
+             WHERE status IN ('asking', 'queued', 'dispatched', 'running')",
             params![now],
         )?;
         tx.execute("UPDATE message_deliveries SET fallback_after_epoch = NULL", [])?;
@@ -1950,7 +1950,7 @@ fn switch_off_runner(conn: &rusqlite::Connection, device_fp: &str, now: &str) ->
     conn.execute(
         "UPDATE wake_requests SET status = 'failed', updated_at = ?2,
                 result_note = 'The computer was removed from Skein before the agent finished'
-         WHERE status IN ('queued', 'dispatched', 'running')
+         WHERE status IN ('asking', 'queued', 'dispatched', 'running')
            AND runner_id IN (SELECT runner_id FROM wake_runners WHERE device_fp = ?1)",
         params![device_fp, now],
     )?;

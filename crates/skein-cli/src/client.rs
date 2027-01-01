@@ -428,15 +428,15 @@ impl SkeinClient {
             let Ok(Some(mut found)) = wait_res else {
                 return Ok(None);
             };
-            // An encrypted project's messages are sealed on NATS; the Hub returns the readable text.
-            let msg = &found["messages"][0];
-            if msg["text"].as_str().is_some_and(|t| t.starts_with(ENC_TEXT_PREFIX)) {
-                let before = msg["id"].as_i64().unwrap_or(1) - 1;
-                let clear = self
-                    .get_json(&format!(
-                        "/api/v1/projects/{project}/messages?sprint={sprint}&after={before}&to={agent}&limit=1"
-                    ))
-                    .await?;
+            // NATS only says that there is something. The Hub has the readable text, and knows who is behind it.
+            let before = found["messages"][0]["id"].as_i64().unwrap_or(1) - 1;
+            let clear = self
+                .get_json(&format!(
+                    "/api/v1/projects/{project}/messages?sprint={sprint}&after={before}&to={agent}&limit=1"
+                ))
+                .await?;
+            let sealed = found["messages"][0]["text"].as_str().is_some_and(|t| t.starts_with(ENC_TEXT_PREFIX));
+            if sealed || clear["messages"].as_array().is_some_and(|m| !m.is_empty()) {
                 found["messages"] = clear["messages"].clone();
             }
             return Ok(Some(found));

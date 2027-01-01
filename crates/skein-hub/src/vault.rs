@@ -139,6 +139,7 @@ impl HubState {
                 preview: preview_words(&m.text, 10),
                 est_tokens: m.tokens_actual,
                 created_at: m.created_at,
+                whose: String::new(),
             })
             .collect())
     }

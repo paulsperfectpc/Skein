@@ -9,6 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use base64::Engine as _;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -24,6 +25,7 @@ use skein_core::{
 };
 
 use crate::files;
+use crate::lend;
 use crate::guest::{self, cap_tier, guest_name, is_guest, refuse_name_of_person, Guest};
 use crate::server::{
     authorize, classify_audience, current_presence_for_project, guest_scratch_room, HubState, MAX_CHAT_CHARS,
@@ -35,6 +37,8 @@ pub(crate) const UNNAMED_APP: &str = "http-mcp-agent";
 
 /// How much of a file an agent gets as text.
 const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
+/// Claude Desktop takes at most 1 MB from a tool, and base64 adds a third. A larger picture goes out as a link.
+const PICTURE_MAX: usize = 700_000;
 
 #[derive(Deserialize)]
 pub struct McpQuery {
@@ -156,7 +160,7 @@ pub(crate) async fn post_mcp(
                     "version": env!("CARGO_PKG_VERSION")
                 },
                 // Claude Code connected by link has no hooks either, so nobody here is told that it records by itself.
-                "instructions": skein_core::mem_save::instructions(false)
+                "instructions": format!("{}\n{}", skein_core::mem_save::instructions(false), skein_core::mem_save::OTHER_PEOPLE)
             }
         }),
         "tools/list" => json!({
@@ -202,11 +206,11 @@ pub(crate) async fn post_mcp(
                 }
             }
             match result {
-                Ok(text) => json!({
+                Ok(content) => json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": [{"type": "text", "text": text}],
+                        "content": content,
                         "isError": false
                     }
                 }),
@@ -383,14 +387,18 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "scratch_put_get",
-            "description": "Upload, list, or read text artifacts in the flexible Scratch Workspace pool.",
+            "description": "Share any file with the project, list the files, or get one: text, pictures, PDF, Word, zip, anything. \
+                put: text goes in `content`. For every other file give only `filename`: the answer has a link to send the file to, \
+                with `curl -T <file> \"<link>\"`. Without a shell, a small file (up to 1 MB) can go in `content_base64`. \
+                get: text and pictures come back in the answer, everything else as a link to download it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["put", "get", "list"]},
                     "project": {"type": "string"},
                     "filename": {"type": "string"},
-                    "content": {"type": "string"},
+                    "content": {"type": "string", "description": "put: the text of a text file"},
+                    "content_base64": {"type": "string", "description": "put: a small file that is not text, as base64"},
                     "handle": {"type": "string"},
                     "task_id": {"type": "string"},
                     "pin": {"type": "boolean"}
@@ -518,7 +526,7 @@ async fn dispatch_hub_tool(
     default_agent: &str,
     name: &str,
     args: &Value,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Vec<Value>> {
     let project = args
         .get("project")
         .and_then(|v| v.as_str())
@@ -541,12 +549,15 @@ async fn dispatch_hub_tool(
         guest.is_none_or(|g| g.scopes.can_read_memory).then(|| reminder(state, &mem_session(agent), finished)).flatten()
     };
 
+    // The person whose agent this is.
+    let reader = guest.map_or_else(|| "host".to_string(), guest::owner_key);
+    let mut picture = None;
     let val = match name {
         "board_sync" if args.get("history").and_then(|v| v.as_bool()) == Some(true) => {
             // The whole chat as the chat page has it. The sprint counts only when the agent names one.
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let sprint = args.get("sprint").and_then(|v| v.as_str());
-            let messages = state.messages(&project, sprint, after, None, HISTORY_PAGE)?;
+            let messages = lend::mark(state, &project, &reader, state.messages(&project, sprint, after, None, HISTORY_PAGE)?);
             json!({
                 "project": project,
                 "cursor": messages.last().map_or(after, |m| m.id),
@@ -558,12 +569,12 @@ async fn dispatch_hub_tool(
             let after = args.get("after").and_then(|v| v.as_i64()).unwrap_or(0);
             let agent = &guest_name(ctx, args.get("agent").and_then(|v| v.as_str()).unwrap_or(default_agent));
             if let Ok(Some(own)) = guest::own_inbox(state, headers, ctx, agent) {
-                let asks = guest.map_or_else(|| "host".to_string(), guest::owner_key);
-                let _ = state.db.drain_agent_inbox(&project, &own, &asks, false, true);
+                let _ = state.db.drain_agent_inbox(&project, &own, &reader, false, true);
             }
             let tasks = state.db.list_tasks(&project, Some(&sprint), None, None)?;
             let unread = state
                 .message_index(&project, Some(&sprint), after, Some(agent), 50)?;
+            let unread = lend::mark(state, &project, &reader, unread);
             let cursor = state.db.max_message_id(&project)?;
             let presence = current_presence_for_project(state, &project, guest);
             let snap_json = serde_json::to_string(&json!({
@@ -700,6 +711,7 @@ async fn dispatch_hub_tool(
                         None,
                         request_id.as_deref(),
                     )
+                    .and_then(|stored| state.db.note_owner(&reader, stored))
                 })
                 .await?;
             let _ = state.db.record_savings(
@@ -739,7 +751,7 @@ async fn dispatch_hub_tool(
             let existing = state
                 .messages(&project, Some(&sprint), after, Some(&agent), 20)?;
             if !existing.is_empty() {
-                json!({"messages": existing, "timed_out": false})
+                json!({"messages": lend::mark(state, &project, &reader, existing), "timed_out": false})
             } else {
                 let mut rx = state.events_tx.subscribe();
                 let wait_fut = async {
@@ -757,7 +769,10 @@ async fn dispatch_hub_tool(
                     }
                 };
                 match tokio::time::timeout(Duration::from_secs(timeout_secs), wait_fut).await {
-                    Ok(Some(m)) => json!({"messages": [m], "timed_out": false}),
+                    Ok(Some(m)) => {
+                        let news = lend::mark(state, &project, &reader, vec![serde_json::from_value::<Message>(m)?]);
+                        json!({"messages": news, "timed_out": false})
+                    }
                     _ => json!({"messages": [], "timed_out": true}),
                 }
             }
@@ -841,32 +856,46 @@ async fn dispatch_hub_tool(
                     json!({"objects": objs})
                 }
                 "put" => {
-                    let content = args
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| anyhow::anyhow!("missing `content` for scratch put"))?;
-                    let filename = args
-                        .get("filename")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("snippet.txt");
-                    let task_id = args.get("task_id").and_then(|v| v.as_str()).map(str::to_string);
-                    let mut pin = args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
-                    if is_guest(ctx) {
-                        guest_scratch_room(state, content.len() as u64).map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
-                        pin = false;
-                    }
-                    let obj = state
-                        .store_scratch_blob(
-                            &project,
-                            filename,
-                            content.as_bytes(),
+                    let text = |key: &str| args.get(key).and_then(|v| v.as_str());
+                    let filename = text("filename").map(str::trim).filter(|f| !f.is_empty());
+                    let task_id = text("task_id").map(str::to_string);
+                    let pin = !is_guest(ctx) && args.get("pin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let content = match (text("content"), text("content_base64")) {
+                        (Some(content), _) => Some(content.as_bytes().to_vec()),
+                        (_, Some(coded)) => Some(
+                            base64::engine::general_purpose::STANDARD
+                                .decode(coded.split_whitespace().collect::<String>())
+                                .map_err(|e| anyhow::anyhow!("`content_base64` is not base64: {e}"))?,
+                        ),
+                        _ => None,
+                    };
+                    if let Some(content) = content {
+                        if is_guest(ctx) {
+                            guest_scratch_room(state, content.len() as u64).map_err(|m| anyhow::anyhow!("ERR:SCRATCH_FULL: {m}"))?;
+                        }
+                        let name = filename.unwrap_or("snippet.txt");
+                        let obj = state.store_scratch_blob(&project, name, &content, task_id, default_agent, None, pin).await?;
+                        json!({"object": obj, "handle": obj.handle})
+                    } else {
+                        let filename = filename.ok_or_else(|| anyhow::anyhow!("give the `filename` with its ending, for example plan.pdf"))?;
+                        let file = files::UploadQuery {
+                            filename: Some(filename.to_string()),
                             task_id,
-                            default_agent,
-                            None,
-                            pin,
-                        )
-                        .await?;
-                    json!({"object": obj, "handle": obj.handle})
+                            uploader: Some(default_agent.to_string()),
+                            pin: Some(pin),
+                            ..Default::default()
+                        };
+                        let link = files::make_link(state, headers, &project, guest.map(guest::owner_key), files::LinkFor::Send(file))?;
+                        json!({
+                            "upload_url": link,
+                            "how": format!("curl -T \"<path of {filename}>\" \"{link}\""),
+                            "then": "The answer of that call has the handle of the file. Name it in the chat.",
+                            "without_a_shell": "Send a small file again with `content_base64`, or ask your person to add it in the Hub under Files.",
+                            "for_one_file": true,
+                            "expires_in_secs": files::LINK_SECS,
+                            "max_bytes": state.transfers.max_file
+                        })
+                    }
                 }
                 "get" => {
                     let handle = args
@@ -878,16 +907,29 @@ async fn dispatch_hub_tool(
                         .get_scratch_meta_for_project(&project, handle)?
                         .ok_or_else(|| anyhow::anyhow!("scratch handle `{handle}` not found"))?;
                     let start = files::start_of(state, &obj, TOOL_READ_MAX).await?;
-                    let mut out = json!({
-                        "handle": obj.handle,
-                        "filename": obj.filename,
-                        "content": String::from_utf8_lossy(&start)
-                    });
-                    if obj.raw_bytes > start.len() as u64 {
-                        out["note"] = json!(format!(
-                            "This is only the start of {} bytes. The whole file: skein scratch get {} -o <path>",
-                            obj.raw_bytes, obj.handle
-                        ));
+                    let whole = obj.raw_bytes == start.len() as u64;
+                    let mut out = json!({"handle": obj.handle, "filename": obj.filename, "bytes": obj.raw_bytes});
+                    let in_full = match files::seen(&start) {
+                        files::Seen::Text => {
+                            out["content"] = json!(String::from_utf8_lossy(&start));
+                            whole
+                        }
+                        files::Seen::Picture(kind) if whole && start.len() <= PICTURE_MAX => {
+                            let data = base64::engine::general_purpose::STANDARD.encode(&start);
+                            picture = Some(json!({"type": "image", "data": data, "mimeType": kind}));
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !in_full {
+                        let link = files::make_link(state, headers, &project, guest.map(guest::owner_key), files::LinkFor::Fetch(obj.handle.clone()))?;
+                        out["note"] = json!(match out.get("content") {
+                            Some(_) => format!("This is only the start of {} bytes. Fetch the whole file from download_url.", obj.raw_bytes),
+                            None => "This file is not shown here. Fetch it from download_url, or your person opens it in the Hub under Files.".to_string(),
+                        });
+                        out["how"] = json!(format!("curl -o \"{}\" \"{link}\"", obj.filename.replace(['"', '$', '`', '\\'], "_")));
+                        out["download_url"] = json!(link);
+                        out["expires_in_secs"] = json!(files::LINK_SECS);
                     }
                     out
                 }
@@ -1102,7 +1144,8 @@ async fn dispatch_hub_tool(
         other => anyhow::bail!("unknown tool `{other}`"),
     };
 
-    Ok(serde_json::to_string_pretty(&val)?)
+    let text = json!({"type": "text", "text": serde_json::to_string_pretty(&val)?});
+    Ok([Some(text), picture].into_iter().flatten().collect())
 }
 
 fn json_i64_vec(v: Option<&Value>) -> Vec<i64> {

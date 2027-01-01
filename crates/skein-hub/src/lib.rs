@@ -9,6 +9,7 @@ pub mod computer_model;
 pub mod files;
 pub mod full_backup;
 pub(crate) mod guest;
+pub mod lend;
 pub mod machine;
 pub mod mcp_http;
 pub(crate) mod meaning;
@@ -195,7 +196,7 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                 )
                 .await
                 {
-                    let new_st = if matched.is_some() { "waking" } else { "queued" };
+                    let new_st = crate::v2_routes::delivery_status(&wake);
                     if state
                         .db
                         .mark_delivery_waking(&dlv.id, &wake.id, new_st)
@@ -214,6 +215,8 @@ fn spawn_hub_background_loop(state: Arc<HubState>) -> tokio::task::JoinHandle<()
                     }
                 }
             }
+
+            crate::lend::close_late(&state);
 
             // 3. Rule 3 (Draft 5): Expire idle non-working conversations whose `ends_at <= now`
             //    and instruct their runner to terminate any warm process or background dev server.

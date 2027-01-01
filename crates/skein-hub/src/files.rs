@@ -4,9 +4,10 @@
 //! memory once and in its packed form, and `Transfers` keeps several files from adding up.
 
 use std::{
+    collections::HashMap,
     future::Future,
     io::{Read, Write},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -29,7 +30,7 @@ use tokio::{
     time::{timeout, timeout_at, Instant},
 };
 
-use crate::guest::{api_err, guest_name, is_guest, ApiErr};
+use crate::guest::{self, api_err, guest_name, is_guest, ApiErr};
 use crate::server::{authorize_at, err_500, guest_scratch_room, Body as Checked, HubState};
 
 /// How long a file waits for the ones before it. Cloudflare gives up on an answer after 100 seconds.
@@ -136,13 +137,13 @@ impl Packer {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub(crate) struct UploadQuery {
-    filename: Option<String>,
-    task_id: Option<String>,
-    uploader: Option<String>,
-    ttl_secs: Option<u64>,
-    pin: Option<bool>,
+    pub filename: Option<String>,
+    pub task_id: Option<String>,
+    pub uploader: Option<String>,
+    pub ttl_secs: Option<u64>,
+    pub pin: Option<bool>,
 }
 
 /// Packs a file while it arrives.
@@ -305,6 +306,101 @@ pub(crate) async fn download(
         Body::from_stream(pieces),
     )
         .into_response())
+}
+
+// ---------- Links for apps that have no program of their own ----------
+
+/// How long a link works.
+pub(crate) const LINK_SECS: u64 = 900;
+const MOST_LINKS: usize = 2000;
+
+/// An app that is connected with only a link cannot put a picture into a tool call. It gets an address for one file,
+/// and that address stands for the key of the app.
+#[derive(Clone)]
+pub(crate) struct FileLink {
+    project: String,
+    what: LinkFor,
+    /// What the app signed in with. It is checked again when the link is used, so a key that ends also ends its links.
+    headers: HeaderMap,
+    /// The invited person behind the app.
+    person: Option<String>,
+    until: Instant,
+}
+
+#[derive(Clone)]
+pub(crate) enum LinkFor {
+    Fetch(String),
+    Send(UploadQuery),
+}
+
+/// shortcut: only in memory, so a restart of the Hub ends the links. Store them when they have to last longer.
+pub(crate) type FileLinks = Mutex<HashMap<String, FileLink>>;
+
+pub(crate) fn make_link(state: &HubState, headers: &HeaderMap, project: &str, person: Option<String>, what: LinkFor) -> Result<String> {
+    let mut links = state.file_links.lock().unwrap();
+    let now = Instant::now();
+    links.retain(|_, l| l.until > now);
+    anyhow::ensure!(links.len() < MOST_LINKS, "too many file links are open, try again in a few minutes");
+    let token = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let until = now + Duration::from_secs(LINK_SECS);
+    links.insert(token.clone(), FileLink { project: project.to_string(), what, headers: headers.clone(), person, until });
+    Ok(format!("{}/api/v1/file-links/{token}", guest::caller_base(headers, state)))
+}
+
+/// The link behind an address, if it still works and its person may still share files.
+fn link(state: &HubState, token: &str) -> Result<FileLink, ApiErr> {
+    let found = state.file_links.lock().unwrap().get(token).filter(|l| l.until > Instant::now()).cloned();
+    found
+        .filter(|l| l.person.as_deref().is_none_or(|who| guest::person(state, &l.project, who).is_some_and(|p| p.scopes.can_use_scratch)))
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "ERR:LINK_ENDED", "This link does not work any more. Ask for a new one."))
+}
+
+pub(crate) async fn fetch_by_link(state: State<Arc<HubState>>, Path(token): Path<String>) -> Result<Response, ApiErr> {
+    let l = link(&state, &token)?;
+    let LinkFor::Fetch(handle) = l.what else {
+        return Err(api_err(StatusCode::METHOD_NOT_ALLOWED, "ERR:LINK_IS_FOR_SENDING", "This link is for sending a file: curl -T <file> <link>"));
+    };
+    download(state, Path((l.project, handle)), l.headers).await
+}
+
+pub(crate) async fn send_by_link(
+    state: State<Arc<HubState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<(StatusCode, Json<Value>), ApiErr> {
+    let mut l = link(&state, &token)?;
+    let LinkFor::Send(file) = l.what else {
+        return Err(api_err(StatusCode::METHOD_NOT_ALLOWED, "ERR:LINK_IS_FOR_FETCHING", "This link is for fetching a file."));
+    };
+    l.headers.remove(header::CONTENT_LENGTH);
+    if let Some(bytes) = headers.get(header::CONTENT_LENGTH) {
+        l.headers.insert(header::CONTENT_LENGTH, bytes.clone());
+    }
+    let sent = upload(state.clone(), Path(l.project), l.headers, Query(file), body).await?;
+    state.file_links.lock().unwrap().remove(&token); // for one file
+    Ok(sent)
+}
+
+/// What a file is to an app that can only read text and look at pictures.
+pub(crate) enum Seen {
+    Text,
+    Picture(&'static str),
+    Other,
+}
+
+/// Looks at the first bytes, because a name can say anything.
+pub(crate) fn seen(start: &[u8]) -> Seen {
+    match start {
+        [0x89, b'P', b'N', b'G', ..] => Seen::Picture("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Seen::Picture("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Seen::Picture("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Seen::Picture("image/webp"),
+        _ if start.contains(&0) => Seen::Other,
+        // Cut in the middle of a letter is still text.
+        _ if std::str::from_utf8(start).is_err_and(|e| e.error_len().is_some()) => Seen::Other,
+        _ => Seen::Text,
+    }
 }
 
 #[cfg(test)]
