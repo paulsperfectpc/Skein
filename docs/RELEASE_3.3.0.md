@@ -29,7 +29,7 @@ Nothing to do after the update. On a computer with an older `skein` the list kee
 ### Model and effort
 
 - **You see them.** Next to an agent, and with each message it wrote: "Haiku 5.5, medium effort". Claude Code says both by itself. An app that is connected with only a link is asked to say its model, and where nobody knows, nothing is shown.
-- **You choose them for agents that Skein starts.** Settings → Computers, on your own computer: "When a message starts an agent here, it runs with", a model and an effort for Claude. It counts from the agent's next start. Only you can choose this for your computer, and only from Skein's list. Other programs start as they decide themselves for now.
+- **You choose them for agents that Skein starts.** Settings → Computers, on your own computer: "When Skein starts an agent here, it runs with", a model and an effort for Claude. It counts from the agent's next start. An agent that you opened yourself keeps its own model, and answers with that one while it is open. Only you can choose this for your computer, and only from Skein's list. Other programs start as they decide themselves for now.
 - **An agent you opened yourself** keeps what you chose in its own window. In Claude Code that is `/model`.
 
 The computer needs Skein 3.3 for the choice. Until it is updated, Skein does not offer it there.

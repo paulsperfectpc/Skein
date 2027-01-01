@@ -40,7 +40,11 @@ export function StartWith({
     );
   return (
     <fieldset class="agent-switches">
-      <legend>When a message starts an agent here, it runs with</legend>
+      <legend>When Skein starts an agent here, it runs with</legend>
+      <small>
+        An agent that you opened yourself keeps its own model, and answers with that one while it is open. Change it in its own window, in
+        Claude Code with /model.
+      </small>
       {choices.map((c) => (
         <div key={c.agent} class="start-with">
           {pick(c, 'model', c.models)}
@@ -48,8 +52,8 @@ export function StartWith({
         </div>
       ))}
       <small>
-        This counts from the next start. An agent that is open already keeps what it has until you press "Start fresh" in its menu. One you
-        opened yourself is changed in its own window, in Claude Code with /model.
+        This counts from the next start. A conversation that Skein started before keeps what it has until you press "Start fresh" in the
+        menu of the agent.
       </small>
     </fieldset>
   );

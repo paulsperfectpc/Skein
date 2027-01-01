@@ -220,6 +220,13 @@ async fn the_list_of_agents_says_who_works_who_is_idle_and_who_needs_an_ok() {
     let done = messages.iter().find(|m| m["text"] == "Done.").unwrap();
     assert_eq!(done["made"], json!({"model": "claude-haiku-5-5", "effort": "medium"}), "{done}");
     assert!(messages.iter().filter(|m| m["sender_type"] == "human").all(|m| m.get("made").is_none()), "people have no model");
+    // The next session says its model and not its effort: what the one before had is not put next to it.
+    let mut next = hook(0);
+    next["model"] = json!("claude-opus-5-6");
+    assert!(w.studio.call("POST", &format!("{hooks}/session-start"), next).await.0.is_success());
+    let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/agents", Value::Null).await;
+    let claude = list["agents"].as_array().unwrap().iter().find(|a| a["agent_id"] == "claude@studio").unwrap().clone();
+    assert_eq!((&claude["model"], claude.get("effort")), (&json!("claude-opus-5-6"), None), "{claude}");
 
     // A helper inside the agent writes: its message and its task carry the mark, and the session remembers the kind.
     // It is a mark and nothing more: no new agent in the list, and nothing it may do that the agent may not.
