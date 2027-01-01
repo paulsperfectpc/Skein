@@ -74,7 +74,7 @@ fn open_projects(path: &Path) -> Result<BTreeMap<String, AllowedProjectConfig>> 
 /// Refuses guests from modifying local folder allowlists or running setup on a guest invite.
 fn refuse_for_guests(client: &SkeinClient) -> Result<()> {
     if client.invite().is_some() {
-        bail!("guests cannot open folders on this computer. Sign in with your own account or pass a Hub address.");
+        bail!("guests cannot open folders on this computer. Sign in with your own account or pass the address of a Skein.");
     }
     Ok(())
 }
@@ -86,7 +86,7 @@ async fn fetch_hub_project_slugs(client: &SkeinClient) -> Vec<String> {
 
 async fn hub_project_slugs(client: &SkeinClient) -> Result<Vec<String>> {
     if client.cfg.api_key.is_none() {
-        bail!("this computer is not signed in to a Hub");
+        bail!("this computer is not signed in to a Skein");
     }
     let fast_http = reqwest::Client::builder()
         .user_agent(crate::client::USER_AGENT)
@@ -98,7 +98,7 @@ async fn hub_project_slugs(client: &SkeinClient) -> Result<Vec<String>> {
         http: fast_http,
     };
     let res = fast.get_json("/api/v1/projects").await?;
-    let list = res["projects"].as_array().context("the Hub did not say which projects it has")?;
+    let list = res["projects"].as_array().context("Skein did not say which projects it has")?;
     Ok(list.iter().filter_map(|p| p["slug"].as_str().map(str::to_string)).collect())
 }
 
@@ -160,7 +160,7 @@ pub fn run_runner_auto_add(folder: Option<PathBuf>, off: bool) -> Result<()> {
         bail!("folder does not exist: {root}");
     }
     if client.cfg.is_member {
-        bail!("this Hub belongs to somebody else, so every folder is opened to it by hand: skein runner add");
+        bail!("this Skein belongs to somebody else, so every folder is opened to it by hand: skein runner add");
     }
     // Only what comes later. What is there already and not open was left out on purpose.
     let seen = discover::find_projects(Path::new(&root)).into_iter().map(|p| p.path).collect();
@@ -198,7 +198,7 @@ pub async fn open_new_folders(client: &SkeinClient, config_path: &Path) -> Resul
             if !p.already_open {
                 if !slugs.contains(&p.slug) {
                     for (slug, res) in create_missing_projects_on_hub(client, &[(p.slug.clone(), p.name.clone())]).await {
-                        res.with_context(|| format!("the Hub did not take the project `{slug}`"))?;
+                        res.with_context(|| format!("Skein did not take the project `{slug}`"))?;
                     }
                 }
                 let entry = [(p.slug.clone(), PathBuf::from(&p.path))];
@@ -427,9 +427,9 @@ pub async fn run_runner_find(folder: Option<PathBuf>, json_out: bool) -> Result<
         let status = if p.already_open {
             format!("already open as `{}`", p.open_slug.as_deref().unwrap_or(&p.slug))
         } else if let Some(ref m) = p.hub_match {
-            format!("matches Hub project `{m}`")
+            format!("matches the project `{m}`")
         } else {
-            "not on Hub yet".to_string()
+            "not on your Skein yet".to_string()
         };
         println!("  - {} ({}) -> {} [{}]", p.slug, p.marker, p.path, status);
     }
@@ -515,7 +515,7 @@ pub async fn run_runner_add(
             .collect();
         for (slug, res) in create_missing_projects_on_hub(&client, &to_create).await {
             if let Err(e) = res {
-                eprintln!("Note: could not create `{slug}` on Hub ({e:#}); folder still allowed locally.");
+                eprintln!("Note: could not create `{slug}` on your Skein ({e:#}); the folder is still allowed here.");
             }
         }
     }
@@ -559,7 +559,7 @@ async fn ensure_signed_in(opts: &SetupOptions) -> Result<()> {
     let typed = opts.address.as_deref().map(str::trim).filter(|a| !a.is_empty()).map(browser_login::with_scheme);
     if let Some(code) = &opts.code {
         let hub = typed.context(
-            "pass the Hub address together with `--code`, for example: skein setup <address> --code <CODE>",
+            "pass the address of your Skein together with `--code`, for example: skein setup <address> --code <CODE>",
         )?;
         return connect(&hub, code).await;
     }
@@ -584,16 +584,16 @@ async fn ensure_signed_in(opts: &SetupOptions) -> Result<()> {
     if !io::stdin().is_terminal() {
         return sign_in(None).await;
     }
-    println!("This computer is not connected to a Hub yet.");
-    println!("  1) A Hub of your Skein account (opens browser)");
-    println!("  2) A Hub of your own (enter its address)");
+    println!("This computer is not connected to a Skein yet.");
+    println!("  1) A Skein of your account (opens browser)");
+    println!("  2) A Skein of your own (enter its address)");
     loop {
         match prompt_line("Choose 1 or 2 [1]: ")?.as_str() {
             "" | "1" => return sign_in(None).await,
             "2" => {
-                let addr = prompt_line("Hub address (for example http://localhost:8787): ")?;
+                let addr = prompt_line("Address of your Skein (for example http://localhost:8787): ")?;
                 if addr.is_empty() {
-                    bail!("cancelled: no Hub address entered");
+                    bail!("cancelled: no address entered");
                 }
                 return sign_in(Some(&addr)).await;
             }
@@ -706,7 +706,7 @@ fn pick_projects_interactive(items: &[FoundProjectView]) -> Result<Vec<usize>> {
         .collect();
 
     if selectable.is_empty() {
-        println!("Every project found here is already open to this Hub.");
+        println!("Every project found here is already open to this Skein.");
         return Ok(Vec::new());
     }
 
@@ -721,8 +721,8 @@ fn pick_projects_interactive(items: &[FoundProjectView]) -> Result<Vec<usize>> {
     for (idx, &item_i) in selectable.iter().enumerate() {
         let p = &items[item_i];
         let tag = match &p.hub_match {
-            Some(m) => format!("matches Hub project `{m}`"),
-            None => "new on Hub".to_string(),
+            Some(m) => format!("matches the project `{m}`"),
+            None => "new on your Skein".to_string(),
         };
         let row = format!("  {}) {} ({}) — {} [{}]", idx + 1, p.slug, p.marker, p.path, tag);
         println!("{}", row.replace(char::is_control, ""));
@@ -761,7 +761,7 @@ fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> 
                 write!(stdout, "\x1b[{drawn_lines}A\r\x1b[J")?;
             }
             let mut lines = 0usize;
-            for row in ["Tick the projects this Hub may use", "Up/Down move, Space tick, a all, Enter confirm, Esc skip:"] {
+            for row in ["Tick the projects this Skein may use", "Up/Down move, Space tick, a all, Enter confirm, Esc skip:"] {
                 write!(stdout, "{}\r\n", fit(row.into()))?;
                 lines += 1;
             }
@@ -771,8 +771,8 @@ fn run_crossterm_checklist(items: &[FoundProjectView], selectable: &[usize]) -> 
                 let arrow = if pos == cursor { ">" } else { " " };
                 let box_ch = if checked[pos] { "x" } else { " " };
                 let tag = match &p.hub_match {
-                    Some(m) => format!("on Hub: {m}"),
-                    None => "new on Hub".to_string(),
+                    Some(m) => format!("on your Skein: {m}"),
+                    None => "new on your Skein".to_string(),
                 };
                 let row = format!(" {arrow} [{box_ch}] {} ({}, {tag}) — {}", p.slug, p.marker, p.path);
                 write!(stdout, "{}\r\n", fit(row))?;
@@ -940,7 +940,7 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
                     if client.cfg.is_member {
                         let names: Vec<&str> = missing.iter().map(|(s, _)| s.as_str()).collect();
                         println!(
-                            "Note: this Hub belongs to someone else, so projects cannot be created from here ({}). Ask the Hub owner to add them.",
+                            "Note: this Skein belongs to someone else, so projects cannot be created from here ({}). Ask its owner to add them.",
                             names.join(", ")
                         );
                     } else if client.cfg.api_key.is_some() {
@@ -949,7 +949,7 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
                             || opts.yes
                             || prompt_yes_no(
                                 &format!(
-                                    "Create {} missing project(s) on the Hub ({})?",
+                                    "Create {} missing project(s) on your Skein ({})?",
                                     missing.len(),
                                     names.join(", ")
                                 ),
@@ -957,8 +957,8 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
                         if should_create {
                             for (slug, res) in create_missing_projects_on_hub(&client, &missing).await {
                                 match res {
-                                    Ok(()) => println!("  Created project `{slug}` on Hub."),
-                                    Err(e) => eprintln!("  Could not create `{slug}` on Hub: {e:#}"),
+                                    Ok(()) => println!("  Created project `{slug}` on your Skein."),
+                                    Err(e) => eprintln!("  Could not create `{slug}` on your Skein: {e:#}"),
                                 }
                             }
                         }
@@ -994,11 +994,11 @@ pub async fn run_setup(opts: SetupOptions) -> Result<()> {
     if !opts.no_worker {
         println!();
         if service::is_on() {
-            println!("Background worker is already on.");
+            println!("Skein Connect is already on.");
         } else {
             match service::turn_on() {
-                Ok(()) => println!("Background worker is on (and starts at every login)."),
-                Err(e) => eprintln!("Could not start the background worker automatically: {e:#}\nRun `skein runner on` or `skein runner start` manually."),
+                Ok(()) => println!("Skein Connect is on (and starts at every login)."),
+                Err(e) => eprintln!("Could not start Skein Connect by itself: {e:#}\nRun `skein runner on` or `skein runner start` manually."),
             }
         }
     }

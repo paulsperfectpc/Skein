@@ -195,7 +195,7 @@ async fn answer(
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:NOT_YOUR_COMPUTER",
-            "Only the person whose computer the agent runs on can answer, signed in to the Hub in a browser.",
+            "Only the person whose computer the agent runs on can answer, signed in to Skein in a browser.",
         ));
     }
     if !state.db.decide_approval(&project, &id, req.allow, &ctx.user_id).map_err(err_500)? {

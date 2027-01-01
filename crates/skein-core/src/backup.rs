@@ -109,7 +109,7 @@ const TABLES: &[Table] = &[
 
 /// Everything else, and why. A test makes sure that no table is forgotten.
 pub(crate) const LEFT_OUT: &[(&str, &str)] = &[
-    ("project_keys", "keys: the new Hub makes its own"),
+    ("project_keys", "keys: a new Skein makes its own"),
     ("devices", "keys of computers and agents"),
     ("computer_codes", "codes to connect a computer"),
     ("web_sessions", "open sign-ins"),
@@ -117,20 +117,20 @@ pub(crate) const LEFT_OUT: &[(&str, &str)] = &[
     ("invite_uses", "belongs to project_invites"),
     ("wake_runners", "keys of computers"),
     ("runner_commands", "orders to computers that are not connected any more"),
-    ("approvals", "questions of agents that were open on the old Hub"),
-    ("agent_switches", "which agents a computer may start: its owner decides again on the new Hub"),
-    ("agent_models", "what an agent is started with on a computer: its owner chooses again on the new Hub"),
-    ("lending", "who may use whose agents: everybody is asked again on the new Hub"),
+    ("approvals", "questions of agents that were open when the backup was made"),
+    ("agent_switches", "which agents a computer may start: its owner decides again after the restore"),
+    ("agent_models", "what an agent is started with on a computer: its owner chooses again after the restore"),
+    ("lending", "who may use whose agents: everybody is asked again after the restore"),
     ("lend_asks", "belongs to lending"),
     ("agent_conversations", "conversations that go on in a tool on a computer"),
     ("agent_handshakes", "how computers were connected"),
     ("message_deliveries", "what still had to be brought to an agent"),
     ("memory_jobs", "notes that wait for a model, counted in the manifest"),
     ("memory_events", "which notes came in twice"),
-    ("observation_vectors", "the Hub makes them again"),
+    ("observation_vectors", "Skein makes them again"),
     ("scratch_objects", "comes with the files"),
     ("hub_settings", "has keys: what may move is in the manifest"),
-    ("pending_deletes", "cleanup still waiting on this Hub for NATS or files"),
+    ("pending_deletes", "cleanup still waiting on this Skein for NATS or files"),
     ("sqlite_sequence", "SQLite's own"),
 ];
 
@@ -511,7 +511,7 @@ pub struct Restore {
     end: Option<Totals>,
 }
 
-const NEWER: &str = "ERR:BACKUP_NEWER: This backup is from a newer Skein. Update this Hub first.";
+const NEWER: &str = "ERR:BACKUP_NEWER: This backup is from a newer version of Skein. Update this Skein first.";
 
 impl Restore {
     /// `path` is where the new database is built.
@@ -563,7 +563,7 @@ impl Restore {
                     let manifest = self.manifest.as_ref().expect("just set");
                     ensure!(
                         manifest.file_bytes <= room,
-                        "ERR:BACKUP_NO_ROOM: The files in this backup need {}, and this Hub has room for {}.",
+                        "ERR:BACKUP_NO_ROOM: The files in this backup need {}, and this Skein has room for {}.",
                         crate::config::format_bytes_human(manifest.file_bytes),
                         crate::config::format_bytes_human(room)
                     );
@@ -684,7 +684,7 @@ impl Restore {
         obj.stored_bytes = buf.len() as u64;
         self.stored += obj.stored_bytes;
         let room = self.files_room();
-        ensure!(self.stored <= room, "ERR:BACKUP_NO_ROOM: The files in this backup need more than the {} this Hub has room for.", crate::config::format_bytes_human(room));
+        ensure!(self.stored <= room, "ERR:BACKUP_NO_ROOM: The files in this backup need more than the {} this Skein has room for.", crate::config::format_bytes_human(room));
         store(&obj, &buf)?;
         self.db.upsert_scratch_meta(&obj)?;
         self.seen.files += 1;
@@ -696,7 +696,7 @@ impl Restore {
     pub fn finish(mut self, backup_hash: &str, known_address: impl Fn(&MemoryConfig) -> bool) -> Result<(PathBuf, Manifest, Totals)> {
         ensure!(self.end.is_some(), "ERR:BACKUP_DAMAGED: This backup is not complete.");
         let _ = self.key("")?; // also when no row needed them
-        ensure!(self.db.has_owner_user()?, "ERR:BACKUP_DAMAGED: Nobody in this backup owns the Hub.");
+        ensure!(self.db.has_owner_user()?, "ERR:BACKUP_DAMAGED: This backup has no owner in it.");
         let settings = &mut self.manifest.as_mut().expect("comes first").settings;
         if settings.memory.as_ref().is_some_and(|m| !known_address(m)) {
             settings.memory = Some(MemoryConfig { provider: "deterministic".into(), ..Default::default() });
@@ -1039,7 +1039,7 @@ mod tests {
             out.extend(sealer.manifest(&m).unwrap());
             format!("{:#}", read(&out, PASSWORD, ROOM, 1 << 20).err().unwrap())
         };
-        assert!(manifest(Manifest { largest_file: 5_000_000, ..Default::default() }).contains("This file is 5 MB. This Hub takes files up to 1 MB."));
+        assert!(manifest(Manifest { largest_file: 5_000_000, ..Default::default() }).contains("This file is 5 MB. This Skein takes files up to 1 MB."));
         assert!(manifest(Manifest { file_bytes: 50 << 30, ..Default::default() }).contains("need 50.00 GiB"));
 
         // A header that asks for far too much memory.

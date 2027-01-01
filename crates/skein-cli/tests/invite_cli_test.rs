@@ -293,5 +293,5 @@ async fn a_folder_with_another_name_belongs_to_the_project_it_was_set_up_for() {
     assert!(!slugs.contains(&"my-game".to_string()) && !slugs.contains(&"plants".to_string()), "{slugs:?}");
 
     let (ok, out) = skein(&home, &["login", "http://127.0.0.1:1", "ABCD-EFGH"]).await;
-    assert!(!ok && out.contains("could not reach a Hub at http://127.0.0.1:1. Is it running"), "{out}");
+    assert!(!ok && out.contains("could not reach a Skein at http://127.0.0.1:1. Is it running"), "{out}");
 }

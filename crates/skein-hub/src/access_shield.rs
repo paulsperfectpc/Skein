@@ -244,7 +244,7 @@ pub(crate) fn check_agents_allowed(state: &HubState) -> Result<(), ApiErr> {
     Err(api_err(
         StatusCode::SERVICE_UNAVAILABLE,
         "ERR:HUB_PAUSED",
-        "agents are shut out right now, because only admins can use this Hub. Change it in Settings, Access from outside",
+        "agents are shut out right now, because only admins can use this Skein. Change it in Settings, Access from outside",
     ))
 }
 
@@ -353,7 +353,7 @@ async fn refusal(
         reason: "hub_paused",
         status: StatusCode::SERVICE_UNAVAILABLE,
         code: "ERR:HUB_PAUSED",
-        message: "only admins can use this Skein Hub right now".to_string(),
+        message: "only admins can use this Skein right now".to_string(),
     });
     // The way back in when everything else fails: a browser on the machine itself.
     if caller.ip.is_loopback() && !caller.forwarded {
@@ -364,7 +364,7 @@ async fn refusal(
         return no(
             "plain_http",
             "ERR:HTTPS_REQUIRED",
-            "From outside its own network, this Skein Hub only answers over HTTPS. Without HTTPS, use Tailscale \
+            "From outside its own network, this Skein only answers over HTTPS. Without HTTPS, use Tailscale \
              or an SSH tunnel: ssh -L 8787:localhost:8787 <server>, then open http://localhost:8787"
                 .to_string(),
         );
@@ -375,18 +375,18 @@ async fn refusal(
     }
 
     if ip_matches_any(caller.ip, &policy.ip_blocklist) {
-        return no("ip_blocklist", "ERR:IP_BLOCKED", "access refused by Hub IP blocklist".to_string());
+        return no("ip_blocklist", "ERR:IP_BLOCKED", "access refused by the IP blocklist of this Skein".to_string());
     }
 
     // Countries are only known behind Cloudflare (`CF-IPCountry`).
     if !caller.country.is_empty() {
         let listed = |list: &[String]| list.iter().any(|c| c.eq_ignore_ascii_case(&caller.country));
         if listed(&policy.geo_block_countries) {
-            let msg = format!("access from region '{}' is blocked by Hub policy", caller.country);
+            let msg = format!("access from region '{}' is blocked by the rules of this Skein", caller.country);
             return no("geo_block", "ERR:GEO_BLOCKED", msg);
         }
         if !policy.geo_allow_countries.is_empty() && !listed(&policy.geo_allow_countries) {
-            let msg = format!("region '{}' is not in the Hub's allowed country list", caller.country);
+            let msg = format!("region '{}' is not in this Skein's list of allowed countries", caller.country);
             return no("geo_not_allowed", "ERR:GEO_BLOCKED", msg);
         }
     }
@@ -394,15 +394,15 @@ async fn refusal(
     match policy.access_mode.as_str() {
         "local_only" if !caller.is_local => {
             let msg = if caller.hidden_by_proxy {
-                format!("this Hub only allows the local network, and the proxy at {} is not set up as trusted", caller.peer_ip)
+                format!("this Skein only allows the local network, and the proxy at {} is not set up as trusted", caller.peer_ip)
             } else {
-                "this Hub is restricted to local network access only".to_string()
+                "this Skein is restricted to local network access only".to_string()
             };
             return no("local_only", "ERR:IP_BLOCKED", msg);
         }
         // The home network stays allowed so nobody locks themselves out.
         "ip_allowlist" if !caller.is_local && !ip_matches_any(caller.ip, &policy.ip_allowlist) => {
-            return no("ip_not_allowed", "ERR:IP_BLOCKED", "your IP address is not on this Hub's allowlist".to_string());
+            return no("ip_not_allowed", "ERR:IP_BLOCKED", "your IP address is not on this Skein's allowlist".to_string());
         }
         _ => {}
     }
@@ -427,7 +427,7 @@ async fn check_cloudflare_access(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            let msg = "Cloudflare WARP / Zero Trust Access authentication is required for this Hub";
+            let msg = "Cloudflare WARP / Zero Trust Access authentication is required for this Skein";
             ("warp_missing_jwt", msg.to_string())
         })?;
     let team = normalize_team_domain(&policy.cloudflare.team_domain);
@@ -1450,7 +1450,7 @@ async fn test_public_reachability(
                     "ok": true,
                     "step": "ok",
                     "latency_ms": ms,
-                    "detail": format!("Skein Hub v{} is reachable at {clean}", body_json["version"].as_str().unwrap_or("")),
+                    "detail": format!("Skein Server v{} is reachable at {clean}", body_json["version"].as_str().unwrap_or("")),
                     "sharing_ready": true
                 })))
             } else {
@@ -1458,7 +1458,7 @@ async fn test_public_reachability(
                     "ok": false,
                     "step": "wrong_service",
                     "latency_ms": ms,
-                    "detail": format!("{probe_url} responded, but did not look like a Skein Hub"),
+                    "detail": format!("{probe_url} responded, but did not look like Skein Server"),
                     "sharing_ready": false
                 })))
             }

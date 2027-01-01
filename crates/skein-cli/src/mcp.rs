@@ -555,7 +555,7 @@ async fn dispatch_tool(
             // A Hub from before 3.1.1 has no such route. It refuses an invited person there as it refuses every unknown one.
             let known = ["ERR:SCOPE_DENIED", "ERR:PROJECT_FORBIDDEN"].contains(&answer["code"].as_str().unwrap_or(""));
             if matches!(status.as_u16(), 404 | 405) || (status.as_u16() == 403 && !known) {
-                anyhow::bail!("this Hub is older than this program and cannot save to the memory yet. It needs an update to 3.1.1 or newer.");
+                anyhow::bail!("this Skein is older than this program and cannot save to the memory yet. It needs an update to 3.1.1 or newer.");
             }
             if !status.is_success() {
                 anyhow::bail!("{}: {}", answer["code"].as_str().unwrap_or("HTTP error"), answer["error"].as_str().unwrap_or(status.as_str()));

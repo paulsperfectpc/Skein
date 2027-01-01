@@ -120,7 +120,7 @@ pub(crate) async fn work(
         return Err(api_err(StatusCode::FORBIDDEN, "ERR:OWNER_REQUIRED", "only a computer of the owner can write the memory"));
     }
     if !ctx.is_admin && !state.db.runner_belongs_to(&req.runner_id, &ctx.device_fp).map_err(err_500)? {
-        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this worker belongs to another computer"));
+        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this Skein Connect belongs to another computer"));
     }
     let model = short(&req.model, 80);
     let until = Instant::now() + HOLD;

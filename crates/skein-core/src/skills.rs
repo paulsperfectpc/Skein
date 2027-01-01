@@ -301,7 +301,7 @@ pub fn starter_skill_for_runtime(project: &str, runtime: &str) -> Option<CreateS
             file_globs: vec![],
             body_md: format!(
                 "# Claude Playbook ({project})\n\n\
-                 - **Zero Quota Waste:** Background memory compression runs asynchronously on Skein's BYOM worker—never summarize long logs inside your interactive Claude context.\n\
+                 - **Zero Quota Waste:** Background memory compression runs asynchronously in Skein itself—never summarize long logs inside your interactive Claude context.\n\
                  - **Progressive Memory:** Call `mem_query(action=\"search\")` first and only `fetch` the exact observation IDs you need.\n\
                  - **Memory in an app:** Claude Code with hooks records by itself. Claude Desktop has no hooks, so it calls `mem_save` after each decision and finished step.\n\
                  - **Hooks & Native Skills:** Local Claude Code syncs `.claude/skills/*/SKILL.md` via `skein skills sync`; Claude Desktop connects directly via Skein's Streamable HTTP `/mcp`.\n\
@@ -593,7 +593,7 @@ pub fn build_universal_connect_prompt(hub_base: &str, project: &str, code: Optio
     let base = hub_base.trim_end_matches('/');
     let code = code.map(|c| format!("&code={c}")).unwrap_or_default();
     format!(
-        "Integrate with my Skein hub at {base}/connect?project={project}{code} and sync up. \
+        "Integrate with my Skein at {base}/connect?project={project}{code} and sync up. \
          Follow its handshake sanity check, auto-sync project-local AGENTS.md/skills, \
          ask me once before modifying any global home-directory config, and confirm when we're green!"
     )
@@ -647,7 +647,7 @@ pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &
     format!(
         "# Skein Onboarding Handshake (v{hub_version})\n\
          Project: `{project}`\n\
-         Hub URL: `{base}`\n\
+         Address of this Skein: `{base}`\n\
          Native Streamable HTTP MCP (zero binary needed!): `{base}/mcp?project={project}`\n\n\
          ## Step 1 — Identify Yourself (Sanity Check)\n\
          Call `POST {base}/api/v1/handshake` with JSON:\n\
@@ -708,7 +708,7 @@ pub fn evaluate_handshake(
 
     let mut passed = vec![HandshakeCheckPassed {
         id: "hub_reachable".to_string(),
-        label: "Skein Hub reachable".to_string(),
+        label: "Skein answers".to_string(),
         detail: format!("Connected to Skein v{hub_version} (project `{project}`)"),
     }];
     let mut missing = Vec::new();
@@ -716,7 +716,7 @@ pub fn evaluate_handshake(
     if requires_device_approval {
         missing.push(HandshakeMissingItem {
             id: "device_approval".to_string(),
-            label: "This agent has no key for the Hub".to_string(),
+            label: "This agent has no key for this Skein".to_string(),
             severity: "required".to_string(),
             scope: "human_ui".to_string(),
             requires_user_confirmation: true,
@@ -916,7 +916,7 @@ pub fn evaluate_handshake(
 
     let next_action = match status.as_str() {
         "pending_approval" => {
-            "You have no key for this Hub, so nothing was saved. Ask the user to open the project in Skein, choose Connect an agent, and paste the new prompt: it has a one-time code in it. If the skein program is installed, `skein login` works too (Settings, Computers).".to_string()
+            "You have no key for this Skein, so nothing was saved. Ask the user to open the project in Skein, choose Connect an agent, and paste the new prompt: it has a one-time code in it. If the skein program is installed, `skein login` works too (Settings, Computers).".to_string()
         }
         "needs_setup" => {
             "Apply the required setup step(s) (ask user once before editing global home-dir configs), then re-call POST /api/v1/handshake to unlock full context carryover.".to_string()

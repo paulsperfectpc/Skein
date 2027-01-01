@@ -136,7 +136,7 @@ pub fn switch_to(id: &str, force: bool) -> Result<()> {
     if on {
         service::start()?;
     }
-    saved.context("saving which Hub is in use")
+    saved.context("saving which Skein is in use")
 }
 
 pub fn refuse_while_working(force: bool) -> Result<()> {
@@ -157,14 +157,14 @@ pub fn use_hub(which: &str, force: bool) -> Result<()> {
     let hub = find(which)?;
     switch_to(&hub.id, force)?;
     println!("This computer now uses {}.", hub.url);
-    println!("Agent apps that are open keep the Hub they started with. Start them again to switch them too.");
+    println!("Agent apps that are open stay where they were. Start them again to switch them too.");
     Ok(())
 }
 
 pub fn remove(which: &str) -> Result<()> {
     let hub = find(which)?;
     if hub.active && list().len() > 1 {
-        bail!("{} is in use. Switch to another Hub first", hub.name);
+        bail!("{} is in use. Switch to another Skein first", hub.name);
     }
     if hub.active && service::is_on() {
         refuse_while_working(false)?;
@@ -221,7 +221,7 @@ pub fn overview() -> Value {
 pub fn print_list() {
     let hubs = list();
     if hubs.is_empty() {
-        println!("Not signed in to any Hub. In Skein: Settings, Computers, Connect a computer.");
+        println!("Not signed in to any Skein. In your Skein: Settings, Computers, Connect a computer.");
     }
     for h in hubs {
         let role = if h.guest { ", as a guest" } else { "" };

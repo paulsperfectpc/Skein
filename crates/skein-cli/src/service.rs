@@ -169,7 +169,7 @@ fn systemd_unit(s: &ServiceSpec) -> String {
     let arg = |v: &str| quote(v).replace('$', "$$");
     let env: String = s.env.iter().map(|(k, v)| format!("Environment={}\n", quote(&format!("{k}={v}")))).collect();
     format!(
-        "[Unit]\nDescription=Skein outbound runner\n\n\
+        "[Unit]\nDescription=Skein Connect\n\n\
          [Service]\nExecStart={} runner start{}\n{env}Restart=on-failure\nRestartSec=30\n\n\
          [Install]\nWantedBy=default.target\n",
         arg(&s.exe),
@@ -219,7 +219,7 @@ fn windows_task_xml(s: &ServiceSpec) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo><Description>Skein outbound runner</Description></RegistrationInfo>
+  <RegistrationInfo><Description>Skein Connect</Description></RegistrationInfo>
   <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>
   <Principals>
     <Principal id="Author">
@@ -437,7 +437,7 @@ pub fn stop() -> Result<()> {
             while run("launchctl", &["print", &target]).is_ok() {
                 if since.elapsed() > Duration::from_secs(20) {
                     asked?;
-                    bail!("the worker does not stop");
+                    bail!("Skein Connect does not stop");
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
@@ -536,7 +536,7 @@ fn upgrade_windows_task_if_needed() -> Result<bool> {
 /// A worker in a visible window is better than none.
 fn upgrade_or_keep() -> bool {
     upgrade_windows_task_if_needed().unwrap_or_else(|e| {
-        eprintln!("The worker keeps its old task, with a window: {e:#}");
+        eprintln!("Skein Connect keeps its old task, with a window: {e:#}");
         false
     })
 }
@@ -545,7 +545,7 @@ fn upgrade_or_keep() -> bool {
 pub fn turn_off() -> Result<()> {
     if !is_on() {
         if worker_state().is_some() {
-            bail!("the worker was started in a terminal window. Stop it there with Ctrl+C");
+            bail!("Skein Connect was started in a terminal window. Stop it there with Ctrl+C");
         }
         return Ok(());
     }
@@ -777,7 +777,7 @@ fn desktop_entry(exe: &str, env: &[(&str, String)]) -> String {
         format!("\"{}\"", quoted.replace('\\', "\\\\").replace('%', "%%"))
     };
     let env: String = env.iter().map(|(k, v)| format!("{} ", arg(&format!("{k}={v}")))).collect();
-    format!("[Desktop Entry]\nType=Application\nName=Skein\nExec=/usr/bin/env {env}{}\nTerminal=false\n", arg(exe))
+    format!("[Desktop Entry]\nType=Application\nName=Skein Connect\nExec=/usr/bin/env {env}{}\nTerminal=false\n", arg(exe))
 }
 
 pub(crate) fn custom_skein_home() -> Option<PathBuf> {
@@ -957,13 +957,13 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
             start()?;
         }
     }
-    println!("The runner is installed and starts at every login ({file}).");
+    println!("Skein Connect is installed and starts at every login ({file}).");
     println!("Allowed projects: {}", cfg.projects.keys().cloned().collect::<Vec<_>>().join(", "));
     println!("Switch it with: skein runner off, skein runner on. Remove it with: skein runner uninstall-service");
     // Nothing runs hidden: where there is an icon, it shows that the worker is there.
     let screen = !cfg!(target_os = "linux") || ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| std::env::var_os(v).is_some());
     if screen && tray_exe().is_ok() && set_tray_at_login(true).and_then(|()| open_tray()).is_ok() {
-        println!("The Skein icon shows whether it runs and which Hub it uses.");
+        println!("Its icon next to the clock shows whether it runs and which Skein it uses.");
         #[cfg(windows)]
         println!("On Windows 11, look behind the ^ arrow next to the clock if you do not see it.");
     }
@@ -973,7 +973,7 @@ pub fn install_service(config: Option<PathBuf>, dry_run: bool) -> Result<()> {
 pub fn uninstall_service() -> Result<()> {
     let path = definition()?;
     if !path.exists() {
-        println!("The runner service is not installed.");
+        println!("Skein Connect is not installed as a service.");
         return Ok(());
     }
     let stopped = if is_on() { stop() } else { Ok(()) };
@@ -989,7 +989,7 @@ pub fn uninstall_service() -> Result<()> {
     // Installing the service put it there.
     set_tray_at_login(false)?;
     match stopped {
-        Ok(()) => println!("The runner service is removed. {} is unchanged.", default_runner_config_path().display()),
+        Ok(()) => println!("The service of Skein Connect is removed. {} is unchanged.", default_runner_config_path().display()),
         Err(e) => println!("Removed {}, but stopping it reported: {e:#}", path.display()),
     }
     Ok(())

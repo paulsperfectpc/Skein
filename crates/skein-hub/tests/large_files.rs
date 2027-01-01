@@ -161,7 +161,7 @@ async fn one_byte_too_many_names_the_limit() {
     let key = format!("X-Skein-Key: {}\r\n", h.hub.state.admin_key);
     let answer = h.announce(LIMIT + 1, &key).await.expect("an answer before the body");
     assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
-    assert!(answer.contains("This file is 5.1 MB. This Hub takes files up to 5 MB."), "{answer}");
+    assert!(answer.contains("This file is 5.1 MB. This Skein takes files up to 5 MB."), "{answer}");
 
     // Without a length it is counted on the way.
     let pieces = (0..60).map(|i| noise(100_000, i + 9));

@@ -147,7 +147,7 @@ async fn a_new_computer_starts_no_agent_until_its_owner_turns_one_on() {
     assert_eq!(w.open_starts(), Vec::<String>::new(), "nothing waits for an agent that is off");
     assert_eq!(w.check_in(&key, &runner, "Studio", "fp-studio").await, Vec::<String>::new());
     let refused = w.hub.state.db.list_wake_requests("garden", 50).unwrap();
-    assert!(refused.iter().any(|x| x.result_note.contains("Claude on `studio` is turned off")), "the chat says why: {refused:?}");
+    assert!(refused.iter().any(|x| x.result_note.contains("Claude on studio is turned off")), "the chat says why: {refused:?}");
 
     // Alex turns Claude on. Now Everyone means Claude, and only Claude.
     let (status, on) = w.switch(&w.alex, &runner, "garden", json!({"claude": true, "codex": false, "gemini": false})).await;

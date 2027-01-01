@@ -1018,7 +1018,7 @@ async fn dispatch_hub_tool(
                             "upload_url": link,
                             "how": format!("curl -T \"<path of {filename}>\" \"{link}\""),
                             "then": "The answer of that call has the handle of the file. Name it in the chat.",
-                            "without_a_shell": "Send a small file again with `content_base64`, or ask your person to add it in the Hub under Files.",
+                            "without_a_shell": "Send a small file again with `content_base64`, or ask your person to add it in Skein under Files.",
                             "for_one_file": true,
                             "expires_in_secs": files::LINK_SECS,
                             "max_bytes": state.transfers.max_file
@@ -1053,7 +1053,7 @@ async fn dispatch_hub_tool(
                         let link = files::make_link(state, headers, &project, guest.map(guest::owner_key), files::LinkFor::Fetch(obj.handle.clone()))?;
                         out["note"] = json!(match out.get("content") {
                             Some(_) => format!("This is only the start of {} bytes. Fetch the whole file from download_url.", obj.raw_bytes),
-                            None => "This file is not shown here. Fetch it from download_url, or your person opens it in the Hub under Files.".to_string(),
+                            None => "This file is not shown here. Fetch it from download_url, or your person opens it in Skein under Files.".to_string(),
                         });
                         out["how"] = json!(format!("curl -o \"{}\" \"{link}\"", obj.filename.replace(['"', '$', '`', '\\'], "_")));
                         out["download_url"] = json!(link);

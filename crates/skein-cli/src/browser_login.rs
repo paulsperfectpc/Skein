@@ -25,7 +25,7 @@ pub async fn sign_in(hub: Option<&str>) -> Result<(String, String)> {
     }
     if !has_browser() {
         bail!(
-            "there is no browser on this computer. Open your Hub on another one, get a one-time code under \
+            "there is no browser on this computer. Open your Skein on another one, get a one-time code under \
              Settings, Computers, and run: skein login {} <code>",
             hub.as_deref().unwrap_or("<address>")
         );
@@ -57,7 +57,7 @@ pub async fn sign_in(hub: Option<&str>) -> Result<(String, String)> {
             })?;
             from
         }
-        (None, None) => bail!("the browser did not say which Hub you picked. Run: skein login <address>"),
+        (None, None) => bail!("the browser did not say which Skein you picked. Run: skein login <address>"),
     };
     Ok((hub, code))
 }
@@ -67,12 +67,12 @@ pub async fn sign_in(hub: Option<&str>) -> Result<(String, String)> {
 /// answer first, with a Hub of its own. So the person says yes to the address before the code is used.
 fn confirm(hub: &str, name: &str, terminal: bool, read_line: impl FnOnce() -> String) -> Result<()> {
     if !terminal {
-        bail!("the browser picked {hub}. Nobody is here to say that this is your Hub, so nothing was changed. Run: skein login {hub}");
+        bail!("the browser picked {hub}. Nobody is here to say that this is your Skein, so nothing was changed. Run: skein login {hub}");
     }
-    eprint!("Connecting to {hub} as {name}. Is that your Hub? [y/N] ");
+    eprint!("Connecting to {hub} as {name}. Is that your Skein? [y/N] ");
     let said = read_line().trim().to_ascii_lowercase();
     if said != "y" && said != "yes" {
-        bail!("nothing was changed. If {hub} is your Hub after all, run: skein login {hub}");
+        bail!("nothing was changed. If {hub} is your Skein after all, run: skein login {hub}");
     }
     Ok(())
 }
@@ -101,15 +101,15 @@ async fn check(hub: &str) -> Result<()> {
         .await
         .with_context(|| {
             format!(
-                "no Skein Hub answers at {hub}. Is it running, and is that its address? \
+                "no Skein answers at {hub}. Is it running, and is that its address? \
                  `localhost` is always the computer you type this on"
             )
         })?;
     match info["auth"]["state"].as_str() {
-        Some("setup") => bail!("this Hub is not set up yet. Open {hub} in your browser first"),
+        Some("setup") => bail!("this Skein is not set up yet. Open {hub} in your browser first"),
         _ if info["auth"]["connect_page"] == true => Ok(()),
         _ => bail!(
-            "this Hub is older than this program and cannot do this in the browser yet. Get a one-time code there \
+            "this Skein is older than this program and cannot do this in the browser yet. Get a one-time code there \
              under Settings, Computers, and run: skein login {hub} <code>"
         ),
     }

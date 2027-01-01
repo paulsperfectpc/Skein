@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
-<title>Skein</title>
+<title>Skein Connect</title>
 <style>
 /* The colors of the web interface. Color says who: agents have thread colors, amber and rose only warn. */
 :root {
@@ -107,23 +107,23 @@ form.path-form input { flex: 1; min-width: 220px; padding: 6px 10px; border-radi
       <path pathLength="1" d="M4 34C22 4 34 4 48 22S76 40 88 22 114 4 128 34"/>
       <path pathLength="1" d="M4 10C22 40 34 40 48 22S76 4 88 22 114 40 128 10"/>
     </svg>
-    <strong id="hub">No Hub</strong>
+    <strong id="hub">No Skein</strong>
   </div>
   <div class="power" id="power">
     <p id="how"></p>
-    <button class="switch" role="switch" id="switch" aria-label="Worker on this computer" aria-checked="false"></button>
+    <button class="switch" role="switch" id="switch" aria-label="Skein Connect on this computer" aria-checked="false"></button>
   </div>
 </header>
 <main>
-  <h2>Hubs</h2>
+  <h2>Skeins</h2>
   <ul id="hubs"></ul>
   <div id="hub-actions" class="actions">
-    <button id="connect-hub" class="main" hidden>Connect to a Hub</button>
-    <button id="show-add">Add a Hub</button>
+    <button id="connect-hub" class="main" hidden>Connect to a Skein</button>
+    <button id="show-add">Add a Skein</button>
     <button id="show-code" class="quiet" hidden>Use a one-time code</button>
   </div>
   <form id="add" class="hub-form" hidden>
-    <label>Hub address<input id="url" type="text" required placeholder="https://skein.example.com" autocomplete="off" spellcheck="false"></label>
+    <label>Address of your Skein<input id="url" type="text" required placeholder="https://skein.example.com" autocomplete="off" spellcheck="false"></label>
     <label id="code-wrap">One-time code<input id="code" autocomplete="off" spellcheck="false"></label>
     <button id="add-submit" class="main">Connect</button>
     <small id="add-help"></small>
@@ -136,7 +136,7 @@ form.path-form input { flex: 1; min-width: 220px; padding: 6px 10px; border-radi
   <h2>Agents</h2>
   <ul id="agents"></ul>
   <section id="folders-part">
-    <h2>Folders open to this Hub</h2>
+    <h2>Folders open to this Skein</h2>
     <ul id="folders"></ul>
     <div class="actions" id="folder-actions">
       <button id="add-projects">Add projects</button>
@@ -150,7 +150,7 @@ form.path-form input { flex: 1; min-width: 220px; padding: 6px 10px; border-radi
     <div id="picker" class="card" role="region" aria-label="Add projects" hidden></div>
   </section>
   <h2>This computer</h2>
-  <label class="check"><input type="checkbox" id="login"> Show the Skein icon after login</label>
+  <label class="check"><input type="checkbox" id="login"> Show the Skein Connect icon after login</label>
   <small id="version" style="margin-top:8px"></small>
 </main>
 <script>
@@ -244,14 +244,14 @@ const what = (title, detail) => el('div', { className: 'what' }, title, detail &
 
 function status(hub, worker) {
   if (state.error) return ['Skein cannot be started: ' + state.error, 'trouble'];
-  if (!hub) return ['Connect to a Hub to let your agents work together.', 'off'];
+  if (!hub) return ['Connect to a Skein to let your agents work together.', 'off'];
   if (!worker) return ['Off. Nobody can wake agents on this computer.', 'off'];
   switch (worker.problem) {
-    case null: case undefined: return [hub.folders.length ? 'On. Agents can be woken in the folders you opened.' : 'On, but no folder is open to this Hub yet.', ''];
+    case null: case undefined: return [hub.folders.length ? 'On. Agents can be woken in the folders you opened.' : 'On, but no folder is open to this Skein yet.', ''];
     case 'connecting': return ['Connecting…', 'off'];
     case 'guest': return ['You joined with an invite. No agents are started on this computer.', ''];
-    case 'refused': return ['This Hub no longer accepts this computer. Connect it again.', 'trouble'];
-    default: return ['The Hub does not answer. Skein keeps trying.', 'trouble'];
+    case 'refused': return ['This Skein no longer accepts this computer. Connect it again.', 'trouble'];
+    default: return ['Your Skein does not answer. Skein Connect keeps trying.', 'trouble'];
   }
 }
 
@@ -269,7 +269,7 @@ function drawHubs(hubs) {
       what(h.name, h.active ? `In use. ${kind}` : kind),
       h.active
         ? el('button', { onclick: () => ask({ do: 'open' }) }, 'Open Skein')
-        : el('button', { disabled: busy === 'use', onclick: () => ask({ do: 'use', hub: h.url }) }, 'Switch to this Hub'),
+        : el('button', { disabled: busy === 'use', onclick: () => ask({ do: 'use', hub: h.url }) }, 'Switch to this Skein'),
       (!h.active || hubs.length === 1) && el('button', { className: 'quiet', onclick: () => { asking = h.url; draw(); } }, 'Sign out'));
   }));
 
@@ -278,10 +278,10 @@ function drawHubs(hubs) {
   const connecting = busy === 'login';
   $('connect-hub').hidden = hasHub;
   $('connect-hub').disabled = connecting;
-  $('connect-hub').textContent = busy === 'connect' ? 'Open the browser again' : 'Connect to a Hub';
+  $('connect-hub').textContent = busy === 'connect' ? 'Open the browser again' : 'Connect to a Skein';
 
   $('show-add').hidden = addOpen;
-  $('show-add').textContent = hasHub ? 'Add a Hub' : 'Connect by address';
+  $('show-add').textContent = hasHub ? 'Add a Skein' : 'Connect by address';
   $('show-add').disabled = connecting;
 
   $('show-code').hidden = hasHub || addOpen;
@@ -294,8 +294,8 @@ function drawHubs(hubs) {
   $('add-submit').disabled = connecting;
   $('add-submit').textContent = connecting ? 'Connecting…' : (useCode ? 'Connect' : 'Connect in browser');
   $('add-help').textContent = useCode
-    ? 'Get a one-time code in Skein under Settings, Computers, Connect a computer.'
-    : 'Opens your browser to confirm this computer on that Hub. Leave the address empty with "Connect to a Hub" to pick from your Skein account.';
+    ? 'Get a one-time code in your Skein under Settings, Computers, Connect a computer.'
+    : 'Opens your browser to confirm this computer on that Skein. Leave the address empty with "Connect to a Skein" to pick one from your Skein account.';
   $('toggle-code').textContent = useCode ? 'Connect through browser instead' : 'Use a one-time code instead';
   $('connect-account').hidden = !hasHub || useCode;
   $('connect-account').disabled = connecting;
@@ -321,7 +321,7 @@ function drawAgents(hub) {
       el('small', {}, a.state === 'awake' ? 'Open' : 'Can be woken')));
   const rows = [...local, ...others];
   const silent = hub && agents && agents.error;
-  if (silent) rows.push(el('li', {}, el('p', {}, 'Agents on other computers are missing, because the Hub did not answer.')));
+  if (silent) rows.push(el('li', {}, el('p', {}, 'Agents on other computers are missing, because your Skein did not answer.')));
   if (!rows.length) rows.push(el('li', {}, el('p', {}, 'No agents are connected. Claude, Codex, Gemini, Grok Build and VS Code show up here while they are connected to Skein.')));
   $('agents').replaceChildren(...rows);
 }
@@ -386,10 +386,10 @@ function drawPicker() {
           disabled: adding,
           onchange: (e) => { picker.createMissing = e.target.checked; },
         }),
-        `Create ${missingSelected.length} new ${missingSelected.length === 1 ? 'project' : 'projects'} on the Hub`));
+        `Create ${missingSelected.length} new ${missingSelected.length === 1 ? 'project' : 'projects'} on your Skein`));
     } else if (report.is_member && missingSelected.length > 0) {
       extraSlot.replaceChildren(el('small', { style: 'margin-top:6px' },
-        'This Hub belongs to someone else; ask its owner to add new project names on the Hub.'));
+        'This Skein belongs to someone else. Ask its owner to add new project names.'));
     } else {
       extraSlot.replaceChildren();
     }
@@ -418,8 +418,8 @@ function drawPicker() {
     const badge = p.already_open
       ? 'Already open'
       : p.hub_match
-        ? 'On Hub'
-        : 'New on Hub';
+        ? 'On your Skein'
+        : 'New on your Skein';
     const cb = el('input', {
       type: 'checkbox',
       checked: p.already_open || picker.selected.has(idx),
@@ -479,7 +479,7 @@ function drawFolders(hub) {
       el('input', { type: 'checkbox', checked: f.can_edit, onchange: (e) => ask({ do: 'edits', project: f.project, on: e.target.checked }) }),
       'Agents may change files')));
   if (!rows.length) {
-    rows.push(el('li', {}, el('p', {}, 'No folders are open to this Hub yet. Click Add projects to choose which project folders agents may read.')));
+    rows.push(el('li', {}, el('p', {}, 'No folders are open to this Skein yet. Click Add projects to choose which project folders agents may read.')));
   }
   $('folders').replaceChildren(...rows);
 
@@ -497,7 +497,7 @@ function draw(redrawPicker = false) {
   const [text, look] = status(hub, worker);
   $('link').className = 'link ' + look;
   $('computer').textContent = (hub && hub.computer) || 'This computer';
-  $('hub').textContent = hub ? hub.name : 'No Hub';
+  $('hub').textContent = hub ? hub.name : 'No Skein';
   $('how').textContent = busy === 'power' ? 'One moment…' : busy === 'connect' ? 'Waiting for your browser…' : text;
   $('switch').hidden = !hub;
   $('switch').disabled = busy === 'power';

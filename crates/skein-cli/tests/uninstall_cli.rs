@@ -104,9 +104,9 @@ fn it_says_first_asks_and_keeps_data_and_a_hub_unless_told() {
         ".claude.json",
         "its key stops working",
         "2 memory events that were",
-        "A Hub lives on this computer",
-        "never deletes a Hub",
-        "the Hub on this computer stops",
+        "A Skein Server lives on this computer",
+        "never deletes one",
+        "Skein Server on this computer stops",
         "Only what starts this very program",
         "Nothing was changed",
     ] {

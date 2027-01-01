@@ -48,7 +48,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Start the Skein Hub (+ managed local nats-server sidecar unless --no-nats)
+    /// Start Skein Server (+ managed local nats-server sidecar unless --no-nats)
     Up {
         #[arg(long, default_value = "0.0.0.0:8787")]
         http_addr: String,
@@ -83,20 +83,20 @@ enum Commands {
         #[arg(long)]
         non_interactive: bool,
     },
-    /// The Hubs this computer is signed in to: list them, switch, sign out
+    /// The Skeins this computer is signed in to: list them, switch, sign out
     Hub {
         #[command(subcommand)]
         action: HubCmd,
     },
-    /// Show the Skein icon next to the clock (Mac, Windows, Linux)
+    /// Show the Skein Connect icon next to the clock (Mac, Windows, Linux)
     Tray {
         /// Only set whether it opens at login
         #[arg(long, value_parser = clap::builder::BoolishValueParser::new())]
         at_login: Option<bool>,
     },
-    /// Connect this computer to a Hub, find project folders, start the worker, and connect AI tools
+    /// Connect this computer to a Skein, find project folders, start Skein Connect, and connect AI tools
     Setup {
-        /// Optional Hub address (skips sign-in if this computer is already connected)
+        /// Optional address of your Skein (skips sign-in if this computer is already connected)
         address: Option<String>,
         /// Optional one-time code from Settings -> Computers (for SSH or headless terminals)
         #[arg(long)]
@@ -110,10 +110,10 @@ enum Commands {
         /// Open every project found under `--folder`
         #[arg(long)]
         all: bool,
-        /// Create missing ticked projects on the Hub without asking
+        /// Create missing ticked projects on your Skein without asking
         #[arg(long)]
         create_missing: bool,
-        /// Skip turning on the background worker
+        /// Skip turning on Skein Connect
         #[arg(long)]
         no_worker: bool,
         /// Skip connecting AI tools (`skein install`)
@@ -123,9 +123,10 @@ enum Commands {
         #[arg(short = 'y', long)]
         yes: bool,
     },
-    /// Connect this computer to a Skein Hub. Opens the browser, or takes a one-time code from Settings -> Computers
+    /// Connect this computer to a Skein. Opens the browser, or takes a one-time code from Settings -> Computers
     Login {
-        /// The address of your Hub. Without it, you pick a Hub of your Skein account
+        /// The address of your Skein. Without it, you pick one from your Skein account
+        #[arg(value_name = "ADDRESS")]
         hub_url: Option<String>,
         /// Not needed when this computer has a browser
         code: Option<String>,
@@ -137,8 +138,10 @@ enum Commands {
         #[arg(long)]
         memory: bool,
     },
-    /// Configure client connection to a self-hosted Skein Hub
+    /// Configure the connection to a Skein Server that you host yourself
     Connect {
+        /// The address of that Skein Server
+        #[arg(value_name = "ADDRESS")]
         hub_url: String,
         #[arg(long)]
         nats: Option<String>,
@@ -157,8 +160,8 @@ enum Commands {
         #[command(subcommand)]
         action: InviteCmd,
     },
-    /// Take Skein off this computer: the worker, the icon, the program, and its entries in your AI tools. It lists
-    /// what it found and asks first. Your data is kept unless you say otherwise, and a Hub on this computer is never touched
+    /// Take Skein off this computer: Skein Connect with its icon, the program, and its entries in your AI tools. It lists
+    /// what it found and asks first. Your data is kept unless you say otherwise, and a Skein Server on this computer is never touched
     Uninstall {
         /// Only show what would be removed
         #[arg(long)]
@@ -166,7 +169,7 @@ enum Commands {
         /// Do not ask. Skein's own settings and keys stay unless --delete-data is given too
         #[arg(long, short = 'y')]
         yes: bool,
-        /// Also delete Skein's own settings and keys on this computer. Never a Hub's data
+        /// Also delete Skein's own settings and keys on this computer. Never the data of a Skein Server
         #[arg(long)]
         delete_data: bool,
         /// Also while an agent that Skein started is working here
@@ -201,13 +204,13 @@ enum Commands {
         #[arg(long)]
         key: Option<String>,
     },
-    /// Verify every connected AI tool's hooks and MCP tools without leaving a trace on the Hub
+    /// Verify every connected AI tool's hooks and MCP tools without leaving a trace on your Skein
     Check {
         /// Output structured JSON instead of one line per tool
         #[arg(long)]
         json: bool,
     },
-    /// Self-negotiating onboarding sanity check against Skein Hub (`POST /api/v1/handshake`)
+    /// Self-negotiating onboarding sanity check against Skein Server (`POST /api/v1/handshake`)
     Doctor {
         #[arg(long)]
         project: Option<String>,
@@ -233,7 +236,7 @@ enum Commands {
         #[command(subcommand)]
         action: GitCmd,
     },
-    /// Outbound remote-wake daemon (zero inbound SSH, strict local allowlist)
+    /// Skein Connect: starts your agents on this computer, in the folders you allowed. Nothing comes in from outside
     Runner {
         #[command(subcommand)]
         action: RunnerCmd,
@@ -336,7 +339,7 @@ enum Commands {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
-    /// View or update live hub settings (e.g. `skein config set scratch.max_size 25GiB`)
+    /// View or update the live settings of Skein Server (e.g. `skein config set scratch.max_size 25GiB`)
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
@@ -350,7 +353,7 @@ enum Commands {
         #[arg(long)]
         compact: bool,
     },
-    /// Generate Ed25519 NKey + device fingerprint and request hub enrollment (Phase 5)
+    /// Generate Ed25519 NKey + device fingerprint and request enrollment at Skein Server (Phase 5)
     Enroll {
         #[arg(long)]
         name: Option<String>,
@@ -378,7 +381,7 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum IpRulesCmd {
-    /// Disable IP allow/block lists, geo rules, paused mode & WARP gate on this Hub
+    /// Disable IP allow/block lists, geo rules, paused mode & WARP gate on this Skein Server
     Off {
         #[arg(long)]
         data_dir: Option<PathBuf>,
@@ -736,7 +739,7 @@ enum RunnerCmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Fetch a per-runner wake signing key from the Hub (requires admin key)
+    /// Fetch this computer's wake signing key from Skein Server (requires admin key)
     Enroll {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -747,7 +750,7 @@ enum RunnerCmd {
         #[arg(long)]
         once: bool,
     },
-    /// Start the runner at every login (macOS LaunchAgent, systemd --user, Windows Scheduled Task)
+    /// Start Skein Connect at every login (macOS LaunchAgent, systemd --user, Windows Scheduled Task)
     InstallService {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -757,10 +760,10 @@ enum RunnerCmd {
     },
     /// Remove the login service
     UninstallService,
-    /// Start the worker again when it is on, so that it runs the program that is installed now. The installer calls
+    /// Start Skein Connect again when it is on, so that it runs the program that is installed now. The installer calls
     /// this after an update. It waits when an agent is working
     Restart,
-    /// Let this computer write the memory notes of the Hub, with an AI tool that is installed here.
+    /// Let this computer write the memory notes of your Skein, with an AI tool that is installed here.
     /// Shows what is set without `on` or `off`
     Memory {
         state: Option<MemorySwitch>,
@@ -772,9 +775,9 @@ enum RunnerCmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
-    /// Switch the worker on, now and at every login
+    /// Switch Skein Connect on, now and at every login
     On,
-    /// Switch the worker off. It stays off until you switch it on
+    /// Switch Skein Connect off. It stays off until you switch it on
     Off {
         /// Also while an agent is working, which stops it
         #[arg(long)]
@@ -784,11 +787,11 @@ enum RunnerCmd {
     Find {
         /// Root folder to search (defaults to current directory)
         folder: Option<PathBuf>,
-        /// Emit JSON with Hub/allowlist matching (for scripts and the Skein tray icon)
+        /// Emit JSON with project/allowlist matching (for scripts and Skein Connect)
         #[arg(long)]
         json: bool,
     },
-    /// Open one or more local project folders for reading (non-interactive, used by setup & tray)
+    /// Open one or more local project folders for reading (non-interactive, used by setup and Skein Connect)
     Add {
         /// Repeatable `project=path` entries to open for reading
         #[arg(long = "entry")]
@@ -799,10 +802,10 @@ enum RunnerCmd {
         /// Single local folder path to open
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Create missing projects on the Hub first (sends name/slug only, never paths)
+        /// Create missing projects on your Skein first (sends name/slug only, never paths)
         #[arg(long)]
         create: bool,
-        /// Also switch the background worker on
+        /// Also switch Skein Connect on
         #[arg(long)]
         start: bool,
     },
@@ -822,20 +825,26 @@ enum RunnerCmd {
 #[derive(Subcommand)]
 enum HubCmd {
     List {
-        /// With the state of the worker, for the Skein icon
+        /// With the state of Skein Connect, for its icon
         #[arg(long)]
         json: bool,
     },
-    /// Use another Hub from now on. Each one has its own key and its own folders
+    /// Use another Skein from now on. Each one has its own key and its own folders
     Use {
+        /// Its name or its address, as `skein hub list` shows them
+        #[arg(value_name = "NAME_OR_ADDRESS")]
         hub: String,
         /// Also while an agent is working, which stops it
         #[arg(long)]
         force: bool,
     },
-    /// Sign out of a Hub and delete its key from this computer
-    Remove { hub: String },
-    /// Agents that are awake or can be woken, on every computer of the Hub in use
+    /// Sign out of a Skein and delete its key from this computer
+    Remove {
+        /// Its name or its address, as `skein hub list` shows them
+        #[arg(value_name = "NAME_OR_ADDRESS")]
+        hub: String,
+    },
+    /// Agents that are awake or can be woken, on every computer of your Skein
     Agents,
 }
 
@@ -928,7 +937,7 @@ async fn async_main() -> Result<()> {
             }
             // 0.0.0.0 means every address of this machine. It is not one to open.
             let host = if hub.addr.ip().is_unspecified() { "localhost".to_string() } else { hub.addr.ip().to_string() };
-            println!("Skein Hub live at http://{host}:{}", hub.addr.port());
+            println!("Skein Server live at http://{host}:{}", hub.addr.port());
             println!(
                 "  NATS: {} | Scratch Quota: {} | Security: {}",
                 if hub.state.nats.is_some() {
@@ -1086,7 +1095,7 @@ async fn async_main() -> Result<()> {
                         println!("WARNING: this guest can start AI agents on your computers.");
                     }
                     if ["://127.", "://localhost", "://[::1]"].iter().any(|h| text("join_url").contains(h)) {
-                        println!("NOTE: this link only works on this computer. Set SKEIN_PUBLIC_URL on the Hub to your public address.");
+                        println!("NOTE: this link only works on this computer. Set SKEIN_PUBLIC_URL for Skein Server to your public address.");
                     }
                 }
                 InviteCmd::List { project } => {
@@ -1360,7 +1369,7 @@ async fn async_main() -> Result<()> {
             RunnerCmd::On => {
                 runner::refuse_for_woken_agents()?;
                 service::turn_on()?;
-                println!("The worker is on.");
+                println!("Skein Connect is on.");
             }
             RunnerCmd::Restart => {
                 runner::refuse_for_woken_agents()?;
@@ -1370,14 +1379,14 @@ async fn async_main() -> Result<()> {
                 }
                 if service::is_on() {
                     service::restart_if_on(false)?;
-                    println!("The worker runs the new version now.");
+                    println!("Skein Connect runs the new version now.");
                 }
             }
             RunnerCmd::Off { force } => {
                 runner::refuse_for_woken_agents()?;
                 hubs::refuse_while_working(force)?;
                 service::turn_off()?;
-                println!("The worker is off. Nobody can wake agents on this computer until you run `skein runner on`.");
+                println!("Skein Connect is off. Nobody can wake agents on this computer until you run `skein runner on`.");
             }
             RunnerCmd::Find { folder, json } => {
                 setup::run_runner_find(folder, json).await?;
@@ -1428,7 +1437,7 @@ async fn async_main() -> Result<()> {
         Commands::Tray { at_login: None } => {
             service::open_tray()?;
             #[cfg(windows)]
-            println!("The Skein icon is open. On Windows 11, look behind the ^ arrow next to the clock if you do not see it.");
+            println!("The Skein Connect icon is there. On Windows 11, look behind the ^ arrow next to the clock if you do not see it.");
         }
         Commands::Hook {
             event,
@@ -1987,7 +1996,7 @@ async fn async_main() -> Result<()> {
                 policy.cloudflare.access_enabled = false;
                 db.save_access_policy(&policy)?;
                 println!(
-                    "Cleared IP/geo/WARP/paused rules in {}. Restart Skein Hub (or refresh Settings) for immediate access.",
+                    "Cleared IP/geo/WARP/paused rules in {}. Restart Skein Server (or refresh Settings) for immediate access.",
                     dir.display()
                 );
             }
@@ -2085,8 +2094,8 @@ async fn run_computer_login(
         .await
         .with_context(|| {
             format!(
-                "could not reach a Hub at {base}. Is it running, and is that its address? \
-                 `localhost` is always the computer you type this on, so on another one use the address of the Hub's computer"
+                "could not reach a Skein at {base}. Is it running, and is that its address? \
+                 `localhost` is always the computer you type this on, so on another one use the address of the computer that runs Skein Server"
             )
         })?;
     let status = resp.status();
@@ -2095,19 +2104,19 @@ async fn run_computer_login(
         let msg = payload
             .get("error")
             .and_then(|v| v.as_str())
-            .unwrap_or("Hub refused computer connection");
-        anyhow::bail!("Hub refused connection (HTTP {}): {msg}", status.as_u16());
+            .unwrap_or("Skein refused to connect this computer");
+        anyhow::bail!("Skein refused the connection (HTTP {}): {msg}", status.as_u16());
     }
 
     let api_key = payload
         .get("api_key")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Hub response missing api_key"))?
+        .ok_or_else(|| anyhow::anyhow!("the answer of Skein has no api_key"))?
         .to_string();
     let wake_key = payload
         .get("wake_key")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Hub response missing wake_key"))?
+        .ok_or_else(|| anyhow::anyhow!("the answer of Skein has no wake_key"))?
         .to_string();
     let runner_id = payload
         .get("runner_id")
@@ -2168,7 +2177,7 @@ async fn run_computer_login(
     );
     if !left_behind.is_empty() {
         println!(
-            "It was connected to {old_hub}. The folders allowed there are not open to this Hub: {}.",
+            "It was connected to {old_hub}. The folders allowed there are not open to this Skein: {}.",
             left_behind.join(", ")
         );
     }
@@ -2177,14 +2186,14 @@ async fn run_computer_login(
         return Ok(rcfg_path);
     }
     if payload["is_member"] == true {
-        println!("This Hub belongs to someone else, so what you type is only shared from folders you open to it.");
+        println!("This Skein belongs to someone else, so what you type is only shared from folders you open to it.");
     }
     if !next_steps {
         return Ok(rcfg_path);
     }
     let init = init_command(&project_slugs(&SkeinClient::from_config(ccfg)).await.unwrap_or_default());
     println!(
-        "Next:\n  1. In the folder of each project: `{init}`. That opens the folder to this Hub. Which agents a message may start, you choose in the Hub: Settings, Computers.\n  \
+        "Next:\n  1. In the folder of each project: `{init}`. That opens the folder to this Skein. Which agents a message may start, you choose there: Settings, Computers.\n  \
          2. `skein runner on`: starts them, now and after every login.\n  \
          3. `skein install`: connects your AI tools to Skein. Open them again afterwards."
     );

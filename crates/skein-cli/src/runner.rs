@@ -175,7 +175,7 @@ pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
     let path = config_path.unwrap_or_else(default_runner_config_path);
     let mut cfg = load_runner_config(&path).with_context(|| {
         format!(
-            "runner config not found at {} — run `skein runner init --project <slug>` first",
+            "Skein Connect has no settings yet at {}. Run `skein runner init --project <slug>` first",
             path.display()
         )
     })?;
@@ -191,7 +191,7 @@ pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
     let wake_key = resp["wake_key"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .context("Hub response missing wake_key")?;
+        .context("the answer of Skein has no wake_key")?;
     let key_path = cfg
         .wake_key_file
         .as_deref()
@@ -204,7 +204,7 @@ pub async fn run_runner_enroll(config_path: Option<PathBuf>) -> Result<()> {
     }
     save_runner_config(&path, &cfg)?;
     println!(
-        "Enrolled runner `{}` with per-runner wake signing key.",
+        "Skein Connect `{}` has its own wake signing key now.",
         cfg.runner_id
     );
     println!("  Key file : {}", key_path.display());
@@ -222,7 +222,7 @@ pub fn verify_incoming_wake_bytes(
     let key = wake_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "runner has no enrolled wake key; refusing all wake frames".to_string())?;
+        .ok_or_else(|| "this computer has no wake key yet, so every wake is refused".to_string())?;
     let frame: SignedWakeFrame = serde_json::from_slice(raw)
         .map_err(|e| format!("unsigned or malformed wake frame (expected SignedWakeFrame): {e}"))?;
     verify_wake_frame(key, &cfg.runner_id, &frame, now_epoch, WAKE_MAX_AGE_SECS)
@@ -240,7 +240,7 @@ pub fn verify_incoming_command_bytes(
     let key = wake_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "runner has no enrolled wake key; refusing command".to_string())?;
+        .ok_or_else(|| "this computer has no wake key yet, so the command is refused".to_string())?;
     let frame: SignedRunnerCommand = serde_json::from_slice(raw)
         .map_err(|e| format!("unsigned or malformed runner command: {e}"))?;
     verify_runner_command(key, &cfg.runner_id, &frame, now_epoch, WAKE_MAX_AGE_SECS)
@@ -276,9 +276,9 @@ fn retry_windows_io<T, F: FnMut() -> std::io::Result<T>>(mut op: F) -> std::io::
 
 pub fn load_runner_config(path: &Path) -> Result<RunnerConfig> {
     let raw = retry_windows_io(|| std::fs::read_to_string(path))
-        .with_context(|| format!("reading runner config {}", path.display()))?;
+        .with_context(|| format!("reading the settings of Skein Connect in {}", path.display()))?;
     let wrapper: RunnerConfigFile = toml::from_str(&raw)
-        .with_context(|| format!("parsing runner config {}", path.display()))?;
+        .with_context(|| format!("reading the settings of Skein Connect in {}: they are not valid", path.display()))?;
     Ok(wrapper.runner)
 }
 
@@ -382,9 +382,9 @@ pub fn run_runner_init(
         },
     );
     save_runner_config(&path, &cfg)?;
-    println!("Saved Skein Runner allowlist to {}", path.display());
+    println!("Saved the allowlist of Skein Connect to {}", path.display());
     println!("  Runner ID : {}", cfg.runner_id);
-    println!("  Hub URL   : {}", cfg.hub_url);
+    println!("  Skein     : {}", cfg.hub_url);
     println!(
         "  Allowlist : project `{}` -> {} (agents: {})",
         project,
@@ -404,7 +404,7 @@ pub fn run_runner_init(
     if !can_edit {
         println!("  Woken agents can read these files, not change them. To allow it: `skein runner allow-edits {project}`");
     }
-    println!("Turn the background worker on with: `skein runner on` (or run in this terminal: `skein runner start`)");
+    println!("Turn Skein Connect on with: `skein runner on` (or run in this terminal: `skein runner start`)");
     Ok(())
 }
 
@@ -441,7 +441,7 @@ pub fn run_runner_allow_edits(config_path: Option<PathBuf>, project: &str, off: 
     Ok(())
 }
 
-const NOT_KNOWN_AS_YOURS: &str = "This computer does not know yet that it is yours, so agents only read here, also when you ask. Get a new code in the Hub under Settings, Computers and run `skein login` once more.";
+const NOT_KNOWN_AS_YOURS: &str = "This computer does not know yet that it is yours, so agents only read here, also when you ask. Get a new code in your Skein under Settings, Computers and run `skein login` once more.";
 
 fn normalize_agent_family(raw: &str) -> String {
     let c = canonical_runtime(raw);
@@ -3242,7 +3242,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
     }
     let cfg = load_runner_config(&path).with_context(|| {
         format!(
-            "runner config not found at {} — run `skein runner init --project <slug>` first",
+            "Skein Connect has no settings yet at {}. Run `skein runner init --project <slug>` first",
             path.display()
         )
     })?;
@@ -3318,7 +3318,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
             match (nc.subscribe("skein.*.wake.*").await, nc.subscribe(cmd_subj).await) {
                 (Ok(wake_sub), Ok(cmd_sub)) => {
                     println!(
-                        "Skein Runner `{}` connected outbound via NATS ({}) — listening for signed allowlisted wakes & commands (0 inbound ports!)",
+                        "Skein Connect `{}` connected outbound via NATS ({}) — listening for signed allowlisted wakes & commands (0 inbound ports!)",
                         cfg.name, cfg.nats_url
                     );
                     Some((nc, wake_sub, cmd_sub))
@@ -3328,7 +3328,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
         }
         None => {
             println!(
-                "Skein Runner `{}` running in outbound HTTPS heartbeat mode ({}) — zero inbound ports required!",
+                "Skein Connect `{}` running in outbound HTTPS heartbeat mode ({}) — zero inbound ports required!",
                 cfg.name, cfg.hub_url
             );
             None
@@ -3460,7 +3460,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
             Ok(resp) => {
                 if !announced || last_err_logged.is_some() {
                     println!(
-                        "[runner] Connected to Hub as `{}` ({})",
+                        "[runner] Connected to Skein as `{}` ({})",
                         cfg.name, cfg.runner_id
                     );
                 }
@@ -3500,7 +3500,7 @@ pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Resu
                 *rt.problem.lock().unwrap() = Some(if refused { "refused" } else { "unreachable" }.into());
                 if last_err_logged.as_deref() != Some(msg.as_str()) {
                     eprintln!(
-                        "[runner] Hub refused check-in ({msg}). Run `skein login {} <CODE>` from Settings -> Computers to connect this computer.",
+                        "[runner] Skein refused the check-in ({msg}). Run `skein login {} <CODE>` from Settings -> Computers to connect this computer.",
                         client.cfg.hub_url
                     );
                     last_err_logged = Some(msg);
@@ -3606,7 +3606,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
     {
         if frame.issued_at < rt.since {
             // The Hub signs it anew at the next check-in, if it still waits.
-            println!("[runner] Skipped a start from before this worker ran: {}", wake.id);
+            println!("[runner] Skipped a start from before Skein Connect ran: {}", wake.id);
             return;
         }
         let mut guard = rt.seen_wakes.lock().await;
@@ -3692,7 +3692,7 @@ async fn handle_wake_once(rt: Arc<RunnerRuntime>, frame: SignedWakeFrame) {
             {
                 if err.to_string().contains("409") {
                     eprintln!(
-                        "[runner] Wake {} already claimed by another runner; skipping.",
+                        "[runner] Wake {} already claimed by another computer; skipping.",
                         wake.id
                     );
                     return;
@@ -3779,7 +3779,7 @@ async fn run_outbound_runner_ws(
         if let Err(tokio_tungstenite::tungstenite::Error::Http(answer)) = &connected {
             if !std::mem::replace(&mut told, true) {
                 eprintln!(
-                    "[runner] No live connection to the Hub ({}). Agents are woken at the next check-in instead, which can take a while.",
+                    "[runner] No live connection to Skein ({}). Agents are woken at the next check-in instead, which can take a while.",
                     answer.status()
                 );
             }

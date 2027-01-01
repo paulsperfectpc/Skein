@@ -373,9 +373,9 @@ async fn test_email_settings(
         &state,
         &cfg,
         to,
-        "Skein Hub — SMTP test message",
-        "Your Skein Hub email configuration is working! Friend invite links can now be sent by email.",
-        "<p>Your <strong>Skein Hub</strong> email configuration is working! Friend invite links can now be sent by email.</p>",
+        "Skein: test message",
+        "The e-mail settings of your Skein work. Links for friends can now be sent by e-mail.",
+        "<p>The e-mail settings of <strong>your Skein</strong> work. Links for friends can now be sent by e-mail.</p>",
     )
     .await;
 

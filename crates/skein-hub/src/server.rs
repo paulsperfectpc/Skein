@@ -994,7 +994,7 @@ async fn get_info(State(state): State<Arc<HubState>>, headers: HeaderMap) -> Jso
     let auth_info = crate::auth_routes::build_auth_state_info(&state, session_authed || key_authed);
     let security_warning = if open_pre_setup {
         Some(
-            "Hub is running in open mode without authentication. Complete initial setup or switch to strict mode before exposing on a shared network."
+            "Skein Server is running in open mode without authentication. Complete initial setup or switch to strict mode before exposing on a shared network."
                 .to_string(),
         )
     } else {
@@ -1267,7 +1267,7 @@ async fn delete_project_route(
             (true, false) => "copies of its messages in the message service (NATS) are",
             _ => "some of its files are",
         };
-        let warning = format!("{} is deleted, but {left} still there. The Hub removes them when it starts the next time.", summary.name);
+        let warning = format!("{} is deleted, but {left} still there. Skein removes them when it starts the next time.", summary.name);
         return Ok((
             StatusCode::ACCEPTED,
             Json(json!({
@@ -3791,11 +3791,11 @@ fn guess_mime(path: &str) -> &'static str {
 
 const FALLBACK_HTML: &str = r#"<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><title>Skein Hub — Interwoven agent context.</title>
+<head><meta charset="utf-8"><title>Skein Server — Interwoven agent context.</title>
 <style>body{font-family:system-ui,sans-serif;background:#0b0f17;color:#e6edf7;max-width:760px;margin:60px auto;padding:0 20px;line-height:1.6}code{background:#182032;padding:2px 6px;border-radius:4px}</style>
 </head>
 <body>
-<h1>Skein Hub</h1>
+<h1>Skein Server</h1>
 <p><em>Interwoven agent context.</em> — NATS JetStream + claude-mem BYOM Engine is running.</p>
 <p>Inspect live JSON endpoints: <a style="color:#38bdf8" href="/api/v1/info">/api/v1/info</a> · <a style="color:#38bdf8" href="/api/v1/metrics">/api/v1/metrics</a> · <a style="color:#38bdf8" href="/healthz">/healthz</a></p>
 <p>Build the full embedded dashboard with <code>--features embed-ui</code> or pass <code>--web-dir ./web/dist</code>.</p>
@@ -3809,7 +3809,7 @@ pub async fn spawn_http_server(
     let listener = tokio::net::TcpListener::bind(http_addr).await?;
     let addr = listener.local_addr()?;
     let router = build_router(state);
-    info!("Skein Hub HTTP/WS listening on http://{addr}");
+    info!("Skein Server HTTP/WS listening on http://{addr}");
     let handle = tokio::spawn(async move {
         axum::serve(
             listener,

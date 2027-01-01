@@ -284,7 +284,7 @@ fn summary(state: &Value) -> (String, Look) {
         return ("Skein cannot be started".into(), Look::Attention);
     }
     let Some(hub) = active_hub(state) else {
-        return ("Not signed in to a Hub".into(), Look::Off);
+        return ("Not signed in to a Skein".into(), Look::Off);
     };
     let name = hub["name"].as_str().unwrap_or_default();
     let worker = &state["worker"];
@@ -306,7 +306,7 @@ fn menu(state: &Value) -> Vec<Entry> {
     let on = !state["worker"].is_null();
     let mut menu = vec![Entry::Info(summary(state).0)];
     if hub.is_some() {
-        menu.push(check("power".into(), "Worker on", on));
+        menu.push(check("power".into(), "Skein Connect on", on));
     }
     menu.push(Entry::Line);
 
@@ -334,14 +334,14 @@ fn menu(state: &Value) -> Vec<Entry> {
         let (url, name) = (h["url"].as_str().unwrap_or_default(), h["name"].as_str().unwrap_or_default());
         hubs.push(check(format!("use {url}"), name, h["active"] == true));
     }
-    hubs.push(item("add", "Add a Hub…"));
-    menu.push(Entry::Sub("Switch Hub", hubs));
+    hubs.push(item("add", "Add a Skein…"));
+    menu.push(Entry::Sub("Switch Skein", hubs));
     if hub.is_some() {
         menu.push(item("open", "Open Skein"));
     }
     menu.push(item("settings", "Settings…"));
     menu.push(Entry::Line);
-    menu.push(item("quit", if on { "Quit and turn the worker off" } else { "Quit" }));
+    menu.push(item("quit", if on { "Quit and turn Skein Connect off" } else { "Quit" }));
     menu
 }
 
@@ -370,7 +370,7 @@ struct Settings {
 fn open_settings(target: &EventLoopWindowTarget<Msg>, proxy: &EventLoopProxy<Msg>) -> Option<Settings> {
     let win_icon = tao::window::Icon::from_rgba(icon::pixels(Look::Connected, false), icon::SIZE, icon::SIZE).ok();
     let window = WindowBuilder::new()
-        .with_title("Skein")
+        .with_title("Skein Connect")
         .with_window_icon(win_icon)
         .with_inner_size(tao::dpi::LogicalSize::new(620.0, 680.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(440.0, 420.0))
@@ -970,7 +970,7 @@ mod tests {
             let (said, looks) = summary(&state(worker));
             assert!(said == text && looks == look, "{said}");
         }
-        assert_eq!(summary(&json!({"hubs": []})).0, "Not signed in to a Hub");
+        assert_eq!(summary(&json!({"hubs": []})).0, "Not signed in to a Skein");
     }
 
     #[test]

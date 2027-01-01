@@ -329,5 +329,5 @@ async fn the_local_server_saves_to_the_memory_and_says_when_the_hub_is_too_old()
     });
     let (home_c, call) = (home.clone(), [("mem_save", note)]);
     let refused = tokio::task::spawn_blocking(move || as_app(&home_c, "claude-ai", &call)).await.unwrap();
-    assert!(refused[1].contains("this Hub is older than this program") && refused[1].contains("3.1.1"), "{}", refused[1]);
+    assert!(refused[1].contains("this Skein is older than this program") && refused[1].contains("3.1.1"), "{}", refused[1]);
 }

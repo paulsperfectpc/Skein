@@ -97,7 +97,7 @@ fn name_of(state: &HubState, project: &str, person: &str) -> String {
         Some(("guest", id)) => state.db.get_project_invite(project, id).ok().flatten().map(|i| i.label),
         _ => state.db.owner_name().ok().flatten(),
     };
-    name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| if person == "host" { "The owner of this Hub" } else { "Somebody" }.to_string())
+    name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| if person == "host" { "The owner of this Skein" } else { "Somebody" }.to_string())
 }
 
 /// The person at the page. `None` for keys, invites and everything else that is not a signed-in browser.
@@ -114,7 +114,7 @@ fn not_yours() -> ApiErr {
     api_err(
         StatusCode::FORBIDDEN,
         "ERR:NOT_YOUR_AGENT",
-        "Only the person whose agent it is can decide this, signed in to the Hub in a browser.",
+        "Only the person whose agent it is can decide this, signed in to Skein in a browser.",
     )
 }
 

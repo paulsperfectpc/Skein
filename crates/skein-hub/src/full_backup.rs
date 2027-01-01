@@ -116,7 +116,7 @@ async fn create(State(state): State<Arc<HubState>>, headers: HeaderMap, body: By
         return Err(api_err(StatusCode::BAD_REQUEST, "ERR:BACKUP_PASSWORD_SHORT", why));
     }
     if !state.db.has_owner_user().map_err(err_500)? {
-        return Err(api_err(StatusCode::CONFLICT, "ERR:NOT_SET_UP", "Finish the setup of this Hub first."));
+        return Err(api_err(StatusCode::CONFLICT, "ERR:NOT_SET_UP", "Finish the setup of this Skein first."));
     }
     let manifest = tokio::task::spawn_blocking({
         let state = state.clone();
@@ -291,7 +291,7 @@ fn only_into_an_empty_hub(state: &HubState) -> Result<(), ApiErr> {
         false => Err(api_err(
             StatusCode::CONFLICT,
             "ERR:HUB_NOT_EMPTY",
-            "This Hub already has something in it. A backup can only be restored into a new, empty Hub.",
+            "This Skein already has something in it. A backup can only be restored into a new, empty one.",
         )),
     }
 }
@@ -332,7 +332,7 @@ async fn begin(
 }
 
 fn no_restore() -> ApiErr {
-    api_err(StatusCode::CONFLICT, "ERR:RESTORE_GONE", "The Hub was restarted in the meantime. Start the restore again.")
+    api_err(StatusCode::CONFLICT, "ERR:RESTORE_GONE", "Skein was restarted in the meantime. Start the restore again.")
 }
 
 async fn piece(

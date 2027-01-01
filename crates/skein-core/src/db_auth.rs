@@ -198,7 +198,7 @@ impl SkeinDb {
         tx.execute("UPDATE wake_runners SET wake_key_enc = '', status = 'offline'", [])?;
         tx.execute("DELETE FROM computer_codes", [])?;
         tx.execute(
-            "UPDATE wake_requests SET status = 'failed', updated_at = ?1, result_note = 'From before this Hub was set up'
+            "UPDATE wake_requests SET status = 'failed', updated_at = ?1, result_note = 'From before this Skein was set up'
              WHERE status IN ('asking', 'queued', 'dispatched', 'running')",
             params![now],
         )?;
@@ -1949,7 +1949,7 @@ fn ensure_name_free(conn: &rusqlite::Connection, name: &str, own_id: &str) -> Re
         .filter_map(|r| r.ok())
         .any(|n| n.trim().to_lowercase() == wanted);
     if taken || wanted == "backup" {
-        bail!("ERR:NAME_TAKEN: that name is already in use on this Hub");
+        bail!("ERR:NAME_TAKEN: that name is already in use on this Skein");
     }
     Ok(())
 }

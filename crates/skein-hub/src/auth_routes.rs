@@ -286,7 +286,7 @@ pub fn verify_same_origin(headers: &HeaderMap, state: &HubState) -> Result<(), A
         Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:ORIGIN_MISMATCH",
-            format!("Origin '{cand_origin}' does not match this Hub"),
+            format!("Origin '{cand_origin}' does not match this Skein"),
         ))
     }
 }
@@ -528,7 +528,7 @@ async fn setup_claim(
         return Err(api_err(
             StatusCode::CONFLICT,
             "ERR:ALREADY_SET_UP",
-            "this Hub has already completed initial setup",
+            "this Skein is set up already",
         ));
     }
     let caller = caller.map(|c| c.0).unwrap_or_default();
@@ -553,7 +553,7 @@ async fn setup_claim(
         return Err(api_err(
             StatusCode::UNAUTHORIZED,
             "ERR:CODE_INVALID",
-            "setup code did not match; check the Hub log output",
+            "setup code did not match. Copy it again from where Skein printed it",
         ));
     }
 
@@ -585,7 +585,7 @@ pub(crate) fn require_valid_setup_cookie(state: &HubState, headers: &HeaderMap) 
         return Err(api_err(
             StatusCode::CONFLICT,
             "ERR:ALREADY_SET_UP",
-            "this Hub has already completed initial setup",
+            "this Skein is set up already",
         ));
     }
     verify_same_origin(headers, state)?;
@@ -940,7 +940,7 @@ fn sessions_ended(state: &HubState) {
 /// `409 ERR:NAME_TAKEN` for a name someone else has, `500` for the rest.
 fn name_err(e: anyhow::Error) -> ApiErr {
     if e.to_string().contains("ERR:NAME_TAKEN") {
-        return api_err(StatusCode::CONFLICT, "ERR:NAME_TAKEN", "that name is already in use on this Hub");
+        return api_err(StatusCode::CONFLICT, "ERR:NAME_TAKEN", "that name is already in use on this Skein");
     }
     err_500(e)
 }
@@ -1868,7 +1868,7 @@ async fn github_device_start(
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:DEVICE_FLOW_LOCAL_ONLY",
-            "GitHub device code flow is restricted to private LAN or Tailscale Hubs; use OAuth redirect on public Hubs",
+            "GitHub device code flow is only for a Skein in a private network or on Tailscale; use the OAuth redirect on a public one",
         ));
     }
     let req: GhDeviceStartRequest = if body.is_empty() {
@@ -2121,7 +2121,7 @@ async fn github_device_poll(
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:NOT_INVITED",
-            "no Skein account is linked to this GitHub user; ask the Hub owner for an invite",
+            "no Skein account is linked to this GitHub user; ask the owner of this Skein for an invite",
         ));
     };
     let user = state.db.get_user_summary(&rec.id).map_err(err_500)?.unwrap();
@@ -2184,7 +2184,7 @@ async fn delete_person(
         Err(e) if e.to_string().contains("ERR:FORBIDDEN") => Err(api_err(
             StatusCode::FORBIDDEN,
             "ERR:OWNER_REQUIRED",
-            "cannot remove the Hub owner or backup account",
+            "cannot remove the owner of this Skein or the backup account",
         )),
         Err(e) => Err(err_500(e)),
     }
@@ -2592,7 +2592,7 @@ async fn switch_agents(
             return Err(api_err(
                 StatusCode::FORBIDDEN,
                 "ERR:NOT_YOUR_COMPUTER",
-                "Only the person whose computer it is can turn an agent on there, signed in to the Hub in a browser.",
+                "Only the person whose computer it is can turn an agent on there, signed in to Skein in a browser.",
             ));
         }
     }

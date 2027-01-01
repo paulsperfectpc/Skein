@@ -122,5 +122,5 @@ async fn the_worker_lets_claude_write_a_note_without_tools_or_files() {
     let out = worker.wait_with_output().await.unwrap();
     let said = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
     assert!(said.contains("claude haiku") && !said.contains("Fixed the login"), "{said}");
-    assert!(said.contains("Connected to Hub as") && !said.contains("refused"), "{said}");
+    assert!(said.contains("Connected to Skein as") && !said.contains("refused"), "{said}");
 }

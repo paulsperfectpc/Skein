@@ -36,7 +36,7 @@ impl NatsSidecar {
             None => String::new(),
         };
         let conf = format!(
-            "# Managed by Skein Hub — auto-generated\n\
+            "# Managed by Skein Server — auto-generated\n\
              listen: 127.0.0.1:{port}\n\
              max_payload: 4MB\n\
              authorization {{\n\

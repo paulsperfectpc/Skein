@@ -813,7 +813,7 @@ fn parse_and_validate_export(
         Some(PROJECT_EXPORT_SCHEMA) => {}
         _ => {
             return Err(ProjectImportError::BadSchema(
-                "This file is not a project export that this Hub can read.".into(),
+                "This file is not a project export that this Skein can read.".into(),
             ));
         }
     }
@@ -822,7 +822,7 @@ fn parse_and_validate_export(
         Some(b) => b,
         None if env.projects.is_some() => {
             return Err(ProjectImportError::BadSchema(
-                "this file contains a full Hub export; export a single project from Project Settings instead"
+                "this file is a full backup of a Skein; export a single project from Project Settings instead"
                     .into(),
             ));
         }

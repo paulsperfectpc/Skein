@@ -127,7 +127,7 @@ pub fn verify_runner_command(
     }
     let key = wake_key.trim();
     if key.is_empty() {
-        bail!("runner has no enrolled wake key");
+        bail!("this computer has no wake key yet");
     }
     if frame.nonce.trim().is_empty() || frame.sig.trim().is_empty() {
         bail!("unsigned runner command");
@@ -206,7 +206,7 @@ pub fn verify_wake_frame(
     }
     let key = wake_key.trim();
     if key.is_empty() {
-        bail!("runner has no enrolled wake key");
+        bail!("this computer has no wake key yet");
     }
     if frame.nonce.trim().is_empty() || frame.sig.trim().is_empty() {
         bail!("unsigned wake frame (missing nonce or signature)");

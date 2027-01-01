@@ -263,7 +263,7 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     let before = skein_core::config::expand_tilde(&cfg.hub.data_dir);
     if before != data_dir && !data_dir.exists() && before.exists() {
         warn!(
-            "This Hub starts empty in {}, because SKEIN_HOME is set. Another one is in {}. To go on with that one, set SKEIN_DATA_DIR to it.",
+            "Skein Server starts empty in {}, because SKEIN_HOME is set. Another one is in {}. To go on with that one, set SKEIN_DATA_DIR to it.",
             data_dir.display(),
             before.display()
         );
@@ -273,7 +273,7 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
 
     if cfg.security.mode == SecurityMode::Open {
         warn!(
-            "SECURITY WARNING: Skein Hub is running in 'open' mode (no API key required). \
+            "SECURITY WARNING: Skein Server is running in 'open' mode (no API key required). \
              Switch to 'strict' mode before exposing on a shared network."
         );
     }
@@ -357,7 +357,7 @@ pub async fn start_hub(mut cfg: SkeinConfig) -> Result<RunningHub> {
     *state.auth.nats_encrypted.write().unwrap() = nats_encrypted;
     if !state.db.has_owner_user().unwrap_or(false) {
         info!(
-            "INITIAL SETUP CODE: {} — open the Hub in your browser to claim and finish setup",
+            "INITIAL SETUP CODE: {} — open your Skein in your browser to claim it and finish the setup",
             state.auth.setup_code
         );
     }

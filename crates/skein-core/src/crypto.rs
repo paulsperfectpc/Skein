@@ -65,7 +65,7 @@ fn load_or_create_key_file(data_dir: &Path, key_dir: &Path, recovery_key: Option
     let key = match recovery_key {
         _ if !is_encrypted => generate_dek(),
         Some(rk) => crate::auth::unwrap_master_with_recovery(data_dir, rk)
-            .context("SKEIN_RECOVERY_KEY does not open the data of this Hub")?,
+            .context("SKEIN_RECOVERY_KEY does not open the data of this Skein")?,
         None => bail!(
             "the data in {} is encrypted, but its key {} is missing. Put that file back, or start once with \
              SKEIN_RECOVERY_KEY set to the recovery key you saved during setup",

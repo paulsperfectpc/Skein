@@ -482,7 +482,7 @@ pub(crate) fn turned_off_on<'a>(runners: &'a [WakeRunner], runtime: &str, comput
 /// What the chat says when a message cannot start an agent because of the switch.
 fn says_turned_off(runner: &WakeRunner, runtime: &str) -> String {
     format!(
-        "{} on `{}` is turned off, so messages do not start it. The owner of that computer can turn it on under Settings, Computers.",
+        "{} on {} is turned off, so messages do not start it. The owner of that computer can turn it on under Settings, Computers.",
         default_display_name(&canonical_runtime(runtime)),
         runner.computer()
     )
@@ -1490,7 +1490,7 @@ pub(crate) fn accept_heartbeat(
     if !ctx.opens_everything() {
         // A key for some projects reports its own worker, and gets what waits in those projects.
         if !state.db.runner_belongs_to(&req.runner_id, &ctx.device_fp).map_err(err_500)? {
-            return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this worker belongs to another computer"));
+            return Err(guest::api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this Skein Connect belongs to another computer"));
         }
         if req.projects.iter().any(|p| p == "*") {
             req.projects = ctx.allowed_projects.clone();

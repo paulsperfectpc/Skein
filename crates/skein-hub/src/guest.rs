@@ -274,7 +274,7 @@ pub(crate) fn check_own_runner(
         return Ok(None);
     };
     if !state.db.runner_belongs_to(runner_id, &ctx.device_fp).map_err(err_500)? {
-        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this worker belongs to another computer"));
+        return Err(api_err(StatusCode::FORBIDDEN, "ERR:FORBIDDEN", "this Skein Connect belongs to another computer"));
     }
     Ok(Some(user))
 }
@@ -504,7 +504,7 @@ async fn admit_member(
     req: Request,
     next: Next,
 ) -> Response {
-    let owner_only = || api_err(StatusCode::FORBIDDEN, "ERR:OWNER_REQUIRED", "only the owner of this Hub can do that");
+    let owner_only = || api_err(StatusCode::FORBIDDEN, "ERR:OWNER_REQUIRED", "only the owner of this Skein can do that");
     let (mut parts, body) = req.into_parts();
     let path_project = RawPathParams::from_request_parts(&mut parts, &())
         .await
@@ -944,7 +944,7 @@ fn check_shareable(base: &str) -> Result<(), ApiErr> {
         StatusCode::BAD_REQUEST,
         "ERR:HTTPS_REQUIRED",
         format!(
-            "Friends can only join over HTTPS, and this Hub is at {base}. Enter its https:// address under \
+            "Friends can only join over HTTPS, and this Skein is at {base}. Enter its https:// address under \
              Settings, Access from outside"
         ),
     ))

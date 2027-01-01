@@ -49,7 +49,7 @@ fn main() {
            BEGIN\n\
              BLOCK \"040904b0\"\n\
              BEGIN\n\
-               VALUE \"FileDescription\", \"Skein\\0\"\n\
+               VALUE \"FileDescription\", \"Skein Connect\\0\"\n\
                VALUE \"ProductName\", \"Skein\\0\"\n\
                VALUE \"FileVersion\", \"{ver}\\0\"\n\
                VALUE \"ProductVersion\", \"{ver}\\0\"\n\

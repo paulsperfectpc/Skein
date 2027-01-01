@@ -206,7 +206,7 @@ async fn ollama(path: &str, body: Option<Value>, within: Duration) -> Result<Val
 // ---------- `skein runner memory` ----------
 
 pub async fn set(path: &Path, state: Option<MemorySwitch>, with: Option<MemoryWith>, model: Option<String>) -> Result<()> {
-    let load = || load_runner_config(path).context("connect this computer first: skein login <hub> <CODE>");
+    let load = || load_runner_config(path).context("connect this computer first: skein login <address> <CODE>");
     let Some(state) = state else {
         if with.is_some() || model.is_some() {
             bail!("write `on` to switch it on: skein runner memory on --with claude");
@@ -223,7 +223,7 @@ pub async fn set(path: &Path, state: Option<MemorySwitch>, with: Option<MemoryWi
     } else {
         load()?;
         if path.parent().is_some_and(|dir| ClientConfig::load_from(dir).is_member) {
-            bail!("this Hub belongs to someone else. Its notes come from every project, so only its owner's computers write them");
+            bail!("this Skein belongs to someone else. Its notes come from every project, so only its owner's computers write them");
         }
         let machine = Machine::look();
         let with = match with {
@@ -244,7 +244,7 @@ pub async fn set(path: &Path, state: Option<MemorySwitch>, with: Option<MemoryWi
     cfg.memory = tool.clone();
     save_runner_config(path, &cfg)?;
     match tool {
-        Some(tool) => println!("`{tool}` is ready to write memory notes. Go back to your Hub in the browser and choose this computer there."),
+        Some(tool) => println!("`{tool}` is ready to write memory notes. Go back to your Skein in the browser and choose this computer there."),
         None => println!("This computer writes no more memory notes."),
     }
     Ok(())
@@ -407,7 +407,7 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
         let set = set_here(&rt);
         if set != last {
             match &set {
-                Some(tool) => println!("[runner] `{tool}` writes memory notes here when the Hub asks for them"),
+                Some(tool) => println!("[runner] `{tool}` writes memory notes here when Skein asks for them"),
                 None => println!("[runner] No more memory notes from this computer"),
             }
             last = set.clone();
@@ -439,8 +439,8 @@ pub async fn write_notes(rt: Arc<RunnerRuntime>) {
                 }
             }
             Ok((status, answer)) if matches!(status.as_u16(), 401 | 403 | 404) => {
-                let why = answer["error"].as_str().unwrap_or("it may be an older Hub");
-                eprintln!("[runner] The Hub takes no memory notes from this computer ({status}: {why}). Asking again in 10 minutes");
+                let why = answer["error"].as_str().unwrap_or("it may be an older Skein Server");
+                eprintln!("[runner] Skein takes no memory notes from this computer ({status}: {why}). Asking again in 10 minutes");
                 done = None;
                 wait(&rt, &set, 600).await;
             }

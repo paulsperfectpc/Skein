@@ -56,7 +56,7 @@ async fn names_and_searches_arrive_whole() {
 
     std::fs::write(dir.join("big.zip"), vec![0; 2_000_001]).unwrap();
     let (ok, out) = skein(&home, &["scratch", "put", dir.join("big.zip").to_str().unwrap()]).await;
-    assert!(!ok && out.contains("This file is 2.1 MB. This Hub takes files up to 2 MB."), "{out}");
+    assert!(!ok && out.contains("This file is 2.1 MB. This Skein takes files up to 2 MB."), "{out}");
 
     // What the search asks for, seen from the other side.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

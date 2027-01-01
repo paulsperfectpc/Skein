@@ -662,7 +662,7 @@ impl SkeinDb {
             .map_err(|e| DbError::Other(e.into()))?;
         if total_projects <= 1 {
             return Err(DbError::LastProject(
-                "Cannot delete the last project on this Hub.".to_string(),
+                "Cannot delete the last project of this Skein.".to_string(),
             ));
         }
 

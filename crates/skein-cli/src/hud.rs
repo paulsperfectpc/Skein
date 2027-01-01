@@ -197,7 +197,7 @@ pub async fn run_top_hud(client: &SkeinClient, project: &str, compact: bool) -> 
                     format_tokens_short(b_scr)
                 )),
                 Line::from(format!(
-                    "Project: {project} · Hub: {} · Press 'q' to exit",
+                    "Project: {project} · Skein: {} · Press 'q' to exit",
                     client.cfg.hub_url
                 )),
             ])

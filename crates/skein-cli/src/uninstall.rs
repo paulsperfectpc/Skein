@@ -109,10 +109,10 @@ fn program_files(dir: &Path) -> Vec<PathBuf> {
 fn say(found: &Found, program_dir: &Path) {
     println!("Skein found this on this computer:");
     if found.service {
-        println!("  - The worker that starts your agents, and its entry at login");
+        println!("  - Skein Connect, which starts your agents, and its entry at login");
     }
     if found.tray_at_login {
-        println!("  - The Skein icon next to the clock, and its entry at login");
+        println!("  - The icon of Skein Connect next to the clock, and its entry at login");
     }
     for file in &found.tools {
         println!("  - Skein's own entries in {} (everything else in that file stays)", file.display());
@@ -135,14 +135,14 @@ fn say(found: &Found, program_dir: &Path) {
         }
     }
     if found.hub_here.is_some() {
-        println!("  - With the program: the Hub on this computer stops. It starts again, with everything in it, once Skein is installed again");
+        println!("  - With the program: Skein Server on this computer stops. It starts again, with everything in it, once Skein is installed again");
     }
     if found.only_this.is_some() {
         println!("  (This Skein has a folder of its own, {}. Only what starts this very program is taken out of your AI tools.)", found.home.display());
     }
     let nothing = !found.service && !found.tray_at_login && found.tools.is_empty() && found.hubs.is_empty() && (found.own_build || found.program.is_empty());
     if nothing {
-        println!("  Nothing: no worker, no icon, no entries in AI tools, no sign-in and no program.");
+        println!("  Nothing: no Skein Connect, no entries in AI tools, no sign-in and no program.");
     }
     println!();
     if found.own_data.is_empty() {
@@ -151,13 +151,13 @@ fn say(found: &Found, program_dir: &Path) {
         println!("Skein's own settings and keys are in {}. They are kept unless you say otherwise.", found.home.display());
         if found.unsent > 0 {
             let events = if found.unsent == 1 { "1 memory event that was".to_string() } else { format!("{} memory events that were", found.unsent) };
-            println!("  With them: {events} written while no Hub answered, and never sent.");
+            println!("  With them: {events} written while no Skein answered, and never sent.");
         }
     }
     if let Some(hub) = &found.hub_here {
-        println!("A Hub lives on this computer, in {}. This command never deletes a Hub:", hub.display());
+        println!("A Skein Server lives on this computer, in {}. This command never deletes one:", hub.display());
         println!("its chats, memory, files and keys stay exactly where they are. But the program that runs it goes,");
-        println!("so the Hub is off, for everybody who uses it, until Skein is installed here again.");
+        println!("so this Skein is off, for everybody who uses it, until Skein is installed here again.");
     }
 }
 
@@ -285,7 +285,7 @@ pub async fn run(options: Options) -> Result<()> {
             bail!("nobody is there to answer. Add --yes to remove what is listed above (the data stays), or --dry-run to only look");
         }
         println!();
-        let question = if found.hub_here.is_some() { "Remove all of this, and stop the Hub on this computer until Skein is installed again?" } else { "Remove all of this?" };
+        let question = if found.hub_here.is_some() { "Remove all of this, and stop Skein Server on this computer until Skein is installed again?" } else { "Remove all of this?" };
         if !ask(question) {
             println!("Nothing was changed.");
             return Ok(());
@@ -306,7 +306,7 @@ pub async fn run(options: Options) -> Result<()> {
     let mut failed: Vec<String> = Vec::new();
     if found.service {
         if let Err(e) = service::uninstall_service() {
-            failed.push(format!("the worker that starts your agents is still set up ({e:#}). Try: skein runner uninstall-service"));
+            failed.push(format!("Skein Connect, which starts your agents, is still set up ({e:#}). Try: skein runner uninstall-service"));
         }
     }
     if found.tray_at_login {
@@ -346,7 +346,7 @@ pub async fn run(options: Options) -> Result<()> {
     }
     println!();
     if let Some(hub) = &found.hub_here {
-        println!("The Hub on this computer cannot start again until Skein is installed again. Its data is untouched in {}.", hub.display());
+        println!("Skein Server on this computer cannot start again until Skein is installed again. Its data is untouched in {}.", hub.display());
     }
     if !failed.is_empty() {
         println!("Skein is off this computer, except for this:");

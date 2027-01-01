@@ -614,8 +614,8 @@ pub fn file_too_large(bytes: Option<u64>, limit: u64) -> String {
     };
     let limit = mb(limit / 100_000);
     match bytes {
-        Some(b) => format!("This file is {}. This Hub takes files up to {limit}.", mb(b.div_ceil(100_000))),
-        None => format!("This file is too large. This Hub takes files up to {limit}."),
+        Some(b) => format!("This file is {}. This Skein takes files up to {limit}.", mb(b.div_ceil(100_000))),
+        None => format!("This file is too large. This Skein takes files up to {limit}."),
     }
 }
 
@@ -730,9 +730,9 @@ mod tests {
 
     #[test]
     fn too_large_names_both_sizes() {
-        assert_eq!(file_too_large(Some(130_000_000), 100_000_000), "This file is 130 MB. This Hub takes files up to 100 MB.");
-        assert_eq!(file_too_large(Some(100_000_001), 100_000_000), "This file is 100.1 MB. This Hub takes files up to 100 MB.");
-        assert_eq!(file_too_large(None, 2_500_000), "This file is too large. This Hub takes files up to 2.5 MB.");
+        assert_eq!(file_too_large(Some(130_000_000), 100_000_000), "This file is 130 MB. This Skein takes files up to 100 MB.");
+        assert_eq!(file_too_large(Some(100_000_001), 100_000_000), "This file is 100.1 MB. This Skein takes files up to 100 MB.");
+        assert_eq!(file_too_large(None, 2_500_000), "This file is too large. This Skein takes files up to 2.5 MB.");
     }
 
     #[test]
