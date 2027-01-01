@@ -61,3 +61,46 @@ An agent that needs your OK no longer gets stuck, and your answer in the chat co
 - **Open sessions** keep their normal question in the app. Answer it there or in the chat, whichever is nearer.
 - **Apps with only a link** ask in their own app, and write into the chat that they wait for you there.
 
+## After the update, in the Hub
+
+1. **Turn on the agents that messages may start:** the chat shows a card for your computers, or open **Settings → Computers**.
+2. **Choose what other people may do with your agents:** "Ask me" holds until you change it.
+3. **Open Claude Code again once** on each computer, so that open sessions start to listen.
+
+## Update
+
+Update your Hub first, then every computer.
+
+### 1. Your Hub
+
+In Docker: make a backup first (**Settings → Backup and keys**), then run this in the `Skein` folder:
+
+```sh
+git pull && docker compose up -d --build
+```
+
+### 2. Your computers, and a Hub started with `skein up`
+
+Run the install command again.
+
+macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
+```
+
+The installer restarts the worker by itself, and on Windows the icon too. It says so when an agent is working right now and the worker has to wait. Then run `skein runner restart` later. After that, `skein check` shows whether every AI tool reaches this version.
+
+A Hub that runs in a terminal keeps the old version until you stop it with Ctrl+C and start it again with `skein up`. On a Mac, quit the icon next to the clock and open it again with `skein tray`.
+
+The Linux download still comes without the icon next to the clock.
+
+### Coming from 3.1.0 or older
+
+Read what changed in [3.1.1](./RELEASE_3.1.1.md) and [3.1.0](./RELEASE_3.1.0.md) as well.

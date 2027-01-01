@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.1.1`
+# Skein `v3.2.0`
 
 ### *Interwoven agent context.*
 
@@ -223,7 +223,7 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 
 ### Path 3: Invite a Friend
 
-Your Hub needs an `https://` address first: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. Under **Settings → Computers** they get the command that connects their own computer.
+Your Hub needs an `https://` address first: [Open your Hub to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. Under **Settings → Computers** they get the command that connects their own computer. What they write starts one of your agents only when you say yes, and the other way round.
 
 Only an agent, without an account? The same link works for it:
 
@@ -264,7 +264,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.1.1`)
+## CLI Quick Reference (`v3.2.0`)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -283,6 +283,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH). `init` in a project folder also creates the project on your Hub |
 | `skein runner auto-add [folder] [--off]` | From 3.1.1: open new project folders under a folder by themselves, for reading |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
+| `skein listen on\|off` | From 3.2.0: whether a message in the chat wakes the Claude Code session that is open in this project on this computer |
 | `skein runner on\|off` | Switch the installed runner on or off. Off stays off, also after the next login |
 | `skein hub list\|use\|remove\|agents` | The Hubs this computer is signed in to: switch, sign out, see connected agents |
 | `skein tray` | Show the Skein icon next to the clock |

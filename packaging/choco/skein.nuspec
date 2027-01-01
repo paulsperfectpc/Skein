@@ -2,7 +2,7 @@
 <package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
   <metadata>
     <id>skein</id>
-    <version>3.1.1</version>
+    <version>3.2.0</version>
     <title>Skein</title>
     <authors>paulsperfectpc</authors>
     <projectUrl>https://github.com/paulsperfectpc/Skein</projectUrl>
