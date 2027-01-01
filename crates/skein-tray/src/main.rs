@@ -316,6 +316,8 @@ fn menu(state: &Value) -> Vec<Entry> {
             let what = match a["state"].as_str() {
                 Some("working") => "working",
                 Some("waiting") => "waiting for a message",
+                Some("idle") => "idle",
+                Some("needs your OK") => "needs your OK",
                 _ => "open",
             };
             let (app, project) = (a["agent"].as_str().unwrap_or_default(), a["project"].as_str().unwrap_or_default());
@@ -989,6 +991,8 @@ mod tests {
         let with_hub = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": here}));
         assert_eq!(ids(&with_hub), ["power=true", "use https://a=true", "use https://b=false", "add", "open", "settings", "quit"]);
         assert!(with_hub.iter().any(|e| matches!(e, Entry::Info(t) if t == "Claude on garden, working")));
+        let asks = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": [{"agent": "codex", "project": "garden", "state": "needs your OK"}]}));
+        assert!(asks.iter().any(|e| matches!(e, Entry::Info(t) if t == "Codex on garden, needs your OK")), "{:?}", asks.iter().filter_map(|e| if let Entry::Info(t) = e { Some(t) } else { None }).collect::<Vec<_>>());
         let idle = menu(&json!({"hubs": hubs, "worker": {"problem": null}, "here": []}));
         assert!(idle.iter().any(|e| matches!(e, Entry::Info(t) if t == "No agents running right now")));
     }

@@ -877,6 +877,10 @@ pub struct ProjectAgent {
     /// Nobody turned it on or off yet: its owner is asked once.
     #[serde(default)]
     pub undecided: bool,
+    /// What it does right now: `working`, `idle` or `needs_ok` (it asked its person for an OK). Missing when Skein
+    /// does not know, which is the normal case for an app with only a link that did not call in the last minute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
     /// It runs on a computer of the person who asks, so they can turn it on and off.
     #[serde(default)]
     pub mine: bool,

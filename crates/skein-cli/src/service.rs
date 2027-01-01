@@ -674,6 +674,41 @@ pub fn save_open_app(agent: &str, project: &str, hub: &str) {
     );
 }
 
+/// What the hooks of an open session said last, for the icon next to the clock.
+#[derive(Serialize, Deserialize)]
+struct Doing {
+    doing: String,
+    at: i64,
+}
+
+/// One small file for each app, project and Hub, so that a hook never waits for another one.
+fn doing_file(agent: &str, project: &str, hub: &str) -> PathBuf {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (skein_core::skills::canonical_runtime(agent), project, hub).hash(&mut hash);
+    skein_home_dir().join("doing").join(format!("{:016x}", hash.finish()))
+}
+
+/// `working`, `idle` or `needs your OK`. Nothing: its session ended.
+pub fn note_doing(agent: &str, project: &str, hub: &str, doing: Option<&str>) {
+    let file = doing_file(agent, project, hub);
+    let Some(doing) = doing else {
+        let _ = std::fs::remove_file(file);
+        return;
+    };
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let said = Doing { doing: doing.into(), at: chrono::Utc::now().timestamp() };
+    let _ = std::fs::write(file, serde_json::to_vec(&said).unwrap_or_default());
+}
+
+/// What an app that is open here does. Work that no hook confirmed for half an hour is not claimed any more.
+pub fn doing_of(agent: &str, project: &str, hub: &str) -> Option<String> {
+    let said: Doing = serde_json::from_slice(&std::fs::read(doing_file(agent, project, hub)).ok()?).ok()?;
+    (said.doing != "working" || chrono::Utc::now().timestamp() - said.at <= 30 * 60).then_some(said.doing)
+}
+
 pub fn forget_open_app() {
     let _ = std::fs::remove_file(apps_dir().join(std::process::id().to_string()));
 }

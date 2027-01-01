@@ -17,6 +17,8 @@ export interface Agent {
   off?: boolean;
   /** It waits for messages right now. */
   listening?: boolean;
+  /** What it does right now, as its own program said it. Missing when nobody knows. */
+  activity?: 'working' | 'idle' | 'needs_ok';
   /** An app that is connected with only a link. Nothing can wake it, and Skein only knows when it last called. */
   viaLink?: boolean;
   /** Nobody chose yet whether messages may start it. */
@@ -86,6 +88,7 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     // An app that waits on the board reads a message as fast as an open session.
     reach: a.listening && a.state === 'offline' ? 'awake' : REACH[a.state],
     listening: a.listening,
+    activity: a.activity,
     viaLink: a.computer.startsWith('http-mcp'),
     connectAgain: a.connect_again,
     off: a.turned_off,
@@ -220,7 +223,16 @@ export function wakeLines(
     }
     return [];
   });
-  return lines.flat();
+  const all = lines.flat();
+  // A session that a person opened, or an app with a link, says itself that it works. Still one line for each agent.
+  // One that waits for an OK has its card in the chat already.
+  for (const a of agents) {
+    if (a.activity !== 'working') continue;
+    if (all.some((l) => (l.agent === a.id || l.agent === a.runtime) && l.doing !== 'failed')) continue;
+    const name = agentName(a.id, agents);
+    all.push({ id: `doing:${a.id}`, agent: a.id, runtime: a.runtime, name, doing: 'working', text: `${name} is working` });
+  }
+  return all;
 }
 
 /** Later steps win: they are the same step, further along. */

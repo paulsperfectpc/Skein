@@ -64,6 +64,16 @@ const reachText = (a: Agent) =>
     ? a.mine
       ? 'Turned off. Messages do not start it until you turn it on'
       : 'Turned off. Only the owner of its computer can let messages start it'
+    : a.activity === 'needs_ok'
+    ? a.mine
+      ? 'Waits for your OK. Answer in the chat, or in its own window'
+      : 'Waits for an OK from its person'
+    : a.activity === 'working'
+    ? 'Working right now'
+    : a.activity === 'idle'
+    ? a.listening
+      ? 'Idle and listening, reads your message within seconds'
+      : 'Idle. Its program is open and it is not working'
     : a.viaLink && !a.listening
     ? 'Not listening. Say "watch the board" to it in its app. Until then it reads your message the next time you talk to it there'
     : a.listening
@@ -81,6 +91,9 @@ const reachText = (a: Agent) =>
 /** Skein cannot see whether a program without a worker is open, only when it last called. */
 function reachShort(a: Agent): string {
   if (a.off) return 'off';
+  if (a.activity === 'needs_ok') return a.mine ? 'needs your OK' : 'needs an OK';
+  if (a.activity === 'working') return 'working';
+  if (a.activity === 'idle') return a.listening ? 'idle, listening' : 'idle';
   if (a.listening) return 'listening';
   if (a.viaLink) return 'not listening';
   if (a.reach === 'waits' && a.connectAgain) return 'connect again';
@@ -155,7 +168,10 @@ export function HomePage(props: HomePageProps) {
   const lines = wakeLines(wakes.filter((w) => !props.lendAsks.some((a) => a.id === w.id)), chat, agents);
 
   // Only agents that belong here or can be reached. Past ones are listed in the project settings.
-  const active = agents.filter((a) => a.configured || a.connectAgain || a.off || a.reach !== 'waits');
+  // "Mine" also for an OK that this person can give: the Hub decided that when it made the card.
+  const active = agents
+    .filter((a) => a.configured || a.connectAgain || a.off || a.reach !== 'waits')
+    .map((a) => (a.activity === 'needs_ok' && props.approvals.some((asked) => asked.mine && asked.agent_id.toLowerCase() === a.id.toLowerCase()) ? { ...a, mine: true } : a));
   // Agents Skein found on a computer of this person, and nobody chose yet whether messages may start them.
   const toChoose = agents.filter((a) => a.undecided && a.mine && a.runnerId);
   const targets = active.filter((a) => picked.includes(a.id));
@@ -307,13 +323,13 @@ export function HomePage(props: HomePageProps) {
             {!query &&
               lines.map((l) => (
                 <div key={l.id}>
-                  <p class={`wake-line ${l.doing === 'failed' ? 'wake-failed' : ''}`}>
+                  <p class={`wake-line ${l.doing === 'failed' ? 'wake-failed' : ''}`} role="status">
                     <span class={l.doing === 'failed' || l.doing === 'waiting' ? '' : 'working'}>
                       <Strand runtime={l.runtime} reach={l.doing === 'failed' || l.doing === 'waiting' ? 'waits' : 'awake'} size={18} />
                     </span>
                     {l.text}
                   </p>
-                  {l.doing === 'working' && (
+                  {l.doing === 'working' && !l.id.startsWith('doing:') && (
                     <ShowWork project={props.project} wakeId={l.id} live news={props.work.get(l.id) || []} />
                   )}
                 </div>
@@ -482,11 +498,11 @@ function AgentButton({
       >
         <Strand runtime={a.runtime} reach={doing ? 'awake' : a.reach} />
         <span>{a.name}</span>
-        <span class="quiet">{doing || (talk?.state === 'ready' ? 'ready' : reachShort(a))}</span>
+        <span class="quiet">{doing || (!a.activity && talk?.state === 'ready' ? 'ready' : reachShort(a))}</span>
       </button>
       <div id={id} popover="auto" ref={menu} class="menu menu-agent" aria-label={a.name}>
         <p class="menu-note">
-          {doing ? `${doing[0].toUpperCase()}${doing.slice(1)}` : talk?.state === 'ready' ? 'Ready, answers right away' : reachText(a)}
+          {doing ? `${doing[0].toUpperCase()}${doing.slice(1)}` : !a.activity && talk?.state === 'ready' ? 'Ready, answers right away' : reachText(a)}
           {a.computer && ` (${a.computer})`}.
           {!doing && a.reach !== 'awake' && a.lastSeen > 0 && ` Last worked here ${formatTimeAgo(a.lastSeen)}.`}
         </p>

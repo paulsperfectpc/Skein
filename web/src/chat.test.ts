@@ -143,6 +143,18 @@ test('wake lines show only the latest state, and forget wakes that never reporte
   );
 });
 
+test('an open session that says it works gets the same line, and only one', () => {
+  const now = Date.parse('2026-12-27T12:00:00Z');
+  const agents = toAgents([
+    agent({ agent_id: 'claude@a', computer: 'a', state: 'awake', activity: 'working' }),
+    agent({ agent_id: 'codex@a', runtime: 'codex', display_name: 'Codex', computer: 'a', state: 'awake', activity: 'idle' }),
+    agent({ agent_id: 'gemini@a', runtime: 'gemini', display_name: 'Gemini', computer: 'a', state: 'awake', activity: 'needs_ok' }),
+  ]);
+  assert.deepEqual(wakeLines([], [], agents, now).map((l) => [l.doing, l.text]), [['working', 'Claude is working']]);
+  const started = { id: 'w', target_agent: 'claude', target_agent_id: 'claude@a', runner_id: 'r', result_note: '', status: 'running', created_at: '2026-12-27T11:59:00Z', updated_at: '2026-12-27T11:59:00Z' } as WakeRequest;
+  assert.deepEqual(wakeLines([started], [], agents, now).filter((l) => l.runtime === 'claude').map((l) => l.id), ['w']);
+});
+
 test('a long job counts as working for as long as the Hub says so, and each computer has its own line', () => {
   const now = Date.parse('2026-12-27T12:00:00Z');
   const wake = (target_agent_id: string, status: string) =>

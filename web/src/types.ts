@@ -768,6 +768,8 @@ export interface ProjectAgent {
   turned_off?: boolean;
   /** It waits for messages right now, so one is read within seconds. */
   listening?: boolean;
+  /** What it does right now. Missing when the Hub does not know, it never guesses. */
+  activity?: 'working' | 'idle' | 'needs_ok';
   /** Nobody turned it on or off yet. */
   undecided?: boolean;
   /** It runs on a computer of the person who is signed in. */

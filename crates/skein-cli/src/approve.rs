@@ -93,6 +93,8 @@ pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &s
     let Some(id) = asked["id"].as_str().filter(|_| status.is_success()) else {
         return Ok(());
     };
+    // Until its next step, which says "working" again.
+    crate::service::note_doing(who["agent_runtime"].as_str().unwrap_or_default(), project, &client.cfg.hub_url, Some("needs your OK"));
     loop {
         let status = match patient.get_json(&format!("{base}/{id}?wait=30")).await {
             Ok(answer) => answer["status"].as_str().unwrap_or("closed").to_string(),

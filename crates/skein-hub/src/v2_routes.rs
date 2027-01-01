@@ -620,6 +620,7 @@ pub(crate) fn build_project_roster_for_owner(
                 turned_off: false,
                 listening: false,
                 undecided: false,
+                activity: None,
                 mine: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
         });
@@ -802,6 +803,9 @@ pub(crate) fn build_project_roster_for_owner(
         }
     }
 
+    // An agent that asked its person for an OK waits for that, whatever else it said.
+    let asks: HashSet<String> =
+        state.db.pending_approvals(project).unwrap_or_default().into_iter().map(|a| a.agent_id.to_ascii_lowercase()).collect();
     let mut out: Vec<ProjectAgent> = roster
         .into_values()
         .map(|mut a| {
@@ -811,6 +815,16 @@ pub(crate) fn build_project_roster_for_owner(
             a.connect_again =
                 !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
             a.listening = crate::mcp_http::is_listening(project, &a.agent_id);
+            a.activity = crate::mcp_http::activity(
+                crate::mcp_http::doing(project, &a.agent_id),
+                now,
+                a.computer == OVER_HTTP,
+                a.state == "awake",
+                asks.contains(&a.agent_id.to_ascii_lowercase()),
+                // What a worker said about the agent it started counts while that worker is there.
+                a.conversation.as_ref().filter(|_| a.runner_online).map(|c| c.state.as_str()),
+            )
+            .map(str::to_string);
             if let Some(r) = turned_off_on(&runners, &a.runtime, &a.computer).filter(|_| !a.runner_online && !a.computer.is_empty()) {
                 a.turned_off = true;
                 a.undecided = r.undecided.contains(&a.runtime);
@@ -2319,6 +2333,7 @@ async fn post_send(
                 turned_off: false,
                 listening: false,
                 undecided: false,
+                activity: None,
                 mine: false,
                         added_at: String::new(),
                     });

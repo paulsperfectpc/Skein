@@ -517,6 +517,7 @@ impl SkeinDb {
                 turned_off: false,
                 listening: false,
                 undecided: false,
+                activity: None,
                 mine: false,
                 added_at: r.get(6)?,
             })
@@ -605,6 +606,7 @@ impl SkeinDb {
                 turned_off: false,
                 listening: false,
                 undecided: false,
+                activity: None,
                 mine: false,
                 added_at: now,
             });

@@ -195,7 +195,11 @@ fn agents_here(worker: Option<&service::WorkerState>) -> Vec<Value> {
         seen.entry((project, agent, hub)).or_insert(state);
     }
     seen.into_iter()
-        .map(|((project, agent, hub), state)| json!({"agent": agent, "project": project, "hub": hub, "state": state}))
+        .map(|((project, agent, hub), state)| {
+            // An app a person opened says through its hooks what it does. Without hooks it is just open.
+            let doing = (state == "open").then(|| service::doing_of(agent, project, hub)).flatten();
+            json!({"agent": agent, "project": project, "hub": hub, "state": doing.as_deref().unwrap_or(state)})
+        })
         .collect()
 }
 

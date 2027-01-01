@@ -470,6 +470,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
         }
         case 'approval_updated': {
           void refreshApprovals();
+          void refreshAgents(); // "needs your OK" next to the agent
           break;
         }
         case 'runner_updated':

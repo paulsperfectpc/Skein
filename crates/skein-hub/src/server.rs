@@ -2754,6 +2754,13 @@ async fn handle_memory_hook(
         };
         return Ok(Json(listen(&state, who, own_key, &my_person, payload.wait_secs).await));
     }
+    // What it does right now, for the pages: a prompt or a tool means work, the end of a turn means idle.
+    let lower = event.to_ascii_lowercase();
+    let works = (!lower.contains("end")).then(|| !(lower.starts_with("stop") || lower.contains("start")));
+    if crate::mcp_http::note_doing(&project, &hook_agent_id, works) {
+        let activity = works.map(|w| if w { "working" } else { "idle" });
+        state.emit_event("agents_updated", &project, json!({ "agent_id": hook_agent_id, "activity": activity }));
+    }
     // The agent went on: what it asked was answered in its own window, or is no longer wanted.
     if !event.to_ascii_lowercase().starts_with("pre") && state.db.close_approvals(&project, &hook_agent_id, &payload.session_id).unwrap_or(0) > 0 {
         state.emit_event("approval_updated", &project, json!({ "agent_id": hook_agent_id, "status": "closed" }));

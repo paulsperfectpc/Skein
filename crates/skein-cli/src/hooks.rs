@@ -152,6 +152,12 @@ pub async fn run_hook(
             "asked_by": asked_by(),
         })
     };
+    // For the icon next to the clock: a prompt or a tool means work, the end of a turn means idle.
+    let lower = event.to_ascii_lowercase();
+    if lower != "listen" && lower != "permission-request" {
+        let doing = (!lower.contains("end")).then(|| if lower.starts_with("stop") || lower.contains("start") { "idle" } else { "working" });
+        crate::service::note_doing(&canon_runtime, &project, &client.cfg.hub_url, doing);
+    }
     if event.eq_ignore_ascii_case("permission-request") {
         return crate::approve::run(client, &hub, &project, &session_id, who(), &raw).await;
     }

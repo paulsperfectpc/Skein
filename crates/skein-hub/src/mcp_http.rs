@@ -54,6 +54,66 @@ pub(crate) fn is_listening(project: &str, agent_id: &str) -> bool {
     until.is_some_and(|until| chrono::Utc::now().timestamp() <= until + 20)
 }
 
+/// By project and agent: it works (or is idle), and since when.
+type Doings = HashMap<(String, String), (bool, i64)>;
+
+/// What an agent's own program said last: whether it works, and when. The hooks say it for a session, and a call says
+/// it for an app with a link. shortcut: forgotten when the Hub restarts, the next hook or call says it again.
+fn doings() -> &'static Mutex<Doings> {
+    static DOINGS: OnceLock<Mutex<Doings>> = OnceLock::new();
+    DOINGS.get_or_init(Default::default)
+}
+
+/// How long a call of an app with a link counts as work.
+const LINK_WORKS_SECS: i64 = 60;
+/// A session that said it works and then nothing for this long is no longer shown as working.
+/// shortcut: one tool that runs longer shows nothing for the rest of its run, let the hooks give a sign of life then.
+const HOOK_QUIET_SECS: i64 = 30 * 60;
+
+/// Notes what an agent does: it works, it is idle, or (`None`) its session ended. True when the pages have to know.
+pub(crate) fn note_doing(project: &str, agent_id: &str, working: Option<bool>) -> bool {
+    let key = (project.to_string(), agent_id.to_lowercase());
+    let now = chrono::Utc::now().timestamp();
+    let mut doings = doings().lock().unwrap();
+    let Some(working) = working else { return doings.remove(&key).is_some() };
+    doings.insert(key, (working, now)).is_none_or(|(was, at)| was != working || now - at > LINK_WORKS_SECS)
+}
+
+pub(crate) fn doing(project: &str, agent_id: &str) -> Option<(bool, i64)> {
+    doings().lock().unwrap().get(&(project.to_string(), agent_id.to_lowercase())).copied()
+}
+
+/// `working`, `idle` or `needs_ok`, or nothing where Skein does not know. Never a guess: an app with a link is not
+/// called idle, because it only shows itself when it calls.
+pub(crate) fn activity(
+    said: Option<(bool, i64)>,
+    now: i64,
+    via_link: bool,
+    awake: bool,
+    asks: bool,
+    conversation: Option<&str>,
+) -> Option<&'static str> {
+    if asks {
+        return Some("needs_ok");
+    }
+    if conversation == Some("working") {
+        return Some("working");
+    }
+    // What the program said itself goes before "ready": a person may have the same agent open and at work.
+    let own = said.and_then(|(working, at)| {
+        let quiet = now - at;
+        if via_link {
+            return (working && quiet <= LINK_WORKS_SECS).then_some("working");
+        }
+        // A session that crashed stops being awake, and with that it stops being shown as working.
+        match working {
+            true => (awake && quiet <= HOOK_QUIET_SECS).then_some("working"),
+            false => awake.then_some("idle"),
+        }
+    });
+    own.or((conversation == Some("ready")).then_some("idle"))
+}
+
 /// How much of a file an agent gets as text.
 const TOOL_READ_MAX: u64 = 2 * 1024 * 1024;
 /// Claude Desktop takes at most 1 MB from a tool, and base64 adds a third. A larger picture goes out as a link.
@@ -552,6 +612,13 @@ async fn dispatch_hub_tool(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(default_project)
         .to_string();
+    // Waiting for a message is not work, every other call is.
+    if name != "board_wait" {
+        let app = build_agent_id(&canonical_runtime(&guest_name(ctx, default_agent)), OVER_HTTP);
+        if note_doing(&project, &app, Some(true)) {
+            state.emit_event("agents_updated", &project, json!({ "agent_id": app, "activity": "working" }));
+        }
+    }
     let sprint = args
         .get("sprint")
         .and_then(|v| v.as_str())
@@ -1173,4 +1240,28 @@ fn json_i64_vec(v: Option<&Value>) -> Vec<i64> {
     v.and_then(|x| x.as_array())
         .map(|arr| arr.iter().filter_map(|i| i.as_i64()).collect())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::activity;
+
+    #[test]
+    fn what_an_agent_does_is_never_a_guess() {
+        let now = 10_000;
+        // An open session, by what its hooks said last.
+        assert_eq!(activity(Some((true, now - 5)), now, false, true, false, None), Some("working"));
+        assert_eq!(activity(Some((false, now - 7200)), now, false, true, false, None), Some("idle"));
+        assert_eq!(activity(Some((true, now - 5)), now, false, false, false, None), None, "it crashed: no longer awake");
+        assert_eq!(activity(Some((true, now - 3600)), now, false, true, false, None), None, "silent for too long");
+        assert_eq!(activity(None, now, false, true, false, None), None, "no hooks, so nobody knows");
+        // An app with a link works for a minute after a call, and is never called idle.
+        assert_eq!(activity(Some((true, now - 30)), now, true, false, false, None), Some("working"));
+        assert_eq!(activity(Some((true, now - 90)), now, true, false, false, None), None);
+        // One that Skein started: its conversation knows. A question to its person goes before everything.
+        assert_eq!(activity(None, now, false, false, false, Some("working")), Some("working"));
+        assert_eq!(activity(None, now, false, false, false, Some("ready")), Some("idle"));
+        assert_eq!(activity(Some((true, now)), now, false, true, false, Some("ready")), Some("working"), "the person has it open, too");
+        assert_eq!(activity(Some((true, now)), now, false, true, true, Some("working")), Some("needs_ok"));
+    }
 }

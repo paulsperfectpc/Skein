@@ -164,3 +164,36 @@ async fn a_session_that_skein_started_for_somebody_is_not_listened_for() {
     let (status, answer) = w.studio.call("POST", "/api/v1/projects/garden/memory/hooks/listen", started).await;
     assert_eq!((status, &answer["listening"]), (StatusCode::OK, &json!(false)), "{answer}");
 }
+
+#[tokio::test]
+async fn the_list_of_agents_says_who_works_who_is_idle_and_who_needs_an_ok() {
+    let w = world("listen_doing").await;
+    let hooks = "/api/v1/projects/garden/memory/hooks";
+    let said = |event: &'static str| {
+        let studio = &w.studio;
+        async move { assert!(studio.call("POST", &format!("{hooks}/{event}"), hook(0)).await.0.is_success(), "{event}") }
+    };
+    let doing = || async {
+        let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/agents", Value::Null).await;
+        let agents = list["agents"].as_array().unwrap().clone();
+        agents.into_iter().find(|a| a["agent_id"] == "claude@studio").unwrap()["activity"].clone()
+    };
+    // Open and listening, but its hooks said nothing yet: Skein does not guess.
+    said("listen").await;
+    assert_eq!(doing().await, Value::Null);
+    said("user-prompt").await;
+    assert_eq!(doing().await, "working");
+    said("post-tool").await;
+    assert_eq!(doing().await, "working");
+    // It asks its person for an OK. That goes before everything else, and ends with its next step.
+    let ask = json!({"session_id": "s-1", "agent_id": "claude@studio", "agent_name": "Claude", "agent_runtime": "claude-code",
+        "computer": "studio", "tool": "Bash", "detail": "git push", "started": true});
+    assert_eq!(w.studio.call("POST", "/api/v1/projects/garden/approvals", ask).await.0, StatusCode::CREATED);
+    assert_eq!(doing().await, "needs_ok");
+    said("post-tool").await;
+    assert_eq!(doing().await, "working");
+    said("stop").await;
+    assert_eq!(doing().await, "idle");
+    said("session-end").await;
+    assert_eq!(doing().await, Value::Null);
+}
