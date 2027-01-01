@@ -3228,6 +3228,7 @@ async fn open_what_is_new(rt: Arc<RunnerRuntime>) {
 }
 
 pub async fn run_runner_daemon(config_path: Option<PathBuf>, once: bool) -> Result<()> {
+    crate::service::forget_old_doings();
     // Services of older versions name this file, which today only belongs to the first Hub.
     let config_path = config_path.filter(|p| *p != skein_home_dir().join("runner.toml"));
     // Key and folders come from the same place, or one Hub's key would go to another.

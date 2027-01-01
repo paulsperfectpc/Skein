@@ -689,6 +689,16 @@ fn doing_file(agent: &str, project: &str, hub: &str) -> PathBuf {
     skein_home_dir().join("doing").join(format!("{:016x}", hash.finish()))
 }
 
+/// A session that ended hard leaves its file behind. The worker takes away what is older than a day when it starts.
+pub fn forget_old_doings() {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(24 * 3600);
+    for file in std::fs::read_dir(skein_home_dir().join("doing")).into_iter().flatten().flatten() {
+        if file.metadata().and_then(|m| m.modified()).is_ok_and(|at| at < old) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
 /// `working`, `idle` or `needs your OK`. Nothing: its session ended.
 pub fn note_doing(agent: &str, project: &str, hub: &str, doing: Option<&str>) {
     let file = doing_file(agent, project, hub);

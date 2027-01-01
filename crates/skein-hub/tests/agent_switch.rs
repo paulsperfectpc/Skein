@@ -294,12 +294,28 @@ async fn a_file_says_which_computer_and_whose_agent_sent_it_by_the_key_and_not_b
     // On Robin's computer an agent can call itself what it likes: the computer and the person are the key's.
     let posing = file_from(&w, &robin_key, "notes.md", "uploader=Alex&agent_id=claude@studio").await;
     assert_eq!((&posing["from"]["computer"], &posing["from"]["person"]), (&json!("Laptop"), &json!("Robin")), "{posing}");
+    // Also not with the words the Hub itself writes behind the name of an app that came with a link.
+    let as_link = file_from(&w, &robin_key, "more.md", "uploader=Claude%20(guest:Alex)").await;
+    assert_eq!((&as_link["from"]["agent"], &as_link["from"]["person"]), (&json!("Claude (guest:Alex)"), &json!("Robin")), "{as_link}");
     // An app with only a link has no computer.
     let app = file_from(&w, &w.link, "idea.md", "uploader=Claude").await;
     assert_eq!(app["from"], json!({"agent": "Claude", "computer": "", "person": "Robin", "how": "saved"}), "the link's name stands for the person: {app}");
     // A person in the browser: the file has their name, as before.
     let by_hand = file_from(&w, &w.alex, "photo.md", "uploader=webui").await;
     assert_eq!((by_hand.get("from"), &by_hand["uploader"]), (None, &json!("webui")), "{by_hand}");
+
+    // A file that is deleted takes the note about its sender along. The same file added again later, by a person,
+    // says that person and not the agent of before.
+    let handle = own["handle"].as_str().unwrap().trim_start_matches('#').to_string();
+    assert!(w.alex.call("DELETE", &format!("/api/v1/projects/garden/scratch/{handle}"), Value::Null).await.0.is_success());
+    assert!(!w.hub.state.db.file_origins("garden").unwrap().contains_key(own["handle"].as_str().unwrap()), "gone with the file");
+    // And a person who adds what an agent sent before, while it is still there: the file is theirs from then on.
+    let url = format!("{}/api/v1/projects/garden/scratch?filename=notes.md&uploader=webui", w.base);
+    let again = (w.alex.http.post(url).header(w.alex.header.0, &w.alex.header.1).header("Origin", &w.base)).body("the file notes.md").send().await.unwrap();
+    assert!(again.status().is_success());
+    let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/scratch", Value::Null).await;
+    let notes = list["objects"].as_array().unwrap().iter().find(|o| o["filename"] == "notes.md").unwrap();
+    assert_eq!((notes.get("from"), &notes["uploader"]), (None, &json!("webui")), "{notes}");
 }
 
 #[tokio::test]

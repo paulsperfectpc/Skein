@@ -177,6 +177,14 @@ impl SkeinDb {
                 model     TEXT NOT NULL DEFAULT ''
             );
 
+            -- A file that goes takes what was noted about its sender along, wherever it is deleted: by hand, when its
+            -- time is over, or when room is needed. Its handle is made from its content, so the same file added again
+            -- later would otherwise show the sender of before.
+            CREATE TRIGGER IF NOT EXISTS file_origins_go_with_the_file AFTER DELETE ON scratch_objects
+            BEGIN
+                DELETE FROM file_origins WHERE handle = OLD.handle;
+            END;
+
             -- What a person decided about other people who want their agents to work, for each project. No row: ask.
             CREATE TABLE IF NOT EXISTS lending (
                 project TEXT NOT NULL,
@@ -1585,6 +1593,12 @@ impl SkeinDb {
              ON CONFLICT(handle) DO UPDATE SET project = excluded.project, from_json = excluded.from_json, model = excluded.model",
             params![handle, project, serde_json::to_string(from)?, model],
         )?;
+        Ok(())
+    }
+
+    /// Forgets who sent a file: a person put it there again themselves.
+    pub fn clear_file_origin(&self, handle: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute("DELETE FROM file_origins WHERE handle = ?1", params![handle])?;
         Ok(())
     }
 

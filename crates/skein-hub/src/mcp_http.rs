@@ -406,9 +406,9 @@ fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Respo
     resp
 }
 
-/// An app with only a link has no other way to say it. The same word in every tool that takes it.
 use skein_core::mem_save::HELPER_HELP;
 
+/// An app with only a link has no other way to say it. The same word in every tool that takes it.
 const MODEL_HELP: &str = "Optional: the model you run as, such as claude-opus-5-6. People then see it next to your name.";
 
 pub fn tool_definitions() -> Value {

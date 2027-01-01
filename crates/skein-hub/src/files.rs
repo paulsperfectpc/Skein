@@ -142,10 +142,14 @@ impl Packer {
 }
 
 /// Notes who sent a file and from where. The computer and the person come from the key the call came with, never
-/// from what the call says. What it says only names the agent, and its helper. A person in the browser is not noted:
-/// the file has their name already.
+/// from what the call says. What it says only names the agent, and its helper.
+///
+/// A person in the browser is not noted: the file has their name already. When they add a file that an agent sent
+/// before (the same content has the same handle), the file is theirs from then on, and what was noted about the
+/// agent goes: the page shows who put it there last.
 pub(crate) fn note_sender(state: &HubState, ctx: &IdentityContext, file: &ScratchObject, agent: &str, agent_id: Option<&str>, helper: &str) {
     if ctx.device_fp.starts_with("web:") {
+        let _ = state.db.clear_file_origin(&file.handle);
         return;
     }
     let (computer, person) = state.db.computer_and_person(&ctx.device_fp).ok().flatten().unwrap_or_default();
@@ -159,9 +163,12 @@ pub(crate) fn note_sender(state: &HubState, ctx: &IdentityContext, file: &Scratc
         person,
         helper: skein_core::models::tidy_name(helper),
     };
-    // Who came with a link has no account. The Hub wrote the name of the link behind the name of the agent.
-    if let Some((agent, link)) = from.agent.strip_suffix(')').and_then(|a| a.rsplit_once(" (guest:")) {
-        (from.agent, from.person) = (agent.to_string(), link.to_string());
+    // Who came with a link has no account. The Hub wrote the name of the link behind the name of the agent. Only for a
+    // link: a computer can put the same words into its name, and that must not make it somebody else's.
+    if guest::is_link_guest(ctx) {
+        if let Some((agent, link)) = from.agent.strip_suffix(')').and_then(|a| a.rsplit_once(" (guest:")) {
+            (from.agent, from.person) = (agent.to_string(), link.to_string());
+        }
     }
     let _ = state.db.set_file_origin(&file.handle, &file.project, &from, &model);
 }
