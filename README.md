@@ -275,7 +275,7 @@ Guest keys can also be managed in the terminal: `skein invite create Alex --hour
 
 ---
 
-## BYOM & Recommended Ollama Models (0 Primary-Quota Burn)
+## BYOM & Recommended Ollama Models
 
 Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async auto-skill evolution without making your agents wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Test live connectivity anytime in **Settings → Memory & BYOM → Test Connection**.
 
