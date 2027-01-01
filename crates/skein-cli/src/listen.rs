@@ -31,20 +31,104 @@ pub fn forget(hub: &Path, session_id: &str) {
     let _ = std::fs::remove_file(mark_file(hub, session_id));
 }
 
-/// Whether the tool that started this program is still there. Tools end a hook's shell, not always the hook.
-fn parent_is_there() -> bool {
-    #[cfg(unix)]
-    {
+/// The tool whose session this is. Tools end a hook's shell, not always the hook, so it looks whether they are there.
+struct Tool {
+    /// A handle of Windows. `None`: it could not be found, then the listener stays until something else ends it.
+    #[cfg(windows)]
+    process: Option<isize>,
+}
+
+#[cfg(unix)]
+impl Tool {
+    fn above() -> Self {
+        Self {}
+    }
+
+    fn is_there(&self) -> bool {
         extern "C" {
             fn getppid() -> i32;
         }
         // SAFETY: takes nothing and only reads the id of the parent process.
         unsafe { getppid() != 1 }
     }
-    // shortcut: on Windows a listener whose tool crashed stays until the Hub is gone or `skein listen off`, ask the
-    // system for the parent process when that shows up.
-    #[cfg(not(unix))]
-    true
+}
+
+#[cfg(windows)]
+impl Tool {
+    fn above() -> Self {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+        }
+        let pid = tool_above(std::process::id(), &processes());
+        // SAFETY: only asks for a handle to wait for. It is closed when this program ends.
+        Self { process: pid.map(|pid| unsafe { OpenProcess(SYNCHRONIZE, 0, pid) }).filter(|h| *h != 0) }
+    }
+
+    fn is_there(&self) -> bool {
+        extern "system" {
+            fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+        }
+        // SAFETY: the handle is open as long as this program runs. 0 says that the process has ended.
+        self.process.is_none_or(|h| unsafe { WaitForSingleObject(h, 0) } != 0)
+    }
+}
+
+/// The nearest program above this one that is not a shell. On Windows a tool starts its hooks through one or more shells,
+/// and those stay when the tool is gone. `all`: id, id of the parent, and name of each process.
+#[cfg(any(windows, test))]
+fn tool_above(me: u32, all: &[(u32, u32, String)]) -> Option<u32> {
+    let parent = |pid: u32| all.iter().find(|(id, _, _)| *id == pid).map(|(_, parent, _)| *parent);
+    let mut pid = parent(me)?;
+    for _ in 0..10 {
+        let (_, up, name) = all.iter().find(|(id, _, _)| *id == pid)?;
+        if !matches!(name.to_ascii_lowercase().as_str(), "bash.exe" | "sh.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe") {
+            return Some(pid);
+        }
+        pid = *up;
+    }
+    None
+}
+
+#[cfg(windows)]
+fn processes() -> Vec<(u32, u32, String)> {
+    #[repr(C)]
+    struct Entry {
+        size: u32,
+        usage: u32,
+        pid: u32,
+        heap: usize,
+        module: u32,
+        threads: u32,
+        parent: u32,
+        priority: i32,
+        flags: u32,
+        name: [u16; 260],
+    }
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> isize;
+        fn Process32FirstW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn Process32NextW(snapshot: isize, entry: *mut Entry) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    let mut all = Vec::new();
+    // SAFETY: `Entry` is PROCESSENTRY32W, `size` tells Windows how long it is, and the snapshot is closed once.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(2, 0); // TH32CS_SNAPPROCESS
+        if snapshot == -1 {
+            return all;
+        }
+        let mut entry: Entry = std::mem::zeroed();
+        entry.size = std::mem::size_of::<Entry>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry);
+        while more != 0 {
+            let end = entry.name.iter().position(|c| *c == 0).unwrap_or(entry.name.len());
+            all.push((entry.pid, entry.parent, String::from_utf16_lossy(&entry.name[..end])));
+            more = Process32NextW(snapshot, &mut entry);
+        }
+        CloseHandle(snapshot);
+    }
+    all
 }
 
 /// The lines an agent reads when a message wakes it.
@@ -72,7 +156,8 @@ pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &s
     let me = format!("{} {}", std::process::id(), uuid::Uuid::new_v4());
     std::fs::write(&mark, &me)?;
     // One listener for a session: the newest. It also ends with the session, and when the person turns it off.
-    let wanted = || !off.exists() && parent_is_there() && std::fs::read_to_string(&mark).is_ok_and(|now| now == me);
+    let tool = Tool::above();
+    let wanted = || !off.exists() && tool.is_there() && std::fs::read_to_string(&mark).is_ok_and(|now| now == me);
 
     who["wait_secs"] = json!(ROUND_SECS);
     let path = format!("/api/v1/projects/{project}/memory/hooks/listen");
@@ -127,6 +212,16 @@ pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn on_windows_it_watches_the_tool_and_not_the_shells_in_between() {
+        let all = |rows: &[(u32, u32, &str)]| rows.iter().map(|(id, up, name)| (*id, *up, name.to_string())).collect::<Vec<_>>();
+        let through_bash = all(&[(1, 0, "explorer.exe"), (5, 1, "pwsh.exe"), (9, 5, "claude.exe"), (20, 9, "bash.exe"), (21, 20, "Bash.exe"), (30, 21, "skein.exe")]);
+        assert_eq!(tool_above(30, &through_bash), Some(9));
+        assert_eq!(tool_above(30, &all(&[(9, 1, "node.exe"), (30, 9, "skein.exe")])), Some(9), "without a shell");
+        assert_eq!(tool_above(30, &all(&[(30, 9, "skein.exe")])), None, "it is gone already");
+        assert_eq!(tool_above(30, &all(&[(20, 21, "cmd.exe"), (21, 20, "cmd.exe"), (30, 20, "skein.exe")])), None, "never goes round for ever");
+    }
 
     #[test]
     fn a_message_of_the_own_person_says_that_it_counts() {

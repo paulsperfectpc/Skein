@@ -54,6 +54,10 @@ fn may_ask_when_started(client: &SkeinClient, hub: &Path, project: &str) -> bool
 
 /// Prints the answer for Claude Code, or nothing: then Claude Code does what it would do without Skein.
 pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &str, mut who: Value, raw: &Value) -> Result<()> {
+    // Without the tool and what it wants to do, a card would ask for a yes to something nobody can see.
+    let Some(tool) = raw["tool_name"].as_str().filter(|t| !t.is_empty()) else {
+        return Ok(());
+    };
     let started = wake_env("SKEIN_RUNNER_CHILD").is_some();
     if started && !may_ask_when_started(client, hub, project) {
         return Ok(());
@@ -69,7 +73,6 @@ pub async fn run(client: &SkeinClient, hub: &Path, project: &str, session_id: &s
             return Ok(());
         }
     }
-    let tool = raw["tool_name"].as_str().unwrap_or("a tool");
     who["tool"] = json!(tool);
     who["detail"] = json!(detail_of(tool, &raw["tool_input"]));
     who["started"] = json!(started);

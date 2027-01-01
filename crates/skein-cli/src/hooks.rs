@@ -43,7 +43,8 @@ pub async fn run_hook(
     if !atty_stdin() {
         let _ = io::stdin().read_to_string(&mut stdin_buf);
     }
-    let raw: Value = serde_json::from_str(stdin_buf.trim()).unwrap_or_else(|_| json!({}));
+    // PowerShell puts a mark in front of what it pipes.
+    let raw: Value = serde_json::from_str(stdin_buf.trim_start_matches('\u{feff}').trim()).unwrap_or_else(|_| json!({}));
 
     let session = raw.get("session_id").or_else(|| raw.get("conversationId")).and_then(|v| v.as_str());
     let hub = crate::hubs::hub_dir_of_session(session, event.eq_ignore_ascii_case("session-end"));
