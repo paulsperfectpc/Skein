@@ -953,6 +953,45 @@ pub fn scrub_git_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// The host of a repo's address, in small letters: from `https://host/...`, `ssh://git@host:22/...` and `git@host:...`.
+fn repo_host(raw: &str) -> String {
+    let clean = scrub_git_url(raw).trim().to_ascii_lowercase();
+    let after = clean.split_once("://").map_or(clean.as_str(), |(_, rest)| rest);
+    let place = after.split('/').next().unwrap_or_default();
+    let place = place.rsplit_once('@').map_or(place, |(_, host)| host);
+    place.split(':').next().unwrap_or_default().to_string()
+}
+
+/// What the place a repo lives at is called, told by its address. An empty word when it cannot be told. A GitLab or a
+/// Gitea that somebody runs themselves usually has the word in its name.
+pub fn repo_service(remote_url: &str) -> &'static str {
+    let host = repo_host(remote_url);
+    let has = |word: &str| host.contains(word);
+    match () {
+        _ if has("github") => "GitHub",
+        _ if has("gitlab") => "GitLab",
+        _ if has("bitbucket") => "Bitbucket",
+        _ if has("codeberg") => "Codeberg",
+        _ if host == "dev.azure.com" || host.ends_with(".visualstudio.com") || has("azure") => "Azure DevOps",
+        _ if has("forgejo") => "Forgejo",
+        _ if has("gitea") => "Gitea",
+        _ => "",
+    }
+}
+
+/// `group/project` from any repo address, for a name to show. None when there is no path.
+pub fn repo_path(remote_url: &str) -> Option<String> {
+    let clean = scrub_git_url(remote_url);
+    let clean = clean.trim().trim_end_matches('/');
+    // `git@host:group/project.git` has a colon where the others have the first slash after the host.
+    let path = match clean.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => clean.split_once(':')?.1,
+    };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    (!path.is_empty()).then(|| path.to_string())
+}
+
 /// Extracts `(owner, repo)` from common GitHub HTTPS or SSH URLs.
 pub fn parse_github_owner_repo(raw: &str) -> Option<(String, String)> {
     let clean = scrub_git_url(raw);
@@ -1020,6 +1059,8 @@ pub fn merge_git_snapshots(
             commits: vec![],
             open_prs: vec![],
             updated_at: String::new(),
+            service: String::new(),
+            label: String::new(),
         };
     }
 
@@ -1189,6 +1230,8 @@ pub fn merge_git_snapshots(
         commits,
         open_prs,
         updated_at: latest_updated,
+        service: String::new(),
+        label: String::new(),
     }
 }
 
@@ -1276,6 +1319,27 @@ pub fn fun_token_equivalent(tokens_saved: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_is_called_by_the_place_it_lives_at() {
+        for (address, name, path) in [
+            ("https://github.com/paulsperfectpc/Skein.git", "GitHub", "paulsperfectpc/Skein"),
+            ("git@github.com:paulsperfectpc/Skein.git", "GitHub", "paulsperfectpc/Skein"),
+            ("https://gitlab.com/group/sub/project", "GitLab", "group/sub/project"),
+            ("ssh://git@gitlab.example.org:2222/team/app.git", "GitLab", "team/app"),
+            ("https://user:secret@bitbucket.org/team/app.git", "Bitbucket", "team/app"),
+            ("https://codeberg.org/someone/thing", "Codeberg", "someone/thing"),
+            ("https://dev.azure.com/org/project/_git/repo", "Azure DevOps", "org/project/_git/repo"),
+            ("git@ssh.dev.azure.com:v3/org/project/repo", "Azure DevOps", "v3/org/project/repo"),
+            ("https://gitea.example.org/me/notes.git", "Gitea", "me/notes"),
+            ("https://forgejo.example.org/me/notes", "Forgejo", "me/notes"),
+            ("https://code.example.org/me/notes.git", "", "me/notes"),
+        ] {
+            assert_eq!((repo_service(address), repo_path(address).as_deref()), (name, Some(path)), "{address}");
+        }
+        assert_eq!((repo_service(""), repo_path("")), ("", None));
+        assert_eq!(repo_service("https://example.org/github/not-the-host"), "", "only the host counts");
+    }
 
     #[test]
     fn managed_fence_preserves_custom_user_notes() {

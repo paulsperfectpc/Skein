@@ -975,6 +975,10 @@ export interface GitOverview {
   commits: GitCommit[];
   open_prs: GitPr[];
   updated_at: string;
+  /** GitHub, GitLab, Bitbucket, Codeberg, Azure DevOps, Gitea or Forgejo, told by the address. Empty when it does not tell. */
+  service?: string;
+  /** What the pages call the repo: the owner's own word, or the service, or "Repo". */
+  label?: string;
 }
 
 /** An agent asks whether it may use a tool. Only the person whose computer it runs on can answer, once. */
@@ -1099,6 +1103,8 @@ export interface ProjectSettings {
   git_remote_url: string;
   git_default_branch: string;
   github_token_configured: boolean;
+  /** The owner's own word for the place the repo lives at. Empty: the name its address tells. */
+  repo_label?: string;
   updated_at: string;
 }
 

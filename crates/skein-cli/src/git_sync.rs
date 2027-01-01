@@ -33,8 +33,10 @@ pub fn collect_git_snapshot(dir: &Path, agent_name: &str, source_id: &str) -> Re
         .to_string();
     let remote_url = scrub_git_url(&remote_raw);
 
+    // `group/project` for every place a repo can live at, not only GitHub.
     let repo_name = parse_github_owner_repo(&remote_url)
         .map(|(o, r)| format!("{o}/{r}"))
+        .or_else(|| skein_core::skills::repo_path(&remote_url))
         .unwrap_or_else(|| {
             dir.file_name()
                 .map(|n| n.to_string_lossy().to_string())

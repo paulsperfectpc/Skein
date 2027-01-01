@@ -29,8 +29,7 @@ import {
   formatTimeAgo,
   formatTtl,
   runtimeMeta,
-  saveAsFile,
-} from '../utils';
+  saveAsFile, repoService, requestWord } from '../utils';
 import { AccessPanel } from './AccessPanel';
 import { AccountPanel } from './AccountPanel';
 import { AgentSwitches } from './AgentSwitches';
@@ -226,6 +225,10 @@ export function SettingsPage({
     github_token_configured: false,
     updated_at: '',
   });
+  // What the address tells, while the owner types it. Skein reads pull requests itself only from GitHub, so only
+  // there a token has a use.
+  const repoPlace = repoService(settings.git_remote_url);
+  const repoTitle = `${settings.repo_label?.trim() || repoPlace || 'Repo'}${!repoPlace || repoPlace === 'GitHub' ? ' and token' : ''}`;
   const [githubPatInput, setGithubPatInput] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [exportingProject, setExportingProject] = useState(false);
@@ -718,7 +721,7 @@ skein doctor --project ${project}`;
             aria-current={section === s.id ? 'page' : undefined}
             onClick={() => onSelectSection(s.id)}
           >
-            {s.label}
+            {s.id === 'git' ? repoTitle : s.label}
           </button>
         ))}
       </nav>
@@ -1056,12 +1059,13 @@ skein doctor --project ${project}`;
               void saveProjectSettings({
                 git_remote_url: settings.git_remote_url,
                 git_default_branch: settings.git_default_branch,
+                repo_label: settings.repo_label || '',
                 ...(githubPatInput.trim() ? { github_token: githubPatInput.trim() } : {}),
               });
             }}
           >
             <div>
-              <h2 class="card-title">Repo and token</h2>
+              <h2 class="card-title">{repoTitle}</h2>
               <p class="card-subtitle">
                 Skein only reads. Computers report the state of the repo when an agent starts or
                 stops there. To do it by hand, run{' '}
@@ -1090,7 +1094,23 @@ skein doctor --project ${project}`;
                 />
               </Field>
             </div>
+            <Field label={`What to call it here, if not ${repoPlace || 'Repo'}`}>
+              <input
+                class="input"
+                maxLength={24}
+                placeholder={repoPlace || 'Repo'}
+                value={settings.repo_label || ''}
+                onInput={(e) => setSettings({ ...settings, repo_label: (e.target as HTMLInputElement).value })}
+              />
+            </Field>
+            {repoPlace && repoPlace !== 'GitHub' && (
+              <p class="card-subtitle">
+                Skein shows the branches and commits that your computers report. It cannot read {requestWord(repoPlace)} and checks from{' '}
+                {repoPlace} yet, so there is no token to set here.
+              </p>
+            )}
             <Field
+              hidden={!!repoPlace && repoPlace !== 'GitHub'}
               label={
                 <>
                   GitHub token, only needed for private repos{' '}
@@ -1109,7 +1129,7 @@ skein doctor --project ${project}`;
                 onInput={(e) => setGithubPatInput((e.target as HTMLInputElement).value)}
               />
             </Field>
-            <p class="card-subtitle">
+            <p class="card-subtitle" hidden={!!repoPlace && repoPlace !== 'GitHub'}>
               Read access to pull requests and checks is enough. The token stays on the Hub and is
               never shown again.
             </p>

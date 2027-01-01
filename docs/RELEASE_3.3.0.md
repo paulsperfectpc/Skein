@@ -34,6 +34,12 @@ In Claude Code this happens by itself. Other programs are asked to say it.
 
 The Files page said only "added by Claude". Now it says which agent, on which computer, for whom, and with which model where that is known: "Claude (helper: explorer) on studio, for Alex, Haiku 5.5". A file in the chat shows the same when you point at it. The computer and the person are the ones of the key the file came with, so an agent cannot claim to be somebody else's. Files from before the update keep the name they had.
 
+### "Repo" is called what it is
+
+The tab and the settings that said "Repo" now say GitHub, GitLab, Bitbucket, Codeberg, Azure DevOps, Gitea or Forgejo, told by the address of your repo. A GitLab or Gitea that you run yourself is known by its name in the address. Where the address does not tell, it stays "Repo". In the project's settings you can type your own word for it.
+
+For GitLab, pull requests are called merge requests. Skein still reads them, and the checks, only from GitHub. For every other place it shows the branches and commits your computers report, and says so.
+
 ## Fixed
 
 - With the listener of 3.2.0 set up, `claude -p` and programs made with the Agent SDK got no answer on that computer. The listener now stays out of a run that answers once and ends.

@@ -301,3 +301,25 @@ async fn a_file_says_which_computer_and_whose_agent_sent_it_by_the_key_and_not_b
     let by_hand = file_from(&w, &w.alex, "photo.md", "uploader=webui").await;
     assert_eq!((by_hand.get("from"), &by_hand["uploader"]), (None, &json!("webui")), "{by_hand}");
 }
+
+#[tokio::test]
+async fn the_repo_is_called_by_where_it_lives_or_by_the_word_the_owner_typed() {
+    let w = world("repo_name").await;
+    let named = |settings: Value| {
+        let alex = &w.alex;
+        async move {
+            let (status, saved) = alex.call("PATCH", "/api/v1/projects/garden/settings", settings).await;
+            assert!(status.is_success(), "{saved}");
+            let (_, git) = alex.call("GET", "/api/v1/projects/garden/git", Value::Null).await;
+            let git = git.get("git").cloned().unwrap_or(git);
+            (git["service"].as_str().unwrap_or("?").to_string(), git["label"].as_str().unwrap_or("?").to_string())
+        }
+    };
+    assert_eq!(named(json!({})).await, (String::new(), "Repo".to_string()), "no address yet");
+    assert_eq!(named(json!({"git_remote_url": "https://gitlab.example.org/team/app.git"})).await, ("GitLab".to_string(), "GitLab".to_string()));
+    // The owner's own word, one line and 24 characters at most. What the address tells stays known beside it.
+    let typed = named(json!({"repo_label": "  Our  code\nat the office, second floor  "})).await;
+    assert_eq!(typed, ("GitLab".to_string(), "Our code at the office, ".to_string()));
+    assert_eq!(named(json!({"repo_label": ""})).await.1, "GitLab", "an empty word takes it away again");
+    assert_eq!(named(json!({"git_remote_url": "https://code.example.org/team/app.git"})).await, (String::new(), "Repo".to_string()));
+}

@@ -538,3 +538,22 @@ export function saveAsFile(name: string, data: string | Blob): void {
   link.click();
   URL.revokeObjectURL(link.href);
 }
+
+/** The place a repo lives at, told by its address, as the Hub tells it (`repo_service` in skein-core). Empty when it cannot be told. */
+export function repoService(address: string): string {
+  const clean = address.trim().toLowerCase();
+  const place = (clean.includes('://') ? clean.split('://')[1] : clean).split('/')[0];
+  const host = (place.includes('@') ? place.slice(place.lastIndexOf('@') + 1) : place).split(':')[0];
+  const has = (word: string) => host.includes(word);
+  if (has('github')) return 'GitHub';
+  if (has('gitlab')) return 'GitLab';
+  if (has('bitbucket')) return 'Bitbucket';
+  if (has('codeberg')) return 'Codeberg';
+  if (host === 'dev.azure.com' || host.endsWith('.visualstudio.com') || has('azure')) return 'Azure DevOps';
+  if (has('forgejo')) return 'Forgejo';
+  if (has('gitea')) return 'Gitea';
+  return '';
+}
+
+/** GitLab calls them merge requests, everybody else pull requests. */
+export const requestWord = (service?: string) => (service === 'GitLab' ? 'merge requests' : 'pull requests');

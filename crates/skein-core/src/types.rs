@@ -1109,6 +1109,9 @@ pub struct ProjectSettings {
     pub git_remote_url: String,
     pub git_default_branch: String,
     pub github_token_configured: bool,
+    /// What the owner calls the place the repo lives at, 24 characters at most. Empty: the name its address tells.
+    #[serde(default)]
+    pub repo_label: String,
     pub updated_at: String,
 }
 
@@ -1132,6 +1135,9 @@ pub struct UpdateProjectSettingsRequest {
     pub wire_tier: Option<WireTier>,
     #[serde(default)]
     pub auto_spill: Option<bool>,
+    /// See `ProjectSettings::repo_label`. An empty word takes the owner's name away again.
+    #[serde(default)]
+    pub repo_label: Option<String>,
     #[serde(default)]
     pub git_remote_url: Option<String>,
     #[serde(default)]
@@ -1365,6 +1371,13 @@ pub struct GitOverview {
     pub commits: Vec<GitCommit>,
     pub open_prs: Vec<GitPr>,
     pub updated_at: String,
+    /// The place the repo lives at, told by its address: `GitHub`, `GitLab`, `Bitbucket`, `Codeberg`, `Azure DevOps`,
+    /// `Gitea` or `Forgejo`. Empty when the address does not tell.
+    #[serde(default)]
+    pub service: String,
+    /// What the pages call it: the owner's own word, or `service`, or `Repo`.
+    #[serde(default)]
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

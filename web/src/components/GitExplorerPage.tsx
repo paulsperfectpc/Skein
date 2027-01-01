@@ -3,7 +3,7 @@ import { api } from '../api';
 import { isHost } from '../guest';
 import { agentName } from '../chat';
 import type { GitBranch, GitCommit, GitOverview } from '../types';
-import { copyText, formatTimeAgo, runtimeMeta } from '../utils';
+import { copyText, formatTimeAgo, runtimeMeta, requestWord } from '../utils';
 import { InstallSkein } from './ui';
 
 interface GitExplorerPageProps {
@@ -140,6 +140,10 @@ export function GitExplorerPage({
   const commits = git?.commits || [];
   const branches = git?.branches || [];
   const openPrs = git?.open_prs || [];
+  // GitHub, GitLab and so on, or the owner's own word. Skein itself reads pull requests only from GitHub.
+  const place = git?.label || 'Repo';
+  const requests = requestWord(git?.service);
+  const readsRequests = !git?.service || git.service === 'GitHub';
   const workstations = git?.workstations || [];
   const defaultBranch = git?.default_branch || 'main';
 
@@ -186,7 +190,7 @@ export function GitExplorerPage({
         `${dirty?.modified || 0} changed, ${dirty?.staged || 0} staged, ${dirty?.untracked || 0} new.`,
       ],
       ahead: ['Commits are waiting to be pushed', ''],
-      behind: ['GitHub has newer commits', 'Pull before you branch or merge.'],
+      behind: [`${place} has newer commits`, 'Pull before you branch or merge.'],
     } as Record<string, [string, string]>
   )[git?.health_state || ''] || [git?.health_label || 'No repo connected yet', ''];
 
@@ -212,11 +216,13 @@ export function GitExplorerPage({
           </div>
           {isHost() && (
             <div class="pill-row">
-              <button type="button" class="btn" onClick={() => void handleRefreshPrs()} disabled={refreshing}>
-                {refreshing ? 'Checking…' : 'Check GitHub'}
-              </button>
+              {readsRequests && (
+                <button type="button" class="btn" onClick={() => void handleRefreshPrs()} disabled={refreshing}>
+                  {refreshing ? 'Checking…' : 'Check GitHub'}
+                </button>
+              )}
               <button type="button" class="btn btn-ghost" onClick={onGoSettingsGit}>
-                Repo settings
+                {place} settings
               </button>
             </div>
           )}
@@ -455,8 +461,12 @@ export function GitExplorerPage({
             </section>
 
             <section>
-              <h2 class="card-title">Open pull requests</h2>
-              {openPrs.length === 0 && <div class="empty-state">None open.</div>}
+              <h2 class="card-title">Open {requests}</h2>
+              {openPrs.length === 0 && (
+                <div class="empty-state">
+                  {readsRequests ? 'None open.' : `Skein cannot read ${requests} from ${git?.service} yet. It shows the branches and commits your computers report.`}
+                </div>
+              )}
               <ul class="rows">
                 {openPrs.map((pr) => (
                   <li key={pr.number} class="row">

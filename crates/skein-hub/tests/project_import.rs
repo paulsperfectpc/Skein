@@ -260,6 +260,7 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
             auto_bootstrap_skills: Some(false),
             wire_tier: Some(WireTier::T2),
             auto_spill: Some(true),
+            repo_label: None,
             git_remote_url: Some("https://github.com/example/atlas.git".into()),
             git_default_branch: Some("main".into()),
             github_token: None,

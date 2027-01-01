@@ -840,7 +840,8 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
                     aria-current={view === t.id ? 'page' : undefined}
                     onClick={() => setView(t.id)}
                   >
-                    {t.label}
+                    {/* GitHub, GitLab and so on, or the owner's own word. "Repo" until the Hub knows. */}
+                    {t.id === 'git' ? git?.label || t.label : t.label}
                     {t.id === 'skills' && proposedSkills > 0 && (
                       <span class="tab-count" title={`${proposedSkills} waiting for your approval`}>
                         {proposedSkills}

@@ -10,6 +10,8 @@ import {
   renderMarkdownSafe,
   tidyCode,
   waitText,
+  repoService,
+  requestWord,
 } from './utils.ts';
 
 const html = (md: string) => renderMarkdownSafe(md).replace(/\n/g, '');
@@ -85,4 +87,28 @@ test('the code for a computer only ever goes to this computer', () => {
   for (const bad of ['', 'short', `${state}&x`, `${'a'.repeat(40)}/../b`]) {
     assert.equal(readConnectRequest(`?port=51234&state=${encodeURIComponent(bad)}`), null, bad);
   }
+});
+
+test('a repo is called by the place it lives at, as the Hub calls it', () => {
+  // The same addresses as in skein-core (skills.rs), so that the page and the Hub say the same.
+  for (const [address, name] of [
+    ['https://github.com/paulsperfectpc/Skein.git', 'GitHub'],
+    ['git@github.com:paulsperfectpc/Skein.git', 'GitHub'],
+    ['https://gitlab.com/group/sub/project', 'GitLab'],
+    ['ssh://git@gitlab.example.org:2222/team/app.git', 'GitLab'],
+    ['https://user:secret@bitbucket.org/team/app.git', 'Bitbucket'],
+    ['https://codeberg.org/someone/thing', 'Codeberg'],
+    ['https://dev.azure.com/org/project/_git/repo', 'Azure DevOps'],
+    ['git@ssh.dev.azure.com:v3/org/project/repo', 'Azure DevOps'],
+    ['https://gitea.example.org/me/notes.git', 'Gitea'],
+    ['https://forgejo.example.org/me/notes', 'Forgejo'],
+    ['https://code.example.org/me/notes.git', ''],
+    ['https://example.org/github/not-the-host', ''],
+    ['', ''],
+  ]) {
+    assert.equal(repoService(address), name, address);
+  }
+  assert.equal(requestWord('GitLab'), 'merge requests');
+  assert.equal(requestWord('GitHub'), 'pull requests');
+  assert.equal(requestWord(''), 'pull requests');
 });

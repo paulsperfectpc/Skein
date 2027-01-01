@@ -349,6 +349,7 @@ impl SkeinDb {
             [],
         );
         let _ = conn.execute("ALTER TABLE message_deliveries ADD COLUMN checked_person TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE project_settings ADD COLUMN repo_label TEXT NOT NULL DEFAULT ''", []);
 
         Ok(())
     }
@@ -367,7 +368,7 @@ impl SkeinDb {
         let row = conn.query_row(
             "SELECT description, detected_stack, skill_evolve_mode, sync_agents_md,
                     auto_bootstrap_skills, wire_tier, auto_spill, git_remote_url,
-                    git_default_branch, github_token_ref, updated_at
+                    git_default_branch, github_token_ref, updated_at, repo_label
              FROM project_settings WHERE project = ?1",
             params![project],
             |r| {
@@ -388,6 +389,7 @@ impl SkeinDb {
                     git_remote_url: r.get(7)?,
                     git_default_branch: r.get(8)?,
                     github_token_configured: !tok_ref.is_empty(),
+                    repo_label: r.get(11)?,
                     updated_at: r.get(10)?,
                 })
             },
@@ -500,6 +502,11 @@ impl SkeinDb {
                     ],
                 )?;
             }
+        }
+        // The owner's own word for the place the repo lives at. Short, and one line.
+        if let Some(label) = &req.repo_label {
+            let label: String = label.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(24).collect();
+            self.conn.lock().unwrap().execute("UPDATE project_settings SET repo_label = ?2 WHERE project = ?1", params![project, label])?;
         }
         self.get_project_settings(project)
     }
@@ -1202,12 +1209,12 @@ impl SkeinDb {
     pub fn get_git_overview(&self, project: &str) -> Result<GitOverview> {
         let settings = self.get_project_settings(project)?;
         let snaps = self.list_git_snapshots(project)?;
-        Ok(merge_git_snapshots(
-            project,
-            &settings.git_remote_url,
-            &settings.git_default_branch,
-            &snaps,
-        ))
+        let mut overview = merge_git_snapshots(project, &settings.git_remote_url, &settings.git_default_branch, &snaps);
+        // The address the owner typed counts before the one a computer reported, as for the link to the repo.
+        let address = if settings.git_remote_url.is_empty() { &overview.remote_url } else { &settings.git_remote_url };
+        overview.service = crate::skills::repo_service(address).to_string();
+        overview.label = [settings.repo_label.as_str(), overview.service.as_str(), "Repo"].into_iter().find(|w| !w.is_empty()).unwrap_or("Repo").to_string();
+        Ok(overview)
     }
 
     // ---------- Agent Handshakes ----------
