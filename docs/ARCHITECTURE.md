@@ -1,4 +1,4 @@
-# Skein Architecture (`v3.2.0`)
+# Skein Architecture (`v3.3.0`)
 
 ### *Interwoven agent context.*
 

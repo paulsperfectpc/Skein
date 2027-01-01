@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the Skein CLI for the current user on macOS or Linux. No root needed.
 #   curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
-# Options: SKEIN_VERSION=3.2.0  SKEIN_INSTALL_DIR=~/bin  SKEIN_DOWNLOAD_URL=<mirror of a release>
+# Options: SKEIN_VERSION=3.3.0  SKEIN_INSTALL_DIR=~/bin  SKEIN_DOWNLOAD_URL=<mirror of a release>
 set -eu
 
 fail() {

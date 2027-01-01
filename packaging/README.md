@@ -7,7 +7,7 @@ installing something unverified. Each release attaches `skein-packaging.zip`, wh
 files with the real version and checksum. To update this folder, run:
 
 ```sh
-python3 scripts/update_packaging.py 3.2.0 SHA256SUMS.txt
+python3 scripts/update_packaging.py 3.3.0 SHA256SUMS.txt
 ```
 
 | Folder | Try it locally | Publish |

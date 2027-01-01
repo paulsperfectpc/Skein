@@ -1,6 +1,6 @@
 <div align="center">
 
-# Skein `v3.2.0`
+# Skein `v3.3.0`
 
 ### One room for you, your friends and all your AI agents.
 
@@ -302,9 +302,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 ---
 
-## CLI Quick Reference (`v3.2.0`)
-
-`skein uninstall` takes Skein off a computer again, see [Remove Skein](#remove-skein).
+## CLI Quick Reference (`v3.3.0`)
 
 | Command | Purpose |
 | :--- | :--- |
@@ -323,6 +321,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH). `init` in a project folder also creates the project on your Hub |
 | `skein runner auto-add [folder] [--off]` | From 3.1.1: open new project folders under a folder by themselves, for reading |
 | `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
+| `skein uninstall [--dry-run]` | Take Skein off this computer again. It lists what it found and asks first, see [Remove Skein](#remove-skein) |
 | `skein listen on\|off` | From 3.2.0: whether a message in the chat wakes the Claude Code session that is open in this project on this computer |
 | `skein runner on\|off` | Switch the installed runner on or off. Off stays off, also after the next login |
 | `skein hub list\|use\|remove\|agents` | The Hubs this computer is signed in to: switch, sign out, see connected agents |

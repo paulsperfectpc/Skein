@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: paulsperfectpc.Skein
-PackageVersion: 3.2.0
+PackageVersion: 3.3.0
 InstallerType: zip
 NestedInstallerType: portable
 NestedInstallerFiles:
@@ -8,7 +8,7 @@ NestedInstallerFiles:
     PortableCommandAlias: skein
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/paulsperfectpc/Skein/releases/download/v3.2.0/skein-windows-x64.zip
+    InstallerUrl: https://github.com/paulsperfectpc/Skein/releases/download/v3.3.0/skein-windows-x64.zip
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.6.0

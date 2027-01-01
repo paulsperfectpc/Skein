@@ -21,7 +21,7 @@ rustup target add \
 ## 2. Build All 5 OS Archives Locally
 
 ```sh
-./scripts/build-release-local.sh --tag v3.2.0
+./scripts/build-release-local.sh --tag v3.3.0
 ```
 
 This creates `dist/` containing:
@@ -38,18 +38,18 @@ This creates `dist/` containing:
 Create a fine-grained GitHub Personal Access Token for this repository only, with **Contents: Read and write** and one day to live. Whoever has it can change what every new computer installs, so type it for this one command and never put it into a shell profile:
 
 ```sh
-GITHUB_TOKEN=github_pat_... ./scripts/build-release-local.sh --tag v3.2.0 --publish
+GITHUB_TOKEN=github_pat_... ./scripts/build-release-local.sh --tag v3.3.0 --publish
 ```
 
 Or publish an already-built `dist/` directory:
 
 ```sh
-GITHUB_TOKEN=github_pat_... python3 scripts/publish-github-release.py v3.2.0 dist/
+GITHUB_TOKEN=github_pat_... python3 scripts/publish-github-release.py v3.3.0 dist/
 ```
 
 A file that a release already has is never replaced. Make a new version instead.
 
-*(Prefer a browser? Drag and drop everything in `dist/` onto `https://github.com/paulsperfectpc/Skein/releases/new?tag=v3.2.0`.)*
+*(Prefer a browser? Drag and drop everything in `dist/` onto `https://github.com/paulsperfectpc/Skein/releases/new?tag=v3.3.0`.)*
 
 Once published, all 1-click installers (`scripts/install.ps1`, `scripts/install.sh`, Scoop, winget, Chocolatey, `npx @paulsperfectpc/skein`) immediately pull from that GitHub Release with SHA-256 verification!
 
