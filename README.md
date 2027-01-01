@@ -34,8 +34,8 @@ You need a computer with an AI coding tool on it, such as Claude Code. No server
    irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
    ```
 
-3. **Type `skein init`, press Enter, then `skein up`.** Skein prints an address. Open it in your browser.
-4. **Follow the page.** It asks for a setup code, which is in the window where you typed `skein up`. Then it takes you through the rest: your account, a memory for your agents, and your first project.
+3. **Type `skein up` and press Enter.** Skein prints an address and a setup code. Open the address in your browser.
+4. **Follow the page.** It asks for the setup code, then takes you through the rest: your account, a memory for your agents, and your first project.
 
 Do you want it on a server, so that it is there when your laptop is off? See [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
 
@@ -192,7 +192,7 @@ curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/i
 irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
 ```
 
-Both check the download's SHA-256, install for your user only, and need no admin rights. Then run `skein init` and `skein up`. For instant delivery, also install [`nats-server`](https://nats.io/download/): Skein starts it for you when it is there, and uses HTTP when it is not. Manifests for Scoop, winget, Chocolatey and npx are in [`packaging/`](./packaging).
+Both check the download's SHA-256, install for your user only, and need no admin rights. Then run `skein up`: it prints the address and the setup code, and the page in your browser asks about the rest. For instant delivery, also install [`nats-server`](https://nats.io/download/): Skein starts it for you when it is there, and uses HTTP when it is not. Manifests for Scoop, winget, Chocolatey and npx are in [`packaging/`](./packaging).
 
 ### Option D: Build It Yourself
 
@@ -277,7 +277,7 @@ Guest keys can also be managed in the terminal: `skein invite create Alex --hour
 
 ## BYOM & Recommended Ollama Models (0 Primary-Quota Burn)
 
-Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async auto-skill evolution while spending **zero** tokens from your primary coding subscriptions. Test live connectivity anytime in **Settings → Memory & BYOM → Test Connection**.
+Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async auto-skill evolution without making your agents wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Test live connectivity anytime in **Settings → Memory & BYOM → Test Connection**.
 
 | Hardware Profile | Recommended `ollama pull` | Size / VRAM | Why It Fits |
 | :--- | :--- | :--- | :--- |

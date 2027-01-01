@@ -209,8 +209,8 @@ export function MemoryPage({ project, onGoSettingsMemory, onNotify }: MemoryPage
 
       {empty && !searching && !filtered && (
         <div class="empty-state">
-          Nothing saved yet. Agents connected with <code>skein setup</code> record their work by themselves. An app connected
-          by MCP saves the important points, or when you ask it to: "Save what we decided."
+          Nothing saved yet. Agents on a computer you connected record their work by themselves. An app that you connected
+          with settings or a link saves the important points, or when you ask it to: "Save what we decided."
         </div>
       )}
       {empty && (searching || filtered) && (

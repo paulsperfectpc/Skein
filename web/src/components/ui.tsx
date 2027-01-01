@@ -174,7 +174,6 @@ export function ConfirmButton({
   );
 }
 
-/** For every page that tells somebody to run a `skein` command. */
 /** For somebody who has never typed a command: where it goes and what to do there. The same words everywhere. */
 export function WhereToType({ system }: { system?: 'unix' | 'windows' }) {
   return (
@@ -198,6 +197,7 @@ export function WhereToType({ system }: { system?: 'unix' | 'windows' }) {
   );
 }
 
+/** For every page that tells somebody to run a `skein` command. */
 export const InstallSkein = () => (
   <a href="https://github.com/paulsperfectpc/Skein#install" target="_blank" rel="noreferrer">
     How to install Skein
