@@ -88,8 +88,11 @@ export function agentName(raw: string, agents: Agent[] = []): string {
 export function whoWrote(from?: Origin, fallback = ''): string {
   if (!from) return fallback && agentName(fallback);
   const where = from.computer ? ` on ${from.computer}` : from.how === 'saved' ? ' in an app' : '';
-  return `${agentName(from.agent)}${where}${from.person && `, for ${from.person}`}`;
+  return `${withHelper(agentName(from.agent), from.helper)}${where}${from.person && `, for ${from.person}`}`;
 }
+
+/** "Claude (helper: explorer)": a helper inside the agent wrote it. The same words wherever it shows. */
+export const withHelper = (name: string, helper?: string) => (helper ? `${name} (helper: ${helper})` : name);
 
 const REACH: Record<ProjectAgent['state'], Reach> = { awake: 'awake', wakeable: 'wakes', offline: 'waits' };
 
@@ -181,7 +184,7 @@ export function splitMessages(
       mine: isMe(m),
       person,
       // Before v3, guests were stored as "Alex (inv_123)".
-      sender: person ? m.sender.replace(/ \([^)]*\)$/, '') : agentName(m.sender_agent_id || m.sender, agents),
+      sender: withHelper(person ? m.sender.replace(/ \([^)]*\)$/, '') : agentName(m.sender_agent_id || m.sender, agents), m.made?.helper),
       runtime: runtimeOf(m.sender_agent_id || m.sender),
       line: isLine(m),
       to: person && !isEveryone(m.recipient) ? m.recipient.split(', ').map((r) => agentName(r, agents)) : [],

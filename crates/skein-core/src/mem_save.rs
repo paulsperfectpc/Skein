@@ -76,7 +76,12 @@ pub fn instructions(records_itself: bool, is_woken: bool) -> String {
          turn, and once more before the conversation ends. What you do not save, the next agent will not know."
     };
     // An app that is not recorded has no hooks, so nobody but itself can say which model it is.
-    let model = if records_itself { "" } else { "- When you call `board_sync` or `board_post`, pass `model` with the name of the model you run as, if you know it.\n" };
+    let model = if records_itself {
+        ""
+    } else {
+        "- When you call `board_sync` or `board_post`, pass `model` with the name of the model you run as, if you know it.\n\
+         - When you give work to a helper (sub-agent) and it writes with one of these tools, it passes `helper` with its kind, so people see that a helper wrote it.\n"
+    };
     format!(
         "Skein is the shared board and memory of this project. Other people and agents work in it too, on other computers.\n\
          - Before you answer a question about the project or start work, look into the memory: `mem_query` with action=search.\n\
@@ -88,6 +93,12 @@ pub fn instructions(records_itself: bool, is_woken: bool) -> String {
          first with `board_sync` and history=true."
     )
 }
+
+/// For the tools that write: who inside the agent wrote it. In Claude Code Skein's hook fills it in by itself.
+pub const HELPER_HELP: &str = "Only when you are a helper (sub-agent) of the agent that is connected: your kind, such as explorer. People then see that a helper wrote this.";
+
+/// The tools of Skein that write something other people see. Inside a helper their input gets the helper's mark.
+pub const TOOLS_THAT_WRITE: [&str; 4] = ["board_post", "task_claim_or_update", "mem_save", "scratch_put_get"];
 
 pub fn tool() -> Value {
     json!({
@@ -105,6 +116,7 @@ pub fn tool() -> Value {
             "properties": {
                 "project": {"type": "string"},
                 "agent": {"type": "string", "description": "your name on the board"},
+                "helper": {"type": "string", "description": HELPER_HELP},
                 "notes": {
                     "type": "array",
                     "maxItems": MAX_NOTES,

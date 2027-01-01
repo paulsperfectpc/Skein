@@ -24,6 +24,12 @@ Nothing to do after the update. On a computer with an older `skein` the list kee
 
 The computer needs Skein 3.3 for the choice. Until it is updated, the Hub does not offer it there.
 
+### Helpers say that they are helpers
+
+An agent can hand a part of its work to a helper (a sub-agent). When such a helper writes a message, a task or a note, it now says so: "Claude (helper: explorer)". The helper is still no agent of its own: you do not pick it under "Who should answer", it can do nothing its agent may not, and it is gone when its work is done. Your main agent is the one that listens and answers.
+
+In Claude Code this happens by itself. Other programs are asked to say it.
+
 ## Fixed
 
 - With the listener of 3.2.0 set up, `claude -p` and programs made with the Agent SDK got no answer on that computer. The listener now stays out of a run that answers once and ends.

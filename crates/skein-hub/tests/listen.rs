@@ -221,6 +221,30 @@ async fn the_list_of_agents_says_who_works_who_is_idle_and_who_needs_an_ok() {
     assert_eq!(done["made"], json!({"model": "claude-haiku-5-5", "effort": "medium"}), "{done}");
     assert!(messages.iter().filter(|m| m["sender_type"] == "human").all(|m| m.get("made").is_none()), "people have no model");
 
+    // A helper inside the agent writes: its message and its task carry the mark, and the session remembers the kind.
+    // It is a mark and nothing more: no new agent in the list, and nothing it may do that the agent may not.
+    let mut from_helper = hook(0);
+    from_helper["helper"] = json!("explorer");
+    assert!(w.studio.call("POST", &format!("{hooks}/post-tool"), from_helper).await.0.is_success());
+    let by_helper = json!({"sprint": "s1", "sender": "Claude", "sender_agent_id": "claude@studio", "sender_type": "agent", "recipient": "User",
+        "kind": "reply", "text": "Found it.", "helper": "explorer <script>"});
+    let (status, posted) = w.studio.call("POST", "/api/v1/projects/garden/messages", by_helper).await;
+    assert!(status.is_success(), "{posted}");
+    let (_, chat) = w.alex.call("GET", "/api/v1/projects/garden/messages?sprint=s1&after=0&limit=50", Value::Null).await;
+    let found = chat["messages"].as_array().unwrap().iter().find(|m| m["text"] == "Found it.").unwrap().clone();
+    assert_eq!(found["made"]["helper"], "explorer script", "as plain words: {found}");
+    let task = json!({"id": "T1", "sprint": "s1", "owner": "Claude", "title": "Find it", "helper": "explorer"});
+    let (status, made) = w.studio.call("POST", "/api/v1/projects/garden/tasks", task).await;
+    assert!(status.is_success() && made["task"]["helper"] == "explorer", "{made}");
+    let (_, later) = w.studio.call("PATCH", "/api/v1/projects/garden/tasks/T1", json!({"sprint": "s1", "status": "done"})).await;
+    assert_eq!(later["task"].get("helper"), None, "the agent itself finished it: {later}");
+    let origins = w._hub.state.db.session_origins("garden").unwrap();
+    assert_eq!(origins["s-1"].helper, "explorer");
+    assert_eq!(origins["s-1"].to_string(), "Claude (helper: explorer) on studio, for Alex");
+    let (_, list) = w.alex.call("GET", "/api/v1/projects/garden/agents", Value::Null).await;
+    let names: Vec<&str> = list["agents"].as_array().unwrap().iter().filter_map(|a| a["agent_id"].as_str()).collect();
+    assert!(!names.iter().any(|n| n.contains("explorer") || n.contains("helper")), "{names:?}");
+
     said("session-end").await;
     assert_eq!(doing().await, Value::Null);
 }

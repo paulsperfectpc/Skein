@@ -49,6 +49,7 @@ impl SkeinDb {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!(
             "SELECT s.content_session_id, s.memory_session_id, s.agent_name, s.computer, s.device_fp,
+                    s.helpers,
                     COALESCE(CASE
                         WHEN s.asked_by LIKE 'user:%' THEN (SELECT name FROM users WHERE id = substr(s.asked_by, 6))
                         WHEN s.asked_by LIKE 'guest:%' THEN (SELECT label FROM project_invites WHERE id = substr(s.asked_by, 7))
@@ -62,7 +63,7 @@ impl SkeinDb {
         ))?;
         let rows = stmt.query_map(params![project], |r| {
             let ids: (String, String) = (r.get(0)?, r.get(1)?);
-            let mut from = Origin { agent: r.get(2)?, computer: r.get(3)?, person: r.get(5)?, how: "recorded".to_string() };
+            let mut from = Origin { agent: r.get(2)?, computer: r.get(3)?, person: r.get(6)?, how: "recorded".to_string(), helper: r.get(5)? };
             if ids.0.starts_with(SAVED_SESSION) {
                 from.how = "saved".to_string();
             }

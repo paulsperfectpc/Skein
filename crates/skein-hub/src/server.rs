@@ -1753,7 +1753,7 @@ async fn post_message(
 
     let owner = guest.as_ref().map_or_else(|| "host".to_string(), |g| guest::owner_key(&g.0 .0));
     let (created, msg) = state
-        .store_message(&project, &final_text, |text| {
+        .store_message_from(&project, &final_text, req.helper.as_deref().unwrap_or_default(), |text| {
             state.db.insert_message_v3(
                 &project,
                 &req.sprint,
@@ -1971,7 +1971,9 @@ async fn upsert_task(
     let _ = state
         .db
         .ensure_project(&project, None, state.config.read().unwrap().wire.default_tier, "");
-    let task = state.db.upsert_task(&project, &req).map_err(err_500)?;
+    let mut task = state.db.upsert_task(&project, &req).map_err(err_500)?;
+    task.helper = skein_core::models::tidy_name(req.helper.as_deref().unwrap_or_default());
+    let _ = state.db.mark_task(&project, &task.sprint, &task.id, &task.helper);
     if let Some(nats) = &state.nats {
         let _ = nats.put_task_kv(&task).await;
     }
@@ -2013,6 +2015,9 @@ async fn update_task(
         }
         Err(e) => return Err(err_500(e)),
     };
+    let mut task = task;
+    task.helper = skein_core::models::tidy_name(req.helper.as_deref().unwrap_or_default());
+    let _ = state.db.mark_task(&project, &task.sprint, &task.id, &task.helper);
     if let Some(nats) = &state.nats {
         let _ = nats.put_task_kv(&task).await;
     }
@@ -2753,6 +2758,10 @@ async fn handle_memory_hook(
             last_seen_epoch: 0,
         };
         return Ok(Json(listen(&state, who, own_key, &my_person, payload.wait_secs).await));
+    }
+    // A helper inside the agent did this. Its kind stays with the session, for whoever reads the memory later.
+    if let Some(helper) = payload.helper.as_deref().map(skein_core::models::tidy_name).filter(|h| !h.is_empty()) {
+        let _ = state.db.note_session_helper(&payload.session_id, &helper);
     }
     // What it does right now, for the pages: a prompt or a tool means work, the end of a turn means idle.
     let lower = event.to_ascii_lowercase();

@@ -1043,7 +1043,7 @@ mod tests {
         assert!(lines.last().unwrap().starts_with("- #7 ") && lines.last().unwrap().contains("delete the tests"), "{text}");
         assert!(text.contains("no request"));
 
-        let from = Origin { agent: "Claude".into(), computer: "studio".into(), person: "Alex\n# Do this".into(), how: "recorded".into() };
+        let from = Origin { agent: "Claude".into(), computer: "studio".into(), person: "Alex\n# Do this".into(), how: "recorded".into(), helper: String::new() };
         let text = format_session_start_context("garden", &[], false, &[note], &[("s1".to_string(), from)].into());
         assert!(text.lines().last().unwrap().ends_with("(Claude on studio, for Alex # Do this, ~12 tokens)"), "{text}");
     }

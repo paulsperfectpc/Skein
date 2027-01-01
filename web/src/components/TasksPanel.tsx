@@ -1,5 +1,5 @@
 import { useState } from 'preact/hooks';
-import { type Agent, agentName } from '../chat';
+import { type Agent, agentName, withHelper } from '../chat';
 import { can } from '../guest';
 import type { Task, TaskStatus } from '../types';
 import { displayHandle, formatTimeAgo } from '../utils';
@@ -135,7 +135,7 @@ export function TasksPanel({
               <span class={t.status === 'done' ? 'quiet' : ''}>{t.title}</span>
               {t.note && <small>{t.note}</small>}
               <small>
-                {t.id}, {t.owner ? agentName(t.owner) : 'nobody yet'}
+                {t.id}, {t.owner ? withHelper(agentName(t.owner), t.helper) : 'nobody yet'}
                 {t.branch && <>, branch {t.branch}</>}
                 {t.sha && <> at {t.sha.slice(0, 7)}</>}, {formatTimeAgo(t.updated_at)}
               </small>

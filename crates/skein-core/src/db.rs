@@ -486,6 +486,9 @@ impl SkeinDb {
         );
         // For whom the agent worked, when that was not the person whose computer it is.
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN asked_by TEXT NOT NULL DEFAULT ''", []);
+        // The kinds of helpers that worked inside the agent, with a comma between them.
+        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN helpers TEXT NOT NULL DEFAULT ''", []);
+        let _ = conn.execute("ALTER TABLE tasks ADD COLUMN helper TEXT NOT NULL DEFAULT ''", []);
 
         let db = Self {
             conn: Mutex::new(conn),
@@ -1307,6 +1310,28 @@ impl SkeinDb {
 
     // ---------- Tasks (Atomic CAS revision) ----------
 
+    /// Notes which helper wrote a task last, or with an empty word that the agent did it itself.
+    pub fn mark_task(&self, project: &str, sprint: &str, id: &str, helper: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE tasks SET helper = ?4 WHERE project = ?1 AND sprint = ?2 AND id = ?3", params![project, sprint, id, helper])?;
+        Ok(())
+    }
+
+    /// Notes that a helper of this kind worked in a session. Each kind once, and not more than a handful.
+    pub fn note_session_helper(&self, session_id: &str, helper: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let had: Option<String> =
+            conn.query_row("SELECT helpers FROM sessions WHERE content_session_id = ?1", params![session_id], |r| r.get(0)).optional()?;
+        let Some(had) = had else { return Ok(()) };
+        let mut kinds: Vec<&str> = had.split(", ").filter(|k| !k.is_empty()).collect();
+        if helper.is_empty() || kinds.contains(&helper) || kinds.len() >= 8 {
+            return Ok(());
+        }
+        kinds.push(helper);
+        conn.execute("UPDATE sessions SET helpers = ?2 WHERE content_session_id = ?1", params![session_id, kinds.join(", ")])?;
+        Ok(())
+    }
+
     pub fn upsert_task(&self, project: &str, req: &UpsertTaskRequest) -> Result<Task> {
         let now = Utc::now().to_rfc3339();
         let deps = serde_json::to_string(&req.depends_on)?;
@@ -1432,7 +1457,7 @@ impl SkeinDb {
         id: &str,
     ) -> Result<Option<Task>> {
         conn.query_row(
-            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at
+            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at, helper
              FROM tasks WHERE project=?1 AND sprint=?2 AND id=?3",
             params![project, sprint, id],
             Self::row_to_task,
@@ -1460,6 +1485,7 @@ impl SkeinDb {
             sort_order: r.get(11)?,
             revision: r.get::<_, i64>(12)? as u64,
             updated_at: r.get(13)?,
+            helper: r.get(14)?,
         })
     }
 
@@ -1472,7 +1498,7 @@ impl SkeinDb {
     ) -> Result<Vec<Task>> {
         let conn = self.conn.lock().unwrap();
         let mut sql = String::from(
-            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at
+            "SELECT id, project, sprint, owner, branch, title, status, sha, note, depends_on, scratch_refs, sort_order, revision, updated_at, helper
              FROM tasks WHERE project = ?1",
         );
         let mut values: Vec<rusqlite::types::Value> = vec![project.to_string().into()];
@@ -3264,6 +3290,7 @@ mod tests {
                     depends_on: vec![],
                     scratch_refs: vec![],
                     sort_order: 1,
+                    helper: None,
                 },
             )
             .unwrap();

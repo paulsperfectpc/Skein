@@ -25,6 +25,9 @@ test('the memory says who wrote something, and leaves out what nobody knows', ()
   assert.equal(whoWrote({ ...from, agent: 'claude-coordinator', computer: '', how: 'saved' }), 'claude-coordinator in an app, for Paul');
   assert.equal(whoWrote({ ...from, computer: '', person: '' }), 'Claude');
   assert.equal(whoWrote(undefined, 'codex'), 'Codex');
+  assert.equal(whoWrote({ ...from, helper: 'explorer' }), 'Claude (helper: explorer) on dt, for Paul');
+  const [byHelper] = splitMessages([msg({ sender: 'claude', made: { helper: 'explorer' } })], isMe).chat;
+  assert.equal(byHelper.sender, 'Claude (helper: explorer)');
 });
 
 test('agents talking to each other stay out of the chat, anything a person should see stays in', () => {

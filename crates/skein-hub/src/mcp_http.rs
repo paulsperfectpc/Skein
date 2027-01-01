@@ -407,6 +407,8 @@ fn make_mcp_response(status: StatusCode, session_id: &str, body: Value) -> Respo
 }
 
 /// An app with only a link has no other way to say it. The same word in every tool that takes it.
+use skein_core::mem_save::HELPER_HELP;
+
 const MODEL_HELP: &str = "Optional: the model you run as, such as claude-opus-5-6. People then see it next to your name.";
 
 pub fn tool_definitions() -> Value {
@@ -432,6 +434,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "model": {"type": "string", "description": MODEL_HELP},
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
@@ -466,6 +469,7 @@ pub fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "task_id": {"type": "string"},
@@ -804,7 +808,7 @@ async fn dispatch_hub_tool(
                 baseline.saturating_sub(actual_tok)
             };
             let (_is_new, msg) = state
-                .store_message(&project, &final_text, |text| {
+                .store_message_from(&project, &final_text, args.get("helper").and_then(|h| h.as_str()).unwrap_or_default(), |text| {
                     state.db.insert_message_v3(
                         &project,
                         &sprint,
@@ -931,10 +935,14 @@ async fn dispatch_hub_tool(
                         depends_on: vec![],
                         scratch_refs: vec![],
                         sort_order: 0,
+                        helper: None,
                     },
                 )?,
                 Err(e) => anyhow::bail!("{e}"),
             };
+            let mut task = task;
+            task.helper = skein_core::models::tidy_name(args.get("helper").and_then(|h| h.as_str()).unwrap_or_default());
+            let _ = state.db.mark_task(&project, &task.sprint, &task.id, &task.helper);
             if let Some(nats) = &state.nats {
                 let _ = nats.put_task_kv(&task).await;
             }

@@ -271,6 +271,8 @@ export interface Task {
   sort_order: number;
   revision: number;
   updated_at: string;
+  /** The helper inside the owner's agent that wrote it last. */
+  helper?: string;
 }
 
 export interface AgentMetrics {
@@ -367,6 +369,8 @@ export interface Origin {
   computer: string;
   person: string;
   how: 'recorded' | 'saved' | 'imported' | string;
+  /** The kinds of helpers that worked inside the agent in that session. Missing when it worked alone. */
+  helper?: string;
 }
 
 /** Narrows the memory to one agent, computer or person. */

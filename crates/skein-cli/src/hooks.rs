@@ -152,6 +152,15 @@ pub async fn run_hook(
             "asked_by": asked_by(),
         })
     };
+    // Inside a helper Claude Code says so, and which kind it is. What the helper writes with one of Skein's tools gets
+    // that as a mark, because its calls come over the same connection as those of the main agent. Only the input
+    // changes: whether the call is allowed stays with Claude Code and its person.
+    let helper = helper_of(&raw);
+    if event.to_ascii_lowercase().starts_with("pre") {
+        if let Some(marked) = with_helper_mark(&raw) {
+            println!("{}", json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": marked}}));
+        }
+    }
     // For the icon next to the clock: a prompt or a tool means work, the end of a turn means idle.
     let lower = event.to_ascii_lowercase();
     if lower != "listen" && lower != "permission-request" {
@@ -228,6 +237,7 @@ pub async fn run_hook(
         "prompt_text": prompt_text,
         "last_assistant_message": last_message,
         "tool_name": tool_name,
+        "helper": helper,
         // Newer programs say with each hook which model they run, as a name or as `{"id": ...}`.
         "model": raw["model"].as_str().or(raw["model"]["id"].as_str()),
         "effort": raw["effort"]["level"].as_str().or(raw["effort"].as_str()),
@@ -380,6 +390,25 @@ fn in_repo(path: &str, folder: &Path) -> String {
     full.strip_prefix(root).map_or(path.to_string(), |p| p.to_string_lossy().replace('\\', "/"))
 }
 
+/// The kind of helper this event comes from, as Claude Code names it. None in the main agent.
+fn helper_of(raw: &Value) -> Option<String> {
+    raw.get("agent_id").filter(|id| !id.is_null())?;
+    Some(skein_core::models::tidy_name(raw["agent_type"].as_str().unwrap_or("helper"))).filter(|kind| !kind.is_empty())
+}
+
+/// The input of one of Skein's writing tools with the helper's kind added. None when there is nothing to add.
+fn with_helper_mark(raw: &Value) -> Option<Value> {
+    let helper = helper_of(raw)?;
+    let tool = raw["tool_name"].as_str()?.strip_prefix("mcp__skein__")?;
+    let input = raw["tool_input"].as_object()?;
+    if !skein_core::mem_save::TOOLS_THAT_WRITE.contains(&tool) || input.contains_key("helper") {
+        return None;
+    }
+    let mut marked = raw["tool_input"].clone();
+    marked["helper"] = json!(helper);
+    Some(marked)
+}
+
 fn spool_event(hub: &Path, path: &str, payload: &Value) -> Result<()> {
     let dir = hub.join("spool");
     skein_core::auth::private_dir(&dir)?;
@@ -459,6 +488,25 @@ mod tests {
     use super::*;
     use skein_core::test_dir::TestDir;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn what_a_helper_writes_with_skeins_tools_gets_its_mark() {
+        let call = |tool: &str, more: Value| {
+            let mut raw = json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"text": "Found it."}});
+            raw.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap());
+            raw
+        };
+        let helper = json!({"agent_id": "a3e6", "agent_type": "explorer"});
+        assert_eq!(with_helper_mark(&call("mcp__skein__board_post", helper.clone())), Some(json!({"text": "Found it.", "helper": "explorer"})));
+        assert_eq!(with_helper_mark(&call("mcp__skein__board_post", json!({}))), None, "the main agent");
+        assert_eq!(with_helper_mark(&call("mcp__skein__board_sync", helper.clone())), None, "reading needs no mark");
+        assert_eq!(with_helper_mark(&call("Bash", helper.clone())), None, "not one of our tools");
+        assert_eq!(with_helper_mark(&call("mcp__other__board_post", helper.clone())), None);
+        let mut said = call("mcp__skein__board_post", helper);
+        said["tool_input"]["helper"] = json!("reviewer");
+        assert_eq!(with_helper_mark(&said), None, "what it said itself stays");
+        assert_eq!(helper_of(&json!({"agent_id": "a1"})), Some("helper".to_string()), "a kind nobody named");
+    }
 
     #[test]
     fn antigravity_pre_tool_uses_valid_protojson_without_hook_specific_output() {

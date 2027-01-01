@@ -58,6 +58,17 @@ impl HubState {
         text: &str,
         insert: impl FnOnce(&str) -> Result<(bool, Message)>,
     ) -> Result<(bool, Message)> {
+        self.store_message_from(project, text, "", insert).await
+    }
+
+    /// `helper`: the kind of helper inside the agent that wrote it, as the call said. Only a mark for people.
+    pub(crate) async fn store_message_from(
+        &self,
+        project: &str,
+        text: &str,
+        helper: &str,
+        insert: impl FnOnce(&str) -> Result<(bool, Message)>,
+    ) -> Result<(bool, Message)> {
         let (created, mut msg) = {
             let _no_rotation = self.dek_lock.read().unwrap();
             insert(&self.seal(project, text)?)?
@@ -66,7 +77,9 @@ impl HubState {
         if created && msg.sender_type == "agent" {
             let app = skein_core::skills::build_agent_id(&skein_core::skills::canonical_runtime(&msg.sender), crate::mcp_http::OVER_HTTP);
             let said = [msg.sender_agent_id.as_deref(), Some(app.as_str())].into_iter().flatten().find_map(|id| crate::mcp_http::doing(project, id));
-            let made = said.map(|d| skein_core::types::Made { model: d.model, effort: d.effort, helper: String::new() }).filter(|m| !m.is_empty());
+            let said = said.unwrap_or_default();
+            let made = skein_core::types::Made { model: said.model, effort: said.effort, helper: skein_core::models::tidy_name(helper) };
+            let made = Some(made).filter(|m| !m.is_empty());
             if let Some(made) = made {
                 let _ = self.db.mark_message(msg.id, &made);
                 msg.made = Some(made);

@@ -303,6 +303,8 @@ pub async fn run_mcp_server(
     Ok(())
 }
 
+use skein_core::mem_save::HELPER_HELP;
+
 fn tool_definitions() -> Value {
     let mut tools = json!([
         {
@@ -325,6 +327,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "sender": {"type": "string"},
@@ -358,6 +361,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "helper": {"type": "string", "description": HELPER_HELP},
                     "project": {"type": "string"},
                     "sprint": {"type": "string"},
                     "task_id": {"type": "string"},
@@ -585,6 +589,7 @@ async fn dispatch_tool(
                 "task_id": args.get("task_id").and_then(|v| v.as_str()),
                 "text": text,
                 "wake_id": wake_id,
+                "helper": args.get("helper").and_then(|v| v.as_str()),
                 "request_id": args.get("request_id").and_then(|v| v.as_str())
             });
             client
@@ -610,7 +615,7 @@ async fn dispatch_tool(
         "task_claim_or_update" => {
             let tid = require_str(args, "task_id")?;
             let mut body = json!({ "sprint": sprint });
-            for k in ["owner", "branch", "status", "sha", "note", "expected_revision"] {
+            for k in ["owner", "branch", "status", "sha", "note", "expected_revision", "helper"] {
                 if let Some(v) = args.get(k) {
                     body[k] = v.clone();
                 }

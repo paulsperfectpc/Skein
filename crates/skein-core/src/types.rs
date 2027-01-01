@@ -165,6 +165,9 @@ pub struct PostMessageRequest {
     #[serde(default)]
     pub tier: Option<WireTier>,
     pub text: String,
+    /// A helper inside the agent wrote it, and this is its kind. Only a mark for people: it gives no rights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
     #[serde(default)]
@@ -243,6 +246,9 @@ pub struct Task {
     pub sort_order: i64,
     pub revision: u64,
     pub updated_at: String,
+    /// The helper inside the owner's agent that wrote it last. Empty when the agent did it itself.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub helper: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,10 +272,16 @@ pub struct UpsertTaskRequest {
     pub scratch_refs: Vec<String>,
     #[serde(default)]
     pub sort_order: i64,
+    /// See `Task::helper`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UpdateTaskRequest {
+    /// See `Task::helper`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
     #[serde(default)]
     pub sprint: Option<String>,
     #[serde(default)]
@@ -567,6 +579,9 @@ pub struct HookEventPayload {
     pub last_assistant_message: Option<String>,
     #[serde(default)]
     pub tool_name: Option<String>,
+    /// Set when the event comes from a helper inside the agent: its kind, as the program names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helper: Option<String>,
     /// The model and the effort of the session, where the program says them with its hooks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -620,11 +635,17 @@ pub struct Origin {
     pub person: String,
     /// `recorded` by the hooks, `saved` by the agent itself, or `imported`.
     pub how: String,
+    /// The kinds of helpers that worked inside the agent in this session, such as `explorer`. Empty when it worked alone.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub helper: String,
 }
 
 impl std::fmt::Display for Origin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.agent)?;
+        if !self.helper.is_empty() {
+            write!(f, " (helper: {})", self.helper)?;
+        }
         match (&*self.computer, &*self.how) {
             ("", "saved") => write!(f, " in an app")?,
             ("", _) => {}

@@ -441,6 +441,8 @@ pub(crate) struct NotesToSave {
     notes: Vec<(ExtractedObservation, Vec<String>)>,
     summary: Option<ExtractedSummary>,
     private: usize,
+    /// The kind of helper inside the agent that saved this, or empty.
+    helper: String,
 }
 
 /// Checks the arguments of `mem_save`. The error names the limit, so that the agent can send it again shorter.
@@ -508,7 +510,8 @@ pub(crate) fn read_notes(args: &Value) -> std::result::Result<NotesToSave, Strin
     if list.is_empty() && summary.is_none() {
         return Err(format!("nothing to save: give `notes` (1 to {MAX_NOTES}) or a `summary`"));
     }
-    Ok(NotesToSave { notes, summary, private })
+    let helper = skein_core::models::tidy_name(args["helper"].as_str().unwrap_or_default());
+    Ok(NotesToSave { notes, summary, private, helper })
 }
 
 /// The memory session of a conversation over MCP. Its first half is made from the key of the caller, so nobody writes into
@@ -556,6 +559,7 @@ pub(crate) async fn save_notes(
         let _no_rotation = state.dek_lock.read().unwrap();
         let asked = asked.map(|asked| state.seal(project, asked)).transpose()?;
         state.db.upsert_session_with_identity(session_id, project, &runtime, agent_name, "", computer, device_fp, asked.as_deref())?;
+        state.db.note_session_helper(session_id, &save.helper)?;
     }
     let (mut saved, mut repeated) = (Vec::new(), 0);
     for (note, files) in &save.notes {

@@ -305,6 +305,7 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
             depends_on: vec![],
             scratch_refs: vec![],
             sort_order: 1,
+            helper: None,
         },
     )
     .unwrap();
@@ -322,6 +323,7 @@ async fn round_trip_export_import_second_hub_export_matches_except_ids_and_seals
             depends_on: vec!["T01".into()],
             scratch_refs: vec![],
             sort_order: 2,
+            helper: None,
         },
     )
     .unwrap();
@@ -1030,6 +1032,7 @@ async fn hundred_kb_prompt_and_long_fields_round_trip_completely() {
             depends_on: vec![],
             scratch_refs: vec![],
             sort_order: 1,
+            helper: None,
         },
     )
     .unwrap();
