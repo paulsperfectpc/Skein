@@ -26,14 +26,18 @@ pub fn note_seen(hub: &Path, session_id: &str) {
 /// What the card shows: the exact command or file, never the content that is written.
 pub fn detail_of(tool: &str, input: &Value) -> String {
     let text = |key: &str| input.get(key).and_then(|v| v.as_str()).map(str::to_string);
-    text("command")
+    let all = text("command")
         .or_else(|| text("file_path"))
         .or_else(|| text("notebook_path"))
         .or_else(|| text("url"))
-        .unwrap_or_else(|| if input.is_null() { tool.to_string() } else { input.to_string() })
-        .chars()
-        .take(4000)
-        .collect()
+        .unwrap_or_else(|| if input.is_null() { tool.to_string() } else { input.to_string() });
+    // The Hub takes 4,000 characters. Nobody should allow what the card does not show, so it says it first.
+    let more = all.chars().count().saturating_sub(4000);
+    if more == 0 {
+        return all;
+    }
+    let shown: String = all.chars().take(3800).collect();
+    format!("TOO LONG TO SHOW: {} more characters are missing at the end.\n{shown}", more + 200)
 }
 
 fn decision(allow: bool, why: &str) -> Value {
@@ -116,6 +120,8 @@ mod tests {
         assert_eq!(detail_of("Bash", &json!({"command": "rm -rf build", "description": "clean"})), "rm -rf build");
         assert_eq!(detail_of("Write", &json!({"file_path": "/p/notes.md", "content": "a secret plan"})), "/p/notes.md");
         assert_eq!(detail_of("mcp__db__query", &json!({"sql": "select 1"})), r#"{"sql":"select 1"}"#);
+        let long = detail_of("Bash", &json!({"command": format!("{}; rm -rf ~", "a".repeat(5000))}));
+        assert!(long.starts_with("TOO LONG TO SHOW: 1210 more characters") && long.chars().count() <= 4000, "{long}");
         assert_eq!(decision(true, "")["hookSpecificOutput"]["decision"], json!({"behavior": "allow"}));
         assert_eq!(decision(false, "no")["hookSpecificOutput"]["decision"], json!({"behavior": "deny", "message": "no"}));
     }
