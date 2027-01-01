@@ -506,16 +506,16 @@ main {
 
 .strand {
   flex-shrink: 0;
+  display: block;
 }
 
-.strand-core {
-  stroke: var(--bg);
+.strand-wakes {
+  opacity: 0.62;
 }
 
-.sidebar .strand-core,
-.menu .strand-core,
-.modal .strand-core {
-  stroke: var(--glass-solid);
+.strand-waits {
+  opacity: 0.48;
+  filter: grayscale(0.55);
 }
 
 .chat-search {
@@ -714,14 +714,20 @@ main {
   color: var(--text-dim);
 }
 
-.working path {
-  stroke-dasharray: 9 5;
-  animation: pull 1.1s linear infinite;
+.working .strand,
+.strand.working {
+  animation: skein-pulse 1.4s ease-in-out infinite;
 }
 
-@keyframes pull {
-  to {
-    stroke-dashoffset: -14;
+@keyframes skein-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(0.92);
   }
 }
 

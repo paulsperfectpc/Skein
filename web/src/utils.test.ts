@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  AGENT_CATALOG,
+  agentIconId,
   answerAddress,
   backupContents,
   delayText,
@@ -111,4 +113,23 @@ test('a repo is called by the place it lives at, as the Hub calls it', () => {
   assert.equal(requestWord('GitLab'), 'merge requests');
   assert.equal(requestWord('GitHub'), 'pull requests');
   assert.equal(requestWord(''), 'pull requests');
+});
+
+test('every catalog runtime gets its own icon and unknown runtimes get the MCP robot', () => {
+  const catalogIcons = AGENT_CATALOG.map((item) => agentIconId(item.id));
+  assert.equal(new Set(catalogIcons).size, AGENT_CATALOG.length);
+  assert.ok(!catalogIcons.includes('mcp'));
+
+  assert.equal(agentIconId('claude-code'), 'claude');
+  assert.equal(agentIconId('anthropic'), 'claude');
+  assert.equal(agentIconId('antigravity'), 'antigravity');
+  assert.equal(agentIconId('agy'), 'antigravity');
+  assert.equal(agentIconId('openai'), 'codex');
+  assert.equal(agentIconId('chatgpt'), 'codex');
+  assert.equal(agentIconId('grok'), 'grok');
+  assert.equal(agentIconId('grok-build'), 'grok');
+
+  assert.equal(agentIconId(''), 'mcp');
+  assert.equal(agentIconId('custom-mcp-agent'), 'mcp');
+  assert.equal(agentIconId('aider'), 'mcp');
 });

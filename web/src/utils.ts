@@ -87,15 +87,19 @@ export const STACK_PRESETS = [
   'NATS',
 ];
 
+export type AgentIconId = 'claude' | 'antigravity' | 'codex' | 'opencode' | 'grok' | 'windsurf' | 'vscode' | 'mcp';
+
 export function runtimeMeta(runtime: string): RuntimeCatalogItem {
   const lower = (runtime || '').toLowerCase();
   // Same aliases as canonical_runtime in the Hub.
   const alias = /anthropic/.test(lower)
     ? 'claude'
-    : /antigravity|neon/.test(lower)
+    : /antigravity|neon|\bagy\b/.test(lower)
     ? 'gemini'
     : /openai|chatgpt/.test(lower)
     ? 'codex'
+    : /grok/.test(lower)
+    ? 'cursor'
     : lower;
   const found = AGENT_CATALOG.find((c) => alias.includes(c.id));
   if (found) return found;
@@ -107,6 +111,28 @@ export function runtimeMeta(runtime: string): RuntimeCatalogItem {
     surfaceHint: 'MCP',
     tagline: 'Universal AGENTS.md + MCP',
   };
+}
+
+/** Which icon to show for a runtime (never decided by an agent's display name). */
+export function agentIconId(runtime: string): AgentIconId {
+  switch (runtimeMeta(runtime).id) {
+    case 'claude':
+      return 'claude';
+    case 'gemini':
+      return 'antigravity';
+    case 'codex':
+      return 'codex';
+    case 'opencode':
+      return 'opencode';
+    case 'cursor':
+      return 'grok';
+    case 'windsurf':
+      return 'windsurf';
+    case 'vscode':
+      return 'vscode';
+    default:
+      return 'mcp';
+  }
 }
 
 export function slugify(raw: string): string {
