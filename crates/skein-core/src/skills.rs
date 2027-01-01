@@ -983,10 +983,15 @@ pub fn repo_service(remote_url: &str) -> &'static str {
 pub fn repo_path(remote_url: &str) -> Option<String> {
     let clean = scrub_git_url(remote_url);
     let clean = clean.trim().trim_end_matches('/');
-    // `git@host:group/project.git` has a colon where the others have the first slash after the host.
+    // `git@host:group/project.git` has a colon where the others have the first slash after the host. A remote that is
+    // only a folder (`file:///Users/alex/app`, `C:/repos/app`) is no such address: its path is a person's folders.
     let path = match clean.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => return None,
         Some((_, rest)) => rest.split_once('/')?.1,
-        None => clean.split_once(':')?.1,
+        None => match clean.split_once(':')? {
+            (drive, _) if drive.len() == 1 => return None,
+            (_, path) => path,
+        },
     };
     let path = path.trim_matches('/').trim_end_matches(".git");
     (!path.is_empty()).then(|| path.to_string())
@@ -1338,6 +1343,8 @@ mod tests {
             assert_eq!((repo_service(address), repo_path(address).as_deref()), (name, Some(path)), "{address}");
         }
         assert_eq!((repo_service(""), repo_path("")), ("", None));
+        // A folder on the same computer has no such name: the folder's own name is shown, as before.
+        assert_eq!((repo_path("file:///Users/alex/app"), repo_path("C:/repos/app"), repo_path("/srv/git/app.git")), (None, None, None));
         assert_eq!(repo_service("https://example.org/github/not-the-host"), "", "only the host counts");
     }
 
