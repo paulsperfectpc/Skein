@@ -380,7 +380,7 @@ All JSON responses are UTF-8 `application/json`. Error responses use `{"error": 
       "surface": "app",
       "os": "windows",
       "status": "needs_setup",
-      "passed": [{"id": "hub_reachable", "label": "Skein Hub reachable", "detail": "v0.2.0"}],
+      "passed": [{"id": "hub_reachable", "label": "Skein answers", "detail": "v0.2.0"}],
       "missing": [
         {
           "id": "http_mcp_server",
