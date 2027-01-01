@@ -1,6 +1,7 @@
 # Skein Contracts (`CONTRACTS.md` · v2.1.0 — FROZEN)
 
 > Since 3.3 people read **Skein Server** (or "your Skein") where this document says Hub, and **Skein Connect** where it says worker or runner. Every name a program reads stays as it is here.
+
 ### *Interwoven agent context.*
 
 This document is the **single source of truth** shared between `Neon-Core` (`Cargo.toml`, `Cargo.lock`, `crates/skein-core/**`, `config/**`, `CONTRACTS.md`, `AGENTS.md`, `GEMINI.md`) and `Claude` (`crates/skein-hub/**`, `crates/skein-cli/**`, `web/**`, `scripts/**`, `packaging/**`, `.github/workflows/release.yml`, `ide/vscode-skein/**`, `deploy/**`, `docs/**`, `tests/e2e/**`, `README.md`, `LICENSE`).
