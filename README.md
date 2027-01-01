@@ -205,6 +205,8 @@ skein runner allow-edits my-app   # optional: without it, woken agents only read
 skein runner install-service   # or `skein runner start` to run it in this terminal
 ```
 
+Then open the project in the Hub. Its chat shows a card with the agents Skein found on your computer, and every one of them is off. Tick the ones a message may start.
+
 **The Skein icon (Mac, Windows, Linux):** `skein tray` shows Skein next to the clock. A click tells you which
 Hub this computer uses and which agents work here, and turns waking on or off. In its settings you add Hubs,
 switch between them, and see every connected agent: Claude, Codex, Gemini, Grok Build, VS Code and others. The
