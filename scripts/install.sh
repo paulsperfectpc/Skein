@@ -65,7 +65,7 @@ main() {
   if restarted="$("$dir/skein" runner restart 2>&1)"; then
     [ -z "$restarted" ] || echo "$restarted"
   elif [ -f "$HOME/Library/LaunchAgents/dev.skein.runner.plist" ] || [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/skein-runner.service" ]; then
-    echo "The worker still runs the version from before: $restarted"
+    echo "Skein Connect still runs the version from before: $restarted"
     echo "Restart it when your agents are done: skein runner off && skein runner on"
   fi
   if [ -f "$dir/skein-tray" ]; then
@@ -73,7 +73,7 @@ main() {
   fi
   command -v nats-server >/dev/null ||
     echo "Optional: install nats-server for instant delivery. Without it, Skein uses HTTP."
-  echo "Start your own Hub: skein up"
+  echo "Start your own Skein Server: skein up"
   echo "Or connect to one: skein setup <address>"
 }
 

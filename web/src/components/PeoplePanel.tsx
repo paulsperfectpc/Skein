@@ -50,7 +50,7 @@ export function PeoplePanel({ projects, project, tick, onInvite, onNotify }: Peo
   const describe = (p: Person) =>
     [
       p.role === 'owner'
-        ? 'Owns this Hub'
+        ? 'Owns this Skein'
         : p.role === 'backup'
           ? 'For emergencies, with the backup password'
           : p.projects.map((x) => nameOf(x.slug)).join(', ') || 'No project',

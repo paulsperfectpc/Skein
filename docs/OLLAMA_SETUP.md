@@ -2,7 +2,7 @@
 
 ### *100% `claude-mem`-grade memory fidelity. 0% primary coding-agent quota burn.*
 
-Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in the Hub's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
+Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in Skein Server's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
 
 ---
 
@@ -28,7 +28,7 @@ ollama pull gemma4:e2b
 # Optional: code-heavy alternative
 # ollama pull qwen2.5-coder:7b
 
-# Optional: another model for search by meaning. Then switch it on in Settings, Memory model, Advanced
+# Optional: another model for search by meaning. Then switch it on in Settings, Brain, Advanced
 ollama pull nomic-embed-text
 ```
 
@@ -117,10 +117,10 @@ docker compose --profile ollama up -d
 ```
 In Portainer, add the variable `COMPOSE_PROFILES` with the value `ollama` to the stack and update it.
 
-This is a download of several GB. It works next to an Ollama that you have already, because it opens no port: Ollama has no password, so only the Hub can reach this one. Its own commands work like this: `docker compose exec ollama ollama list`.
+This is a download of several GB. It works next to an Ollama that you have already, because it opens no port: Ollama has no password, so only Skein Server can reach this one. Its own commands work like this: `docker compose exec ollama ollama list`.
 
 ### Or use the Ollama that runs on this computer already
-**Mac and Windows with Docker Desktop:** start Ollama. The Hub finds it at `http://host.docker.internal:11434`.
+**Mac and Windows with Docker Desktop:** start Ollama. Skein Server finds it at `http://host.docker.internal:11434`.
 
 **Linux:** Ollama only listens to programs on the computer itself, and a container does not count as one. Do not set `OLLAMA_HOST=0.0.0.0`: everybody in your network could then use it, without a password. Open a door for Docker alone. systemd passes on what arrives at Docker's own address, and Ollama stays as it is:
 
@@ -146,20 +146,20 @@ sudo systemctl enable --now ollama-docker.socket
 
 `172.17.0.1` is Docker's usual address. `ip -4 addr show docker0` shows yours.
 
-If the Hub still does not find it, a firewall is in the way. With `ufw`, let the containers through to this one port:
+If Skein Server still does not find it, a firewall is in the way. With `ufw`, let the containers through to this one port:
 
 ```sh
 sudo ufw allow from 172.16.0.0/12 to 172.17.0.1 port 11434 proto tcp
 ```
 
-### Then open the Hub
-The last step of the setup (later: **Settings → Memory**, "Ollama", "This server") first checks what the machine can run, then finds Ollama either way, downloads a model that fits the machine, and uses it.
+### Then open your Skein
+The last step of the setup (later: **Settings → Brain**, "Ollama", "This server") first checks what the machine can run, then finds Ollama either way, downloads a model that fits the machine, and uses it.
 
 ---
 
 ## 5. Other Supported BYOM Providers
 
-You can switch providers anytime via `skein init`, `skein.toml`, or **Settings → Memory & BYOM** in the Web Dashboard (`PATCH /api/v1/memory/config`).
+You can switch providers anytime via `skein init`, `skein.toml`, or **Settings → Brain** in the Web Dashboard (`PATCH /api/v1/memory/config`).
 
 There you can also paste an API key instead of setting an environment variable: it is stored encrypted and never shown again. **Effort** (`Off / Low / Medium / High`) sets how much the model thinks first. `Off` is the default, and is the fastest and cheapest.
 

@@ -77,7 +77,7 @@ export function Gate({
     return (
       <GatePage>
         <section class="card stack">
-          <h1 class="card-title">Only admins can use this Hub right now</h1>
+          <h1 class="card-title">Only admins can use this Skein right now</h1>
           <p class="card-subtitle">
             Its owner closed it for everyone else. Your account and your projects are still there, so try again later.
           </p>
@@ -119,17 +119,17 @@ export function GatePage({ part, children }: { part?: string | number; children:
 const SIGN_IN_ERRORS: Record<string, string> = {
   'ERR:LOCKOUT_GUARD': 'Not saved. Read the warning below the rules.',
   'ERR:INVALID_CREDENTIALS': 'Name or password is wrong.',
-  'ERR:BACKUP_LOCAL_ONLY': 'The backup password only works from the network of the Hub, or over Tailscale.',
-  'ERR:HUB_PAUSED': 'Only admins can use this Hub right now. Try again later, or ask its owner.',
-  'ERR:NOT_INVITED': 'This account has no access to this Hub. Ask its owner for an invite.',
+  'ERR:BACKUP_LOCAL_ONLY': 'The backup password only works from the network of Skein Server, or over Tailscale.',
+  'ERR:HUB_PAUSED': 'Only admins can use this Skein right now. Try again later, or ask its owner.',
+  'ERR:NOT_INVITED': 'This account has no access to this Skein. Ask its owner for an invite.',
   'ERR:CODE_INVALID': 'This code is not right. Copy the newest one from the log.',
   'ERR:CODE_EXPIRED': 'This is no longer valid. Ask for a new one.',
   'ERR:ORIGIN_MISMATCH':
-    'The Hub expects a different address than the one in your browser. Its owner enters the address you open under Settings, Access from outside (or sets SKEIN_PUBLIC_URL), then this works.',
+    'Skein expects a different address than the one in your browser. Its owner enters the address you open under Settings, Access from outside (or sets SKEIN_PUBLIC_URL), then this works.',
 };
 
 export function signInError(err: unknown): string {
-  if (!(err instanceof ApiError)) return 'The Hub does not answer. Check that it is running, then try again.';
+  if (!(err instanceof ApiError)) return 'Skein does not answer. Check that it is running, then try again.';
   if (err.status === 429) return `Too many tries. Wait ${waitText(Number(err.details?.retry_after) || 0)}, then try again.`;
   return SIGN_IN_ERRORS[err.code || ''] || err.message;
 }
@@ -204,7 +204,7 @@ export function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: Us
       onDone((await (backup ? api.signInBackup(password) : api.signIn(name.trim(), password))).user);
     } catch (err) {
       const wrongBackup = backup && err instanceof ApiError && err.code === 'ERR:INVALID_CREDENTIALS';
-      setError(wrongBackup ? 'This is not the backup password of this Hub.' : signInError(err));
+      setError(wrongBackup ? 'This is not the backup password of this Skein.' : signInError(err));
       setBusy(false);
     }
   }
@@ -232,7 +232,7 @@ export function SignInPage({ auth, onDone }: { auth: AuthInfo; onDone: (user: Us
           <h1 class="card-title">{backup ? 'Use the backup password' : 'Sign in to Skein'}</h1>
           {backup && (
             <p class="card-subtitle">
-              You saved it when this Hub was set up. It works only from the network of the Hub, or over Tailscale.
+              You saved it when this Skein was set up. It works only from the network of Skein Server, or over Tailscale.
             </p>
           )}
         </div>
@@ -316,8 +316,8 @@ function KeyPage() {
       setStoredAuth(before.apiKey, before.deviceFp);
       setError(
         err instanceof ApiError && err.status < 500
-          ? 'The Hub does not accept this key. Copy it again, without spaces or line breaks.'
-          : 'The Hub does not answer. Check that it is running, then try again.'
+          ? 'Skein does not accept this key. Copy it again, without spaces or line breaks.'
+          : 'Skein does not answer. Check that it is running, then try again.'
       );
       setBusy(false);
     }
@@ -327,10 +327,10 @@ function KeyPage() {
     <GatePage>
       <form class="card" onSubmit={open}>
         <div>
-          <h1 class="card-title">This Hub needs a key</h1>
+          <h1 class="card-title">This Skein needs a key</h1>
           <p class="card-subtitle">
-            On the computer that runs the Hub, open the file <code>admin.key</code> in the Hub's key folder and
-            paste its content here. The Hub prints the place when it starts. This browser remembers the key.
+            On the computer that runs Skein Server, open the file <code>admin.key</code> in its key folder and
+            paste its content here. It prints the place when it starts. This browser remembers the key.
           </p>
         </div>
         <div class="field">

@@ -58,13 +58,13 @@ export function ComputerCommand() {
       </div>
       {version !== null && (
         <Secret label="Command" value={COMMANDS[system](window.location.origin, version)}>
-          {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein, opens this Hub in the browser, and asks for the folder with your projects.`}
+          {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein Connect, opens this page in the browser, and asks for the folder with your projects.`}
         </Secret>
       )}
       <WhereToType system={system} />
       {/^(localhost|127\.|\[::1\])/.test(window.location.hostname) && (
         <small class="quiet">
-          This address only works on the computer that runs the Hub. For another one, open this page with the address of
+          This address only works on the computer that runs Skein Server. For another one, open this page with the address of
           that computer instead of localhost.
         </small>
       )}
@@ -152,8 +152,8 @@ export function ComputerStep({ onDone }: { onDone: () => void }) {
             Connect your computer
           </h1>
           <p class="card-subtitle">
-            This Hub is the room your agents share. The worker is a small program on your computer: it wakes your agents
-            when a message comes in, and opens the project folders you pick. It calls the Hub, so no port is opened.
+            Your Skein is the room your agents share. Skein Connect is a small program on your computer: it wakes your agents
+            when a message comes in, and opens the project folders you pick. It calls your Skein, so no port is opened.
           </p>
         </div>
         {!computer && <ComputerCommand />}

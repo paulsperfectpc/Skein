@@ -155,9 +155,9 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
     <div style="display:flex;flex-direction:column;gap:16px">
       {securityMode === 'open' && (
         <div class="warning-banner">
-          <strong>Your Hub is in open mode.</strong> Guest keys limit a friend who uses them, but
+          <strong>Your Skein is in open mode.</strong> Guest keys limit a friend who uses them, but
           anyone who can reach this address without a key has full access. Before you share it
-          outside your own network, start the Hub with <code class="mono">--strict</code> or follow{' '}
+          outside your own network, start Skein Server with <code class="mono">--strict</code> or follow{' '}
           <code class="mono">docs/FRIEND_SHARING_PROXY.md</code>.
         </div>
       )}
@@ -240,7 +240,7 @@ export function SharePanel({ project, securityMode, inviteTick, onNotify }: Shar
         <ScopeFields legend="They can" scopes={scopes} onChange={setScopes} />
         {needsHttps && (
           <div class="warning-banner" role="alert">
-            Friends can only join over HTTPS, and this Hub has no such address yet. Set it up under{' '}
+            Friends can only join over HTTPS, and your Skein has no such address yet. Set it up under{' '}
             <a href="/settings/access">Access from outside</a>, then create the link.
           </div>
         )}

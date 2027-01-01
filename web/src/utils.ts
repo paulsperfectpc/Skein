@@ -178,7 +178,7 @@ const megabytes = (tenths: number) => `${tenths / 10} MB`;
 export const fileLimit = (limit: number) => megabytes(Math.floor(limit / 1e5));
 /** The same sentence the Hub and the command line use. */
 export const fileTooLarge = (bytes: number, limit: number) =>
-  `This file is ${megabytes(Math.ceil(bytes / 1e5))}. This Hub takes files up to ${fileLimit(limit)}.`;
+  `This file is ${megabytes(Math.ceil(bytes / 1e5))}. Your Skein takes files up to ${fileLimit(limit)}.`;
 
 export function formatUsd(usd: number | undefined | null): string {
   const v = Number(usd ?? 0);

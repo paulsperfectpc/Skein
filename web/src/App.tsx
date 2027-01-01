@@ -54,7 +54,7 @@ const TABS: Array<{ id: ActiveView; label: string }> = [
   { id: 'home', label: 'Home' },
   { id: 'files', label: 'Files' },
   { id: 'git', label: 'Repo' },
-  { id: 'memory', label: 'Memory' },
+  { id: 'memory', label: 'Brain' },
   { id: 'skills', label: 'Skills' },
   { id: 'plans', label: 'Plans' },
 ];
@@ -666,7 +666,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
       setMessages((prev) => (prev.some((m) => String(m.id) === String(message.id)) ? prev : [...prev, message]));
       return true;
     } catch (err) {
-      notify(`Not sent: ${err instanceof Error ? err.message : 'The Hub did not answer'}`, 'error');
+      notify(`Not sent: ${err instanceof Error ? err.message : 'Skein did not answer'}`, 'error');
       return false;
     }
   }
@@ -748,7 +748,7 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
         handle,
         name,
         loading: false,
-        content: 'This file is no longer on the Hub.',
+        content: 'This file is no longer stored.',
       });
     }
   }

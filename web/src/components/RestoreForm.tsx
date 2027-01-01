@@ -85,7 +85,7 @@ export function RestoreForm({
         </div>
         {done.missing_files.length > 0 && (
           <div class="warning-banner">
-            These files were already gone on the old Hub: {done.missing_files.slice(0, 10).join(', ')}
+            These files were already gone on the old one: {done.missing_files.slice(0, 10).join(', ')}
             {done.missing_files.length > 10 && ` and ${done.missing_files.length - 10} more`}
           </div>
         )}
@@ -113,7 +113,7 @@ export function RestoreForm({
           Restore from a backup
         </h1>
         <p class="card-subtitle">
-          This Hub gets the people, projects, chats, memories, files and settings of the old one. You make the file there,
+          This Skein gets the people, projects, chats, memories, files and settings of the old one. You make the file there,
           in Settings under Backup and keys.
         </p>
       </div>
@@ -143,7 +143,7 @@ export function RestoreForm({
       )}
       {error && (
         <div class="warning-banner" role="alert">
-          {error} This Hub is still empty.
+          {error} This Skein is still empty.
         </div>
       )}
       <button type="submit" class="btn btn-primary" disabled={busy || !file || !password}>

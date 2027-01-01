@@ -71,7 +71,7 @@ export function EmailSettings({ onNotify }: EmailSettingsProps) {
         }}
       >
         <p class="card-subtitle">
-          The Hub sends through a mailbox you already have. Your provider lists these details under SMTP. Many ask for an
+          Skein sends through a mailbox you already have. Your provider lists these details under SMTP. Many ask for an
           app password instead of your normal one.
         </p>
         {saved.last_test && (

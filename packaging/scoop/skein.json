@@ -1,6 +1,6 @@
 {
     "version": "3.3.0",
-    "description": "Coordination hub, shared memory and remote wake for AI coding agents",
+    "description": "Shared chat, tasks, memory and remote wake for AI coding agents",
     "homepage": "https://github.com/paulsperfectpc/Skein",
     "license": "MIT",
     "suggest": {

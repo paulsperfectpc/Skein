@@ -71,7 +71,7 @@ export function WatchLink({
           <pre class="prompt-box">{url}</pre>
           {!url.startsWith('https:') && (
             <div class="warning-banner" style="margin-top:10px">
-              This link only works inside your own network. For a stream, your Hub needs an https address first:{' '}
+              This link only works inside your own network. For a stream, your Skein needs an https address first:{' '}
               <a href="/settings/access">Access from outside</a>.
             </div>
           )}

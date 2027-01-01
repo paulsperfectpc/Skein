@@ -120,7 +120,7 @@ export function ComputersPanel({
           <p class="card-subtitle">
             Agents only read your files at first. To let them change files, type{' '}
             <code>skein runner allow-edits &lt;project&gt;</code> into a terminal on that computer (PowerShell on Windows). It
-            cannot be changed from here, so nobody who gets into this Hub gets into your files.
+            cannot be changed from here, so nobody who gets into this Skein gets into your files.
           </p>
         )}
       </section>
@@ -131,8 +131,8 @@ export function ComputersPanel({
         <div>
           <h2 class="card-title">Connect a computer</h2>
           <p class="card-subtitle">
-            This installs the worker, the small program that wakes your agents and opens your project folders to them.
-            The computer calls the Hub, so you do not open any port on it.
+            This installs Skein Connect, the small program that wakes your agents and opens your project folders to them.
+            The computer calls your Skein, so you do not open any port on it.
           </p>
         </div>
         {connected && <div class="info-banner">{connected} is connected.</div>}

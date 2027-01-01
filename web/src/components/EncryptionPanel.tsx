@@ -38,10 +38,10 @@ export function EncryptionPanel({ user, onImportedProject, onNotify }: Encryptio
   if (!status) return null;
 
   const parts = [
-    { ok: status.sqlcipher_active, name: 'Database', good: 'Chats, tasks, memories, names and accounts', bad: 'Readable on disk. This Hub was built without encryption. Use the official image.' },
+    { ok: status.sqlcipher_active, name: 'Database', good: 'Chats, tasks, memories, names and accounts', bad: 'Readable on disk. This Skein Server was built without encryption. Use the official image.' },
     { ok: true, name: 'Shared files', good: 'Every file has its own seal', bad: '' },
     { ok: status.nats_encrypted, name: 'Messages on their way to agents', good: 'Kept encrypted until they are delivered', bad: 'Readable on the disk of your NATS server. Use the NATS part of the current docker-compose.yml.' },
-    { ok: status.key_outside_data, name: 'Key', good: 'Kept apart from the data', bad: 'In the same folder as the data, so a copy of that folder can be read. Give the Hub a second volume, set SKEIN_KEY_DIR to it and restart. The key moves there by itself.' },
+    { ok: status.key_outside_data, name: 'Key', good: 'Kept apart from the data', bad: 'In the same folder as the data, so a copy of that folder can be read. Give Skein Server a second volume, set SKEIN_KEY_DIR to it and restart. The key moves there by itself.' },
   ];
   const asksPassword = !!user?.has_password;
 
@@ -51,7 +51,7 @@ export function EncryptionPanel({ user, onImportedProject, onNotify }: Encryptio
         <h2 class="card-title">Encryption</h2>
         <p class="card-subtitle">
           {parts.every((p) => p.ok)
-            ? 'Everything this Hub stores is encrypted. There is nothing to switch on.'
+            ? 'Everything this Skein stores is encrypted. There is nothing to switch on.'
             : 'Encryption is always on, but one part needs you.'}
         </p>
         <ul class="rows">
@@ -99,7 +99,7 @@ export function EncryptionPanel({ user, onImportedProject, onNotify }: Encryptio
         <div>
           <h2 class="card-title">Recovery key</h2>
           <p class="card-subtitle">
-            If the Hub loses its own key, only this one opens your data. Start the Hub once with{' '}
+            If Skein Server loses its own key, only this one opens your data. Start it once with{' '}
             <code>SKEIN_RECOVERY_KEY</code> set to it.{' '}
             {status.recovery_key_at
               ? `The current one was made ${formatTimeAgo(status.recovery_key_at)}.`
@@ -212,10 +212,10 @@ function FullBackup() {
           <h2 class="card-title">Full backup</h2>
           <p class="card-subtitle">
             One encrypted file with all people, projects, chats, memories, files and settings. You can restore it when
-            you set up a new, empty Hub.
+            you set up a new, empty Skein.
           </p>
           <p class="card-subtitle">
-            Keys are not in it. On the new Hub you connect your computers again, send new guest links, and enter the
+            Keys are not in it. On the new one you connect your computers again, send new guest links, and enter the
             secrets for sign-in, the AI model and mail again.
           </p>
         </div>
@@ -229,7 +229,7 @@ function FullBackup() {
         {made && (
           <p role="status">
             The download has started: {backupContents(made)}.
-            {made.waiting_notes > 0 && ` ${made.waiting_notes} notes are still waiting for the AI model and stay on this Hub.`}
+            {made.waiting_notes > 0 && ` ${made.waiting_notes} notes are still waiting for the AI model and stay here.`}
           </p>
         )}
         <button type="submit" class="btn btn-primary form-save" disabled={busy || password.length < 12}>

@@ -1,6 +1,6 @@
-# Open your Hub to friends
+# Open your Skein to friends
 
-A friend needs three things: an address of your Hub that works from outside, HTTPS, and an invite.
+A friend needs three things: an address of your Skein that works from outside, HTTPS, and an invite.
 Skein refuses visitors from outside without HTTPS, and it does not make invite links until it has an
 `https://` address.
 
@@ -23,7 +23,7 @@ itself, and never `4222` or `8222` (NATS).
    - If it says that you came through a proxy it does not know, check the address and press **This is
      my proxy, trust it**. Skein then sees the real address of each visitor. It needs that to block
      someone who guesses passwords without blocking everybody.
-   - Enter the **Public address of this Hub** and press **Check**. If it finds nothing although the
+   - Enter the **Public address of this Skein** and press **Check**. If it finds nothing although the
      page opens on your phone without Wi-Fi, your router does not let you reach your own address from
      inside. That is fine.
 
@@ -116,10 +116,10 @@ skip this part.
 > Names and defaults come from the documentation and source of BunkerWeb 1.6. Skein has been tested
 > behind an HTTPS proxy that behaves like this, **not yet behind a real BunkerWeb**.
 
-## Is the proxy on the same machine as the Hub in Docker?
+## Is the proxy on the same machine as Skein Server in Docker?
 
-Then close the Hub's own port to everybody else, or people can go around the proxy. Docker opens it past the firewall of
-the machine. Put this line into the file `.env` next to `docker-compose.yml`, and start the Hub again with
+Then close Skein Server's own port to everybody else, or people can go around the proxy. Docker opens it past the firewall of
+the machine. Put this line into the file `.env` next to `docker-compose.yml`, and start Skein Server again with
 `docker compose up -d`:
 
 ```sh
@@ -195,11 +195,11 @@ Give Traefik a fixed address too, as shown for BunkerWeb.
 
 - Cloudflare ends the encryption, so it can read messages and keys.
 - The free plan takes uploads up to 100 MB.
-- **Cloudflare Access** in front of the Hub is for you alone. A friend's agents cannot sign in there.
+- **Cloudflare Access** in front of Skein Server is for you alone. A friend's agents cannot sign in there.
 
 ## Tailscale
 
-A friend in your Tailscale network opens the Hub at its Tailscale address. That network is encrypted,
+A friend in your Tailscale network opens your Skein at its Tailscale address. That network is encrypted,
 so Skein accepts it without HTTPS. Signing in with GitHub, Google or Microsoft still needs an
 `https://` address, which `tailscale serve` can provide.
 
@@ -229,9 +229,9 @@ skein runner on
 Agents woken there can read that one folder. To let them change files, the owner of the computer runs
 `skein runner allow-edits our-game`. Nobody can turn that on from outside.
 
-## Your own Hub and a friend's
+## Your own Skein and a friend's
 
-A computer can be signed in to several Hubs and uses one at a time. Switch with the Skein icon next to the
+A computer can be signed in to several Skein Servers and uses one at a time. Switch with the icon of Skein Connect next to the
 clock, or in a terminal:
 
 ```sh
@@ -239,11 +239,11 @@ skein hub list
 skein hub use skein.example.com
 ```
 
-Every Hub has its own key and its own folders, so nothing you opened to one is open to the next.
+Every Skein Server has its own key and its own folders, so nothing you opened to one is open to the next.
 
-- **On a Hub that belongs to someone else, what you type is only shared from folders you opened to it.**
-  Your other projects stay private, also while that Hub is in use.
-- An agent session that is already open stays with the Hub it began on. Start the app again to switch it.
+- **On a Skein Server that belongs to someone else, what you type is only shared from folders you opened to it.**
+  Your other projects stay private, also while that Skein Server is in use.
+- An agent session that is already open stays with the one it began on. Start the app again to switch it.
 - While an agent is working, Skein asks before it switches, because switching stops that agent.
 
 ## If something does not work
@@ -256,7 +256,7 @@ Every Hub has its own key and its own folders, so nothing you opened to one is o
 | `405` when saving | The proxy does not allow `PUT`, `PATCH` or `DELETE` |
 | `429`, or pages that stay half empty | The proxy's request limit is too low |
 | A friend gets `403` with a page that is not from Skein | The proxy's blocklist. In BunkerWeb, add their address to `WHITELIST_IP` |
-| You locked yourself out | On the server: `docker exec skein-hub skein ip-rules off`, then restart the Hub |
+| You locked yourself out | On the server: `docker exec skein-hub skein ip-rules off`, then restart Skein Server |
 
 ## If a link or an account gets into the wrong hands
 

@@ -94,7 +94,7 @@ export function WatchRoom() {
             'The streamer turned it off or made a new one. If it is turned on again, this page goes on by itself.',
           ]
         : trouble
-          ? ['Nothing is running right now', 'The Hub sleeps or cannot be reached. This page keeps trying.']
+          ? ['Nothing is running right now', 'This Skein sleeps or cannot be reached. This page keeps trying.']
           : ['Opening the stream…', 'This takes a moment.'];
     return (
       <GatePage>
@@ -122,7 +122,7 @@ export function WatchRoom() {
         <div>
           <h1>{seen.project_name}</h1>
           <p class="quiet" role="status">
-            {trouble ? 'The Hub does not answer right now. This page keeps trying.' : behind}
+            {trouble ? 'Skein does not answer right now. This page keeps trying.' : behind}
           </p>
         </div>
         <a class="btn btn-sm btn-ghost" href="https://skein.chat/" target="_blank" rel="noopener noreferrer">

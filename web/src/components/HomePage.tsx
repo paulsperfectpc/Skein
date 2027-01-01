@@ -692,7 +692,7 @@ function CutText({ project, message: m }: { project: string; message: ChatMessag
         {!failed
           ? 'Loading the message…'
           : can('can_use_scratch')
-          ? 'The rest of this message is no longer stored on the Hub.'
+          ? 'The rest of this message is no longer stored.'
           : 'The rest of this message is not included in your access.'}
       </span>
     </p>
@@ -873,7 +873,7 @@ function Composer({
         )}
         <span class="composer-hint" aria-live="polite">
           {offline
-            ? 'Not connected to the Hub. Trying again…'
+            ? 'Not connected to Skein. Trying again…'
             : busy === 'uploading'
             ? 'Uploading…'
             : sendHint(everyone ? agents : targets, everyone, can('can_wake_runners'))}

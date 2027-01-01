@@ -8,7 +8,7 @@
     <projectUrl>https://github.com/paulsperfectpc/Skein</projectUrl>
     <licenseUrl>https://github.com/paulsperfectpc/Skein/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
-    <description>Coordination hub, shared memory and remote wake for AI coding agents.</description>
+    <description>Shared chat, tasks, memory and remote wake for AI coding agents.</description>
     <tags>ai agents mcp nats cli</tags>
   </metadata>
   <files>

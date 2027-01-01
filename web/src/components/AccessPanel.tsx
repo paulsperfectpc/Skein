@@ -63,8 +63,8 @@ const CHECKS: Record<PublicAddressTest['step'], string> = {
   dns_failed: 'This name is not known on the internet yet. Check its DNS entry. New ones can take a while.',
   tls_failed: 'The address answers, but its certificate is not valid. Check the HTTPS settings of your proxy.',
   unreachable:
-    'No answer. Check that the proxy runs and passes visitors on to this Hub. Some routers do not let you reach your own address from inside, so also try it with your phone, without Wi-Fi.',
-  wrong_service: 'Something else answers at this address, not this Hub.',
+    'No answer. Check that the proxy runs and passes visitors on to Skein. Some routers do not let you reach your own address from inside, so also try it with your phone, without Wi-Fi.',
+  wrong_service: 'Something else answers at this address, not this Skein.',
 };
 
 export function AccessPanel({ onNotify }: { onNotify: Notify }) {
@@ -156,15 +156,15 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
           <div>
             <h2 class="card-title">Access from outside</h2>
             <p class="card-subtitle">
-              The Hub sees you at <span class="mono">{saved.caller_ip}</span>
+              Skein sees you at <span class="mono">{saved.caller_ip}</span>
               {saved.caller_country && ` in ${saved.caller_country}`}.
             </p>
           </div>
           {saved.unknown_proxy && (
             <div class="warning-banner stack" role="status">
               <span>
-                You came through a proxy at <span class="mono">{saved.unknown_proxy}</span> that this Hub does not know.
-                Until you confirm it, all visitors look the same to the Hub, and address rules cannot tell them apart.
+                You came through a proxy at <span class="mono">{saved.unknown_proxy}</span> that Skein does not know.
+                Until you confirm it, all visitors look the same to Skein, and address rules cannot tell them apart.
               </span>
               <div>
                 <button
@@ -174,7 +174,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
                   onClick={() =>
                     void change(
                       { trusted_proxies: [...saved.trusted_proxies, saved.unknown_proxy!] },
-                      'The Hub now believes this proxy'
+                      'Skein now believes this proxy'
                     )
                   }
                 >
@@ -184,7 +184,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             </div>
           )}
           <fieldset class="plain stack">
-            <legend>Who can reach this Hub</legend>
+            <legend>Who can reach this Skein</legend>
             {modes.map((m) => (
               <label class="switch-row" key={m.id}>
                 <input
@@ -209,7 +209,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             <h2 class="card-title">Your own domain and proxy</h2>
             <p class="card-subtitle">
               Friends can only join over HTTPS. A reverse proxy such as BunkerWeb or Caddy, or a Cloudflare Tunnel,
-              provides that and passes visitors on to this Hub at port 8787.{' '}
+              provides that and passes visitors on to Skein Server at port 8787.{' '}
               <a
                 href="https://github.com/paulsperfectpc/Skein/blob/main/docs/FRIEND_SHARING_PROXY.md"
                 target="_blank"
@@ -220,7 +220,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             </p>
           </div>
           <div class="field">
-            <label for="public-address">Public address of this Hub</label>
+            <label for="public-address">Public address of this Skein</label>
             <div class="input-with-btn">
               <input
                 id="public-address"
@@ -257,8 +257,8 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
           )}
           {list(
             'trusted_proxies',
-            'Proxies this Hub believes',
-            'The address your proxy has on the way to the Hub, one per line. Only a proxy on this list may tell the Hub who is visiting.'
+            'Proxies Skein believes',
+            'The address your proxy has on the way to Skein Server, one per line. Only a proxy on this list may tell Skein who is visiting.'
           )}
           <label class="switch-row">
             <input
@@ -268,7 +268,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             />
             <span>
               Visitors come through a Cloudflare Tunnel
-              <small class="quiet">Without this, the Hub cannot tell visitors behind a tunnel apart.</small>
+              <small class="quiet">Without this, Skein cannot tell visitors behind a tunnel apart.</small>
             </span>
           </label>
         </section>
@@ -297,7 +297,7 @@ export function AccessPanel({ onNotify }: { onNotify: Notify }) {
             <div class="warning-banner stack" role="alert">
               <span>
                 Not saved: this would shut you out, because you are at <span class="mono">{saved.caller_ip}</span>. If you
-                go on, only the computer that runs the Hub can undo it, with <code>skein ip-rules off</code> and a restart.
+                go on, only the computer that runs Skein Server can undo it, with <code>skein ip-rules off</code> and a restart.
               </span>
               <div>
                 <button
@@ -338,7 +338,7 @@ function Blocked({
   return (
     <section class="card">
       <h2 class="card-title">Turned away lately</h2>
-      {lines.length === 0 && <p class="card-subtitle">Nobody since the Hub started.</p>}
+      {lines.length === 0 && <p class="card-subtitle">Nobody since Skein Server started.</p>}
       <ul class="rows">
         {lines.map((e) => (
           <li class="row" key={`${e.ip} ${e.reason}`}>

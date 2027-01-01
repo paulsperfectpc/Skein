@@ -69,7 +69,7 @@ export function SignInSettings({ onNotify }: { onNotify: Notify }) {
           setup.
         </p>
         <p class="card-subtitle">
-          GitHub, Google and Microsoft are extra. Google and Microsoft need an address for this Hub with your own domain
+          GitHub, Google and Microsoft are extra. Google and Microsoft need an address for this Skein with your own domain
           and HTTPS, which you enter under Access from outside. GitHub also works without one, but then only in your own
           network. Only people you invited get in, whichever way they use.
         </p>
@@ -149,7 +149,7 @@ Afterwards I enter the values in Skein, under Settings, Sign-in, and press Test.
       </summary>
       {p.needs_https ? (
         <div class="warning-banner">
-          {p.name} only works when this Hub has an address with a domain and HTTPS, like https://skein.example.com. Set
+          {p.name} only works when this Skein has an address with a domain and HTTPS, like https://skein.example.com. Set
           that up first. Until then, use a password{p.id === 'github' ? '' : ' or GitHub'}.
         </div>
       ) : (

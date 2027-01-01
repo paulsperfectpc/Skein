@@ -108,7 +108,7 @@ export function Sidebar(props: SidebarProps) {
 
       {info?.security_warning && (
         <button type="button" class="nav-item warn" title={info.security_warning} onClick={props.onOpenSecurity}>
-          Anyone on your network can use this Hub
+          Anyone on your network can use this Skein
         </button>
       )}
 

@@ -1,6 +1,6 @@
 # Building & Publishing Skein Releases Locally (or via n8n) — Zero GitHub Actions Required
 
-> **Portainer users:** You do **not** need GitHub Releases or GitHub Actions to run Skein Hub!
+> **Portainer users:** You do **not** need GitHub Releases or GitHub Actions to run Skein Server!
 > Portainer pulls `main` directly and builds the multi-stage Docker image (`deploy/Dockerfile`) on your Docker host.
 
 This guide is for publishing downloadable CLI binaries (`skein-windows-x64.zip`, `skein-macos-arm64.tar.gz`, `skein-macos-x64.tar.gz`, `skein-linux-x64.tar.gz`, `skein-linux-arm64.tar.gz`, `SHA256SUMS.txt`, and `skein-packaging.zip`) to GitHub Releases **without using GitHub Actions**.

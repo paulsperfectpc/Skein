@@ -139,7 +139,7 @@ const SECTIONS: Record<SettingsPageProps['scope'], Array<{ id: SettingsSection; 
     { id: 'access', label: 'Access from outside' },
     { id: 'encryption', label: 'Backup and keys' },
     { id: 'computers', label: 'Computers' },
-    { id: 'memory', label: 'Memory model' },
+    { id: 'memory', label: 'Brain' },
     { id: 'storage', label: 'Storage' },
     { id: 'limits', label: 'Message limits' },
     { id: 'security', label: 'Security and audit' },
@@ -629,7 +629,7 @@ export function SettingsPage({
     try {
       const res = await api.deleteProject(project, deleteConfirm.trim());
       if (res.warning || !res.deleted) {
-        onNotify(res.warning || 'Cleanup is still pending and will retry at the next Hub start.', 'info');
+        onNotify(res.warning || 'Cleanup is still pending and will retry when Skein Server starts again.', 'info');
       } else {
         onNotify(`Deleted "${expectedName}"`, 'ok');
       }
@@ -676,7 +676,7 @@ skein runner init --project ${setupProject} --path "$PWD"
 skein runner install-service`;
   const setup: Record<typeof system, { note: string; cmd: string }> = {
     macos: {
-      note: 'Run this in Terminal, in the project folder. The computer calls the Hub, so no port has to be opened on it.',
+      note: 'Run this in Terminal, in the project folder. The computer calls your Skein, so no port has to be opened on it.',
       cmd: connect,
     },
     windows: {
@@ -925,14 +925,14 @@ skein doctor --project ${project}`;
                 <h2 class="card-title">Delete project</h2>
                 <p class="card-subtitle">
                   Deletes this project and all of its chats, tasks, plans, notes, skills, files and
-                  invite links. This cannot be undone. The Hub remembers the name{' '}
+                  invite links. This cannot be undone. Skein remembers the name{' '}
                   <code>{project}</code>, so that a computer that still sends notes does not bring the
                   project back. You can create a new one with that name yourself.
                 </p>
               </div>
               {isLastProject ? (
                 <p class="card-subtitle">
-                  This is the only project on the Hub. The last project cannot be deleted.
+                  This is the only project here. The last project cannot be deleted.
                 </p>
               ) : (
                 <>
@@ -1131,7 +1131,7 @@ skein doctor --project ${project}`;
               />
             </Field>
             <p class="card-subtitle" hidden={!!repoPlace && repoPlace !== 'GitHub'}>
-              Read access to pull requests and checks is enough. The token stays on the Hub and is
+              Read access to pull requests and checks is enough. The token stays in Skein and is
               never shown again.
             </p>
             <button type="submit" class="btn btn-primary form-save" disabled={savingSettings}>
@@ -1296,7 +1296,7 @@ skein doctor --project ${project}`;
                     <option value="macos">Mac</option>
                     <option value="windows">Windows</option>
                     <option value="linux">Linux</option>
-                    <option value="mesh">The Hub is on a rented server</option>
+                    <option value="mesh">Skein Server is on a rented server</option>
                   </select>
                 </Field>
                 {system !== 'mesh' && (
@@ -1472,7 +1472,7 @@ skein doctor --project ${project}`;
                       </button>
                     )}
                   </div>
-                  <span class="card-subtitle">Encrypted on the Hub and never shown again.</span>
+                  <span class="card-subtitle">Stored encrypted and never shown again.</span>
                 </div>
               )}
 

@@ -64,8 +64,8 @@ test('codes and keys are accepted however people type them', () => {
 });
 
 test('the page says the same about a large file as the Hub', () => {
-  assert.equal(fileTooLarge(130e6, 100e6), 'This file is 130 MB. This Hub takes files up to 100 MB.');
-  assert.equal(fileTooLarge(100e6 + 1, 100e6), 'This file is 100.1 MB. This Hub takes files up to 100 MB.');
+  assert.equal(fileTooLarge(130e6, 100e6), 'This file is 130 MB. Your Skein takes files up to 100 MB.');
+  assert.equal(fileTooLarge(100e6 + 1, 100e6), 'This file is 100.1 MB. Your Skein takes files up to 100 MB.');
 });
 
 test('what is in a backup, in words', () => {

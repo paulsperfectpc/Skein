@@ -144,13 +144,13 @@ export function SecurityPanel({ project, securityMode, onNotify }: SecurityPanel
       <section class="card">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Who can use this Hub</h2>
+            <h2 class="card-title">Who can use this Skein</h2>
             <p class="card-subtitle">
               {securityMode === 'strict' ? (
                 'Every computer and browser needs a key.'
               ) : (
                 <>
-                  Anyone on your network can use this Hub without a key. Start it with <code>--strict</code> to
+                  Anyone on your network can use this Skein without a key. Start it with <code>--strict</code> to
                   ask for one.
                 </>
               )}

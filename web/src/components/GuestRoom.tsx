@@ -35,7 +35,7 @@ export function GuestRoom() {
       // Only a refusal ends the visit. After a network error the same key can be tried again.
       if (err instanceof ApiError && err.status === 401) leave(err.message);
       else if (err instanceof ApiError && err.code === 'ERR:HUB_PAUSED') setError(signInError(err));
-      else setError('Could not reach the Hub. Check your connection and try again.');
+      else setError('Could not reach Skein. Check your connection and try again.');
       setKey(token);
     } finally {
       setBusy(false);

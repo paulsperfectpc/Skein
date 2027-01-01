@@ -1,6 +1,6 @@
 # Skein Remote Wake & Runner Security Guide (`v3.3.0`)
 
-### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Hub.*
+### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Skein.*
 
 ---
 
@@ -31,12 +31,12 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 ```
 
 ### Built-In Security Invariants
-1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Hub cannot override this policy or execute arbitrary shell commands.
+1. **Desktop Owner Holds the Policy:** Only the local `~/.skein/runner.toml` file on the workstation decides which project directories and agent binaries may be woken. The remote Skein Server cannot override this policy or execute arbitrary shell commands.
    Woken agents may **only read** until you allow changes for a project, see [below](#let-agents-change-files).
 2. **Zero Shell Interpolation (`argv`-Only Execution):** `skein runner` starts allowlisted binaries (`claude`, `codex`, `agy`, `opencode`) with a list of arguments and hands the prompt over on standard input or as one argument, never through a shell interpreter.
-3. **A computer belongs to a person:** `skein login <hub> <code>` connects it with a code from **Settings → Computers** that works once, for ten minutes. Without a code, `skein login <hub>` opens the Hub in the browser. You sign in and press **Connect this computer**, and the page hands the same kind of code to the program, only to `127.0.0.1` on that computer. **Remove** there ends it at once, and removing a person removes their computers.
+3. **A computer belongs to a person:** `skein login <hub> <code>` connects it with a code from **Settings → Computers** that works once, for ten minutes. Without a code, `skein login <hub>` opens your Skein in the browser. You sign in and press **Connect this computer**, and the page hands the same kind of code to the program, only to `127.0.0.1` on that computer. **Remove** there ends it at once, and removing a person removes their computers.
 4. **Concurrency & Rate Guardrails:** `max_concurrent_wakes` and `wake_timeout_secs` in `runner.toml` prevent runaway wake storms or hung subprocesses.
-5. **Fingerprinted Audit Trail:** Every message that wakes agents, every start that is asked for directly and what the worker reports back is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp` and a SHA-256 of the request.
+5. **Fingerprinted Audit Trail:** Every message that wakes agents, every start that is asked for directly and what Skein Connect reports back is logged to `SKEIN_AUDIT` with `device_fp`, `key_fp` and a SHA-256 of the request.
 
 ---
 
@@ -48,14 +48,14 @@ Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 skein setup https://<your-hub>
 ```
 
-To open one more folder later, run this inside it. If your Hub does not have the project yet, it is created there:
+To open one more folder later, run this inside it. If your Skein does not have the project yet, it is created there:
 
 ```sh
 skein runner init
 ```
 
 `skein setup` also asks whether new project folders under your projects folder should be opened by themselves. They start
-with reading, and only a Hub of your own gets them. What was there and stayed closed is left alone:
+with reading, and only a Skein Server of your own gets them. What was there and stayed closed is left alone:
 
 ```sh
 skein runner auto-add ~/Projects         # on. Without a folder it shows what is set
@@ -91,7 +91,7 @@ skein runner allow-edits my-app         # agents you wake in my-app can change i
 skein runner allow-edits my-app --off   # back to reading
 ```
 
-This counts from the next message, without a restart. The Hub shows no switch for it on purpose: whoever gets into your Hub should not get into your files.
+This counts from the next message, without a restart. Skein Server shows no switch for it on purpose: whoever gets into your Skein should not get into your files.
 
 | | Off (default) | On |
 | :--- | :--- | :--- |
@@ -108,7 +108,7 @@ This counts from the next message, without a restart. The Hub shows no switch fo
   starts in its restricted mode, whatever you allow in your own Claude settings: it reads files in the project folder and
   has no commands, no web and no MCP servers. `CLAUDE.md` is a file like any other there: it does not load by itself.
   That needs Claude Code 2.1.358 or newer.
-- **Your computer on somebody else's Hub** belongs to you: there, only your own messages can change files. If you connected
+- **Your computer on somebody else's Skein Server** belongs to you: there, only your own messages can change files. If you connected
   it before 3.0.2, run `skein login` once more with a new code.
 - An agent cannot turn it on for itself.
 - **Updating from an older version:** `agy`, Codex and OpenCode could change files before. Turn it on for the projects where you want that.
@@ -126,9 +126,9 @@ skein runner on
 skein runner uninstall-service           # stop it and remove the service file
 ```
 
-Nothing runs hidden: on a computer with a screen, `install-service` also shows the Skein icon next to the
-clock. It says whether the worker runs and which Hub it uses, and turns it off with one click. You can also
-end the worker like any other program. It then stays away until the next login or until you turn it on.
+Nothing runs hidden: on a computer with a screen, `install-service` also shows the icon of Skein Connect next to the
+clock. It says whether Skein Connect runs and which Skein Server it uses, and turns it off with one click. You can also
+end Skein Connect like any other program. It then stays away until the next login or until you turn it on.
 Only when it crashes does the system start it again.
 
 The service runs as you, in your own session, because that is where your agent CLIs are signed in and
@@ -158,7 +158,7 @@ That permission is off by default. With it on, the guest's words become instruct
 runs with your files and logins, inside the folders in your allowlist. The runner's allowlist still
 applies, but it limits *where* an agent runs, not *what* it is told to do.
 
-An agent that works for a guest gets no more from the Hub than the guest: no memory without the right to read it, none of
+An agent that works for a guest gets no more from Skein Server than the guest: no memory without the right to read it, none of
 your messages, never your own session, and it starts no other agents. On a guest's computer an agent
 gets what both of them may see: whoever asked, and the person the computer belongs to.
 
@@ -172,17 +172,17 @@ hand it to a second one that may change files. Allow changes only in projects wh
 
 ## 4. Private Cloud & VPS Networking (Tailscale, NetBird, WireGuard)
 
-> **Golden Rule:** Never expose the NATS port `4222` or the Hub port `8787` directly to the public internet. To let friends in, see [Open your Hub to friends](./FRIEND_SHARING_PROXY.md).
+> **Golden Rule:** Never expose the NATS port `4222` or Skein Server port `8787` directly to the public internet. To let friends in, see [Open your Skein to friends](./FRIEND_SHARING_PROXY.md).
 >
-> All your own computers use one key for NATS, and it stays the same when you remove a computer. If you opened `4222` in your network, set a new `SKEIN_NATS_TOKEN` after you removed a computer that you no longer trust, and restart NATS and the Hub.
+> All your own computers use one key for NATS, and it stays the same when you remove a computer. If you opened `4222` in your network, set a new `SKEIN_NATS_TOKEN` after you removed a computer that you no longer trust, and restart NATS and Skein Server.
 
-When hosting Skein Hub on a cloud VPS (or Portainer host outside your LAN), connect your Hub and workstations over an encrypted private overlay mesh.
+When hosting Skein Server on a cloud VPS (or Portainer host outside your LAN), connect it and your workstations over an encrypted private overlay mesh.
 
-Port `4222` is optional. Without it, the worker keeps a WebSocket open to the Hub's own address, and messages wake your agents just the same.
+Port `4222` is optional. Without it, Skein Connect keeps a WebSocket open to Skein Server's own address, and messages wake your agents just the same.
 
 ### Option A: Tailscale *(Fastest Zero-Config Mesh)*
-1. Install Tailscale on both your Skein Hub VPS and your workstations (macOS, Windows 11/Server, Linux).
-2. Bind Skein Hub & NATS to the VPS Tailscale IP (`100.x.y.z`), or keep `SKEIN_SECURITY_MODE=strict` and publish the Web UI via `tailscale serve --bg 8787` (gives automatic HTTPS!).
+1. Install Tailscale on both your Skein Server VPS and your workstations (macOS, Windows 11/Server, Linux).
+2. Bind Skein Server & NATS to the VPS Tailscale IP (`100.x.y.z`), or keep `SKEIN_SECURITY_MODE=strict` and publish the Web UI via `tailscale serve --bg 8787` (gives automatic HTTPS!).
 3. Connect each workstation with the private Tailscale MagicDNS name:
    ```sh
    skein setup https://skein-hub.<your-tailnet>.ts.net
@@ -190,12 +190,12 @@ Port `4222` is optional. Without it, the worker keeps a WebSocket open to the Hu
 4. Lock down VPS UFW/firewall so ports `8787` and `4222` accept traffic **only** on `tailscale0`.
 
 ### Option B: NetBird *(Open-Source, Self-Hostable WireGuard Mesh)*
-1. Join your Skein Hub server and desktops to your NetBird network and create a dedicated group (`skein-nodes`).
+1. Join the machine with Skein Server and your desktops to your NetBird network and create a dedicated group (`skein-nodes`).
 2. Add a NetBird Access Control Policy permitting `skein-nodes → skein-hub` on TCP `8787` (HTTP/WS/MCP) and TCP `4222` (NATS) only.
 3. Run `skein setup` with the NetBird peer FQDN (`skein-hub.netbird.cloud` or your self-hosted domain) and restrict host firewall rules to interface `wt0`.
 
 ### Option C: Raw WireGuard *(Minimalist Self-Managed VPN)*
-1. Assign a private RFC 6598 / RFC 1918 tunnel subnet (e.g. `10.77.0.0/24`) with the Hub at `10.77.0.1` and each workstation as a separate peer (`10.77.0.2/32`, `10.77.0.3/32`).
+1. Assign a private RFC 6598 / RFC 1918 tunnel subnet (e.g. `10.77.0.0/24`) with Skein Server at `10.77.0.1` and each workstation as a separate peer (`10.77.0.2/32`, `10.77.0.3/32`).
 2. Bind Docker Compose ports explicitly to the WireGuard interface IP:
    ```yaml
    ports:
@@ -205,7 +205,7 @@ Port `4222` is optional. Without it, the worker keeps a WebSocket open to the Hu
 3. Enable `PersistentKeepalive = 25` on workstation WireGuard peer configs so NAT mappings stay warm for instant wake delivery.
 
 ### Option D: HTTPS / Reverse Proxy Only (No Direct NATS Port)
-If corporate firewalls block port `4222`, put Skein Hub behind Caddy, Nginx, or Traefik with TLS 1.3 and `SKEIN_SECURITY_MODE=strict`. `skein runner` then uses an authenticated WebSocket to the Hub, and plain HTTPS requests when that is not possible either.
+If corporate firewalls block port `4222`, put Skein Server behind Caddy, Nginx, or Traefik with TLS 1.3 and `SKEIN_SECURITY_MODE=strict`. `skein runner` then uses an authenticated WebSocket to Skein Server, and plain HTTPS requests when that is not possible either.
 
 ---
 
@@ -262,6 +262,6 @@ Restrict `authorized_keys` further with key options (`restrict,command="..."`) a
 
 - [ ] `skein runner` connects **outbound** — zero open inbound ports on workstations.
 - [ ] `~/.skein/runner.toml` allowlists only the exact project paths and agent binaries you trust.
-- [ ] `SKEIN_SECURITY_MODE=strict` enabled on any VPS or shared network Hub, with every runner approved in **Settings → Security & Audit**.
+- [ ] `SKEIN_SECURITY_MODE=strict` enabled wherever Skein Server runs on a VPS or a shared network, with every computer approved in **Settings → Security & Audit**.
 - [ ] NATS (`4222`) is bound exclusively to loopback, LAN, or a private Tailscale/NetBird/WireGuard interface.
 - [ ] Periodic audit review in **Settings → Security and audit** (`wake`, `runner`, `handshake`, `auth` events).

@@ -90,7 +90,7 @@ export function MemorySetup({ onDone }: { onDone: () => void }) {
               Skip for now
             </button>
             <small class="quiet">
-              Skein then writes simpler notes by fixed rules, without AI. You can change this in Settings, Memory.
+              Skein then writes simpler notes by fixed rules, without AI. You can change this in Settings, Brain.
             </small>
           </div>
         )}
@@ -272,7 +272,7 @@ export function ComputerModel({ onReady }: { onReady: () => void }) {
       {ready && !ready.length && (
         <>
           <p>
-            Run one command on your computer. It connects the computer to this Hub, looks at its memory, processor and
+            Run one command on your computer. It connects the computer to this Skein, looks at its memory, processor and
             graphics card, and offers a free AI model that fits. You can also choose Claude Code or Codex there. Your
             sign-in stays on that computer.
           </p>
@@ -286,7 +286,7 @@ export function ComputerModel({ onReady }: { onReady: () => void }) {
             </button>
           )}
           <p class="card-subtitle">
-            Is it connected already? Then <code>skein runner memory on</code> is enough. Skein is not on it yet?{' '}
+            Is it connected already? Then <code>skein runner memory on</code> is enough. Skein Connect is not on it yet?{' '}
             <InstallSkein />.
           </p>
         </>
@@ -432,7 +432,7 @@ function KeyForm({ ready, onReady }: { ready: boolean; onReady: () => void }) {
           onInput={(e) => setKey((e.target as HTMLInputElement).value)}
         />
         <small class="quiet">
-          Encrypted on the Hub and never shown again.{' '}
+          Stored encrypted and never shown again.{' '}
           {provider.keys && (
             <a href={provider.keys} target="_blank" rel="noreferrer">
               Get a key

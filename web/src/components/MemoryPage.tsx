@@ -68,7 +68,7 @@ export function MemoryPage({ project, onGoSettingsMemory, onNotify }: MemoryPage
       ? api.searchMemory(project, asked, kind, wrote, 60).then((r) => current && setResults(r.results))
       : Promise.resolve();
     Promise.all([list, found])
-      .catch((err) => current && onNotify(said(err, 'Could not read the memory'), 'error'))
+      .catch((err) => current && onNotify(said(err, 'Could not read the Brain'), 'error'))
       .finally(() => current && setLoaded(true));
     return () => {
       current = false;
@@ -138,7 +138,7 @@ export function MemoryPage({ project, onGoSettingsMemory, onNotify }: MemoryPage
           class="input"
           type="search"
           style="flex:1;min-width:200px"
-          aria-label="Search the memory"
+          aria-label="Search the Brain"
           placeholder="What do the agents remember about…"
           value={typed}
           onInput={(e) => {

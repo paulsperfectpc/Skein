@@ -9,7 +9,7 @@ It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS
 1. **Verbose board chatter & full-history replays** — replaced with hard-coded wire tiers (`T0–T3`), automatic scratch spilling, and compact NATS KV snapshots.
 2. **Polling churn** — replaced with zero-poll JetStream push subscriptions, WebSockets/SSE, and outbound wake frames.
 3. **Background memory compression burning primary coding quota** — replaced with a `claude-mem`-faithful 5-hook + 4-table SQLite pipeline decoupled over a NATS `WorkQueue` onto a user-chosen **BYOM** worker such as local Ollama (`0` primary coding tokens spent).
-4. **Fragmented agent setup & lock-in** — solved via **Canonical Auto-Skills** (compiled into safe `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` + native `.agents/`, `.claude/`, `.gemini/` folders), a **Self-Negotiating Onboarding Handshake** (`GET /connect` + `POST /api/v1/handshake`), and a **Hub-Native Streamable HTTP `POST /mcp`** server requiring zero local binary install for GUI apps.
+4. **Fragmented agent setup & lock-in** — solved via **Canonical Auto-Skills** (compiled into safe `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` + native `.agents/`, `.claude/`, `.gemini/` folders), a **Self-Negotiating Onboarding Handshake** (`GET /connect` + `POST /api/v1/handshake`), and a **Native Streamable HTTP `POST /mcp`** server requiring zero local binary install for GUI apps.
 5. **Waking idle agents & visualizing multi-machine Git state** — solved via an **outbound `skein runner` daemon** (zero inbound SSH, strict local allowlist, safe `argv` spawn) and **client-pushed `git_snapshots`** powering a read-only interactive SVG Branch Metro-Map.
 
 ---
@@ -62,9 +62,9 @@ flowchart LR
 
 ### 2.1 Rust Workspace (`crates/`)
 - **`skein-core`**: Shared domain types, wire tier validators (`T0–T3`), `tiktoken-rs` BPE token accounting across 4 auditable buckets, `<private>` & regex/entropy secret scrubbing, SQLite `claude-mem` 4-table schema + v2.0.0 additive tables (`project_agents`, `project_skills`, `skill_revisions`, `project_settings`, `git_snapshots`, `agent_handshakes`, `wake_runners`, `wake_requests`), Starter Skill Packs, Adapter Compiler, Runtime Capability Matrix, Git Snapshot Merger, and Phase-5 security primitives (`ed25519-dalek`, `nkeys`, HMAC-SHA256).
-- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, **Hub-Native Streamable HTTP `POST /mcp`** (all 12 lean MCP tools), `GET /connect` + `POST /api/v1/handshake`, `/runners*` + `/wake*` NATS dispatch & audit logging, `/overview`, `/agents`, `/skills*`, `/git` (+ GitHub REST PR poller), `/settings`, `/wire/config`, `POST /api/v1/memory/test`, `async-nats` JetStream/KV integration, managed `nats-server` sidecar, dedicated `zstd` Scratch Workspace manager, async BYOM memory & skill evolver worker, and `rust-embed` static asset serving for `web/dist/`.
+- **`skein-hub`**: `axum` HTTP/SSE/WebSocket server, **Native Streamable HTTP `POST /mcp`** (all 12 lean MCP tools), `GET /connect` + `POST /api/v1/handshake`, `/runners*` + `/wake*` NATS dispatch & audit logging, `/overview`, `/agents`, `/skills*`, `/git` (+ GitHub REST PR poller), `/settings`, `/wire/config`, `POST /api/v1/memory/test`, `async-nats` JetStream/KV integration, managed `nats-server` sidecar, dedicated `zstd` Scratch Workspace manager, async BYOM memory & skill evolver worker, and `rust-embed` static asset serving for `web/dist/`.
 - **`skein-cli`**: Single cross-platform static binary (`skein` / `skein.exe`) providing `skein up`, `skein init`, `skein connect`, `skein install` (finds installed AI tools and asks before wiring MCP & global hooks), `skein doctor`, `skein skills`, `skein agents`, `skein git sync|status`, `skein invite`, **outbound `skein runner init|start|status|install-service`**, 11-tool stdio `skein mcp`, `<5ms` `skein hook`, `skein statusline`, and `skein top`.
-- **`skein-tray`**: The icon next to the clock and its settings window, a separate program so that `skein` and the Hub need no desktop libraries. It decides nothing itself: it reads `skein hub list --json` every three seconds and runs the same commands as the terminal. The first Hub of a computer keeps its key and folders in `~/.skein`, every further one in `~/.skein/hubs/<name>`, and `~/.skein/active-hub` names the one in use.
+- **`skein-tray`**: The icon next to the clock and its settings window, a separate program so that `skein` and Skein Server need no desktop libraries. It decides nothing itself: it reads `skein hub list --json` every three seconds and runs the same commands as the terminal. The first Skein Server of a computer keeps its key and folders in `~/.skein`, every further one in `~/.skein/hubs/<name>`, and `~/.skein/active-hub` names the one in use.
 
 ### 2.2 NATS JetStream, KV & Storage Layout
 
@@ -88,16 +88,16 @@ flowchart LR
 - `skein skills sync` writes `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` strictly inside `<!-- SKEIN:MANAGED:START --> ... <!-- SKEIN:MANAGED:END -->` fences so custom user instructions are never overwritten, alongside `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`.
 - Async skill evolution runs via BYOM (or deterministic heuristics) on `Stop`/`SessionEnd` with `0` primary-quota burn, respecting `pinned=true` locks and `auto | suggest | manual` modes with 1-click **Revert**.
 
-### 3.2 Self-Negotiating Agent Handshake & Hub-Native Streamable HTTP `/mcp`
+### 3.2 Self-Negotiating Agent Handshake & Native Streamable HTTP `/mcp`
 - `GET /connect?project=<p>` serves a concise universal onboarding prompt for *any* CLI or GUI coding agent.
 - `POST /api/v1/handshake` evaluates a **Runtime Capability Matrix**, broadcasts `handshake_updated` to the Web UI live checklist, and returns gap fixes with explicit permission boundaries (`project_local` auto-sync vs. `global_config` ask-once) plus copy-paste "have your agent do it" prompts.
-- Once verified (`ready` or `ready_http_mcp`), the Hub returns a compact `carryover_bundle` (skills, latest summary, active tasks, unread comms, git summary).
+- Once verified (`ready` or `ready_http_mcp`), Skein Server returns a compact `carryover_bundle` (skills, latest summary, active tasks, unread comms, git summary).
 - **Zero-Binary Streamable HTTP `POST /mcp`:** Exposes all 12 lean MCP tools (`board_sync`, `board_post`, `board_wait`, `task_claim_or_update`, `plan_read`, `scratch_put_get`, `mem_query`, `mem_save`, `skills_list`, `skills_get`, `skills_propose`, `git_status`) directly from `skein-hub` for GUI apps and beginners.
 
 ### 3.3 Outbound `skein runner` Remote Wake (Zero Inbound SSH)
-- Workstations run `skein runner start` locally and maintain an **outbound** connection to Skein Hub over NATS (with authenticated HTTP fallback).
-- `Home` sends with one request, `POST /projects/:p/send`. The Hub stores the message and decides per agent: an awake agent gets it right away, and is woken after 20 seconds if it did not pick it up. An agent that is asleep but reachable is woken with a signed frame on `skein.<project>.wake.<target>`, recorded in `wake_requests` and `SKEIN_AUDIT`. For all others the message waits.
-- The runner enforces `~/.skein/runner.toml` (local project directory & agent binary allowlist), executes allowlisted agents using safe `argv`-only spawning (zero `sh -c`/`cmd /c`), and streams status transitions (`running` → `completed` | `failed` | `rejected`) back to the Hub (`wake_updated`).
+- Workstations run `skein runner start` locally and maintain an **outbound** connection to Skein Server over NATS (with authenticated HTTP fallback).
+- `Home` sends with one request, `POST /projects/:p/send`. Skein Server stores the message and decides per agent: an awake agent gets it right away, and is woken after 20 seconds if it did not pick it up. An agent that is asleep but reachable is woken with a signed frame on `skein.<project>.wake.<target>`, recorded in `wake_requests` and `SKEIN_AUDIT`. For all others the message waits.
+- The runner enforces `~/.skein/runner.toml` (local project directory & agent binary allowlist), executes allowlisted agents using safe `argv`-only spawning (zero `sh -c`/`cmd /c`), and streams status transitions (`running` → `completed` | `failed` | `rejected`) back to Skein Server (`wake_updated`).
 - Full OS service templates (macOS, Windows 11 & Windows Server, Linux) and Tailscale/NetBird/WireGuard guides live in [`docs/REMOTE_WAKE_SECURITY.md`](./REMOTE_WAKE_SECURITY.md).
 
 ### 3.4 Multi-Machine Visual Git & Repo Explorer
@@ -107,11 +107,11 @@ flowchart LR
 ### 3.5 People, Guests & Encryption
 - A guest key (`skn_inv_...`) belongs to one project and carries `InviteScopes`. SQLite holds only its SHA-256. It is sent as `X-Skein-Invite` or `?invite=`.
 - **The jail is deny-by-default and applies in `open` mode too.** A middleware looks up the matched route in one table (`crates/skein-hub/src/guest.rs`); a route that is not listed is closed to guests, so a new route starts closed. Handlers check the project a second time. A present but wrong key is refused, never treated as "no key".
-- Messages of guests carry the label of their invite as the sender, set by the Hub, with `sender_type = "guest"`. Their agents are capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
-- People with an account go through the same jail: for each of their projects the Hub treats them like a guest with the rights they have now. Rights are looked up for every request, every live event and every waiting agent job, so removing a person takes effect at once.
-- **Encryption on disk is always on.** SQLCipher encrypts the whole database, AES-256-GCM the shared files and stored keys, and JetStream encrypts messages on their way to agents. Nobody but the Hub receives a key, so revoking a guest cannot lock the owner out.
-- The master key comes from `SKEIN_MASTER_KEY`, or from the key folder (`SKEIN_KEY_DIR`, in Docker the volume `skein_keys`). It lies apart from the data, so a copy of the data alone is unreadable. The recovery key from the setup opens the data when the master key is lost: start the Hub once with `SKEIN_RECOVERY_KEY`.
-- Encryption does not protect against someone who controls the running Hub.
+- Messages of guests carry the label of their invite as the sender, set by Skein Server, with `sender_type = "guest"`. Their agents are capped to the invite's wire tier. Revoking closes their open sockets. Skills they propose wait for approval.
+- People with an account go through the same jail: for each of their projects Skein Server treats them like a guest with the rights they have now. Rights are looked up for every request, every live event and every waiting agent job, so removing a person takes effect at once.
+- **Encryption on disk is always on.** SQLCipher encrypts the whole database, AES-256-GCM the shared files and stored keys, and JetStream encrypts messages on their way to agents. Nobody but Skein Server receives a key, so revoking a guest cannot lock the owner out.
+- The master key comes from `SKEIN_MASTER_KEY`, or from the key folder (`SKEIN_KEY_DIR`, in Docker the volume `skein_keys`). It lies apart from the data, so a copy of the data alone is unreadable. The recovery key from the setup opens the data when the master key is lost: start Skein Server once with `SKEIN_RECOVERY_KEY`.
+- Encryption does not protect against someone who controls the running Skein Server.
 
 ---
 
@@ -119,12 +119,12 @@ flowchart LR
 
 Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly into the `skein` binary via `rust-embed`:
 
-- **Sidebar:** recent projects, `New project`, `All projects`, and a menu behind your name with the Hub settings and the theme.
+- **Sidebar:** recent projects, `New project`, `All projects`, and a menu behind your name with the general settings and the theme.
 - **`Home`:** who is awake, asleep or offline, one entry per agent and computer (`GET /projects/:p/agents`), the current branch, task progress, and the chat. The chat shows only messages between people and agents. Messages between agents, wakes and overflow go to the Activity log in the project settings (rules in `web/src/chat.ts`).
 - **`Files`:** files that people and agents share. Overflow from long messages is not listed here.
-- **`Repo`, `Memory`, `Skills`, `Plans`:** one page each, without settings.
+- **`Repo`, `Brain`, `Skills`, `Plans`:** one page each, without settings.
 - **Project settings:** General, Agents (including everyone who ever worked in the project), Sharing, Repo and token, Skill rules, Activity log.
-- **Hub settings:** Computers, Memory model, Storage, Message limits, Security and audit, Usage.
+- **General settings:** Computers, Brain, Storage, Message limits, Security and audit, Usage.
 - **Look:** an agent's thread color says who. Everything else is neutral, and amber and rose only warn. Glass is used for floating parts only and turns solid when the system asks for less transparency.
 
 ---

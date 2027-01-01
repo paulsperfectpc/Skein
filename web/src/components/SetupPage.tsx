@@ -37,7 +37,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
       } else if (step > 1 && err instanceof ApiError && err.status === 401) {
         sessionStorage.removeItem(CLAIMED);
         setStep(1);
-        setError('This took longer than 15 minutes, so the Hub asks for the code again.');
+        setError('This took longer than 15 minutes, so Skein asks for the code again.');
       } else setError(signInError(err));
     } finally {
       setBusy(false);
@@ -80,7 +80,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
   }
 
   function saveFile() {
-    const text = `Skein Hub ${window.location.origin}\n\nBackup password: ${keys!.backup_password}\nRecovery key: ${keys!.recovery_key}\n`;
+    const text = `Skein ${window.location.origin}\n\nBackup password: ${keys!.backup_password}\nRecovery key: ${keys!.recovery_key}\n`;
     saveAsFile('skein-recovery.txt', text);
   }
 
@@ -90,7 +90,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
     sessionStorage.removeItem(CLAIMED);
     setRestoring(false);
     setStep(1);
-    setError('The setup has expired, so the Hub asks for the code again.');
+    setError('The setup has expired, so Skein asks for the code again.');
   };
 
   if (restoring)
@@ -115,9 +115,9 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
         {step === 1 && (
           <>
             <div>
-              <h1 class="card-title">Set up this Hub</h1>
+              <h1 class="card-title">Set up your Skein</h1>
               <p class="card-subtitle">
-                Skein wrote a setup code to its log when it started. Only someone who runs the Hub can read it.
+                Skein wrote a setup code to its log when it started. Only someone who runs Skein Server can read it.
               </p>
             </div>
             <div class="field">
@@ -152,7 +152,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
                 Save these two now
               </h1>
               <p class="card-subtitle">
-                You see them only once. Your password manager is a good place, the computer that runs the Hub is not.
+                You see them only once. Your password manager is a good place, the computer that runs Skein Server is not.
               </p>
             </div>
             {replaced && (
@@ -161,10 +161,10 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
               </div>
             )}
             <Secret label="Backup password" value={keys.backup_password}>
-              Gets you in when your normal sign-in does not work. Only from the network of the Hub.
+              Gets you in when your normal sign-in does not work. Only from the network of Skein Server.
             </Secret>
             <Secret label="Recovery key" value={keys.recovery_key}>
-              Unlocks your data when the Hub's own key is lost. Without it, nobody can.
+              Unlocks your data when Skein Server's own key is lost. Without it, nobody can.
             </Secret>
             <button type="button" class="btn" onClick={saveFile}>
               Save both as a file
@@ -187,7 +187,7 @@ export function SetupPage({ onDone, onTaken }: { onDone: (user: UserSummary) => 
           <>
             <div>
               <h1 class="card-title">Create your account</h1>
-              <p class="card-subtitle">It owns this Hub. You can invite others afterwards.</p>
+              <p class="card-subtitle">It owns this Skein. You can invite others afterwards.</p>
             </div>
             <div class="field">
               <label for="owner-name">Name</label>

@@ -103,7 +103,7 @@ services:
       SKEIN_PUBLIC_URL: "${SKEIN_PUBLIC_URL:-}"
       # Optional 32-byte hex/base64 master key for per-project AES-256-GCM encryption & BYOM API key vault (auto-generated in /var/lib/skein-keys if omitted)
       SKEIN_MASTER_KEY: "${SKEIN_MASTER_KEY:-}"
-      # BYOM Memory Worker (0 primary coding-agent quota burn; adjustable live from Settings -> Memory & BYOM!)
+      # BYOM memory model (0 primary coding-agent quota burn; adjustable live from Settings -> Brain!)
       SKEIN_MEMORY_PROVIDER: "${SKEIN_MEMORY_PROVIDER:-ollama}"
       SKEIN_MEMORY_BASE_URL: "${SKEIN_MEMORY_BASE_URL:-http://host.docker.internal:11434}"
       SKEIN_MEMORY_MODEL: "${SKEIN_MEMORY_MODEL:-qwen3:4b}"
@@ -114,9 +114,9 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      # Hub SQLCipher DB, 4-table claude-mem memory store, audit log, admin key
+      # SQLCipher DB of Skein Server, 4-table claude-mem memory store, audit log, admin key
       - skein_data:/var/lib/skein
-      # Hub master key & recovery key wrap (kept strictly separate from skein_data!)
+      # Master key & recovery key wrap (kept strictly separate from skein_data!)
       - skein_keys:/var/lib/skein-keys
       # Dedicated flexible Scratch Workspace for agent & user file sharing
       - skein_scratch:/var/lib/skein/scratch
@@ -137,7 +137,7 @@ services:
     profiles: ["ollama"]
     restart: unless-stopped
     # No port on purpose: Ollama has no password, and Docker opens ports past the firewall.
-    # The Hub reaches it inside Docker, as http://ollama:11434. Its own commands work like this:
+    # Skein Server reaches it inside Docker, as http://ollama:11434. Its own commands work like this:
     #   docker compose exec ollama ollama list
     # Programs on this machine need it too? Then only for them:
     #   ports: ["127.0.0.1:11434:11434"]

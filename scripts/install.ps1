@@ -194,7 +194,7 @@
         }
     } elseif (Test-Path -LiteralPath (Join-Path $skeinHome 'runner-task.xml')) {
         $workerNotePrinted = $true
-        Write-Host "The worker still runs the version from before: $restarted"
+        Write-Host "Skein Connect still runs the version from before: $restarted"
         Write-Host 'Restart it when your agents are done: skein runner off; skein runner on'
     }
 
@@ -251,7 +251,7 @@
     }
 
     if (-not $workerNotePrinted -and $stillRunning) {
-        Write-Host 'Another Skein process is still running the version from before. Restart any worker running in a terminal (Ctrl+C) or reopen the tray icon to use the new version.'
+        Write-Host 'Another Skein process is still running the version from before. Start Skein Connect again, also where it runs in a terminal (Ctrl+C), to use the new version.'
     }
     if ((Test-Path "$dir\skein-tray.exe") -and -not $trayRestarted) {
         Write-Host 'Show Skein next to the clock: skein tray (on Windows 11, new icons may sit behind the ^ arrow)'
@@ -259,11 +259,11 @@
     if (-not (Get-Command nats-server -ErrorAction SilentlyContinue)) {
         Write-Host 'Optional: install nats-server for instant delivery. Without it, Skein uses HTTP.'
     }
-    Write-Host 'Start your own Hub: skein up'
+    Write-Host 'Start your own Skein Server: skein up'
     if ((& "$dir\skein.exe" --help | Out-String) -match '(?m)^\s+setup\b') {
         Write-Host 'Or connect to one: skein setup'
     } else {
-        Write-Host 'Or connect to one: skein login <address> <code>   (the Hub shows this line in Settings, Computers)'
+        Write-Host 'Or connect to one: skein login <address> <code>   (your Skein shows this line in Settings, Computers)'
         Write-Host 'Then connect your AI tools: skein install'
     }
 }
