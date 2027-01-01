@@ -38,6 +38,9 @@ const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
     ("PostToolUseFailure", "post-tool-failure"),
     ("Stop", "stop"),
     ("SessionEnd", "session-end"),
+    ("PermissionRequest", "permission-request"),
+    // The listener that wakes an open session when a message arrives. Listed under the event that starts it again.
+    ("Stop", "listen"),
 ];
 
 const ANTIGRAVITY_HOOK_EVENTS: &[(&str, &str)] = &[
@@ -1153,10 +1156,12 @@ mod tests {
         let bin = "/opt/My Tools/skein";
         let qbin = "\"/opt/My Tools/skein\"";
 
-        // Claude Code settings.json (7 hooks + statusLine) + .claude.json
+        // Claude Code settings.json (7 hooks, the listener + statusLine) + .claude.json
         let mut hooks = json!({});
         for (ev, sub) in CLAUDE_HOOK_EVENTS {
-            hooks[*ev] = json!([{"hooks": [{"type": "command", "command": format!("{qbin} hook {sub} --runtime claude-code")}]}]);
+            let mut groups = hooks[*ev].as_array().cloned().unwrap_or_default();
+            groups.push(json!({"hooks": [{"type": "command", "command": format!("{qbin} hook {sub} --runtime claude-code")}]}));
+            hooks[*ev] = json!(groups);
         }
         std::fs::write(
             home.join(".claude/settings.json"),
@@ -1271,7 +1276,7 @@ mod tests {
         }
 
         let claude = found.iter().find(|t| t.id == "claude").unwrap();
-        assert_eq!(claude.hooks.len(), 7);
+        assert_eq!(claude.hooks.len(), 9);
         assert!(claude.missing_hooks.is_empty());
         assert!(claude.statusline.is_some());
         assert_eq!(claude.mcps.len(), 1);

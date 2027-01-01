@@ -766,10 +766,14 @@ export interface ProjectAgent {
   connect_again?: boolean;
   /** Its computer has the program, but the owner of that computer has not turned it on for messages. */
   turned_off?: boolean;
+  /** It waits for messages right now, so one is read within seconds. */
+  listening?: boolean;
   /** Nobody turned it on or off yet. */
   undecided?: boolean;
   /** It runs on a computer of the person who is signed in. */
   mine?: boolean;
+  /** What comes before this person's message starts it: its owner is asked, or does not want it at all. */
+  before_start?: '' | 'ask' | 'never';
   /** The worker of its computer. */
   runner_id?: string;
   last_seen_at?: string;
@@ -939,6 +943,46 @@ export interface GitOverview {
   updated_at: string;
 }
 
+/** An agent asks whether it may use a tool. Only the person whose computer it runs on can answer, once. */
+export interface Approval {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  computer: string;
+  tool: string;
+  /** The exact command or file. Empty for everybody who cannot answer. */
+  detail: string;
+  /** Skein started this agent: it has no window, so without an answer here it is a no. */
+  started: boolean;
+  expires_at_epoch: number;
+  /** The person who is signed in can answer it. */
+  mine: boolean;
+}
+
+/** What happens when other people want this person's agents to work. */
+export type LendMode = 'ask' | 'allow' | 'never';
+export type LendAnswer = 'once' | 'session' | 'no';
+
+/** Somebody who may give an agent of this person work until the session ends. */
+export interface Lent {
+  agent_id: string;
+  person: string;
+}
+
+/** Somebody else's message that waits for the OK of the person whose agent it is for. */
+export interface LendAsk {
+  id: string;
+  agent_id: string;
+  agent: string;
+  /** Who asks. */
+  person: string;
+  /** What the message is from: the person, or an agent of theirs. */
+  sender: string;
+  text: string;
+  conversation_id: string;
+  created_at: string;
+}
+
 export interface WakeRunner {
   runner_id: string;
   name: string;
@@ -967,7 +1011,7 @@ export interface WakeRequest {
   requested_by: string;
   prompt: string;
   resume_session_id?: string;
-  status: 'queued' | 'dispatched' | 'running' | 'completed' | 'failed' | 'rejected' | string;
+  status: 'asking' | 'queued' | 'dispatched' | 'running' | 'completed' | 'failed' | 'rejected' | string;
   result_note: string;
   created_at: string;
   updated_at: string;

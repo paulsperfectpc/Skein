@@ -91,6 +91,9 @@ fn rule(method: &Method, route: &str) -> Rule {
         ("POST", "messages" | "send") => Scope(|s| s.can_post_board),
         // What a person decides about their own agents. The route itself wants a signed-in browser.
         ("GET", "events") | ("POST", "presence/heartbeat") | ("GET" | "PUT", "lending") | ("POST", "lending/{id}") => AnyGuest,
+        // An agent on a member's computer asks its own person. Who may answer is decided there.
+        ("GET", "approvals") => Scope(|s| s.can_read_board),
+        ("POST", "approvals") | ("GET" | "POST", "approvals/{id}") => AnyGuest,
         ("GET", "tasks") => Scope(|s| s.can_read_board || s.can_claim_tasks),
         ("POST", "tasks") | ("PATCH" | "POST", "tasks/{task_id}") => Scope(|s| s.can_claim_tasks),
         ("GET" | "POST", "scratch") | ("GET", "scratch/{handle}") => Scope(|s| s.can_use_scratch),

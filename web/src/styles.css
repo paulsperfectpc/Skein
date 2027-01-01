@@ -2360,7 +2360,9 @@ label.icon-btn:focus-within {
   display: grid;
   gap: 12px;
   justify-items: start;
-  margin: 12px 16px 0;
+  /* As wide as the messages below it. */
+  width: min(100% - 32px, var(--column));
+  margin: 12px auto 0;
   padding: 14px 16px;
   border: 1px solid var(--border);
   border-radius: 12px;
@@ -2371,4 +2373,63 @@ label.icon-btn:focus-within {
   display: block;
   margin: 4px 0 8px;
   max-width: 70ch;
+}
+
+/* An agent asks for the OK to use a tool */
+.approval {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 14px 16px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.approval p {
+  margin: 0;
+}
+
+.approval pre {
+  margin: 0;
+  padding: 8px 10px;
+  max-height: 160px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--bg-subtle);
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+}
+
+.approval-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lend-choice {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.lend-choice legend {
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 600;
+}
+
+/* What somebody else asked an agent of this person to do */
+.approval blockquote {
+  margin: 0;
+  padding: 0 0 0 12px;
+  max-height: 180px;
+  overflow: auto;
+  border-left: 3px solid var(--border-strong);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

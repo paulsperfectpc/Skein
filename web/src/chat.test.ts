@@ -126,6 +126,7 @@ test('wake lines show only the latest state, and forget wakes that never reporte
     ({ id: 'w', target_agent: 'claude', runner_id: 'r', result_note: '', created_at: '2026-12-27T11:59:00Z', updated_at: '2026-12-27T11:59:00Z', ...w }) as WakeRequest;
   const lines = (...w: WakeRequest[]) => wakeLines(w, [], [], now).map((l) => l.text);
   assert.deepEqual(lines(wake({ status: 'running' })), ['Claude is working']);
+  assert.deepEqual(lines(wake({ status: 'asking' })), ['Claude starts when the person whose agent it is says yes']);
   assert.deepEqual(lines(wake({ status: 'queued', runner_id: '' })), []);
   // From before version 3: it would wait for ever, so the chat says what to do.
   const old = toAgents([agent({ agent_id: 'claude', state: 'offline', connect_again: true })]);
@@ -194,6 +195,10 @@ test('the line under the message box names who a message starts, and who is turn
   );
   assert.match(sendHint([codex], true, true), /^Starts nobody: Codex is turned off\./);
   assert.match(sendHint([{ ...codex, mine: false }], false, true), /The owner of the computer can turn them on\.$/);
+  // Somebody else's agent needs the OK of its owner. To everyone nobody is asked.
+  const theirs = { ...claude, beforeStart: 'ask' as const };
+  assert.equal(sendHint([theirs], false, true), 'Claude starts when the owner says yes.');
+  assert.equal(sendHint([theirs], true, true), 'Claude will read it later.');
   // Somebody who may not start agents is not told that their message starts one.
   assert.equal(sendHint([claude], false, false), 'Claude will read it later.');
 });

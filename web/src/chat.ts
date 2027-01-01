@@ -15,10 +15,16 @@ export interface Agent {
   connectAgain?: boolean;
   /** Its computer has it, but messages do not start it until the owner of that computer turns it on. */
   off?: boolean;
+  /** It waits for messages right now. */
+  listening?: boolean;
+  /** An app that is connected with only a link. Nothing can wake it, and Skein only knows when it last called. */
+  viaLink?: boolean;
   /** Nobody chose yet whether messages may start it. */
   undecided?: boolean;
   /** On a computer of the person who is signed in. */
   mine?: boolean;
+  /** Somebody else's agent: its owner says yes first, or wants no start at all. */
+  beforeStart?: '' | 'ask' | 'never';
   runnerId?: string;
   configured: boolean;
   /** Milliseconds, 0 when it was never seen. */
@@ -77,11 +83,15 @@ export function toAgents(roster: ProjectAgent[]): Agent[] {
     name: agentName(a.display_name || a.runtime),
     runtime: runtimeOf(a.runtime),
     computer: a.computer,
-    reach: REACH[a.state],
+    // An app that waits on the board reads a message as fast as an open session.
+    reach: a.listening && a.state === 'offline' ? 'awake' : REACH[a.state],
+    listening: a.listening,
+    viaLink: a.computer.startsWith('http-mcp'),
     connectAgain: a.connect_again,
     off: a.turned_off,
     undecided: a.undecided,
     mine: a.mine,
+    beforeStart: a.before_start,
     runnerId: a.runner_id,
     configured: a.configured && a.enabled,
     lastSeen: Date.parse(a.last_seen_at || '') || 0,
@@ -176,7 +186,7 @@ export function wakeLines(
   chat: ChatMessage[],
   agents: Agent[],
   now = Date.now()
-): Array<{ id: string; agent: string; runtime: string; name: string; doing: 'waking up' | 'working' | 'failed'; text: string }> {
+): Array<{ id: string; agent: string; runtime: string; name: string; doing: 'waking up' | 'working' | 'waiting' | 'failed'; text: string }> {
   const latest = new Map<string, WakeRequest>();
   for (const w of wakes) {
     const agent = w.target_agent_id || w.target_agent;
@@ -188,7 +198,7 @@ export function wakeLines(
     const name = isEveryone(agent) ? 'An agent' : agentName(agent, agents);
     const updated = Date.parse(w.updated_at) || 0;
     const recent = now - updated < WAKE_LIMIT_MS;
-    const line = (doing: 'waking up' | 'working' | 'failed', text = `${name} is ${doing}`) => [
+    const line = (doing: 'waking up' | 'working' | 'waiting' | 'failed', text = `${name} is ${doing}`) => [
       { id: w.id, agent, runtime: runtimeOf(agent), name, doing, text },
     ];
     const known = agents.find((a) => a.id === agent);
@@ -197,6 +207,7 @@ export function wakeLines(
     }
     const talk = known?.conversation?.state;
     if (talk === 'working') return line('working');
+    if (w.status === 'asking') return line('waiting', `${name} starts when the person whose agent it is says yes`);
     if (w.status === 'failed' || w.status === 'rejected') {
       if (updated < lastChat) return [];
       if (w.result_note === 'Stopped by user') return [];
@@ -238,13 +249,16 @@ const names = (list: Agent[]) => list.map((a) => a.name).join(', ').replace(/, (
 /** Says what pressing Send will do: who is started, and who is not because they are turned off. */
 export function sendHint(targets: Agent[], everyone: boolean, mayStart: boolean): string {
   const of = (reach: Reach) => targets.filter((a) => a.reach === reach);
-  const wakes = mayStart ? of('wakes') : [];
+  const wakes = mayStart ? of('wakes').filter((a) => !a.beforeStart) : [];
+  // A message to everyone is talk and asks nobody.
+  const asks = mayStart && !everyone ? of('wakes').filter((a) => a.beforeStart === 'ask') : [];
   const off = targets.filter((a) => a.off);
-  const later = targets.filter((a) => a.reach !== 'awake' && !wakes.includes(a) && !a.off);
+  const later = targets.filter((a) => a.reach !== 'awake' && !wakes.includes(a) && !asks.includes(a) && !a.off);
   const are = (list: Agent[]) => `${names(list)} ${list.length > 1 ? 'are' : 'is'}`;
   const where = off.every((a) => a.mine) ? 'Turn them on under Settings, Computers.' : 'The owner of the computer can turn them on.';
   return [
     wakes.length && `Starts ${names(wakes)}.`,
+    asks.length && `${names(asks)} ${asks.length > 1 ? 'start' : 'starts'} when the owner says yes.`,
     later.length && `${names(later)} will read it later.`,
     // To everyone, the ones that are off are only named when nobody else gets the message.
     off.length && !everyone && `${are(off)} turned off and will not be started. ${where}`,

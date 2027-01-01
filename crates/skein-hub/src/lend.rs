@@ -73,6 +73,22 @@ fn decide(state: &HubState, wake: &WakeRequest, runner: &WakeRunner) -> anyhow::
     })
 }
 
+/// What a message of `person` does with an agent on this computer: `""` starts it, `"ask"` asks its owner first, and
+/// `"never"` starts nothing.
+pub(crate) fn before_start(state: &HubState, project: &str, runner: &WakeRunner, agent_id: &str, person: &str) -> &'static str {
+    let Ok(lender) = lender(state, runner) else { return "ask" };
+    if lender == person {
+        return "";
+    }
+    let lent = || state.db.lent_sessions(project, &lender).is_ok_and(|l| l.iter().any(|(a, p)| a.eq_ignore_ascii_case(agent_id) && p == person));
+    match state.db.lend_mode(project, &lender).as_deref() {
+        Ok("never") => "never",
+        Ok("allow") => "",
+        _ if lent() => "",
+        _ => "ask",
+    }
+}
+
 fn name_of(state: &HubState, project: &str, person: &str) -> String {
     let name = match person.split_once(':') {
         Some(("user", id)) => state.db.get_user_record(id).ok().flatten().map(|u| u.name),
@@ -115,7 +131,14 @@ async fn show(State(state): State<Arc<HubState>>, Path(project): Path<String>, h
             })
         })
         .collect();
-    Ok(Json(json!({ "mode": state.db.lend_mode(&project, &me).map_err(err_500)?, "asks": asks })))
+    let lent: Vec<Value> = state
+        .db
+        .lent_sessions(&project, &me)
+        .map_err(err_500)?
+        .into_iter()
+        .map(|(agent, person)| json!({ "agent_id": agent, "person": name_of(&state, &project, &person) }))
+        .collect();
+    Ok(Json(json!({ "mode": state.db.lend_mode(&project, &me).map_err(err_500)?, "asks": asks, "lent": lent })))
 }
 
 #[derive(Deserialize, Serialize)]

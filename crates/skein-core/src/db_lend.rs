@@ -159,6 +159,19 @@ impl SkeinDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Who may give an agent of `lender` work for the session right now, as agent and person.
+    pub fn lent_sessions(&self, project: &str, lender: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT c.agent_id, c.owner_key FROM lend_asks a
+             JOIN agent_conversations c ON c.id = a.conversation_id AND c.state != 'ended'
+             WHERE a.project = ?1 AND a.lender = ?2 AND a.answer = 'session' AND a.answered_epoch > ?3",
+        )?;
+        let since = Utc::now().timestamp() - LEND_SESSION_SECS;
+        let rows = stmt.query_map(params![project, lender, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The next message of this person asks again.
     pub fn end_lent_session(&self, lender: &str, conversation_id: &str) -> Result<()> {
         self.conn.lock().unwrap().execute(

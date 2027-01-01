@@ -39,6 +39,10 @@ import type {
   ScratchObject,
   Task,
   TaskStatus,
+  Approval,
+  LendAnswer,
+  LendAsk,
+  Lent,
   WakeRequest,
   WorkStep,
   WsEnvelope,
@@ -133,6 +137,10 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
   const [git, setGit] = useState<GitOverview | null>(null);
   const [handshakes, setHandshakes] = useState<HandshakeRecord[]>([]);
   const [wakes, setWakes] = useState<WakeRequest[]>([]);
+  /** Agents that ask whether they may use a tool. */
+  const [approvals, setApprovals] = useState<Approval[]>([]);
+  /** Other people who want an agent of this person to work. */
+  const [lending, setLending] = useState<{ asks: LendAsk[]; lent: Lent[] }>({ asks: [], lent: [] });
   /** Steps of agents at work, by wake. */
   const [work, setWork] = useState<Map<string, WorkStep[]>>(new Map());
   const [metrics, setMetrics] = useState<MetricsSnapshot | null>(null);
@@ -249,6 +257,26 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     const timer = window.setInterval(() => void refreshAgents(), 60_000);
     return () => window.clearInterval(timer);
   }, [refreshAgents]);
+
+  const refreshApprovals = useCallback(async () => {
+    if (!can('can_read_board')) return;
+    const res = await api.listApprovals(project).catch(() => null);
+    if (res && current.current.startsWith(`${project}/`)) setApprovals(res.approvals || []);
+  }, [project]);
+  const refreshLending = useCallback(async () => {
+    const res = await api.lending(project).catch(() => null);
+    if (current.current.startsWith(`${project}/`)) setLending({ asks: res?.asks || [], lent: res?.lent || [] });
+  }, [project]);
+  // A new project has other questions, and a question runs out by itself after ten minutes.
+  useEffect(() => {
+    const look = () => {
+      void refreshApprovals();
+      void refreshLending();
+    };
+    look();
+    const timer = window.setInterval(look, 60_000);
+    return () => window.clearInterval(timer);
+  }, [refreshApprovals, refreshLending]);
 
   const refreshWakes = useCallback(async () => {
     const res = await api.listWakes(project, 30).catch(() => null);
@@ -434,6 +462,14 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
           } else {
             void refreshWakes();
           }
+          break;
+        }
+        case 'lending_updated': {
+          void refreshLending();
+          break;
+        }
+        case 'approval_updated': {
+          void refreshApprovals();
           break;
         }
         case 'runner_updated':
@@ -645,6 +681,24 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
     await refreshAgents();
   }
 
+  async function handleApproval(asked: Approval, allow: boolean) {
+    try {
+      await api.answerApproval(project, asked.id, allow);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error');
+    }
+    await refreshApprovals();
+  }
+
+  async function handleLending(ask: LendAsk, answer: LendAnswer) {
+    try {
+      await api.answerLending(project, ask.id, answer);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error');
+    }
+    await refreshLending();
+  }
+
   async function handleSwitch(choice: { agent: Agent; on: boolean }[]) {
     try {
       // One call for each computer.
@@ -836,6 +890,11 @@ export function App({ user, onUserChanged }: { user?: UserSummary; onUserChanged
               onSend={handleSend}
               onAgent={handleAgent}
               onSwitch={handleSwitch}
+              approvals={approvals}
+              lendAsks={lending.asks}
+              lent={lending.lent}
+              onLending={handleLending}
+              onApproval={handleApproval}
               onUpload={handleUpload}
               onOpenFile={(h) => void openFile(h)}
               onOpenConnect={() => setShowConnectModal(true)}

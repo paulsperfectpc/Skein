@@ -437,6 +437,10 @@ async fn waiting_jobs_only_go_where_they_were_meant_to() {
         friends.push(nobody.call("POST", "/api/v1/invites/accept", body).await.1["user"]["id"].as_str().unwrap().to_string());
     }
     let (robin, sam) = (browser(&friends[0]), browser(&friends[1]));
+    for who in [&owner, &sam] {
+        // Others may use their agents: this is about which computer gets what.
+        assert!(who.call("PUT", "/api/v1/projects/garden/lending", json!({"mode": "allow"})).await.0.is_success());
+    }
     let ask = |who: &Caller, agent: &str, prompt: &str| {
         let body = json!({"sprint": "s1", "target_agent": agent, "prompt": prompt});
         let (http, base, header) = (who.http.clone(), who.base.clone(), who.header.clone());

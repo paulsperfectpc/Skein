@@ -132,6 +132,24 @@ impl SkeinDb {
                 created_at       TEXT NOT NULL
             );
 
+            -- An agent asks whether it may use a tool. The owner of its computer answers once, in the chat.
+            CREATE TABLE IF NOT EXISTS approvals (
+                id               TEXT PRIMARY KEY,
+                project          TEXT NOT NULL,
+                agent_id         TEXT NOT NULL,
+                agent_name       TEXT NOT NULL,
+                computer         TEXT NOT NULL,
+                device_fp        TEXT NOT NULL,
+                session_id       TEXT NOT NULL,
+                tool             TEXT NOT NULL,
+                detail           TEXT NOT NULL,
+                status           TEXT NOT NULL,
+                started          INTEGER NOT NULL,
+                created_at       TEXT NOT NULL,
+                expires_at_epoch INTEGER NOT NULL,
+                decided_by       TEXT NOT NULL
+            );
+
             -- Which agents a computer's owner lets messages start, for each project. No row: off.
             CREATE TABLE IF NOT EXISTS agent_switches (
                 runner_id TEXT NOT NULL,
@@ -312,6 +330,7 @@ impl SkeinDb {
             "ALTER TABLE message_deliveries ADD COLUMN owner_key TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute("ALTER TABLE message_deliveries ADD COLUMN checked_person TEXT NOT NULL DEFAULT ''", []);
 
         Ok(())
     }
@@ -496,6 +515,7 @@ impl SkeinDb {
                 runner_online: false,
                 connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
                 added_at: r.get(6)?,
@@ -583,6 +603,7 @@ impl SkeinDb {
                 runner_online: false,
                 connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
                 added_at: now,
@@ -2001,15 +2022,16 @@ impl SkeinDb {
         wake_id: Option<&str>,
         fallback_after_epoch: Option<i64>,
         owner_key: &str,
+        checked_person: &str,
     ) -> Result<SendDeliveryResult> {
         let id = format!("dlv_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
         let now = Utc::now().to_rfc3339();
         let conn = self.conn.lock().unwrap();
         conn.execute(
             "INSERT INTO message_deliveries
-             (id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, created_at, updated_at, owner_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10)",
-            params![id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, now, owner_key],
+             (id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, created_at, updated_at, owner_key, checked_person)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?11)",
+            params![id, message_id, project, sprint, agent_id, status, wake_id, fallback_after_epoch, now, owner_key, checked_person],
         )?;
         let fallback_wake_at = fallback_after_epoch.and_then(|e| {
             DateTime::<Utc>::from_timestamp(e, 0).map(|dt| dt.to_rfc3339())
@@ -2111,7 +2133,8 @@ impl SkeinDb {
         let rt = canonical_runtime(agent_id);
         let mut stmt = conn.prepare(
             "SELECT d.id, d.message_id, d.project, d.sprint, d.agent_id,
-                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at, d.owner_key
+                    m.sender, m.sender_type, m.text, m.attachments_json, d.status, d.wake_id, d.fallback_after_epoch, d.created_at, d.owner_key,
+                    d.checked_person
              FROM message_deliveries d
              JOIN messages m ON m.id = d.message_id
              WHERE d.project = ?1
@@ -2140,6 +2163,8 @@ impl SkeinDb {
                     fallback_after_epoch: r.get(11)?,
                     created_at: r.get(12)?,
                     owner_key: r.get(13)?,
+                    checked_person: r.get(14)?,
+                    from_your_person: false,
                 })
             })?
             .filter_map(|r| r.ok())
@@ -2202,6 +2227,8 @@ impl SkeinDb {
                     fallback_after_epoch: r.get(11)?,
                     created_at: r.get(12)?,
                     owner_key: r.get(13)?,
+                    checked_person: String::new(),
+                    from_your_person: false,
                 })
             })?
             .filter_map(|r| r.ok())

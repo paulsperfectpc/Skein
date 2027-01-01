@@ -36,6 +36,7 @@ import { AccountPanel } from './AccountPanel';
 import { AgentSwitches } from './AgentSwitches';
 import { ComputersPanel } from './ComputersPanel';
 import { EncryptionPanel } from './EncryptionPanel';
+import { LendSettings } from './Lending';
 import { ComputerModel, OWN_SERVER, OwnServerModel } from './MemorySetup';
 import { PeoplePanel } from './PeoplePanel';
 import { SecurityPanel } from './SecurityPanel';
@@ -157,7 +158,7 @@ const TIERS: Array<{ id: WireTier; label: string }> = [
   { id: 'T3', label: 'Long, 8,000 characters' },
 ];
 
-const REACH = { awake: 'Awake', wakes: 'Asleep, wakes when you send', waits: 'Offline' };
+const REACH = { awake: 'Awake', wakes: 'Asleep, a message wakes it', waits: 'Offline' };
 const TURNED_OFF = 'Turned off: messages do not start it. Its owner changes that under Settings, Computers';
 const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
 
@@ -1029,6 +1030,13 @@ skein doctor --project ${project}`;
               {savingAgents ? 'Saving…' : 'Save'}
             </button>
           </section>
+        )}
+
+        {section === 'agents' && user && (
+          <LendSettings
+            projects={[project]}
+            onError={(err) => onNotify(err instanceof Error ? err.message : 'That did not work. Try again.', 'error')}
+          />
         )}
 
         {section === 'sharing' && (

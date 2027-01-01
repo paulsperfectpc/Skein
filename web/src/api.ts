@@ -55,6 +55,11 @@ import type {
   Wrote,
   UserSummary,
   ViewerLink,
+  Approval,
+  LendAnswer,
+  LendAsk,
+  LendMode,
+  Lent,
   WakeRequest,
   WakeRunner,
   WebSession,
@@ -797,6 +802,17 @@ export const api = {
     ),
 
   // 6.7 Outbound skein runner & Remote Wake
+  /** What agents ask right now: may I use this tool? */
+  listApprovals: (project: string) =>
+    requestJson<{ approvals: Approval[] }>(`/api/v1/projects/${enc(project)}/approvals`),
+  answerApproval: (project: string, id: string, allow: boolean) =>
+    post<{ status: string }>(`/api/v1/projects/${enc(project)}/approvals/${enc(id)}`, { allow }),
+  /** What this person decided about their own agents, and what waits for their OK. Refused for everyone without a sign-in. */
+  lending: (project: string) =>
+    requestJson<{ mode: LendMode; asks: LendAsk[]; lent: Lent[] }>(`/api/v1/projects/${enc(project)}/lending`),
+  setLending: (project: string, mode: LendMode) => send<{ mode: LendMode }>('PUT', `/api/v1/projects/${enc(project)}/lending`, { mode }),
+  answerLending: (project: string, id: string, answer: LendAnswer) =>
+    post<{ messages: number }>(`/api/v1/projects/${enc(project)}/lending/${enc(id)}`, { answer }),
   listRunners: (project: string) =>
     requestJson<{ runners: WakeRunner[] }>(`/api/v1/projects/${enc(project)}/runners`),
   listWakes: (project: string, limit = 30) =>

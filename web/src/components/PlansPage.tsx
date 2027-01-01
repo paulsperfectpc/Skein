@@ -101,12 +101,25 @@ export function PlansPage({
   }, [project, selectedPlanId, selectedSlug]);
 
   async function ingestFile(file: File) {
+    // Agents read a plan section by section, so it has to be text with headings. Everything else is a shared file.
+    if (!/\.(md|markdown|html|htm|txt)$/i.test(file.name)) {
+      setUploading(true);
+      try {
+        await api.uploadScratch(project, file, { filename: file.name });
+        onNotify(`Added ${file.name} to Files. Only Markdown, text and HTML can be a plan.`, 'ok');
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'Could not add the file', 'error');
+      } finally {
+        setUploading(false);
+      }
+      return;
+    }
     const ext =
       file.name.toLowerCase().endsWith('.html') || file.name.toLowerCase().endsWith('.htm')
         ? 'html'
         : 'md';
     const text = await file.text();
-    const title = file.name.replace(/\.(md|markdown|html|htm)$/i, '');
+    const title = file.name.replace(/\.(md|markdown|html|htm|txt)$/i, '');
     setUploading(true);
     try {
       const res = await api.uploadPlan(project, {
@@ -183,7 +196,6 @@ export function PlansPage({
         <input
           id="plan-file-input-v2"
           type="file"
-          accept=".md,.markdown,.html,.htm,text/markdown,text/html"
           style="display:none"
           onChange={(e) => {
             const file = (e.target as HTMLInputElement).files?.[0];

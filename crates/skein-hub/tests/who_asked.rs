@@ -1217,6 +1217,16 @@ async fn nobody_uses_up_somebody_elses_agents() {
     let card = asks(&w.owner).await;
     assert_eq!((card.len(), &card[0]["person"], &card[0]["text"]), (1, &json!("Robin"), &json!("one")));
     assert!(asks(&w.robin).await.is_empty());
+    // To everyone is talk: it asks nobody, and starts only what belongs to who wrote it.
+    send(&w.robin, "good morning", "*").await;
+    assert_eq!(at_studio().await, none);
+    assert_eq!(at_laptop().await, ["good morning"]);
+    assert_eq!(asks(&w.owner).await.len(), 1);
+    let before_start = async |who: &Caller| {
+        let list = who.get("/api/v1/projects/garden/agents").await.1["agents"].as_array().unwrap().clone();
+        list.iter().find(|a| a["agent_id"] == "claude@studio").unwrap()["before_start"].clone()
+    };
+    assert_eq!((before_start(&w.owner).await, before_start(&w.robin).await), (json!(""), json!("ask")));
     let (_, made) = w.owner.call("POST", "/api/v1/projects/garden/invites", json!({"label": "Kim", "scopes": all_scopes()})).await;
     let kim = w.caller("X-Skein-Invite", made["token"].as_str().unwrap());
     for key in [&studio, &laptop, &kim] {
@@ -1243,8 +1253,15 @@ async fn nobody_uses_up_somebody_elses_agents() {
     assert_eq!(at_studio().await, ["two", "three"]);
     assert_eq!(send(&w.robin, "four", "claude@studio").await, "waking");
     assert_eq!(at_studio().await, ["four"]);
+    assert_eq!(before_start(&w.robin).await, "");
+    send(&w.robin, "to all", "*").await;
+    assert_eq!(at_studio().await, ["to all"], "allowed for the session");
+    at_laptop().await;
     assert_eq!(asks(&w.owner).await.len(), 1, "Kim still waits");
+    let lent = async || w.owner.get(LENDING).await.1["lent"].clone();
+    assert_eq!(lent().await, json!([{"agent_id": "claude@studio", "person": "Robin"}]));
     assert!(w.owner.call("POST", "/api/v1/projects/garden/agents/claude@studio/stop", json!({})).await.0.is_success());
+    assert_eq!(lent().await, json!([]));
     assert!(asks(&w.owner).await.is_empty(), "what waited is stopped too");
     send(&w.robin, "five", "claude@studio").await;
     assert_eq!(at_studio().await, none);

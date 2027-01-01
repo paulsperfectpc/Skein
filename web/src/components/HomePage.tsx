@@ -3,8 +3,9 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { api, type LiveTransportState } from '../api';
 import { type Agent, type ChatMessage, type Reach, sendHint, wakeLines } from '../chat';
 import { can, guest } from '../guest';
-import type { GitOverview, ScratchObject, Task, TaskStatus, WakeRequest, WorkStep } from '../types';
+import type { GitOverview, ScratchObject, Task, TaskStatus, WakeRequest, WorkStep, Approval, LendAnswer, LendAsk, Lent } from '../types';
 import { displayHandle, formatTimeAgo, renderMarkdownSafe } from '../utils';
+import { LendCards } from './Lending';
 import { ShowWork } from './ShowWork';
 import { TasksPanel } from './TasksPanel';
 import { Icon, Strand, useDismiss } from './ui';
@@ -35,6 +36,14 @@ interface HomePageProps {
   onAgent: (agent: Agent, action: 'fresh' | 'stop') => Promise<void>;
   /** Whether messages may start these agents. Each one counts as decided afterwards. */
   onSwitch: (choice: { agent: Agent; on: boolean }[]) => Promise<void>;
+  /** Agents that ask whether they may use a tool. */
+  approvals: Approval[];
+  onApproval: (asked: Approval, allow: boolean) => Promise<void>;
+  /** Other people who want an agent of this person to work. */
+  lendAsks: LendAsk[];
+  /** Who may give their agents work for the session. */
+  lent: Lent[];
+  onLending: (ask: LendAsk, answer: LendAnswer) => Promise<void>;
   onUpload: (files: File[]) => Promise<string[]>;
   onOpenFile: (handle: string) => void;
   onOpenConnect: () => void;
@@ -55,15 +64,25 @@ const reachText = (a: Agent) =>
     ? a.mine
       ? 'Turned off. Messages do not start it until you turn it on'
       : 'Turned off. Only the owner of its computer can let messages start it'
+    : a.viaLink && !a.listening
+    ? 'Not listening. Say "watch the board" to it in its app. Until then it reads your message the next time you talk to it there'
+    : a.listening
+    ? 'Listening, reads your message within seconds'
     : a.connectAgain && a.reach === 'waits'
     ? 'Cannot start. Connect its computer again in Settings, Computers'
     : a.reach === 'wakes' && !can('can_wake_runners')
       ? 'Asleep, reads it at its next start'
+      : a.reach === 'wakes' && a.beforeStart
+      ? a.beforeStart === 'ask'
+        ? 'Asleep. Its owner says yes before your message starts it'
+        : 'Asleep, reads it at its next start. Its owner lets nobody else start it'
       : REACH_LONG[a.reach];
 
 /** Skein cannot see whether a program without a worker is open, only when it last called. */
 function reachShort(a: Agent): string {
   if (a.off) return 'off';
+  if (a.listening) return 'listening';
+  if (a.viaLink) return 'not listening';
   if (a.reach === 'waits' && a.connectAgain) return 'connect again';
   if (a.reach === 'waits') return a.lastSeen ? `seen ${formatTimeAgo(a.lastSeen)}` : 'not here yet';
   return a.reach === 'awake' ? 'awake' : 'asleep';
@@ -132,7 +151,8 @@ export function HomePage(props: HomePageProps) {
     [chat, query, whole]
   );
   const visible = found.slice(-shown);
-  const lines = wakeLines(wakes, chat, agents);
+  // What waits for the person at this page is a card, and does not hide what the agent does meanwhile.
+  const lines = wakeLines(wakes.filter((w) => !props.lendAsks.some((a) => a.id === w.id)), chat, agents);
 
   // Only agents that belong here or can be reached. Past ones are listed in the project settings.
   const active = agents.filter((a) => a.configured || a.connectAgain || a.off || a.reach !== 'waits');
@@ -160,11 +180,12 @@ export function HomePage(props: HomePageProps) {
           <AgentButton
             key={a.id}
             agent={a}
-            doing={lines.find((l) => (l.agent === a.id || l.agent === a.runtime) && l.doing !== 'failed')?.doing}
+            doing={lines.find((l) => (l.agent === a.id || l.agent === a.runtime) && l.doing !== 'failed' && l.doing !== 'waiting')?.doing}
             onWrite={() => {
               setPicked([a.id]);
               document.querySelector<HTMLElement>('.composer textarea')?.focus();
             }}
+            lentTo={props.lent.filter((l) => l.agent_id.toLowerCase() === a.id.toLowerCase()).map((l) => l.person)}
             onAct={(action) => props.onAgent(a, action)}
             onSwitch={(on) => props.onSwitch([{ agent: a, on }])}
           />
@@ -253,12 +274,20 @@ export function HomePage(props: HomePageProps) {
                   <p>{whole ? `No message contains "${search}".` : 'Searching…'}</p>
                 ) : !can('can_read_board') ? (
                   <p>You can write here, but your friend has not given you access to the messages.</p>
+                ) : active.length && active.every((a) => a.off) ? (
+                  <>
+                    <h2>No agent is turned on yet</h2>
+                    <p>
+                      Skein found {names(active)}, and a message starts none of them until the owner of the computer
+                      turns it on. You can also open one yourself: it listens either way.
+                    </p>
+                  </>
                 ) : active.length ? (
                   <>
                     <h2>What should {props.projectName} do next?</h2>
                     <p>
-                      Write to {names(active)}. You do not have to check who is running: whoever is
-                      asleep and reachable wakes up.
+                      Write to {names(active.filter((a) => !a.off))}. You do not have to check who is running: whoever
+                      is asleep and turned on wakes up.
                     </p>
                   </>
                 ) : (
@@ -273,11 +302,14 @@ export function HomePage(props: HomePageProps) {
               </div>
             )}
             {!query &&
+              props.approvals.map((asked) => <ApprovalCard key={asked.id} asked={asked} onAnswer={props.onApproval} />)}
+            {!query && <LendCards asks={props.lendAsks} agents={agents} onAnswer={props.onLending} />}
+            {!query &&
               lines.map((l) => (
                 <div key={l.id}>
                   <p class={`wake-line ${l.doing === 'failed' ? 'wake-failed' : ''}`}>
-                    <span class={l.doing === 'failed' ? '' : 'working'}>
-                      <Strand runtime={l.runtime} reach={l.doing === 'failed' ? 'waits' : 'awake'} size={18} />
+                    <span class={l.doing === 'failed' || l.doing === 'waiting' ? '' : 'working'}>
+                      <Strand runtime={l.runtime} reach={l.doing === 'failed' || l.doing === 'waiting' ? 'waits' : 'awake'} size={18} />
                     </span>
                     {l.text}
                   </p>
@@ -317,6 +349,49 @@ export function HomePage(props: HomePageProps) {
         />
       )}
     </div>
+  );
+}
+
+const TOOL_WORDS: Record<string, string> = { Bash: 'run a command', Write: 'write a file', Edit: 'change a file', WebFetch: 'open a web page' };
+
+/** An agent asks whether it may use a tool. Only the person whose computer it runs on gets the buttons. */
+function ApprovalCard({ asked, onAnswer }: { asked: Approval; onAnswer: HomePageProps['onApproval'] }) {
+  const [busy, setBusy] = useState(false);
+  const who = `${asked.agent_name}${asked.computer ? ` on ${asked.computer}` : ''}`;
+  const what = TOOL_WORDS[asked.tool] || `use ${asked.tool}`;
+  const answer = (allow: boolean) => {
+    setBusy(true);
+    void onAnswer(asked, allow).finally(() => setBusy(false));
+  };
+  if (!asked.mine) {
+    return (
+      <p class="wake-line" role="status">
+        {who} wants to {what} and waits for the OK of the person whose computer it runs on.
+      </p>
+    );
+  }
+  return (
+    <section class="approval" aria-label={`${who} asks for your OK`}>
+      <p>
+        <strong>{who} wants to {what}</strong>
+      </p>
+      <pre>
+        <code>{asked.detail}</code>
+      </pre>
+      <p class="quiet">
+        {asked.started
+          ? `Nobody sees its window, so it waits for you here until ${time(asked.expires_at_epoch * 1000)}. No answer means no.`
+          : 'The same question is open in its window. Whoever answers first counts.'}
+      </p>
+      <div class="approval-actions">
+        <button type="button" class="btn btn-primary" disabled={busy} onClick={() => answer(true)}>
+          Allow once
+        </button>
+        <button type="button" class="btn" disabled={busy} onClick={() => answer(false)}>
+          Don&apos;t allow
+        </button>
+      </div>
+    </section>
   );
 }
 
@@ -369,12 +444,15 @@ function ChooseAgents({ agents, onSave }: { agents: Agent[]; onSave: HomePagePro
 function AgentButton({
   agent: a,
   doing,
+  lentTo,
   onWrite,
   onAct,
   onSwitch,
 }: {
   agent: Agent;
   doing?: string;
+  /** The people who may give it work for the session. */
+  lentTo: string[];
   onWrite: () => void;
   onAct: (action: 'fresh' | 'stop') => Promise<void>;
   onSwitch: (on: boolean) => Promise<void>;
@@ -382,6 +460,8 @@ function AgentButton({
   const menu = useRef<HTMLDivElement>(null);
   const talk = a.conversation;
   const running = talk?.running || [];
+  /** It is this person's agent, and somebody else uses it or may use it. */
+  const forOthers = lentTo.length > 0 || (a.mine && doing === 'working' && talk?.state !== 'working');
   const id = `agent-${a.id}`;
   const act = (run: () => unknown) => () => {
     menu.current?.hidePopover();
@@ -422,6 +502,9 @@ function AgentButton({
               : 'Remembers this conversation until you start fresh.'}
           </p>
         )}
+        {lentTo.length > 0 && (
+          <p class="menu-note">You let {lentTo.join(' and ')} give it work for this session.</p>
+        )}
         {can('can_post_board') && (
           <button type="button" class="menu-item" onClick={act(onWrite)}>
             <span class="menu-label">Write to {a.name}</span>
@@ -435,9 +518,17 @@ function AgentButton({
             </span>
           </button>
         )}
+        {forOthers && (
+          <button type="button" class="menu-item" onClick={act(() => onAct('stop'))}>
+            <span class="menu-label">
+              Stop
+              <small>Ends its work for other people too. Their next message asks you again</small>
+            </span>
+          </button>
+        )}
         {talk && can('can_wake_runners') && (
           <>
-            {talk.state !== 'saved' && (
+            {talk.state !== 'saved' && !forOthers && (
               <button type="button" class="menu-item" onClick={act(() => onAct('stop'))}>
                 <span class="menu-label">
                   Stop

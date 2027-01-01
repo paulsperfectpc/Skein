@@ -618,6 +618,7 @@ pub(crate) fn build_project_roster_for_owner(
             runner_online: false,
             connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
             added_at: cfg.map(|c| c.added_at.clone()).unwrap_or_default(),
@@ -809,6 +810,7 @@ pub(crate) fn build_project_roster_for_owner(
             }
             a.connect_again =
                 !a.runner_online && others.iter().any(|r| r.is_online && is_worker_for(r, &a.runtime, &a.computer));
+            a.listening = crate::mcp_http::is_listening(project, &a.agent_id);
             if let Some(r) = turned_off_on(&runners, &a.runtime, &a.computer).filter(|_| !a.runner_online && !a.computer.is_empty()) {
                 a.turned_off = true;
                 a.undecided = r.undecided.contains(&a.runtime);
@@ -847,7 +849,13 @@ async fn list_project_agents(
     for a in &mut roster {
         a.mine = a.runner_id.as_deref().is_some_and(|id| crate::auth_routes::may_switch_agents(&state, &headers, &ctx, id, true));
     }
+    let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
     let mut answer = json!({ "agents": roster });
+    for a in answer["agents"].as_array_mut().into_iter().flatten() {
+        let on = runners.iter().find(|r| a["runner_id"] == r.runner_id.as_str());
+        let before = on.map_or("", |r| lend::before_start(&state, &project, r, a["agent_id"].as_str().unwrap_or_default(), &owner_key));
+        a["before_start"] = json!(before);
+    }
     if guest.is_some() {
         guest::hide_sessions(&mut answer);
     }
@@ -2224,6 +2232,16 @@ async fn post_send(
         sender = inv.label.clone(); // this route shows a guest's plain name
     }
 
+    // Written in the Hub's own page by somebody who is signed in. Nothing that comes with a key gets this mark, whatever
+    // it says about itself. A Hub without accounts has only its one person.
+    let checked_person = if ctx.device_fp.starts_with("web:") {
+        ctx.user_id.clone()
+    } else if ctx.key_fp == "open" && sender_type != "agent" {
+        "local".to_string()
+    } else {
+        String::new()
+    };
+
     let roster = build_project_roster_for_owner(&state, &project, &owner_key);
     let runners = state.db.list_wake_runners(Some(&project)).unwrap_or_default();
     let wants_everyone = req.targets.is_empty()
@@ -2291,6 +2309,7 @@ async fn post_send(
                         runner_online: false,
                         connect_again: false,
                 turned_off: false,
+                listening: false,
                 undecided: false,
                 mine: false,
                         added_at: String::new(),
@@ -2381,6 +2400,10 @@ async fn post_send(
             .filter(|_| !target.computer.is_empty()) // on any computer: then `worker_for` knows whose may take it
             .and_then(|rid| runners.iter().find(|r| r.can_wake() && r.runner_id == rid))
             .or_else(|| worker_for(&state, &runners, &target.runtime, &target.computer, &owner_key));
+        // To everyone is talk. It starts somebody else's agent only where that person allowed it, and asks nobody.
+        let on = matched_runner.or_else(|| runners.iter().find(|r| target.runner_id.as_deref() == Some(r.runner_id.as_str())));
+        let can_wake = can_wake
+            && (!wants_everyone || on.is_none_or(|r| lend::before_start(&state, &project, r, &target.agent_id, &owner_key).is_empty()));
 
         if target.state == "awake" {
             // Deliver to live session; if unacked within 20s and wakeable, background task falls back to wake.
@@ -2401,6 +2424,7 @@ async fn post_send(
                     None,
                     fallback_epoch,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             // Publish directly to this agent's NATS subject too so `board_wait` wakes immediately.
@@ -2447,6 +2471,7 @@ async fn post_send(
                     Some(&wake.id),
                     None,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));
@@ -2491,6 +2516,7 @@ async fn post_send(
                     wake_id.as_deref(),
                     None,
                     &owner_key,
+                    &checked_person,
                 )
                 .map_err(err_500)?;
             state.emit_event("delivery_updated", &project, serde_json::to_value(&dlv).unwrap_or(json!({})));

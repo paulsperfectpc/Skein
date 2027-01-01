@@ -14,6 +14,7 @@ const KINDS = {
 type Kind = keyof typeof KINDS;
 
 const WAKE_STATUS: Record<string, string> = {
+  asking: 'waiting for an OK',
   queued: 'waiting for a computer',
   dispatched: 'starting',
   running: 'working',

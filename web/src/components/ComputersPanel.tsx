@@ -6,6 +6,7 @@ import { formatTimeAgo } from '../utils';
 import { AgentSwitches } from './AgentSwitches';
 import { ComputerCommand } from './ConnectComputer';
 import { signInError } from './Gate';
+import { LendSettings } from './Lending';
 import { ConfirmButton } from './ui';
 
 const SYSTEMS: Record<string, string> = { macos: 'Mac', windows: 'Windows', linux: 'Linux' };
@@ -41,6 +42,8 @@ export function ComputersPanel({
     const timer = window.setInterval(() => void load().catch(() => {}), 5000);
     return () => window.clearInterval(timer);
   }, []);
+
+  const ownProjects = [...new Set((computers || []).filter((c) => c.mine).flatMap((c) => c.projects.map((p) => p.slug)))];
 
   return (
     <>
@@ -117,6 +120,8 @@ export function ComputersPanel({
           </p>
         )}
       </section>
+
+      {ownProjects.length > 0 && <LendSettings projects={ownProjects} onError={fail} />}
 
       <section class="card stack" aria-live="polite">
         <div>

@@ -97,6 +97,8 @@ export function ComputerCommand() {
 export function ComputerStep({ onDone }: { onDone: () => void }) {
   const [computer, setComputer] = useState<Computer | null>(null);
   const [agent, setAgent] = useState<Agent | null>(null);
+  /** Agents the computer has. A message starts none of them until the owner turns it on. */
+  const [found, setFound] = useState<Agent[]>([]);
   const [error, setError] = useState('');
   const project = computer?.projects[0]?.slug;
 
@@ -111,6 +113,7 @@ export function ComputerStep({ onDone }: { onDone: () => void }) {
       setError('');
       setComputer(best || null);
       setAgent(roster.find((a) => a.reach !== 'waits') || null);
+      setFound(roster.filter((a) => a.off));
     };
     const tick = () => void look().catch((err) => !stopped && setError(signInError(err)));
     tick();
@@ -163,7 +166,11 @@ export function ComputerStep({ onDone }: { onDone: () => void }) {
               : 'Pick your projects in the terminal'}
           </li>
           <li class={agent ? 'now' : ''}>
-            {project && !agent ? 'No AI tool can be woken there yet. The terminal says why' : 'Wake an agent with a message'}
+            {agent || !project
+              ? 'Wake an agent with a message'
+              : found.length
+                ? `Found ${found.map((a) => a.name).join(', ')}. Skein starts none of them until you say so: in the chat you tick the ones a message may start`
+                : 'No AI tool was found there yet. The terminal says why'}
           </li>
         </ol>
         {error && (

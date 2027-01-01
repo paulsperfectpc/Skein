@@ -675,7 +675,10 @@ pub fn render_connect_instructions(hub_base: &str, project: &str, hub_version: &
          - **Global home-dir configs** (`~/.claude/settings.json`, `~/.gemini/config/mcp_config.json`, `%APPDATA%\\Claude\\claude_desktop_config.json`): ALWAYS ask the user once before editing.\n\
          - **GUI Apps without local `skein` CLI:** Point your MCP config directly to `{base}/mcp?project={project}` (Streamable HTTP) — zero Rust compile required!\n\n\
          ## Step 3 — Re-Verify & Receive Full Context Carryover\n\
-         Re-call `POST {base}/api/v1/handshake` with updated `capabilities`. Once status is `ready` or `ready_http_mcp`, Skein returns your complete `carryover_bundle` (compiled skills, latest memory summary, Live Tasks, unread NATS comms, and Git status)!"
+         Re-call `POST {base}/api/v1/handshake` with updated `capabilities`. Once status is `ready` or `ready_http_mcp`, Skein returns your complete `carryover_bundle` (compiled skills, latest memory summary, Live Tasks, unread NATS comms, and Git status)!\n\n\
+         ## Step 4 — Keep Listening\n\
+         {}"
+        , crate::mem_save::LISTEN_HELP
     )
 }
 

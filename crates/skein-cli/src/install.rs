@@ -807,6 +807,29 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
     Ok(())
 }
 
+/// After an update: gives a Claude Code that Skein is connected to the hooks this version added, such as the listener.
+/// Leaves a Claude Code alone that Skein was never connected to. Says whether it changed something.
+pub fn add_new_claude_hooks(home: &Path) -> Result<bool> {
+    let settings_path = home.join(".claude").join("settings.json");
+    let Ok(mut doc) = read_json_or_obj(&settings_path) else {
+        return Ok(false);
+    };
+    let commands = |doc: &Value, event: &str| -> Vec<String> {
+        let groups = doc["hooks"][event].as_array().cloned().unwrap_or_default();
+        groups.iter().flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default()).filter_map(|h| h["command"].as_str().map(str::to_string)).collect()
+    };
+    let ours = commands(&doc, "Stop");
+    let Some(bin) = ours.iter().filter(|c| c.contains("skein")).find_map(|c| c.strip_suffix(" hook stop --runtime claude-code")) else {
+        return Ok(false);
+    };
+    if ours.iter().any(|c| c.ends_with(" hook listen --runtime claude-code")) {
+        return Ok(false);
+    }
+    add_claude_hooks(&mut doc, bin);
+    write_json(&settings_path, &doc)?;
+    Ok(true)
+}
+
 /// Settings for Claude Code with nothing but Skein's hooks in them.
 pub(crate) fn only_our_claude_hooks() -> Value {
     let bin = std::env::current_exe().map_or_else(|_| "skein".to_string(), |p| p.display().to_string());
@@ -819,6 +842,9 @@ pub(crate) fn only_our_claude_hooks() -> Value {
 fn for_claude(path: &str, windows: bool) -> String {
     quote_if_spaces(&if windows { path.replace('\\', "/") } else { path.to_string() })
 }
+
+/// How long Claude Code lets the listener run before it ends it. The next turn starts a new one.
+pub(crate) const LISTEN_SECS: u64 = 2_000_000;
 
 /// Adds Skein's hooks next to the ones that are there, and replaces those of an earlier install.
 /// Returns false when there is a statusLine that is not from Skein.
@@ -835,6 +861,7 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
         ("PostToolUseFailure", "post-tool-failure"),
         ("Stop", "stop"),
         ("SessionEnd", "session-end"),
+        ("PermissionRequest", "permission-request"),
     ] {
         let end = format!(" hook {hook} --runtime claude-code");
         let mut groups = doc["hooks"][event].as_array().cloned().unwrap_or_default();
@@ -844,7 +871,27 @@ fn add_claude_hooks(doc: &mut Value, bin_path: &str) -> bool {
             }
         }
         groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
-        groups.push(json!({"hooks": [{"type": "command", "command": format!("{bin_path}{end}")}]}));
+        let mut hook_entry = json!({"type": "command", "command": format!("{bin_path}{end}")});
+        if event == "PermissionRequest" {
+            // It waits for a person in the chat, a little longer than the Hub keeps the question open.
+            hook_entry["timeout"] = json!(skein_core::db_approvals::APPROVAL_SECS + 60);
+        }
+        groups.push(json!({"hooks": [hook_entry]}));
+        doc["hooks"][event] = json!(groups);
+    }
+    // The listener: runs beside the session and wakes it when a message arrives, also while it is idle. It starts with
+    // the session and again after every turn, and the newest one stays.
+    let end = " hook listen --runtime claude-code";
+    for event in ["SessionStart", "Stop"] {
+        let mut groups = doc["hooks"][event].as_array().cloned().unwrap_or_default();
+        for group in &mut groups {
+            if let Some(hooks) = group["hooks"].as_array_mut() {
+                hooks.retain(|h| !ours(&h["command"], end));
+            }
+        }
+        groups.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+        let listen = json!({"type": "command", "command": format!("{bin_path}{end}"), "asyncRewake": true, "timeout": LISTEN_SECS});
+        groups.push(json!({"hooks": [listen]}));
         doc["hooks"][event] = json!(groups);
     }
     let free = doc["statusLine"].is_null() || ours(&doc["statusLine"]["command"], " statusline");
@@ -900,8 +947,41 @@ mod tests {
 
         let mut empty = json!({});
         assert!(add_claude_hooks(&mut empty, "skein") && add_claude_hooks(&mut empty, "skein"));
-        assert_eq!(empty["hooks"].as_object().unwrap().len(), 7);
+        assert_eq!(empty["hooks"].as_object().unwrap().len(), 8);
+        // The question for a permission waits for a person in the chat, so it gets more time than the others.
+        assert_eq!(empty["hooks"]["PermissionRequest"][0]["hooks"][0], json!({"type": "command", "command": "skein hook permission-request --runtime claude-code", "timeout": 660}));
         assert_eq!(empty["hooks"]["PostToolUseFailure"][0]["hooks"][0]["command"], "skein hook post-tool-failure --runtime claude-code");
+        // The listener runs in the background beside the session, at its start and after every turn, and only once each.
+        for event in ["SessionStart", "Stop"] {
+            let listen: Vec<&Value> = doc["hooks"][event].as_array().unwrap().iter().filter(|g| g["hooks"][0]["command"] == "/new/skein hook listen --runtime claude-code").collect();
+            assert_eq!(listen.len(), 1, "{}", doc["hooks"][event]);
+            assert_eq!((&listen[0]["hooks"][0]["asyncRewake"], &listen[0]["hooks"][0]["timeout"]), (&json!(true), &json!(LISTEN_SECS)));
+        }
+    }
+
+    #[test]
+    fn an_update_adds_the_listener_only_where_skein_is_connected() {
+        let home = skein_core::test_dir::TestDir::made("new_hooks");
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        let settings = home.join(".claude/settings.json");
+        let read = || read_json_or_obj(&settings).unwrap();
+        // Somebody else's Claude Code: nothing of Skein in it, and nothing is added.
+        write_json(&settings, &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-check.sh"}]}]}})).unwrap();
+        assert!(!add_new_claude_hooks(&home).unwrap());
+        assert_eq!(read()["hooks"]["Stop"].as_array().unwrap().len(), 1);
+
+        // Connected by 3.1.1, which had no listener.
+        let mut old = read();
+        add_claude_hooks(&mut old, "/opt/skein");
+        for event in ["SessionStart", "Stop"] {
+            old["hooks"][event].as_array_mut().unwrap().retain(|g| !g["hooks"][0]["command"].as_str().unwrap().contains(" hook listen"));
+        }
+        write_json(&settings, &old).unwrap();
+        assert!(add_new_claude_hooks(&home).unwrap());
+        let now = read();
+        assert_eq!(now["hooks"]["Stop"][2]["hooks"][0]["command"], "/opt/skein hook listen --runtime claude-code", "{now}");
+        assert_eq!(now["hooks"]["Stop"][0]["hooks"][0]["command"], "my-check.sh");
+        assert!(!add_new_claude_hooks(&home).unwrap(), "once is enough");
     }
 
     #[test]
