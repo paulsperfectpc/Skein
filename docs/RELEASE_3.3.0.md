@@ -42,5 +42,7 @@ For GitLab, pull requests are called merge requests. Skein still reads them, and
 
 ## Fixed
 
+- A prompt to connect an agent could carry a name that only exists between a proxy and the Hub, such as `hub.internal`, instead of the address you use. Behind a proxy the Hub now takes the address from Settings → Access from outside for everything it hands out, unless your own program really came in over the home network, the same computer or Tailscale. If your Hub is behind a proxy, enter its address there once.
+
 - With the listener of 3.2.0 set up, `claude -p` and programs made with the Agent SDK got no answer on that computer. The listener now stays out of a run that answers once and ends.
 - An update no longer adds the new Claude Code hooks when the hooks that are there call another `skein` than the one that is being updated, such as an older one in another folder. They would have called a program that does not know them.

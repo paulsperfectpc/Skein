@@ -405,13 +405,7 @@ fn safe_return_to(raw: Option<&str>) -> String {
 }
 
 fn effective_base_url(headers: &HeaderMap, state: &HubState) -> String {
-    let pub_url = state.access_shield.policy.read().unwrap().public_url.clone();
-    if !pub_url.trim().is_empty() {
-        return pub_url.trim_end_matches('/').to_string();
-    }
-    hub_base_from_headers(headers, state)
-        .trim_end_matches('/')
-        .to_string()
+    crate::guest::public_base(headers, state)
 }
 
 pub fn build_auth_state_info(state: &HubState, is_signed_in: bool) -> AuthStateInfo {
@@ -2375,7 +2369,7 @@ async fn create_computer_code(
             .map_or_else(|| "admin".to_string(), |u| u.id),
     };
     // The address the person is looking at. Their agents run where they do.
-    let base = hub_base_from_headers(&headers, &state);
+    let base = crate::guest::own_base(&headers, &state);
     if project.is_empty() {
         let (code, ttl) = state.db.create_computer_code(&user_id, COMPUTER_CODE_TTL_SECS, "").map_err(err_500)?;
         let command = format!("skein login {} {code}", effective_base_url(&headers, &state));

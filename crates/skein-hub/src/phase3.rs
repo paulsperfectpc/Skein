@@ -42,7 +42,7 @@ use skein_core::{
 
 use crate::guest::{self, api_err, ApiErr};
 use crate::server::{authorize, err_500, HubState};
-use crate::v2_routes::{accept_heartbeat, build_project_roster_for_owner, hub_base_from_headers, post_system_line};
+use crate::v2_routes::{accept_heartbeat, build_project_roster_for_owner, post_system_line};
 
 // =========================================================================
 // 1. Live Remote Runner WebSocket Registry (`GET /api/v1/runners/ws`)
@@ -548,13 +548,7 @@ async fn get_project_overlaps(
 // =========================================================================
 
 fn watch_base_url(headers: &HeaderMap, state: &HubState) -> String {
-    let pub_url = state.access_shield.policy.read().unwrap().public_url.clone();
-    if !pub_url.trim().is_empty() {
-        return pub_url.trim_end_matches('/').to_string();
-    }
-    hub_base_from_headers(headers, state)
-        .trim_end_matches('/')
-        .to_string()
+    crate::guest::public_base(headers, state)
 }
 
 async fn get_project_viewer(

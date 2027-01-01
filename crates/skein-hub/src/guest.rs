@@ -894,11 +894,32 @@ pub(crate) fn relay(state: &HubState, headers: &HeaderMap, project: Option<&str>
 
 /// Base URL for links that leave the host's network. The Host header is only right when the host
 /// is already browsing through the public address, so the address in the settings wins. It starts
-/// as SKEIN_PUBLIC_URL.
-fn public_base(headers: &HeaderMap, state: &HubState) -> String {
+/// as SKEIN_PUBLIC_URL. Every link, prompt and e-mail for somebody outside takes its address from here.
+pub(crate) fn public_base(headers: &HeaderMap, state: &HubState) -> String {
     let set = state.access_shield.policy.read().unwrap().public_url.clone();
     let base = if set.trim().is_empty() { hub_base_from_headers(headers, state) } else { set };
     base.trim().trim_end_matches('/').to_string()
+}
+
+/// A name or number under which this Hub is reached without a proxy in between: on the same computer, in the home
+/// network, over Tailscale.
+fn is_own_network(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    host == "localhost" || host.ends_with(".local") || host.ends_with(".ts.net") || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// The address the person's own programs came in on. That is the one from the call, when it is a real address of this
+/// Hub. A proxy may call the Hub by a name of its own (`hub.internal`, `skein:8787`) or leave out that the person used
+/// HTTPS: then the address from the settings is the one the person really uses, and a prompt must carry that.
+pub(crate) fn own_base(headers: &HeaderMap, state: &HubState) -> String {
+    let from_call = hub_base_from_headers(headers, state).trim_end_matches('/').to_string();
+    let set = state.access_shield.policy.read().unwrap().public_url.trim().trim_end_matches('/').to_string();
+    let host_of = |url: &str| reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase));
+    match (host_of(&from_call), host_of(&set)) {
+        (_, None) => from_call,
+        (Some(called), Some(public)) if called != public && is_own_network(&called) => from_call,
+        _ => set,
+    }
 }
 
 /// A guest link is a key. It may only travel over HTTPS, over Tailscale, or not at all.
@@ -928,7 +949,7 @@ fn check_shareable(base: &str) -> Result<(), ApiErr> {
 pub(crate) fn caller_base(headers: &HeaderMap, state: &HubState) -> String {
     match header_token(headers) {
         Some(_) => public_base(headers, state),
-        None => hub_base_from_headers(headers, state),
+        None => own_base(headers, state),
     }
 }
 
