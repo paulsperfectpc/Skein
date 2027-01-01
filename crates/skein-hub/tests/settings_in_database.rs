@@ -110,8 +110,13 @@ async fn everything_survives_an_empty_disk() {
 
     let dir = move_database(hub, &dir);
     let hub = hub_at(&dir).await;
-    for (page, before) in PAGES.iter().zip(&before) {
-        assert_eq!(&call(&hub, &cookie, "GET", page, Value::Null).await, before, "{page}");
+    // How big the database is right now is a measurement and no setting. A restart can add a page to it.
+    let settings = |mut page: Value| {
+        page.as_object_mut().and_then(|p| p.remove("db_used_bytes"));
+        page
+    };
+    for (page, before) in PAGES.iter().zip(before) {
+        assert_eq!(settings(call(&hub, &cookie, "GET", page, Value::Null).await), settings(before), "{page}");
     }
     assert_eq!(secrets(&hub), real);
 }

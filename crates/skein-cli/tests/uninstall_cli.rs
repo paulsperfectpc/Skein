@@ -135,7 +135,7 @@ fn it_says_first_asks_and_keeps_data_and_a_hub_unless_told() {
     let servers = pc.read("home/.claude.json");
     assert!(servers.contains("github") && !servers.contains("skein"), "{servers}");
     assert!(pc.read("home/.cursor/mcp.json").contains("/opt/skein"));
-    assert!(said(&done).contains("The Hub on this computer is off now"), "{}", said(&done));
+    assert!(said(&done).contains("cannot start again until Skein is installed again"), "{}", said(&done));
     assert_eq!(pc.calls.lock().unwrap().as_slice(), ["DELETE /api/v1/computers/me HTTP/1.1"], "signed out at the Hub, once");
     assert!(pc.has("skein/client.toml") && pc.has("skein/spool/one.json"), "kept, because nobody said to delete it: {}", said(&done));
 

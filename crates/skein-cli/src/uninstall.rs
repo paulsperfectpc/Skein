@@ -339,7 +339,7 @@ pub async fn run(options: Options) -> Result<()> {
     }
     println!();
     if let Some(hub) = &found.hub_here {
-        println!("The Hub on this computer is off now. Its data is untouched in {}. It starts again once Skein is installed again.", hub.display());
+        println!("The Hub on this computer cannot start again until Skein is installed again. Its data is untouched in {}.", hub.display());
     }
     if !failed.is_empty() {
         println!("Skein is off this computer, except for this:");

@@ -501,8 +501,6 @@ fn merge_toml_mcp_server(path: &Path, target: &McpTarget) -> Result<()> {
     Ok(())
 }
 
-/// Replaces a top-level `[header]` section (including sub-tables like `[mcp_servers.skein.http_headers]`)
-/// up to the next unrelated `[...]` table header, preserving all surrounding comments and formatting.
 /// Where a table and its sub-tables stand in a TOML text: the first line, and the line after the last.
 fn toml_section_lines(lines: &[&str], header: &str) -> Option<(usize, usize)> {
     let prefix = header.strip_suffix(']')?;
@@ -532,6 +530,8 @@ fn toml_section_lines(lines: &[&str], header: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
+/// Replaces a top-level `[header]` section (including sub-tables like `[mcp_servers.skein.http_headers]`)
+/// up to the next unrelated `[...]` table header, preserving all surrounding comments and formatting.
 fn replace_toml_section(text: &str, header: &str, replacement: &str) -> Option<String> {
     let lines: Vec<&str> = text.lines().collect();
     let (start, end) = toml_section_lines(&lines, header)?;
