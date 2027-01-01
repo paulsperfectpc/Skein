@@ -1345,7 +1345,7 @@ async fn async_main() -> Result<()> {
             RunnerCmd::Restart => {
                 runner::refuse_for_woken_agents()?;
                 // The installer runs this after every update. A Claude Code that is connected gets what is new.
-                if dirs::home_dir().is_some_and(|home| install::add_new_claude_hooks(&home).unwrap_or(false)) {
+                if dirs::home_dir().is_some_and(|home| install::add_new_claude_hooks(&home, &install::this_program_for_claude()).unwrap_or(false)) {
                     println!("Claude Code now hears messages from the chat while it is open. Open it again once.");
                 }
                 if service::is_on() {

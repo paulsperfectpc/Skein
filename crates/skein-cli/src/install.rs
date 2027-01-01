@@ -809,7 +809,10 @@ pub fn run_install(mut opts: InstallOptions) -> Result<()> {
 
 /// After an update: gives a Claude Code that Skein is connected to the hooks this version added, such as the listener.
 /// Leaves a Claude Code alone that Skein was never connected to. Says whether it changed something.
-pub fn add_new_claude_hooks(home: &Path) -> Result<bool> {
+/// Only where the hooks that are there call this very program (`running`: its path as `skein install` writes it). If
+/// they call another `skein`, an older one or one in another folder, the new hooks would call something that program
+/// does not know, so the file stays as it is.
+pub fn add_new_claude_hooks(home: &Path, running: &str) -> Result<bool> {
     let settings_path = home.join(".claude").join("settings.json");
     let Ok(mut doc) = read_json_or_obj(&settings_path) else {
         return Ok(false);
@@ -825,16 +828,25 @@ pub fn add_new_claude_hooks(home: &Path) -> Result<bool> {
     if ours.iter().any(|c| c.ends_with(" hook listen --runtime claude-code")) {
         return Ok(false);
     }
+    let same = if cfg!(windows) { bin.eq_ignore_ascii_case(running) } else { bin == running };
+    if !same {
+        return Ok(false);
+    }
     add_claude_hooks(&mut doc, bin);
     write_json(&settings_path, &doc)?;
     Ok(true)
 }
 
+/// This program, as Skein writes it into the hooks of Claude Code.
+pub(crate) fn this_program_for_claude() -> String {
+    let bin = std::env::current_exe().map_or_else(|_| "skein".to_string(), |p| p.display().to_string());
+    for_claude(&bin, cfg!(windows))
+}
+
 /// Settings for Claude Code with nothing but Skein's hooks in them.
 pub(crate) fn only_our_claude_hooks() -> Value {
-    let bin = std::env::current_exe().map_or_else(|_| "skein".to_string(), |p| p.display().to_string());
     let mut doc = json!({});
-    add_claude_hooks(&mut doc, &for_claude(&bin, cfg!(windows)));
+    add_claude_hooks(&mut doc, &this_program_for_claude());
     doc
 }
 
@@ -967,7 +979,7 @@ mod tests {
         let read = || read_json_or_obj(&settings).unwrap();
         // Somebody else's Claude Code: nothing of Skein in it, and nothing is added.
         write_json(&settings, &json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "my-check.sh"}]}]}})).unwrap();
-        assert!(!add_new_claude_hooks(&home).unwrap());
+        assert!(!add_new_claude_hooks(&home, "/opt/skein").unwrap());
         assert_eq!(read()["hooks"]["Stop"].as_array().unwrap().len(), 1);
 
         // Connected by 3.1.1, which had no listener.
@@ -977,11 +989,14 @@ mod tests {
             old["hooks"][event].as_array_mut().unwrap().retain(|g| !g["hooks"][0]["command"].as_str().unwrap().contains(" hook listen"));
         }
         write_json(&settings, &old).unwrap();
-        assert!(add_new_claude_hooks(&home).unwrap());
+        // The hooks call another skein than the one that runs, such as an older one elsewhere: they stay as they are.
+        assert!(!add_new_claude_hooks(&home, "/somewhere/else/skein").unwrap());
+        assert_eq!(read(), old);
+        assert!(add_new_claude_hooks(&home, "/opt/skein").unwrap());
         let now = read();
         assert_eq!(now["hooks"]["Stop"][2]["hooks"][0]["command"], "/opt/skein hook listen --runtime claude-code", "{now}");
         assert_eq!(now["hooks"]["Stop"][0]["hooks"][0]["command"], "my-check.sh");
-        assert!(!add_new_claude_hooks(&home).unwrap(), "once is enough");
+        assert!(!add_new_claude_hooks(&home, "/opt/skein").unwrap(), "once is enough");
     }
 
     #[test]

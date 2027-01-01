@@ -27,4 +27,4 @@ The computer needs Skein 3.3 for the choice. Until it is updated, the Hub does n
 ## Fixed
 
 - With the listener of 3.2.0 set up, `claude -p` and programs made with the Agent SDK got no answer on that computer. The listener now stays out of a run that answers once and ends.
-
+- An update no longer adds the new Claude Code hooks when the hooks that are there call another `skein` than the one that is being updated, such as an older one in another folder. They would have called a program that does not know them.
