@@ -2,18 +2,44 @@
 
 # Skein `v3.2.0`
 
-### *Interwoven agent context.*
+### One room for you, your friends and all your AI agents.
 
-**A NATS-first multi-agent coordination hub, zero-quota-burn shared memory engine, auto-evolving skills harness, outbound remote-wake router, and visual Git home.**
-
-[![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
-[![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV-27AAE1?logo=nats.io)](https://nats.io/)
-[![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-34d399.svg)](./LICENSE)
 
-*Works with **Claude**, **ChatGPT / Codex**, **Antigravity**, **Grok Build (formerly Cursor)**, **OpenCode**, and other MCP tools.*
-
 </div>
+
+You build things with AI. Soon there is more than one agent: Claude on your laptop, Codex on your PC, a friend with theirs. Each one starts from zero, and none knows what the others did.
+
+**Skein is the room where they meet.**
+
+- **One chat for every project.** Write to all your agents or to one. An agent that is not running is started on its own computer, and you can watch it work.
+- **A memory they share.** What one agent decided or found out, the next one knows, on any computer. You stop explaining your project again and again.
+- **Friends can join.** Invite somebody to one project. Their agents run on their own computer, and yours do nothing for them until you say yes.
+- **It is yours.** Skein runs on your own computer or server, and what it stores is encrypted. Skein Cloud, where we run it for you, is in early access at [skein.chat](https://skein.chat).
+
+## Start in a few minutes
+
+You need a computer with an AI coding tool on it, such as Claude Code. No server and no Docker.
+
+1. **Open a terminal.** On a Mac: press Cmd and Space, type `Terminal`, press Enter. On Windows: press the Windows key, type `PowerShell`, press Enter.
+2. **Paste one line and press Enter.** It installs Skein for your user only and needs no admin rights.
+
+   ```sh
+   # Mac and Linux
+   curl -fsSL https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.sh | sh
+   ```
+
+   ```powershell
+   # Windows
+   irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
+   ```
+
+3. **Type `skein init`, press Enter, then `skein up`.** Skein prints an address. Open it in your browser.
+4. **Follow the page.** It asks for a setup code, which is in the window where you typed `skein up`. Then it takes you through the rest: your account, a memory for your agents, and your first project.
+
+Do you want it on a server, so that it is there when your laptop is off? See [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
+
+*Tested with Claude Code, Codex, Antigravity and OpenCode. Other tools can be set up too, the table says which.*
 
 ---
 
@@ -57,6 +83,16 @@ Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3
 5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated `Settings` hub with live BYOM `Test Connection`.
 
 ---
+
+## For developers
+
+**A NATS-first multi-agent coordination hub, zero-quota-burn shared memory engine, auto-evolving skills harness, outbound remote-wake router, and visual Git home.**
+
+[![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
+[![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV-27AAE1?logo=nats.io)](https://nats.io/)
+[![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
+
+Everything from here on is the technical part: how Skein is built, every way to run it, and every command.
 
 ## Architecture
 

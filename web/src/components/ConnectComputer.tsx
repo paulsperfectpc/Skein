@@ -4,7 +4,7 @@ import { type Agent, toAgents } from '../chat';
 import type { Computer, UserSummary } from '../types';
 import { type ConnectRequest, answerAddress, forgetConnectRequest } from '../utils';
 import { GatePage, signInError } from './Gate';
-import { Secret } from './ui';
+import { Secret, WhereToType } from './ui';
 
 /** The script that belongs to this Hub's version, so a change on `main` never reaches a Hub that is already running. */
 const scripts = (version: string) =>
@@ -61,6 +61,7 @@ export function ComputerCommand() {
           {`Paste it into ${system === 'windows' ? 'PowerShell' : 'a terminal'} on the computer your agents work on. It installs Skein, opens this Hub in the browser, and asks for the folder with your projects.`}
         </Secret>
       )}
+      <WhereToType system={system} />
       {/^(localhost|127\.|\[::1\])/.test(window.location.hostname) && (
         <small class="quiet">
           This address only works on the computer that runs the Hub. For another one, open this page with the address of

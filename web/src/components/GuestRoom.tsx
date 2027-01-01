@@ -226,7 +226,7 @@ export function GuestConnectModal({
   const config = JSON.stringify({ mcpServers: { skein: { url: session.mcp_http_url } } }, null, 2);
   const blocks = [
     { label: 'Prompt for your agent', text: session.friend_prompt },
-    { label: 'MCP config, for apps with a settings file', text: config },
+    { label: 'Settings for apps with a settings file (they call it MCP servers)', text: config },
     { label: 'Instructions page', text: session.connect_url },
   ];
   return (

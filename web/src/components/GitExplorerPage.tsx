@@ -234,8 +234,9 @@ export function GitExplorerPage({
         <section class="empty-state">
           <h2>No repo connected yet</h2>
           <p>
-            A computer with the repo reports its branches and commits here. This happens by itself
-            when a connected agent starts there. To do it now, run this in the repo folder (<InstallSkein />):
+            A repo is the folder with your code and the history of its changes, kept by a tool called Git. A computer that
+            has it reports its branches and commits here, so everybody sees what changed and where. This happens by itself
+            when a connected agent starts there. To do it now, type this into a terminal in that folder (<InstallSkein />):
           </p>
           <pre class="prompt-box">{`skein git sync --project ${project}`}</pre>
           {isHost() && (

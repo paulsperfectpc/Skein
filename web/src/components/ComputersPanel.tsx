@@ -118,7 +118,8 @@ export function ComputersPanel({
         </ul>
         {computers?.some((c) => c.projects.some((p) => !p.can_edit)) && (
           <p class="card-subtitle">
-            To let agents change files, run <code>skein runner allow-edits &lt;project&gt;</code> on that computer. It
+            Agents only read your files at first. To let them change files, type{' '}
+            <code>skein runner allow-edits &lt;project&gt;</code> into a terminal on that computer (PowerShell on Windows). It
             cannot be changed from here, so nobody who gets into this Hub gets into your files.
           </p>
         )}

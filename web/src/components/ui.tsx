@@ -175,6 +175,29 @@ export function ConfirmButton({
 }
 
 /** For every page that tells somebody to run a `skein` command. */
+/** For somebody who has never typed a command: where it goes and what to do there. The same words everywhere. */
+export function WhereToType({ system }: { system?: 'unix' | 'windows' }) {
+  return (
+    <details class="where-to-type">
+      <summary>Never typed a command before?</summary>
+      <ul>
+        {system !== 'windows' && (
+          <li>
+            On a Mac: press Cmd and Space, type <strong>Terminal</strong>, press Enter. A window with a line of text opens. On Linux it is the
+            app called Terminal or Console.
+          </li>
+        )}
+        {system !== 'unix' && (
+          <li>
+            On Windows: press the Windows key, type <strong>PowerShell</strong>, press Enter. A blue or black window opens.
+          </li>
+        )}
+        <li>Copy the line, click into that window, paste it, and press Enter. Wait until it says what to do next. Nothing else is needed.</li>
+      </ul>
+    </details>
+  );
+}
+
 export const InstallSkein = () => (
   <a href="https://github.com/paulsperfectpc/Skein#install" target="_blank" rel="noreferrer">
     How to install Skein

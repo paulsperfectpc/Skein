@@ -749,7 +749,7 @@ skein doctor --project ${project}`;
                   onInput={(e) => setSettings({ ...settings, name: (e.target as HTMLInputElement).value })}
                 />
               </Field>
-              <Field label="Sprint that opens first">
+              <Field label="Sprint that opens first (a sprint is one round of work, with its own chat and tasks)">
                 <input
                   class="input"
                   value={settings.default_sprint}

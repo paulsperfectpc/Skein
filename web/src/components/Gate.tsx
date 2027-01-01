@@ -125,7 +125,7 @@ const SIGN_IN_ERRORS: Record<string, string> = {
   'ERR:CODE_INVALID': 'This code is not right. Copy the newest one from the log.',
   'ERR:CODE_EXPIRED': 'This is no longer valid. Ask for a new one.',
   'ERR:ORIGIN_MISMATCH':
-    'The Hub expects a different address than the one in your browser. Behind a proxy, set SKEIN_PUBLIC_URL to the address you open.',
+    'The Hub expects a different address than the one in your browser. Its owner enters the address you open under Settings, Access from outside (or sets SKEIN_PUBLIC_URL), then this works.',
 };
 
 export function signInError(err: unknown): string {

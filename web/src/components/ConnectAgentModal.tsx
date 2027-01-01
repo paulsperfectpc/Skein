@@ -118,8 +118,9 @@ export function ConnectAgentModal({
         {kind === 'app' && !settings && (
           <>
             <p>
-              The app needs an MCP connection to Skein. Skein makes the settings for it, with a key only for this
-              project. Paste them where the app keeps its MCP servers, then restart it.
+              Skein makes a few lines of settings for the app, with a key only for this project. Paste them where the app
+              keeps its connections to other tools, then restart it. Most apps call that place "MCP servers": MCP is the
+              way AI apps talk to tools like Skein.
             </p>
             <button type="button" class="btn btn-primary" style="align-self:flex-start" onClick={() => void makeSettings()}>
               Make the settings
