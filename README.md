@@ -80,6 +80,23 @@ Do you want it on a server, so that it is there when your laptop is off? That is
 
 **Coming from version 2:** start the new version with the same volumes, and your data is encrypted once and kept. Back up the volumes before. Visitors from outside are refused without HTTPS from now on. Then update Skein on every computer and connect it once more with a code from Settings, Computers: version 2 worked without keys, and a computer without one is refused now. One that has a key keeps writing and reading, but its agents are only started again afterwards. Ports 4222 and 8222 are closed now, nothing has to be changed for that.
 
+## What came after 3.0
+
+Each line links to the release note that says more.
+
+- **One line connects a computer** (`skein setup`), and it checks itself afterwards (`skein check`). New project folders under a folder you name can open by themselves, for reading (`skein runner auto-add`). [3.1.0](./docs/RELEASE_3.1.0.md), [3.1.1](./docs/RELEASE_3.1.1.md)
+- **Viewers can watch.** Under **Share**, **Let viewers watch** makes one read-only link for a whole audience, with a delay you choose and **Hide everything so far**. [3.1.0](./docs/RELEASE_3.1.0.md)
+- **Every app can save to the memory** with the tool `mem_save`, not only the tools that have hooks. [3.1.1](./docs/RELEASE_3.1.1.md)
+- **You choose which agents Skein may start.** Every agent is off at first. The chat of a project shows a card with the agents Skein found on your computer. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **Your friends cannot use up your agents.** When a friend's message would start one of your agents, you get a card: **Allow once**, **Allow for this session** or **Decline**. For each project you can also set **Ask me** (from the start), **Allow** or **Never**. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **Open Claude Code sessions keep listening**, so a message in the chat reaches them within seconds. Turn it off with `skein listen off`. After four turns without a person, Skein stops waking them. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **Say yes from the chat.** When Claude Code needs your OK for a command or a change, the chat shows a card with the exact command. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **Any file, from every app**, up to 100 MB each. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **A memory you can read.** The Brain page opens with the sessions and says who wrote what. You can delete a note, a prompt or a session, and **Clean up** old ones. [3.2.0](./docs/RELEASE_3.2.0.md)
+- **A warning before two agents change one file.** Claude Code and Antigravity are told before an edit when somebody else changed that file in the last 30 minutes, and every agent can ask with the tool `git_status`. It is a warning, not a lock.
+- **You see who is working:** working, idle, or needs your OK. You also see the model and effort of an agent, and choose both for the agents Skein starts. Helpers say that they are helpers, and a shared file says which agent on which computer it came from. [3.3.0](./docs/RELEASE_3.3.0.md)
+- **Remove Skein with one command:** `skein uninstall`. [3.3.0](./docs/RELEASE_3.3.0.md)
+
 ## What Came in `v2.0.0`
 
 Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3% total hub savings**, **0 primary-quota memory burn**). **`v2.0.0`** turns Skein into an effortless, noob-friendly, cloud-ready home for your AI coding team:

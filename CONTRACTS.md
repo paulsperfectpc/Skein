@@ -1,4 +1,4 @@
-# Skein Contracts (`CONTRACTS.md` · v2.1.0 — FROZEN)
+# Skein Contracts (`CONTRACTS.md` · v2.1.0 frozen, with the additions of v3.0)
 
 > Since 3.3 people read **Skein Server** (or "your Skein") where this document says Hub, and **Skein Connect** where it says worker or runner. Every name a program reads stays as it is here.
 
@@ -206,7 +206,7 @@ CREATE TABLE IF NOT EXISTS wake_requests (
 
 All JSON responses are UTF-8 `application/json`. Error responses use `{"error": "...", "code": "ERR:..."}`.
 
-- `GET /healthz` → `{"ok": true, "nats": "connected"|"degraded", "version": "0.2.0"}`
+- `GET /healthz` → `{"ok": true, "nats": "connected"|"degraded", "version": "3.3.0"}`
 - `GET /api/v1/info` → `HubInfo` (`app`, `tagline`, `version`, `nats_url`, `security_mode`, `wire_tier`, `auto_spill`, `scratch_max_bytes`, `scratch_used_bytes`, `byom_provider`, `byom_model`)
 - `GET /api/v1/projects` → `{"projects": [Project]}`
 - `POST /api/v1/projects` → body `{slug, name?, default_sprint?, wire_tier?, repo_fingerprint?, description?, agents?, git_remote_url?, git_default_branch?, detected_stack?, auto_bootstrap_skills?}` → `201 {"project": Project, "agents": [ProjectAgent], "skills_bootstrapped": 4}`
