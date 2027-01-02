@@ -88,8 +88,8 @@ Everything from here on is the technical part: how Skein is built, every way to 
 ```mermaid
 flowchart LR
     subgraph Clients["AI tools and Skein Connect"]
-        CLI["Tools that skein install sets up\nClaude Code, Claude Desktop, Codex, Antigravity, OpenCode\n12 MCP tools over stdio, hooks, skein git sync"]
-        GUI["Any other tool that speaks MCP\nStreamable HTTP POST /mcp, no program to install"]
+        CLI["Tools that skein install sets up\nClaude Code, Claude Desktop, Codex, Antigravity, OpenCode, Grok Build, Gemini CLI\n12 MCP tools over stdio, hooks, skein git sync"]
+        GUI["Any other app that speaks MCP\nStreamable HTTP POST /mcp, from Connect an agent"]
         RUN["Skein Connect (skein runner)\nmacOS, Windows, Linux\nOutbound only, folders you allowed, no inbound SSH"]
     end
 
@@ -205,7 +205,7 @@ cargo build --release --bin skein --features skein-hub/embed-ui
 
 ### Path 1: Paste one sentence
 
-This is the way for any tool that lets you add an MCP server. Open a project, press **Connect an agent** and paste the sentence into your agent:
+`skein setup` connects the apps it knows by itself. This path is for an app that it does not know, as long as the app lets you add an MCP server. Open a project, press **Connect an agent** and paste the sentence into your agent:
 
 > *"Integrate with my Skein at `http://<hub>:8787/connect?project=my-app` and sync up."*
 

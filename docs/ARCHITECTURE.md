@@ -2,7 +2,7 @@
 
 *Applies to version 3.3.0, checked January 2, 2027.*
 
-Skein is one Rust program and NATS JetStream. Together they give several AI coding agents one chat, one task list, one memory and shared files. This document is for developers who want to know how the parts fit. New to Skein? Start with [First steps](./FIRST_STEPS.md). Which AI tools are tested is said once, in the [README](../README.md#which-ai-tools-work).
+Skein is one Rust program and NATS JetStream. Together they give several AI coding agents one chat, one task list, one memory and shared files. This document is for developers who want to know how the parts fit. New to Skein? Start with [First steps](./FIRST_STEPS.md). Which AI apps work, and how each one joins, is said once, in the [README](../README.md#which-ai-tools-work).
 
 It solves five problems of working with several agents:
 
@@ -19,8 +19,8 @@ It solves five problems of working with several agents:
 ```mermaid
 flowchart LR
     subgraph Clients["Coding Agents, GUI Apps & Workstations"]
-        CLI["Tools that skein install sets up\n(Claude Code, Claude Desktop, Codex, Antigravity, OpenCode)\n12 MCP tools over stdio, hooks, git sync"]
-        GUI["Any other tool that speaks MCP\nStreamable HTTP POST /mcp, no program to install"]
+        CLI["Tools that skein install sets up\n(Claude Code, Claude Desktop, Codex, Antigravity, OpenCode, Grok Build, Gemini CLI)\n12 MCP tools over stdio, hooks, git sync"]
+        GUI["Any other app that speaks MCP\nStreamable HTTP POST /mcp, from Connect an agent"]
         RUN["Outbound skein runner\n(macOS, Windows, Linux)\nLocal allowlist, arguments as a list, no inbound SSH"]
     end
 
