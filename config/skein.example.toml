@@ -1,4 +1,4 @@
-# Skein Configuration Example (`~/.skein/config.toml` or `./skein.toml`)
+# Skein configuration example. Skein reads `~/.skein/config.toml`, or the file you name with `skein up --config <file>`.
 # Interwoven agent context.
 
 [hub]
@@ -48,7 +48,7 @@ ignore_globs = [".env", ".env.*", "*.pem", "*.key", "id_rsa*"]
 daily_token_cap = 250000
 
 [security]
-# "strict": sign in or send a key (default). "open" lets anyone who can reach the Hub use it.
+# "strict": sign in or send a key (default). "open" lets anyone who can reach Skein Server use it.
 mode = "strict"
 api_key_header = "X-Skein-Key"
 device_fp_header = "X-Device-FP"

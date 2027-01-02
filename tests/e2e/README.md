@@ -1,6 +1,6 @@
 # Skein Cross-Seam E2E QA & Token-Savings Suite (`tests/e2e`)
 
-Zero-dependency Python 3 E2E verification suite validating every cross-seam invariant of **Skein** (`CONTRACTS.md v1.0.0`):
+Zero-dependency Python 3 E2E verification suite validating every cross-seam invariant of **Skein** (`CONTRACTS.md`):
 
 1. **NATS Messaging & Zero-Poll Wait:** Durable message publish, `request_id` idempotency, and real-time push delivery via SSE (`/events`) / zero-poll `skein wait`.
 2. **Atomic Task Claims (NATS KV CAS):** Competing updates with identical `expected_revision` — exactly one succeeds (`200`) and stale claimant gets `409 ERR:REVISION_CONFLICT`.
@@ -10,8 +10,8 @@ Zero-dependency Python 3 E2E verification suite validating every cross-seam inva
 6. **HTTPS Fallback & Web/Plan Parity:** Verifies REST/SSE fallback, Plans upload/TOC/section reads, dynamic Kickoff Brief, Metrics, and embedded Web Dashboard serving (`/`).
 7. **Phase-5 Strict Trust Mode:** Verifies unenrolled rejection (`401`/`403`), `POST /api/v1/auth/enroll` pending queue, admin approve (`api_key` + `nats_jwt`), authenticated access with `X-Skein-Key` + `X-Device-FP`, instant revocation rejection, and fingerprinted `GET /api/v1/admin/audit` trail.
 8. **v2 Surfaces (checks 8–12):** Handshake and HTTP `/mcp`, remote wake and its allowlist, skills and agent swap, Git snapshots, Overview and Settings.
-9. **v2.1 Guests (checks 13 and 16):** A guest key in `open` mode reaches one project and its granted permissions only, over REST, MCP and the CLI. Its name is marked, and a kick works at once. Repeated through `skein invite` against a `strict` hub.
-10. **v2.1 Encryption (check 14):** With encryption on, a canary text is in none of the hub's files, and the host still reads it after a key rotation and a revoked guest.
+9. **v2.1 Guests (checks 13 and 16):** A guest key in `open` mode reaches one project and its granted permissions only, over REST, MCP and the CLI. Its name is marked, and a kick works at once. Repeated through `skein invite` against a Skein Server in `strict` mode.
+10. **v2.1 Encryption (check 14):** With encryption on, a canary text is in none of Skein Server's files, and the host still reads it after a key rotation and a revoked guest.
 11. **v2.1 BYOM and Import (check 15):** Effort is saved, API keys never come back and are not sent to a new address, and a `claude-mem.db` upload adds its rows once.
 
 ## Usage
@@ -20,7 +20,7 @@ Zero-dependency Python 3 E2E verification suite validating every cross-seam inva
 # Auto-launch local skein binary (builds if needed or uses --bin) + run all suites
 python3 tests/e2e/run_e2e.py --bin ./target/release/skein
 
-# Run against an already-running Open-mode hub (skips spawning open hub)
+# Run against a Skein Server that already runs in open mode (starts none itself)
 python3 tests/e2e/run_e2e.py --hub-url http://127.0.0.1:8787 --skip-strict
 
 # Run memory tests against a live local Ollama server instead of mock

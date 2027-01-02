@@ -19,7 +19,7 @@ It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS
 ```mermaid
 flowchart LR
     subgraph Clients["Coding Agents, GUI Apps & Workstations"]
-        CLI["CLI Agents\n(Claude Code · Codex · Gemini · OpenCode)\n11-Tool stdio MCP + 5 Hooks + git sync"]
+        CLI["CLI Agents\n(Claude Code · Codex · Gemini · OpenCode)\n12-Tool stdio MCP + Hooks + git sync"]
         GUI["GUI Apps & IDEs\n(Claude Desktop · Antigravity · Grok Build · Windsurf)\nZero-Binary Streamable HTTP POST /mcp"]
         RUN["Outbound skein runner\n(macOS · Windows 11/Server · Linux)\nLocal Allowlist · Safe argv Spawn · Zero SSH"]
     end
@@ -32,7 +32,7 @@ flowchart LR
     end
 
     subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
-        API["REST / SSE / WS /connect /handshake\n+ Native Streamable HTTP POST /mcp (11 Tools)"]
+        API["REST / SSE / WS /connect /handshake\n+ Native Streamable HTTP POST /mcp (12 Tools)"]
         GUARD["Wire Guardrails & BPE Counter\n(T0–T3 · Auto-Spill · Circuit Breaker)"]
         SKILLS["Canonical Skills IR & Evolver\n(AGENTS.md Managed Fences · Revert · Pin)"]
         GIT["Visual Git Aggregator & PR Poller\n(Client Snapshots · URL Scrub · GitHub API)"]

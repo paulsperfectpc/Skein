@@ -11,7 +11,7 @@ Traditional remote-execution tools push SSH private keys onto a central server a
 Skein takes an **outbound, zero-trust, local-allowlist** model instead:
 
 ```text
-  Web UI / Phone / iPad ──▶ Skein Hub (POST /api/v1/projects/:p/send)
+  Web UI / Phone / iPad ──▶ Skein Server (POST /api/v1/projects/:p/send)
                                 │  • Persists wake_requests + posts to SKEIN_BOARD
                                 │  • Logs fingerprinted SKEIN_AUDIT event
                                 │  • Publishes signed wake frame (NATS / HTTP-SSE)
@@ -68,7 +68,7 @@ The file then looks like this. It also holds the keys of this computer, so do no
 [runner]
 name = "Workstation-Primary"
 hub_url = "https://skein.example-mesh.internal"
-nats_url = ""                      # filled in by the Hub, empty when it keeps NATS to itself
+nats_url = ""                      # filled in by Skein Server, empty when it keeps NATS to itself
 max_concurrent_wakes = 2
 inactivity_timeout_secs = 900      # an agent that says nothing for this long is stopped
 allow_gui_notify = true
@@ -262,6 +262,6 @@ Restrict `authorized_keys` further with key options (`restrict,command="..."`) a
 
 - [ ] `skein runner` connects **outbound** — zero open inbound ports on workstations.
 - [ ] `~/.skein/runner.toml` allowlists only the exact project paths and agent binaries you trust.
-- [ ] `SKEIN_SECURITY_MODE=strict` enabled wherever Skein Server runs on a VPS or a shared network, with every computer approved in **Settings → Security & Audit**.
+- [ ] `SKEIN_SECURITY_MODE=strict` enabled wherever Skein Server runs on a VPS or a shared network, with every computer approved in **Settings → Security and audit**.
 - [ ] NATS (`4222`) is bound exclusively to loopback, LAN, or a private Tailscale/NetBird/WireGuard interface.
 - [ ] Periodic audit review in **Settings → Security and audit** (`wake`, `runner`, `handshake`, `auth` events).

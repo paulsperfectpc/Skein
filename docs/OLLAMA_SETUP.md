@@ -1,8 +1,8 @@
 # Skein BYOM & Ollama Setup Guide
 
-### *100% `claude-mem`-grade memory fidelity. 0% primary coding-agent quota burn.*
+### *Who writes the memory notes, and what it costs.*
 
-Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in Skein Server's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait on memory extraction, and **zero tokens** are billed to your Claude, Codex, or Gemini interactive coding subscriptions.
+Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in Skein Server's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait while a note is written. What the notes cost depends on who writes them: a free model on your own hardware (Ollama, LM Studio) or fixed rules use nothing of your Claude, Codex or Gemini coding plan. An API key is billed by its provider. If you let Claude Code or Codex on one of your computers write the notes (`skein runner memory on --with claude` or `--with codex`), they do count toward the limits of that plan.
 
 ---
 
@@ -159,7 +159,7 @@ The last step of the setup (later: **Settings → Brain**, "Ollama", "This serve
 
 ## 5. Other Supported BYOM Providers
 
-You can switch providers anytime via `skein init`, `skein.toml`, or **Settings → Brain** in the Web Dashboard (`PATCH /api/v1/memory/config`).
+You can switch providers anytime via `skein init`, `~/.skein/config.toml`, or **Settings → Brain** in the web page (`PATCH /api/v1/memory/config`).
 
 There you can also paste an API key instead of setting an environment variable: it is stored encrypted and never shown again. **Effort** (`Off / Low / Medium / High`) sets how much the model thinks first. `Off` is the default, and is the fastest and cheapest.
 
@@ -174,6 +174,6 @@ There you can also paste an API key instead of setting an environment variable: 
 | `anthropic` | `https://api.anthropic.com` | `claude-haiku-5-5` | Separate pay-as-you-go API key (`ANTHROPIC_API_KEY`) |
 | `deterministic` | *(none)* | `rule-based` | Tier-0 zero-LLM heuristic extractor (0 GPU, 0 API cost) |
 
-> **Zero-Burn Verification:** Open the Skein Web Dashboard (`http://127.0.0.1:8787`) or query `GET /api/v1/metrics` and confirm:
+> **Check that a local model or fixed rules spend nothing of your coding plan:** open your Skein (`http://127.0.0.1:8787`) or query `GET /api/v1/metrics` and look for:
 > - `"primary_quota_mem_tokens": 0`
 > - `"buckets.byom_memory_offload"` increments on every summarized session.
