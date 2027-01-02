@@ -92,3 +92,7 @@ Guest keys can also be made in a terminal: `skein invite create "Alex" --hours 2
 ## What to do next
 
 [Back up your Skein](./BACKUP_AND_RESTORE.md), now that somebody else works in it too.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

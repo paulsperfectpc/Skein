@@ -1418,3 +1418,7 @@ Options:
 ```
 
 <!-- written by the program: end -->
+
+---
+
+More: [all guides](./README.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

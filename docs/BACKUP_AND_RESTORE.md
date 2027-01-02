@@ -79,3 +79,7 @@ Keys are never in a backup. On the new Skein you do this again:
 ## What to do next
 
 [Move your Skein to a new computer](./MOVE_TO_A_NEW_COMPUTER.md) uses the same file.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

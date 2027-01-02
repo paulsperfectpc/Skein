@@ -44,3 +44,7 @@ A terminal on the computer you want to clean.
 ## What to do next
 
 Changed your mind? [First steps](./FIRST_STEPS.md) installs it again.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

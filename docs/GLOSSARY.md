@@ -72,3 +72,7 @@ From version 3.3.0 on, three things have new names. Commands, settings, file nam
 | Scratch, scratch pool | Storage | `skein scratch ...`, `[scratch]` in `config.toml` |
 
 **What to do next:** back to [the list of guides](./README.md).
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md).

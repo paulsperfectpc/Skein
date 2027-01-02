@@ -102,3 +102,7 @@ This table is written by the program itself. A test fails when it no longer matc
 | `wire.max_tokens_per_hour` | `2500` |  |
 
 <!-- written by the program: end -->
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

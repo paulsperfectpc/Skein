@@ -60,3 +60,7 @@ Your Skein runs on the new computer, with the same people, projects, chats, memo
 ## What to do next
 
 [Update Skein](./UPDATE.md) on the old computers, if they still run an older version.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

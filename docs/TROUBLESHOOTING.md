@@ -61,3 +61,7 @@ First try this: type `skein check` in a terminal. It tries every connected AI to
 Ask at [github.com/paulsperfectpc/Skein/issues](https://github.com/paulsperfectpc/Skein/issues). Say which step you are at and what the screen says. Leave out keys and codes.
 
 **What to do next:** back to [the list of guides](./README.md).
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [glossary](./GLOSSARY.md).

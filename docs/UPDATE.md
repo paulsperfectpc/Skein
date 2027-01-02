@@ -67,3 +67,7 @@ Coming from version 2? Read [what changed in 3.0.0](./RELEASE_3.0.0.md) first.
 ## What to do next
 
 Read [What's new](./WHATS_NEW.md) to see what the new version brings.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

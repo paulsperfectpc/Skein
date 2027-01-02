@@ -133,3 +133,7 @@ Built with Preact + TypeScript + Vite (`< 60 kB` gzipped) and embedded directly 
 
 - **Day-1 Hygiene:** `<private>...</private>` blocks stripped locally; compiled Rust `SecretScrubber` masks API keys/tokens; git remote URLs always stripped of embedded credentials; stored GitHub PATs are never returned via API.
 - **Strict by default:** every request needs a session, a computer's key or a guest key. Visitors from outside need HTTPS, failed sign-ins block an address, and the append-only `SKEIN_AUDIT` trail records what happened. `open` mode only remains for old local installs.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

@@ -72,3 +72,7 @@ More is in [Troubleshooting](./TROUBLESHOOTING.md).
 ## What to do next
 
 [Connect Codex](./CONNECT_CODEX.md), so that two tools share one memory.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

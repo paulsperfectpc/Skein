@@ -267,3 +267,7 @@ Restrict `authorized_keys` further with key options (`restrict,command="..."`) a
 - [ ] `SKEIN_SECURITY_MODE=strict` enabled wherever Skein Server runs on a VPS or a shared network, with every computer approved in **Settings → Security and audit**.
 - [ ] NATS (`4222`) is bound exclusively to loopback, LAN, or a private Tailscale/NetBird/WireGuard interface.
 - [ ] Periodic audit review in **Settings → Security and audit** (`wake`, `runner`, `handshake`, `auth` events).
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

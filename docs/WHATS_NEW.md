@@ -61,3 +61,7 @@ Skills that sync into each project, a page that shows your Git repository, and a
 **A warning before two agents change one file.** Claude Code and Antigravity are told before an edit when somebody else changed that file in the last 30 minutes, and every agent can ask with the tool `git_status`. It is a warning, not a lock.
 
 **What to do next:** [Update Skein](./UPDATE.md) to get the newest version.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

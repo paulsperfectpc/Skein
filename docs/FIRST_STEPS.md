@@ -146,3 +146,7 @@ Ask at [github.com/paulsperfectpc/Skein/issues](https://github.com/paulsperfectp
 On Linux, and on a computer without a screen, `skein setup <address> --code <code>` asks the same questions without a browser. To take Skein off a computer again, see [Remove Skein](./REMOVE.md).
 
 **What to do next:** [Connect Claude](./CONNECT_CLAUDE.md) or [connect Codex](./CONNECT_CODEX.md), if `skein setup` did not find your tool.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

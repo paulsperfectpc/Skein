@@ -179,3 +179,7 @@ There you can also paste an API key instead of setting an environment variable: 
 > **Check that a local model or fixed rules spend nothing of your coding plan:** open your Skein (`http://127.0.0.1:8787`) or query `GET /api/v1/metrics` and look for:
 > - `"primary_quota_mem_tokens": 0`
 > - `"buckets.byom_memory_offload"` increments on every summarized session.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

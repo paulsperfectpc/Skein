@@ -66,3 +66,7 @@ More is in [Troubleshooting](./TROUBLESHOOTING.md).
 ## What to do next
 
 [Invite a friend](./INVITE_A_FRIEND.md) to one project.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).

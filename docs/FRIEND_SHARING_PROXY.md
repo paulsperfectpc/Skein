@@ -269,3 +269,7 @@ Every Skein Server has its own key and its own folders, so nothing you opened to
 
 An invite link carries its key behind a `#`, so it does not show up in the logs of a proxy. The
 address an agent uses (`/mcp?invite=...`) does carry the key, so treat those logs as private.
+
+---
+
+More: [all guides](./README.md), [command reference](./COMMANDS.md), [settings reference](./SETTINGS.md), [troubleshooting](./TROUBLESHOOTING.md), [glossary](./GLOSSARY.md).
