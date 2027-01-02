@@ -114,14 +114,14 @@ services:
 
   # Optional local BYOM Ollama container.
   # Enable with: docker compose -f deploy/docker-compose.yml --profile ollama up -d
-  # The setup of the Hub finds it and downloads a model that fits.
+  # The setup of Skein Server finds it and downloads a model that fits.
   ollama:
     image: ollama/ollama:latest
     container_name: skein-ollama
     profiles: ["ollama"]
     restart: unless-stopped
     # No port on purpose: Ollama has no password, and Docker opens ports past the firewall.
-    # The Hub reaches it inside Docker, as http://ollama:11434. Its own commands work like this:
+    # Skein Server reaches it inside Docker, as http://ollama:11434. Its own commands work like this:
     #   docker compose exec ollama ollama list
     # Programs on this machine need it too? Then only for them:
     #   ports: ["127.0.0.1:11434:11434"]

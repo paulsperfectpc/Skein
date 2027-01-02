@@ -97,15 +97,9 @@ Each line links to the release note that says more.
 - **You see who is working:** working, idle, or needs your OK. You also see the model and effort of an agent, and choose both for the agents Skein starts. Helpers say that they are helpers, and a shared file says which agent on which computer it came from. [3.3.0](./docs/RELEASE_3.3.0.md)
 - **Remove Skein with one command:** `skein uninstall`. [3.3.0](./docs/RELEASE_3.3.0.md)
 
-## What Came in `v2.0.0`
+## Older versions
 
-Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3% total hub savings**, **0 primary-quota memory burn**). **`v2.0.0`** turns Skein into an effortless, noob-friendly, cloud-ready home for your AI coding team:
-
-1. **Zero-Config Per-Project & Per-Agent Auto-Skills:** Pick your agents in the `+ New Project` wizard (or swap agents anytime with 100% context carryover). Skein compiles tailored playbooks safely inside `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` (never overwriting your notes) plus `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`, with async BYOM self-evolution, line diffs, **Pin/Lock**, and 1-click **Revert**.
-2. **Self-Negotiating Agent Handshake + Zero-Binary Streamable HTTP `POST /mcp`:** Paste one friendly sentence into *any* CLI or GUI agent (*"Integrate with my Skein at `http://<hub>:8787/connect?project=my-app` and sync up"*). Skein checks capabilities, auto-syncs project-local files, asks once before touching global configs, streams a live green checklist in the UI, and exposes all **11 lean MCP tools** over native Streamable HTTP `/mcp` so GUI apps (Claude Desktop, Antigravity App, Codex App, Grok Build, Windsurf) connect with **zero binary compile**.
-3. **Write to your agents, asleep or not (`skein runner`, zero inbound SSH):** Write to everyone or to one agent on `Home`. Whoever is awake answers, whoever is asleep is woken on its own computer. That computer runs `skein runner start` **outbound** (works behind NAT, home routers & cloud VPSs with zero open ports, zero SSH keys on Skein Server, strict local `runner.toml` folder/agent allowlist, and safe `argv`-only spawning). See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
-4. **Noob-Friendly Visual Repo / Git Explorer:** Interactive **SVG Branch Metro-Map**, plain-English repo health (*"All Clean & Synced"* / *"3 Unsaved Edits"*), Active Branches, and Open GitHub PR cards with CI status dots — powered by `<25 ms` client-pushed snapshots (`skein git sync`) so it works seamlessly even on remote Docker/Portainer servers.
-5. **Minimalist ChatGPT/Claude-Style UI Overhaul:** Collapsible left sidebar (`Overview`, `Workspace`, `Repo / Git`, `Memory`, `Skills`, `Plans`, bottom `Settings`), quirky `Overview` home with MVP Agent badges & Savings Trophy Case, distraction-free `Workspace` (zero config sliders!), and a dedicated `Settings` hub with live BYOM `Test Connection`.
+What came in version 2.0.0 is in [`docs/RELEASE_2.0.0.md`](./docs/RELEASE_2.0.0.md).
 
 ---
 
@@ -324,7 +318,7 @@ Skein records what your agents do through hooks, as `claude-mem` does, and write
 ## Wire Tiers, Flexible Scratch & Security
 
 - **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
-- **Storage for shared files (2 GiB at the start):** a separate `skein_scratch` volume (`zstd` + SHA-256). Change the size at any time under **Settings → Storage** or with `skein scratch resize <size>`, from 256 MiB up to what your disk holds. Resizing deletes nothing. When the storage is full, Skein refuses new files (`507 ERR:STORAGE_FULL`) and deletes none of yours. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
+- **Storage for shared files (2 GiB at the start):** a separate `skein_scratch` volume (`zstd` + SHA-256). Change the size at any time under **Settings → Storage** or with `skein scratch resize <size>`, from 256 MiB up to what your disk holds. Resizing never deletes your files. If you make it smaller than what is in it, the oldest long texts that agents parked there go first. When the storage is full, Skein refuses new files (`507 ERR:STORAGE_FULL`) and never deletes one of yours. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
 - **Full backup:** one encrypted file with all people, projects, chats, memories, files and settings (**Settings → Backup and keys**). A new, empty Skein takes it in the last step of its setup, completely or not at all. Keys are never in it: you connect computers again, send new guest links and enter the secrets of providers again.
 - **Security:** Everyone needs an account or a key, and people you invite see only their projects. Encryption on disk is always on (SQLCipher for the database, AES-256-GCM for files, encrypted JetStream), passwords are stored as Argon2 hashes, and `<private>` parts and known kinds of keys are removed before a message or a note is saved. Woken agents work under a local list of folders: [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 

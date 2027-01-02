@@ -148,7 +148,7 @@ services:
     volumes:
       - ollama_data:/root/.ollama
 
-  # Optional free Cloudflare Tunnel + Cloudflare WARP connector (Recommended — zero open ports, free up to 50 users!).
+  # Optional: Cloudflare Tunnel with the Cloudflare WARP connector. It opens no port on this server.
   # Enable with: CLOUDFLARE_TUNNEL_TOKEN=... docker compose --profile cloudflare up -d
   cloudflared:
     image: cloudflare/cloudflared:latest
