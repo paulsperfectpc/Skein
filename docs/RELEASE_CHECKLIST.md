@@ -22,7 +22,7 @@ For the people who publish Skein. **No release goes out until every box is ticke
 - [ ] **"Applies to version".** The line under the title of every technical document names the new version and the day it was checked.
 - [ ] **Which AI tools work.** The table in `README.md` and the one on the website say the same: which app joins, and the one step for it. What cannot connect says so, and names what to use instead.
 - [ ] **Names.** New text says Skein Server, Skein Connect and Brain. Commands, settings and file names keep their words.
-- [ ] **Links.** No link in `README.md` and `docs/` is broken.
+- [ ] **Links.** No link between the documents is broken, and every document under `docs/` can be reached from `docs/README.md`. The same test run checks both: `cargo test -p skein-cli --test docs_reference`. It does not open addresses on the internet, so read the list of outside addresses once by hand.
 - [ ] No key, setup code, personal address or home network address is in any file.
 
 ## The website

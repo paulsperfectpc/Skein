@@ -48,7 +48,8 @@ Pick what you want to do. Every guide has the same shape: what you have at the e
 | See what each release brought | [What's new](./WHATS_NEW.md) |
 | Understand how Skein is built | [Architecture](./ARCHITECTURE.md) |
 | Build on the API | [Contracts](../CONTRACTS.md) |
+| Report a security problem | [Security](../SECURITY.md) |
 
 ## For the people who publish Skein
 
-[Release checklist](./RELEASE_CHECKLIST.md), [building a release locally](./LOCAL_AND_N8N_RELEASES.md), [where the logos come from](./THIRD_PARTY_ICONS.md).
+[Release checklist](./RELEASE_CHECKLIST.md), [building a release locally](./LOCAL_AND_N8N_RELEASES.md), [packaging](../packaging/README.md), [the end-to-end tests](../tests/e2e/README.md), [the status-bar extension for VS Code](../ide/vscode-skein/README.md), [where the logos come from](./THIRD_PARTY_ICONS.md).
