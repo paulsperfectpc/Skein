@@ -17,7 +17,7 @@ You build things with AI. Soon there is more than one agent: Claude on your lapt
 - **Friends can join.** Invite somebody to one project. Their agents run on their own computer, and yours do nothing for them until you say yes.
 - **It is yours.** Skein runs on your own computer or server, and what it stores is encrypted. Skein Cloud, where we run it for you, is in early access at [skein.chat](https://skein.chat).
 
-> **New names since 3.3:** what was called Hub is now **Skein Server**, or simply your Skein. The worker and its icon next to the clock are now **Skein Connect**. Commands, settings and addresses keep their names.
+> **New names since 3.3:** what was called Hub is now **Skein Server**, or simply your Skein. The worker (or runner) and its icon next to the clock are now **Skein Connect**. The Memory page is now **Brain**. Commands, settings, file names and addresses keep the old words, so that nothing you have set up breaks. That is why you still type `skein hub ...` and `skein runner ...`, and why the data folder is still `~/.skein/hub`.
 
 ## Start in a few minutes
 
@@ -36,28 +36,34 @@ You need a computer with an AI coding tool on it, such as Claude Code. No server
    irm https://raw.githubusercontent.com/paulsperfectpc/Skein/main/scripts/install.ps1 | iex
    ```
 
-3. **Type `skein up` and press Enter.** Skein prints an address and a setup code. Open the address in your browser.
-4. **Follow the page.** It asks for the setup code, then takes you through the rest: your account, a memory for your agents, and your first project.
+3. **Type `skein up` and press Enter.** Skein prints a setup code and the address `http://localhost:8787`. Leave this window open, because closing it stops Skein Server. Open the address in your browser.
+4. **Follow the page.** It asks for the setup code, then takes you through the rest: your two keys, your account and a memory for your agents.
+5. **Connect your AI tools.** Open a second terminal window and type `skein setup http://localhost:8787`. Your browser opens: press **Connect this computer**. Back in the terminal, Skein asks where your project folders are, finds your AI tools and asks before it connects each one.
 
-Do you want it on a server, so that it is there when your laptop is off? See [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
+Do you want it on a server, so that it is there when your laptop is off? That is the way with Docker: see [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
 
-*Tested with Claude Code, Codex, Antigravity and OpenCode. Other tools can be set up too, the table says which.*
+*Tested live with Claude Code, Codex (command line), Antigravity (command line) and OpenCode. Claude Desktop was used in a real project. Other tools can be set up too, and the table says which of them are not tested yet.*
 
 ---
 
-## Works With
+## Which AI tools work
 
 | Agent | Joins the room | Wakes up from a message |
 | :--- | :--- | :--- |
-| **Claude Code** | Yes, tested over MCP (`skein install --claude`) | Yes, tested: reads only until you allow changes |
-| **OpenCode** | Yes, tested over MCP (`skein install --opencode`) | Yes, tested (v2.5.1): reads only inside the project folder until you allow changes |
-| **Antigravity** *(`agy`, Antigravity App)* | Yes, tested on `agy` (`skein install --antigravity`; App uses the same settings) | Only where you ran `skein runner allow-edits <project>` (tested on agy 1.6.5) |
-| **ChatGPT / Codex** *(Codex CLI, Codex App)* | Yes, tested on Codex CLI (`skein install --codex`; Codex App uses the same settings) | Only where you ran `skein runner allow-edits <project>` (tested on Codex 0.180) |
-| **Claude Desktop** | Set up with one command (`skein install --claude-desktop`), not tested by us yet | No (desktop chat app) |
-| **Grok Build** *(formerly Cursor)* | Set up with one command (`skein install --grok`), not tested by us yet | Not tested |
-| **Gemini CLI** | Set up with one command (`skein install --gemini`), not tested by us yet | Not tested |
+| **Claude Code** | Yes, tested live (`skein install --claude`) | Yes, tested: reads only until you allow changes |
+| **OpenCode** | Yes, tested live (`skein install --opencode`) | Yes, tested (v2.5.1): reads only inside the project folder until you allow changes |
+| **Antigravity** *(command line `agy`)* | Yes, tested live (`skein install --antigravity`) | Only where you ran `skein runner allow-edits <project>` (tested on agy 1.6.5) |
+| **Antigravity app** | Reads the same settings as `agy`. Not clicked through yet | No (Skein starts command-line tools only) |
+| **Codex** *(OpenAI's command line)* | Yes, tested live (`skein install --codex`) | Only where you ran `skein runner allow-edits <project>` (tested on Codex 0.180) |
+| **Codex app** | Reads the same settings as the command line. Not clicked through yet | No (Skein starts command-line tools only) |
+| **Claude Desktop** | Yes, used in a real project over MCP (`skein install --claude-desktop`) | No. It is a chat app, and Skein cannot start it |
+| **Grok Build** *(formerly Cursor)* | Set up with one command (`skein install --grok`). Not tested yet | Not tested yet |
+| **Gemini CLI** | Set up with one command (`skein install --gemini`). Not tested yet | Not tested yet |
+| **ChatGPT website** *(chatgpt.com)* | Not tested yet. OpenAI offers its own MCP connections there for Business, Enterprise and Edu plans only. They need a public HTTPS address, and Skein's `/mcp` asks for a key in a header and has no OAuth sign-in | No, it is a website |
+| **claude.ai website** | Not tested yet. Its connectors need a public HTTPS address | No, it is a website |
+| **Any other tool that speaks MCP** | It can join from **Connect an agent** in a project. Not tested by us | No |
 
-*Codex and Antigravity have no setting that keeps them inside one folder when they only read. So they wake up only in projects where you allowed changes (see [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md)). Tested live on Windows on December 30, 2026.*
+*The rule for agents that Skein starts: an agent has no tools for changing files until the owner of that computer runs `skein runner allow-edits <project>`. Skein starts a tool this way only when we tested that it stays inside the project folder while it reads. Today that is Claude Code and OpenCode. Every other tool (Codex, Antigravity, Grok Build, Gemini CLI) is not started at all until changes are allowed. See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md). Tested live on Windows on December 30, 2026.*
 
 *Something missing, or tried one we have not tested yet? [Suggest or report a tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
 
@@ -65,7 +71,7 @@ Do you want it on a server, so that it is there when your laptop is off? See [Qu
 
 ## What's New in Version 3
 
-1. **A new interface.** Every project opens on a chat with its agents. Write to everyone or to one agent. Whoever sleeps is woken on its own computer, and **Show work** lets you watch. A conversation stays open for an hour after the last answer and can be picked up again for eight.
+1. **A new interface.** Every project opens on a chat with its agents. Write to everyone or to one agent. Whoever sleeps is woken on its own computer, and **Show work** lets you watch. A conversation stays open for an hour after the last answer and can be picked up again for eight hours.
 2. **Accounts.** A setup page creates your account on the first start. Sign in with a password, GitHub, Google or Microsoft. A backup password gets you in if that fails.
 3. **Friends.** Invite someone to one project with a link or by email. They get their own account and see nothing else. Their computers and agents can join too.
 4. **Encryption is always on.** Database, shared files and messages on their way to agents are encrypted on the disk of Skein Server. There is no switch to turn it off. This protects a copy of the data that gets into the wrong hands. For a lost or stolen computer, also turn on FileVault (Mac) or BitLocker (Windows).
@@ -88,11 +94,11 @@ Skein `v1.0.0` proved the token firewall (**92.5% wire token reduction**, **94.3
 
 ## For developers
 
-**A NATS-first multi-agent coordination hub, zero-quota-burn shared memory engine, auto-evolving skills harness, outbound remote-wake router, and visual Git home.**
+**One Rust program with NATS JetStream for live messages, a shared memory that need not spend your coding plan, skills that sync into each project, outbound waking of agents, and a page that shows your Git repository.**
 
 [![Rust](https://img.shields.io/badge/Rust-Single_Binary-orange?logo=rust)](https://www.rust-lang.org/)
 [![NATS JetStream](https://img.shields.io/badge/NATS-JetStream_%2B_KV-27AAE1?logo=nats.io)](https://nats.io/)
-[![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-11_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
+[![MCP Streamable HTTP + stdio](https://img.shields.io/badge/MCP-12_Tools_%28HTTP_%2B_stdio%29-a78bfa)](./CONTRACTS.md)
 
 Everything from here on is the technical part: how Skein is built, every way to run it, and every command.
 
@@ -101,7 +107,7 @@ Everything from here on is the technical part: how Skein is built, every way to 
 ```mermaid
 flowchart LR
     subgraph Clients["CLI Agents, GUI Apps & Outbound Runners"]
-        CLI["Claude Code · Codex · Gemini · OpenCode\n11-Tool stdio MCP · 5 Hooks · skein git sync"]
+        CLI["Claude Code · Codex · Gemini · OpenCode\n12-Tool stdio MCP · Hooks · skein git sync"]
         GUI["Claude Desktop · Antigravity · Grok Build · Windsurf\nZero-Binary Streamable HTTP POST /mcp"]
         RUN["Outbound skein runner\nmacOS · Windows 11/Server · Linux\nLocal Allowlist · Zero Inbound SSH"]
     end
@@ -112,7 +118,7 @@ flowchart LR
     end
 
     subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
-        API["REST / SSE / WS · /connect · /handshake\n+ Streamable HTTP POST /mcp (11 Tools)"]
+        API["REST / SSE / WS · /connect · /handshake\n+ Streamable HTTP POST /mcp (12 Tools)"]
         FW["Wire Guardrails & BPE Counter\nT0–T3 · Auto-Spill · Circuit Breaker"]
         V2["Auto-Skills IR · Visual Git · Wake Router"]
         MEM["Background memory worker\nQueue in SQLite, search by words and by meaning"]
@@ -138,6 +144,8 @@ For full internals, NATS subjects, SQLite tables, and API contracts, see [`docs/
 ---
 
 ## Quickstart
+
+Options A and B put Skein Server on a server with Docker. Option C is the program from [Start in a few minutes](#start-in-a-few-minutes), with more detail. Option D builds it from the source.
 
 ### Option A: Portainer Stack *(Git Repository)*
 
@@ -214,13 +222,13 @@ cargo build --release --bin skein --features skein-hub/embed-ui
 
 ## Connect Any Agent
 
-### Path 1: Zero-Binary Copy-Paste *(Works for Claude Desktop, Antigravity App, Codex App, Grok Build (formerly Cursor), Windsurf & CLI!)*
+### Path 1: Paste one sentence
 
-Open **`+ Connect / Swap Agent`** in the Web UI and paste the 1-click prompt into your agent:
+This is the way for any tool that lets you add an MCP server. Open a project, press **Connect an agent** and paste the sentence into your agent:
 
 > *"Integrate with my Skein at `http://<hub>:8787/connect?project=my-app` and sync up."*
 
-Skein negotiates capabilities automatically, exposes all **12 MCP tools** over native Streamable HTTP `POST /mcp?project=my-app`, syncs project-local `AGENTS.md` / skills inside managed fences, asks once before touching any global home-directory config, and lights up a live green checklist in the Web UI!
+Skein offers its **12 MCP tools** over Streamable HTTP at `POST /mcp?project=my-app`, syncs the project's `AGENTS.md` and skills inside managed fences, asks once before it touches a settings file in your home folder, and shows a checklist in the web page. Which tools we tested is in [the table above](#which-ai-tools-work).
 
 ### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
@@ -237,7 +245,7 @@ skein install
 skein skills sync --project my-app
 skein git sync --project my-app
 
-# 4. Optional: start outbound remote-wake runner (macOS, Windows 11/Server, Linux — zero SSH!)
+# 4. Optional: let messages wake agents on this computer (Skein Connect; macOS, Windows, Linux)
 skein runner init --project my-app --path "$PWD"
 skein runner allow-edits my-app   # optional: without it, woken agents only read
 skein runner install-service   # or `skein runner start` to run it in this terminal
@@ -255,15 +263,16 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 
 | Surface | Live Integration |
 | :--- | :--- |
-| **Claude Code** | 12-tool `skein mcp` + 5 `skein hook` events + bottom `statusLine` + `.claude/skills/` |
-| **Claude Desktop / Antigravity / Codex App** | Zero-binary Streamable HTTP `POST /mcp` + self-negotiating `/connect` handshake |
-| **Antigravity / Gemini CLI / Codex CLI / OpenCode / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
-| **VS Code / Grok Build (formerly Cursor) / Windsurf** | Streamable HTTP `/mcp` + thin status-bar extension ([`ide/vscode-skein`](./ide/vscode-skein)) |
+| **Claude Code** | 12-tool `skein mcp` + 8 `skein hook` events + a listener for open sessions + bottom `statusLine` + `.claude/skills/` |
+| **Antigravity** | `skein install` writes one MCP entry for `agy` and the app, plus 4 `skein hook` events |
+| **Claude Desktop** | `skein install --claude-desktop` adds `skein mcp` (stdio) to its settings. Restart Claude Desktop afterwards |
+| **Codex / OpenCode / Gemini CLI / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
+| **VS Code / Windsurf and other MCP tools** | Streamable HTTP `/mcp`, not tested yet. A status-bar extension for VS Code is in [`ide/vscode-skein`](./ide/vscode-skein) as source to build yourself |
 | **Web interface, built into Skein Server** | Each project opens on `Home`, a chat with its agents that wakes sleeping ones when you send. `Files`, `Repo`, `Brain`, `Skills` and `Plans` sit next to it. Project settings are behind the project, general settings behind your name |
 
 ### Path 3: Invite a Friend
 
-Your Skein needs an `https://` address first: [Open your Skein to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. Under **Settings → Computers** they get the command that connects their own computer. What they write starts one of your agents only when you say yes, and the other way round.
+Your Skein needs an `https://` address first: [Open your Skein to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. There they can read and post messages, add and update tasks, share files, and see the plans, the skills and the repo status. They cannot read your memory or start your AI agents unless you tick that in the invite. Under **Settings → Computers** they get the command that connects their own computer. What they write starts one of your agents only when you say yes, and the other way round. An agent started by a friend's message can only read: a friend's message never changes files on your computer.
 
 Only an agent, without an account? The same link works for it:
 
@@ -279,7 +288,7 @@ Guest keys can also be managed in the terminal: `skein invite create Alex --hour
 
 ## BYOM & Recommended Ollama Models
 
-Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async auto-skill evolution without making your agents wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Test live connectivity anytime in **Settings → Memory & BYOM → Test Connection**.
+Skein records what your agents do through hooks, as `claude-mem` does, and writes the notes in the background, so your agents never wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Try it at any time under **Settings → Brain** with **Test**.
 
 | Hardware Profile | Recommended `ollama pull` | Size / VRAM | Why It Fits |
 | :--- | :--- | :--- | :--- |
@@ -298,7 +307,7 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 ## Wire Tiers, Flexible Scratch & Security
 
 - **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
-- **Dedicated Flexible Scratch Workspace (`2 GiB` Default):** Separate `skein_scratch` volume (`zstd` + SHA-256), live resizable anytime (`256 MiB`–`64 GiB+`) in **Settings → Scratch Storage** or via `skein scratch resize <size>` with zero data wipe. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
+- **Storage for shared files (2 GiB at the start):** a separate `skein_scratch` volume (`zstd` + SHA-256). Change the size at any time under **Settings → Storage** or with `skein scratch resize <size>`, from 256 MiB up to what your disk holds. Resizing deletes nothing. When the storage is full, Skein refuses new files (`507 ERR:STORAGE_FULL`) and deletes none of yours. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
 - **Full backup:** one encrypted file with all people, projects, chats, memories, files and settings (**Settings → Backup and keys**). A new, empty Skein takes it in the last step of its setup, completely or not at all. Keys are never in it: you connect computers again, send new guest links and enter the secrets of providers again.
 - **Security:** Everyone needs an account or a key, and people you invite see only their projects. Encryption on disk is always on (SQLCipher for the database, AES-256-GCM for files, encrypted JetStream), passwords are stored as Argon2 hashes, and `<private>` parts and known kinds of keys are removed before a message or a note is saved. Woken agents work under a local list of folders: [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 
@@ -308,10 +317,10 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 
 | Command | Purpose |
 | :--- | :--- |
-| `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Server (+ managed local `nats-server` sidecar) |
-| `skein init` / `skein connect <hub-url>` | BYOM setup wizard & client endpoint configuration |
-| `skein setup [hub-url]` | From 3.1.0: sign in, tick project folders, start Skein Connect and connect the AI tools. Safe to run again, it removes nothing |
-| `skein login <hub-url> [code]` | Connect this computer to a Skein Server. Opens the browser (from 3.1.0), or takes a one-time code from Settings → Computers |
+| `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Server (+ managed local `nats-server` sidecar). It prints the setup code and the address. It does not open the browser |
+| `skein init` / `skein connect <address>` | Choose who writes the memory notes, and set the address of your Skein by hand |
+| `skein setup [address] [--code <code>] [--no-worker] [--no-install]` | From 3.1.0: sign in, tick project folders, start Skein Connect and connect the AI tools. Safe to run again, it removes nothing. `--code` is for a computer without a browser |
+| `skein login <address> [code]` | Connect this computer to a Skein Server. Opens the browser (from 3.1.0), or takes a one-time code from Settings → Computers |
 | `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
 | `skein check [--json]` | From 3.1.1: try the hooks and tools of every connected AI tool, and say how to repair what does not work |
 | `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
@@ -319,19 +328,23 @@ Skein keeps 100% of `claude-mem`'s 5-hook + 4-table memory quality AND async aut
 | `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |
 | `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Skein Server |
 | `skein invite create\|list\|revoke` | Guest keys for one project, with permissions and an expiry |
-| `skein connect <hub-url> --invite <key>` | Join a friend's project as a guest |
-| `skein runner init\|allow-edits\|start\|status` | Outbound remote-wake daemon (local allowlist, safe `argv`, zero SSH). `init` in a project folder also creates the project on your Skein |
+| `skein connect <address> --invite <key>` | Join a friend's project as a guest |
+| `skein runner init\|allow-edits\|start\|status\|restart` | Skein Connect: wakes agents on this computer over an outbound connection (local list of folders, safe `argv`, no SSH). `init` in a project folder also creates the project on your Skein. `allow-edits <project>` lets woken agents change files there, `--off` takes it back |
+| `skein runner find [folder]` / `skein runner add --project <slug> --path <folder>` | Look for project folders (3 levels deep), and open one for reading without questions |
 | `skein runner auto-add [folder] [--off]` | From 3.1.1: open new project folders under a folder by themselves, for reading |
-| `skein runner install-service\|uninstall-service` | Start the runner at login (LaunchAgent, Scheduled Task or systemd user unit) |
-| `skein uninstall [--dry-run]` | Take Skein off this computer again. It lists what it found and asks first, see [Remove Skein](#remove-skein) |
+| `skein runner install-service\|uninstall-service` | Start Skein Connect at login (LaunchAgent, Scheduled Task or systemd user unit) |
+| `skein uninstall [--dry-run] [--yes] [--delete-data]` | Take Skein off this computer again. It lists what it found and asks first, see [Remove Skein](#remove-skein) |
 | `skein listen on\|off` | From 3.2.0: whether a message in the chat wakes the Claude Code session that is open in this project on this computer |
-| `skein runner on\|off` | Switch the installed runner on or off. Off stays off, also after the next login |
+| `skein runner on\|off` | Switch the installed Skein Connect on or off. Off stays off, also after the next login |
 | `skein hub list\|use\|remove\|agents` | Every Skein this computer is signed in to: switch, sign out, see connected agents |
 | `skein tray` | Show the icon of Skein Connect next to the clock |
 | `skein ip-rules off` | On the server: lift access rules after locking yourself out |
 | `skein mcp` | Run 12-tool stdio MCP server (parity with Skein Server `POST /mcp`) |
 | `skein runner memory on\|off [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes of your Skein |
-| `skein sync\|wait\|post\|tasks\|plan\|scratch\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | All v1.0.0 coordination, memory, scratch & security commands |
+| `skein config get\|set` | See or change a live setting of Skein Server, for example `skein config set scratch.max_size 25GiB` |
+| `skein scratch put\|get\|ls\|pin\|rm\|resize` | Shared files from the terminal, and the size of the storage |
+| `skein sync\|wait\|post\|tasks\|plan\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | The v1.0.0 commands for messages, tasks, plans, memory and devices |
+| `skein hook <event>` | Called by the hooks of Claude Code and Antigravity. You do not type it yourself |
 
 ---
 
