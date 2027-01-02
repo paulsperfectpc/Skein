@@ -1,5 +1,7 @@
 # Skein Architecture (`v3.3.0`)
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 ### *Interwoven agent context.*
 
 Skein is a **NATS-first coordination hub, zero-quota-burn shared memory engine, auto-evolving universal skills harness, outbound remote-wake router, and token-burn firewall** for multi-agent coding teams (Claude Code, Claude Desktop, Gemini CLI, Antigravity App/IDE, Codex CLI/App, OpenCode, Grok Build (formerly Cursor), Windsurf, and VS Code).

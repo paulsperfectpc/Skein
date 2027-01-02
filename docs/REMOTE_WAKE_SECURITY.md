@@ -1,5 +1,7 @@
 # Skein Remote Wake & Runner Security Guide (`v3.3.0`)
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 ### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Skein.*
 
 ---

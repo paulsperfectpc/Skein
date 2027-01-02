@@ -1,5 +1,7 @@
 # Open your Skein to friends
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 A friend needs three things: an address of your Skein that works from outside, HTTPS, and an invite.
 Skein refuses visitors from outside without HTTPS, and it does not make invite links until it has an
 `https://` address.

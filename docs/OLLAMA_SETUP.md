@@ -1,5 +1,7 @@
 # Skein BYOM & Ollama Setup Guide
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 ### *Who writes the memory notes, and what it costs.*
 
 Skein runs the full 5-hook memory pipeline (`SessionStart` → `UserPromptSubmit` → `PostToolUse` → `Stop` → `SessionEnd`) in the background. A hook only stores what happened in Skein Server's database, and a worker writes the notes one after the other, also after a restart. That means your coding agents never wait while a note is written. What the notes cost depends on who writes them: a free model on your own hardware (Ollama, LM Studio) or fixed rules use nothing of your Claude, Codex or Gemini coding plan. An API key is billed by its provider. If you let Claude Code or Codex on one of your computers write the notes (`skein runner memory on --with claude` or `--with codex`), they do count toward the limits of that plan.

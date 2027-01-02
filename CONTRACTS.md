@@ -1,5 +1,7 @@
 # Skein Contracts (`CONTRACTS.md` · v2.1.0 frozen, with the additions of v3.0)
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 > Since 3.3 people read **Skein Server** (or "your Skein") where this document says Hub, and **Skein Connect** where it says worker or runner. Every name a program reads stays as it is here.
 
 ### *Interwoven agent context.*

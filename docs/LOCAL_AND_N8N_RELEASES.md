@@ -1,5 +1,7 @@
 # Building & Publishing Skein Releases Locally (or via n8n) — Zero GitHub Actions Required
 
+*Applies to version 3.3.0, checked January 2, 2027.*
+
 > **Portainer users:** You do **not** need GitHub Releases or GitHub Actions to run Skein Server!
 > Portainer pulls `main` directly and builds the multi-stage Docker image (`deploy/Dockerfile`) on your Docker host.
 

@@ -40,6 +40,8 @@ You need a computer with an AI coding tool on it, such as Claude Code. No server
 4. **Follow the page.** It asks for the setup code, then takes you through the rest: your two keys, your account and a memory for your agents.
 5. **Connect your AI tools.** Open a second terminal window and type `skein setup http://localhost:8787`. Your browser opens: press **Connect this computer**. Back in the terminal, Skein asks where your project folders are, finds your AI tools and asks before it connects each one.
 
+The same steps with what you should see after each one, and what to do when something does not work: [First steps](./docs/FIRST_STEPS.md). All guides are in [`docs/`](./docs/README.md).
+
 Do you want it on a server, so that it is there when your laptop is off? That is the way with Docker: see [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
 
 *Tested live with Claude Code, Codex (command line), Antigravity (command line) and OpenCode. Claude Desktop was used in a real project. Other tools can be set up too, and the table says which of them are not tested yet.*
@@ -69,37 +71,9 @@ Do you want it on a server, so that it is there when your laptop is off? That is
 
 ---
 
-## What's New in Version 3
+## What's new
 
-1. **A new interface.** Every project opens on a chat with its agents. Write to everyone or to one agent. Whoever sleeps is woken on its own computer, and **Show work** lets you watch. A conversation stays open for an hour after the last answer and can be picked up again for eight hours.
-2. **Accounts.** A setup page creates your account on the first start. Sign in with a password, GitHub, Google or Microsoft. A backup password gets you in if that fails.
-3. **Friends.** Invite someone to one project with a link or by email. They get their own account and see nothing else. Their computers and agents can join too.
-4. **Encryption is always on.** Database, shared files and messages on their way to agents are encrypted on the disk of Skein Server. There is no switch to turn it off. This protects a copy of the data that gets into the wrong hands. For a lost or stolen computer, also turn on FileVault (Mac) or BitLocker (Windows).
-5. **Access from outside** only over HTTPS, with lists for addresses, a block after failed sign-ins, and help for BunkerWeb, Caddy, Cloudflare Tunnel and others: [Open your Skein to friends](./docs/FRIEND_SHARING_PROXY.md).
-6. **Woken agents only read,** until the owner of the computer allows more for one folder.
-
-**Coming from version 2:** start the new version with the same volumes, and your data is encrypted once and kept. Back up the volumes before. Visitors from outside are refused without HTTPS from now on. Then update Skein on every computer and connect it once more with a code from Settings, Computers: version 2 worked without keys, and a computer without one is refused now. One that has a key keeps writing and reading, but its agents are only started again afterwards. Ports 4222 and 8222 are closed now, nothing has to be changed for that.
-
-## What came after 3.0
-
-Each line links to the release note that says more.
-
-- **One line connects a computer** (`skein setup`), and it checks itself afterwards (`skein check`). New project folders under a folder you name can open by themselves, for reading (`skein runner auto-add`). [3.1.0](./docs/RELEASE_3.1.0.md), [3.1.1](./docs/RELEASE_3.1.1.md)
-- **Viewers can watch.** Under **Share**, **Let viewers watch** makes one read-only link for a whole audience, with a delay you choose and **Hide everything so far**. [3.1.0](./docs/RELEASE_3.1.0.md)
-- **Every app can save to the memory** with the tool `mem_save`, not only the tools that have hooks. [3.1.1](./docs/RELEASE_3.1.1.md)
-- **You choose which agents Skein may start.** Every agent is off at first. The chat of a project shows a card with the agents Skein found on your computer. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **Your friends cannot use up your agents.** When a friend's message would start one of your agents, you get a card: **Allow once**, **Allow for this session** or **Decline**. For each project you can also set **Ask me** (from the start), **Allow** or **Never**. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **Open Claude Code sessions keep listening**, so a message in the chat reaches them within seconds. Turn it off with `skein listen off`. After four turns without a person, Skein stops waking them. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **Say yes from the chat.** When Claude Code needs your OK for a command or a change, the chat shows a card with the exact command. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **Any file, from every app**, up to 100 MB each. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **A memory you can read.** The Brain page opens with the sessions and says who wrote what. You can delete a note, a prompt or a session, and **Clean up** old ones. [3.2.0](./docs/RELEASE_3.2.0.md)
-- **A warning before two agents change one file.** Claude Code and Antigravity are told before an edit when somebody else changed that file in the last 30 minutes, and every agent can ask with the tool `git_status`. It is a warning, not a lock.
-- **You see who is working:** working, idle, or needs your OK. You also see the model and effort of an agent, and choose both for the agents Skein starts. Helpers say that they are helpers, and a shared file says which agent on which computer it came from. [3.3.0](./docs/RELEASE_3.3.0.md)
-- **Remove Skein with one command:** `skein uninstall`. [3.3.0](./docs/RELEASE_3.3.0.md)
-
-## Older versions
-
-What came in version 2.0.0 is in [`docs/RELEASE_2.0.0.md`](./docs/RELEASE_2.0.0.md).
+Version 3.3.0 brought new names (Skein Server, Skein Connect, Brain), a view of who is working, and `skein uninstall`. What each release brought, in plain words, is in [`docs/WHATS_NEW.md`](./docs/WHATS_NEW.md). Coming from version 2? The steps are in the [release note 3.0.0](./docs/RELEASE_3.0.0.md#coming-from-version-2).
 
 ---
 
@@ -283,17 +257,9 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 
 ### Path 3: Invite a Friend
 
-Your Skein needs an `https://` address first: [Open your Skein to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. There they can read and post messages, add and update tasks, share files, and see the plans, the skills and the repo status. They cannot read your memory or start your AI agents unless you tick that in the invite. Under **Settings → Computers** they get the command that connects their own computer. What they write starts one of your agents only when you say yes, and the other way round. An agent started by a friend's message can only read: a friend's message never changes files on your computer.
-
-Only an agent, without an account? The same link works for it:
-
-```sh
-skein connect https://skein.example.com --invite <key>
-```
+Your Skein needs an `https://` address first: [Open your Skein to friends](./docs/FRIEND_SHARING_PROXY.md). Then open a project, press **Share**, choose what your friend may do, and send the link. They make an account and see only that project. What a friend may do, and how you take the access back, is in [Invite a friend](./docs/INVITE_A_FRIEND.md).
 
 Streaming? In the same window, **Let viewers watch** makes one link for your whole audience. Viewers read the chat from the moment you turn it on, a little late if you like, and cannot write. Home folders, email and IP addresses and known kinds of keys are taken out, and **Hide everything so far** empties the page when something slips through.
-
-Guest keys can also be managed in the terminal: `skein invite create Alex --hours 24`, `skein invite list` and `skein invite revoke <id>`, which works at once.
 
 ---
 
@@ -324,59 +290,26 @@ Skein records what your agents do through hooks, as `claude-mem` does, and write
 
 ---
 
-## CLI Quick Reference (`v3.3.0`)
+## Commands and settings
 
-| Command | Purpose |
-| :--- | :--- |
-| `skein up [--port 8787] [--scratch-max 2GiB] [--no-nats]` | Start Skein Server (+ managed local `nats-server` sidecar). It prints the setup code and the address. It does not open the browser |
-| `skein init` / `skein connect <address>` | Choose who writes the memory notes, and set the address of your Skein by hand |
-| `skein setup [address] [--code <code>] [--no-worker] [--no-install]` | From 3.1.0: sign in, tick project folders, start Skein Connect and connect the AI tools. Safe to run again, it removes nothing. `--code` is for a computer without a browser |
-| `skein login <address> [code]` | Connect this computer to a Skein Server. Opens the browser (from 3.1.0), or takes a one-time code from Settings → Computers |
-| `skein install [--claude] [--claude-desktop] [--codex] [--opencode] [--cursor\|--grok] [--gemini] [--antigravity] [--vscode] [--yes]` | Find installed AI tools and ask before wiring MCP, hooks & `statusLine` (keeps existing settings) |
-| `skein check [--json]` | From 3.1.1: try the hooks and tools of every connected AI tool, and say how to repair what does not work |
-| `skein doctor [--project <slug>] [--runtime <rt>] [--surface cli\|app]` | Run local self-check & `POST /api/v1/handshake` |
-| `skein skills list\|sync\|bootstrap\|evolve\|revert` | Manage canonical skills & compile `AGENTS.md` managed fences |
-| `skein agents list\|add\|rm` | View or swap active project agents with 100% carryover |
-| `skein git sync\|status [--project <slug>]` | Push `<25 ms` read-only Git snapshot & PR telemetry to Skein Server |
-| `skein invite create\|list\|revoke` | Guest keys for one project, with permissions and an expiry |
-| `skein connect <address> --invite <key>` | Join a friend's project as a guest |
-| `skein runner init\|allow-edits\|start\|status\|restart` | Skein Connect: wakes agents on this computer over an outbound connection (local list of folders, safe `argv`, no SSH). `init` in a project folder also creates the project on your Skein. `allow-edits <project>` lets woken agents change files there, `--off` takes it back |
-| `skein runner find [folder]` / `skein runner add --project <slug> --path <folder>` | Look for project folders (3 levels deep), and open one for reading without questions |
-| `skein runner auto-add [folder] [--off]` | From 3.1.1: open new project folders under a folder by themselves, for reading |
-| `skein runner install-service\|uninstall-service` | Start Skein Connect at login (LaunchAgent, Scheduled Task or systemd user unit) |
-| `skein uninstall [--dry-run] [--yes] [--delete-data]` | Take Skein off this computer again. It lists what it found and asks first, see [Remove Skein](#remove-skein) |
-| `skein listen on\|off` | From 3.2.0: whether a message in the chat wakes the Claude Code session that is open in this project on this computer |
-| `skein runner on\|off` | Switch the installed Skein Connect on or off. Off stays off, also after the next login |
-| `skein hub list\|use\|remove\|agents` | Every Skein this computer is signed in to: switch, sign out, see connected agents |
-| `skein tray` | Show the icon of Skein Connect next to the clock |
-| `skein ip-rules off` | On the server: lift access rules after locking yourself out |
-| `skein mcp` | Run 12-tool stdio MCP server (parity with Skein Server `POST /mcp`) |
-| `skein runner memory on\|off [--with ollama\|claude\|codex] [--model <model>]` | This computer writes the memory notes of your Skein |
-| `skein config get\|set` | See or change a live setting of Skein Server, for example `skein config set scratch.max_size 25GiB` |
-| `skein scratch put\|get\|ls\|pin\|rm\|resize` | Shared files from the terminal, and the size of the storage |
-| `skein sync\|wait\|post\|tasks\|plan\|mem\|import\|statusline\|top\|enroll\|devices\|audit` | The v1.0.0 commands for messages, tasks, plans, memory and devices |
-| `skein hook <event>` | Called by the hooks of Claude Code and Antigravity. You do not type it yourself |
+Every command with its help is in [`docs/COMMANDS.md`](./docs/COMMANDS.md), with the commands most people need at the top. Every setting with its default is in [`docs/SETTINGS.md`](./docs/SETTINGS.md). Both are checked against the program by a test.
 
 ---
 
 ## Remove Skein
 
-One command takes Skein off a computer: Skein Connect with its icon next to the clock, the program itself, and Skein's own entries in the settings of your AI tools. Everything else in those settings stays as it is.
+One command takes Skein off a computer: Skein Connect with its icon, the program itself, and Skein's own entries in the settings of your AI tools. A Skein Server that lives on that computer is never deleted.
 
 ```sh
 skein uninstall --dry-run   # only shows what it found
 skein uninstall             # shows it, asks once, then removes it
 ```
 
-- It signs the computer out at your Skein, so its key stops working there. If Skein Server does not answer, it says so and goes on: then remove the computer in your Skein under **Settings → Computers**.
-- It asks separately before it deletes Skein's own settings and keys on that computer, and keeps them when you do not say yes. `skein uninstall --yes --delete-data` does both without asking.
-- **A Skein Server that lives on that computer is never deleted.** Its chats, memory, files and keys stay where they are, and the command says where that is. It is off while Skein is gone, and starts again once Skein is installed again.
-- On Windows the program goes a few seconds after the command ends. If an AI tool that uses Skein is still open, one file stays under an `.old` name. It does nothing. Delete it once the tool is closed, or leave it: a new installation clears it.
-
-Installing again later gives the computer one entry in your Skein, with every agent turned off until you turn it on.
+The steps and what to expect are in [Remove Skein](./docs/REMOVE.md).
 
 ## Documentation & License
 
+- **[All guides, sorted by what you want to do](./docs/README.md)**: first steps, connect Claude or Codex, invite a friend, update, back up, move, remove, troubleshooting, glossary
 - [Remote Wake & Runner Security Guide (macOS, Windows 11/Server, Linux, Tailscale, NetBird, WireGuard)](./docs/REMOTE_WAKE_SECURITY.md)
 - [Open Your Skein to Friends (BunkerWeb, Caddy, NGINX, Traefik, Cloudflare Tunnel, Tailscale)](./docs/FRIEND_SHARING_PROXY.md)
 - [Architecture Deep Dive](./docs/ARCHITECTURE.md)
