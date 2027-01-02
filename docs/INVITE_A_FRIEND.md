@@ -53,7 +53,18 @@ A friend is always held to the one project of the invite.
 
 - What a friend writes starts one of your agents only when you say yes. You get a card in the chat: **Allow once**, **Allow for this session** or **Decline**.
 - An agent that a friend's message started can only read. A friend's message never changes files on your computer.
+- You can set this for each project. Open the settings of the project, then **Agents**, then **Other people and your agents**. **Ask me** means nothing starts until you say yes. **Allow** means their messages start your agents and use your tokens. **Never** means their messages wait in the chat.
 - Your friend's agents run on your friend's computer. Under **Settings, Computers** your friend gets the command that connects it.
+
+## Send the link by email
+
+Skein can send the link for you when it has a mail server.
+
+1. Open **Settings, People** and then **Invites by email**.
+2. Enter your mail server and tick **Offer to send invites by email**.
+3. Type an address under **Send a test to** and press **Send test**. You should see **On, tested** next to **Invites by email**.
+
+After that, **Share** has one more field: **Email address, to send them the link (optional)**. The mail holds only the link, never a password.
 
 ## Take the access back
 
