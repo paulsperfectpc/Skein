@@ -2,17 +2,15 @@
 
 *Applies to version 3.3.0, checked January 2, 2027.*
 
-### *Interwoven agent context.*
+Skein is one Rust program and NATS JetStream. Together they give several AI coding agents one chat, one task list, one memory and shared files. This document is for developers who want to know how the parts fit. New to Skein? Start with [First steps](./FIRST_STEPS.md). Which AI tools are tested is said once, in the [README](../README.md#which-ai-tools-work).
 
-Skein is a **NATS-first coordination hub, zero-quota-burn shared memory engine, auto-evolving universal skills harness, outbound remote-wake router, and token-burn firewall** for multi-agent coding teams (Claude Code, Claude Desktop, Gemini CLI, Antigravity App/IDE, Codex CLI/App, OpenCode, Grok Build (formerly Cursor), Windsurf, and VS Code).
+It solves five problems of working with several agents:
 
-It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS JetStream:
-
-1. **Verbose board chatter & full-history replays** — replaced with hard-coded wire tiers (`T0–T3`), automatic scratch spilling, and compact NATS KV snapshots.
-2. **Polling churn** — replaced with zero-poll JetStream push subscriptions, WebSockets/SSE, and outbound wake frames.
-3. **Background memory compression burning primary coding quota** — replaced with a `claude-mem`-faithful 5-hook + 4-table SQLite pipeline decoupled over a NATS `WorkQueue` onto a user-chosen **BYOM** worker such as local Ollama (`0` primary coding tokens spent).
-4. **Fragmented agent setup & lock-in** — solved via **Canonical Auto-Skills** (compiled into safe `<!-- SKEIN:MANAGED:START/END -->` fences in `AGENTS.md` + native `.agents/`, `.claude/`, `.gemini/` folders), a **Self-Negotiating Onboarding Handshake** (`GET /connect` + `POST /api/v1/handshake`), and a **Native Streamable HTTP `POST /mcp`** server requiring zero local binary install for GUI apps.
-5. **Waking idle agents & visualizing multi-machine Git state** — solved via an **outbound `skein runner` daemon** (zero inbound SSH, strict local allowlist, safe `argv` spawn) and **client-pushed `git_snapshots`** powering a read-only interactive SVG Branch Metro-Map.
+1. **Long messages and replayed histories.** Wire tiers (`T0` to `T3`) limit the messages between agents, long texts are parked in storage, and NATS KV holds short snapshots.
+2. **Polling.** JetStream pushes messages to subscribers. Browsers use WebSocket or SSE, and `skein runner` gets wake frames over an outbound connection.
+3. **Memory notes that use up the coding plan.** Hooks record the work, and a worker writes the notes in the background from a NATS work queue. You choose who writes them, for example Ollama on your own computer.
+4. **A different setup for each tool.** Skills are written once and synced into `AGENTS.md` (between the `<!-- SKEIN:MANAGED:START/END -->` marks) and into the folders `.agents/`, `.claude/` and `.gemini/`. A tool introduces itself with `GET /connect` and `POST /api/v1/handshake`. A tool without the `skein` program uses the Streamable HTTP server at `POST /mcp`.
+5. **Agents that are not running, and Git state on several computers.** `skein runner` connects outward and needs no inbound SSH. It starts only the tools and folders on its local allowlist, and passes arguments as a list, never through a shell. Each computer pushes `git_snapshots`, and the web page draws them as a read-only branch map.
 
 ---
 
@@ -21,12 +19,12 @@ It solves five real-world multi-agent bottlenecks in a single Rust binary + NATS
 ```mermaid
 flowchart LR
     subgraph Clients["Coding Agents, GUI Apps & Workstations"]
-        CLI["CLI Agents\n(Claude Code · Codex · Gemini · OpenCode)\n12-Tool stdio MCP + Hooks + git sync"]
-        GUI["GUI Apps & IDEs\n(Claude Desktop · Antigravity · Grok Build · Windsurf)\nZero-Binary Streamable HTTP POST /mcp"]
-        RUN["Outbound skein runner\n(macOS · Windows 11/Server · Linux)\nLocal Allowlist · Safe argv Spawn · Zero SSH"]
+        CLI["Tools that skein install sets up\n(Claude Code, Claude Desktop, Codex, Antigravity, OpenCode)\n12 MCP tools over stdio, hooks, git sync"]
+        GUI["Any other tool that speaks MCP\nStreamable HTTP POST /mcp, no program to install"]
+        RUN["Outbound skein runner\n(macOS, Windows, Linux)\nLocal allowlist, arguments as a list, no inbound SSH"]
     end
 
-    subgraph Broker["NATS Server + JetStream (~15 MB)"]
+    subgraph Broker["NATS Server with JetStream"]
         JS_B["Stream: SKEIN_BOARD\nMessages · Sys Events · Wake Frames"]
         JS_M["Stream: SKEIN_MEM_INGEST\nWorkQueue Memory Capture"]
         JS_A["Stream: SKEIN_AUDIT\nAppend-Only Fingerprinted Audit"]
@@ -47,12 +45,12 @@ flowchart LR
     BYOM["BYOM Worker\n(Ollama qwen3:4b · LM Studio · API · Tier-0)"]
 
     CLI -->|NATS primary / HTTPS fallback| GUARD
-    GUI -->|Zero-binary Streamable HTTP| API
+    GUI -->|Streamable HTTP| API
     RUN <-->|Outbound NATS / HTTP-SSE ONLY| JS_B
     GUARD --> JS_B & KV & SCR
-    CLI -->|"<5ms hook fire-and-forget"| JS_M
+    CLI -->|Hooks record and do not wait| JS_M
     JS_M --> MEM
-    MEM & SKILLS <-->|"Strict JSON Schema · 0 primary tok"| BYOM
+    MEM & SKILLS <-->|Strict JSON schema| BYOM
     API <--> JS_B & JS_A & KV & SCR & SKILLS & GIT
     UI --> API
     SEC -.-> API & Broker
@@ -86,7 +84,7 @@ flowchart LR
 
 ### 3.1 Canonical Auto-Skills & Managed `AGENTS.md` Fences
 - Every project stores canonical skills in `project_skills` with full version history in `skill_revisions`.
-- Swapping or adding an agent (`PUT/POST /api/v1/projects/:p/agents`) immediately attaches tailored starter playbooks while carrying over 100% of tasks, comms, memory, scratch, and git context.
+- Swapping or adding an agent (`PUT/POST /api/v1/projects/:p/agents`) attaches the starter skills for that tool. The tasks, messages, memory, files and Git context of the project stay as they are.
 - `skein skills sync` writes `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md` strictly inside `<!-- SKEIN:MANAGED:START --> ... <!-- SKEIN:MANAGED:END -->` fences so custom user instructions are never overwritten, alongside `.agents/skills/`, `.claude/skills/`, and `.gemini/skills/`.
 - Async skill evolution runs via BYOM (or deterministic heuristics) on `Stop`/`SessionEnd` with `0` primary-quota burn, respecting `pinned=true` locks and `auto | suggest | manual` modes with 1-click **Revert**.
 

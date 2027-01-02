@@ -2,15 +2,15 @@
 
 *Applies to version 3.3.0, checked January 2, 2027.*
 
-### *Wake idle coding agents across macOS, Windows 11, Windows Server, Linux, and Cloud VPSs — with zero inbound SSH keys on your Skein.*
+To wake an agent means: Skein starts a coding agent that is not running, on the computer of its owner. This guide says how that works on macOS, Windows, Linux and cloud servers without inbound SSH keys on your Skein, and what protects the computer.
 
 ---
 
-## 1. Why Outbound `skein runner` Beats Inbound SSH
+## 1. Why `skein runner` connects outward instead of taking inbound SSH
 
-Traditional remote-execution tools push SSH private keys onto a central server and open inbound port `22` on every workstation. That fails behind home NAT/CGNAT routers, leaks blast radius if a cloud hub is ever compromised, and forces awkward firewall holes.
+Tools that run commands on other computers usually keep SSH private keys on a central server and open inbound port `22` on every workstation. That does not work behind a home router, it makes every workstation depend on the safety of that one server, and it needs firewall rules.
 
-Skein takes an **outbound, zero-trust, local-allowlist** model instead:
+Skein works the other way: the computer connects **outward**, and a **local allowlist** on that computer decides what may start:
 
 ```text
   Web UI / Phone / iPad ──▶ Skein Server (POST /api/v1/projects/:p/send)
