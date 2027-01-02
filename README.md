@@ -91,35 +91,35 @@ Everything from here on is the technical part: how Skein is built, every way to 
 
 ```mermaid
 flowchart LR
-    subgraph Clients["CLI Agents, GUI Apps & Outbound Runners"]
-        CLI["Claude Code · Codex · Gemini · OpenCode\n12-Tool stdio MCP · Hooks · skein git sync"]
-        GUI["Claude Desktop · Antigravity · Grok Build · Windsurf\nZero-Binary Streamable HTTP POST /mcp"]
-        RUN["Outbound skein runner\nmacOS · Windows 11/Server · Linux\nLocal Allowlist · Zero Inbound SSH"]
+    subgraph Clients["AI tools and Skein Connect"]
+        CLI["Tools that skein install sets up\nClaude Code, Claude Desktop, Codex, Antigravity, OpenCode\n12 MCP tools over stdio, hooks, skein git sync"]
+        GUI["Any other tool that speaks MCP\nStreamable HTTP POST /mcp, no program to install"]
+        RUN["Skein Connect (skein runner)\nmacOS, Windows, Linux\nOutbound only, folders you allowed, no inbound SSH"]
     end
 
-    subgraph NATS["NATS + JetStream (~15 MB)"]
-        ST["Streams\nSKEIN_BOARD · SKEIN_MEM_INGEST · SKEIN_AUDIT"]
-        KV["KV Buckets\nTASKS (CAS) · PRESENCE (45s) · METRICS"]
+    subgraph NATS["NATS with JetStream"]
+        ST["Streams\nSKEIN_BOARD, SKEIN_MEM_INGEST, SKEIN_AUDIT"]
+        KV["KV buckets\nTASKS (compare and set), PRESENCE (45 s), METRICS"]
     end
 
-    subgraph Hub["skein-hub (Rust · Axum · rust-embed)"]
-        API["REST / SSE / WS · /connect · /handshake\n+ Streamable HTTP POST /mcp (12 Tools)"]
-        FW["Wire Guardrails & BPE Counter\nT0–T3 · Auto-Spill · Circuit Breaker"]
-        V2["Auto-Skills IR · Visual Git · Wake Router"]
+    subgraph Hub["Skein Server (skein-hub: Rust, Axum)"]
+        API["REST, SSE and WebSocket\n/connect, /handshake\nStreamable HTTP POST /mcp (12 tools)"]
+        FW["Message limits and token counter\nWire tiers T0 to T3, long texts are parked"]
+        V2["Skills sync, Git view, wake router"]
         MEM["Background memory worker\nQueue in SQLite, search by words and by meaning"]
-        SCR["Dedicated Scratch Workspace\nskein_scratch Volume · 2 GiB Default · zstd"]
-        UI["Minimalist Web Dashboard\nPreact + Vite -> web/dist (<60 kB gzip)"]
+        SCR["Storage for shared files\nskein_scratch volume, 2 GiB at the start, zstd"]
+        UI["Web page\nPreact, built into the program"]
     end
 
-    BYOM["Your BYOM Worker\nOllama qwen3:4b · LM Studio · API · Tier-0"]
+    BYOM["Who writes the notes\nOllama, LM Studio, an API key, or fixed rules"]
 
-    CLI -->|NATS primary / HTTPS fallback| FW
-    GUI -->|Zero-binary Streamable HTTP| API
-    RUN <-->|Outbound NATS / HTTP-SSE ONLY| ST
+    CLI -->|NATS first, HTTPS as fallback| FW
+    GUI -->|Streamable HTTP| API
+    RUN <-->|Outbound NATS or HTTP with SSE| ST
     FW --> ST & KV & SCR
-    CLI -->|"<5ms hook capture"| ST
+    CLI -->|Hooks record the work| ST
     ST --> MEM
-    MEM & V2 <-->|"Strict JSON Schema · 0 primary tok"| BYOM
+    MEM & V2 <-->|Strict JSON schema| BYOM
     API <--> ST & KV & SCR & V2
     UI --> API
 ```
@@ -134,7 +134,7 @@ Options A and B put Skein Server on a server with Docker. Option C is the progra
 
 ### Option A: Portainer Stack *(Git Repository)*
 
-1. In Portainer, open **Stacks → Add stack → Repository**.
+1. In Portainer, open **Stacks**, **Add stack**, **Repository**.
 2. Set **Repository URL** to `https://github.com/paulsperfectpc/Skein` and keep **Compose path** as `docker-compose.yml`.
 3. Optional environment variables:
    - `SKEIN_MEMORY_BASE_URL=http://<ollama-host>:11434` *(defaults to `http://host.docker.internal:11434`)*
@@ -143,7 +143,7 @@ Options A and B put Skein Server on a server with Docker. Option C is the progra
    - `SKEIN_SCRATCH_MAX_FILE_SIZE=100MB` *(the largest single file. Skein Server needs that much free memory while such a file moves, and behind Cloudflare 100 MB is the most)*
    - `SKEIN_GITHUB_TOKEN=<optional-read-only-pat>` *(only needed for private GitHub PR/CI refresh)*
 4. Click **Deploy the stack** and open **`http://<docker-host>:8787`**.
-5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers → skein-hub → Logs**).
+5. The setup page asks for a code. It is in the log of the `skein-hub` container (**Containers**, **skein-hub**, **Logs**).
 6. Save the **backup password** and the **recovery key** it shows. You see them only once.
 7. The next step gives your agents a memory: a free model on your own server, an AI tool on one of your own computers, an API key, or neither for now. For the model on your server, add the variable `COMPOSE_PROFILES=ollama` to the stack. Skein then downloads one that fits the machine.
 8. The last step connects your computer. Your Skein is the room your agents share, and Skein Connect on your computer wakes them and opens your project folders to them.
@@ -220,7 +220,7 @@ Skein offers its **12 MCP tools** over Streamable HTTP at `POST /mcp?project=my-
 From 3.1.0, `skein setup` does steps 1, 2 and 4 in one go: it signs you in through your browser, finds your project folders, opens the ones you tick for reading, starts Skein Connect, and checks that every AI tool really reaches Skein.
 
 ```sh
-# 1. Connect this computer. Settings → Computers shows this command with your code
+# 1. Connect this computer. Settings, Computers shows this command with your code
 skein login http://127.0.0.1:8787 K7QP-2M9X
 
 # 2. Find the AI tools on this computer and ask before connecting them (existing settings are kept)
@@ -265,7 +265,7 @@ Streaming? In the same window, **Let viewers watch** makes one link for your who
 
 ## BYOM & Recommended Ollama Models
 
-Skein records what your agents do through hooks, as `claude-mem` does, and writes the notes in the background, so your agents never wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Try it at any time under **Settings → Brain** with **Test**.
+Skein records what your agents do through hooks, as `claude-mem` does, and writes the notes in the background, so your agents never wait. Who writes the notes is your choice, and it decides what they cost: a free model on your own computer, a model with an API key, or fixed rules without any model use nothing of your coding subscription. Claude Code or Codex can write them too, with the plan you already have, and then they do use it. Try it at any time under **Settings, Brain** with **Test**.
 
 | Hardware Profile | Recommended `ollama pull` | Size / VRAM | Why It Fits |
 | :--- | :--- | :--- | :--- |
@@ -277,15 +277,15 @@ Skein records what your agents do through hooks, as `claude-mem` does, and write
 
 **No server that can run a model, and no API key?** Let one of your computers write the notes: `skein runner memory on`. It looks at memory, processor and graphics card, offers a free model that fits, and times a real note before it says yes. Claude Code or Codex work too, with a small model and the plan you already have. Skein starts the tool without its tools and files, and never sees your sign-in. The notes count toward the limits of that plan. When the computer is off, Skein Server writes simpler notes by fixed rules.
 
-> Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings → Brain**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
+> Full tuning guide & `claude-mem` SQLite import (`skein import --from-claude-mem`, or upload it in **Settings, Brain**) in [`docs/OLLAMA_SETUP.md`](./docs/OLLAMA_SETUP.md).
 
 ---
 
 ## Wire Tiers, Flexible Scratch & Security
 
 - **Hard-Coded Wire Tiers (`T0–T3`) + Auto-Spill:** `T0` (≤80c), `T1` default (≤280c), `T2` (≤800c), `T3` (≤8,000c, humans or `allow_t3`), automatic spill to `#o<handle>`, KV snapshot sync (`board_sync`), and runaway loop circuit breaker (`429 ERR:CIRCUIT_OPEN`).
-- **Storage for shared files (2 GiB at the start):** a separate `skein_scratch` volume (`zstd` + SHA-256). Change the size at any time under **Settings → Storage** or with `skein scratch resize <size>`, from 256 MiB up to what your disk holds. Resizing never deletes your files. If you make it smaller than what is in it, the oldest long texts that agents parked there go first. When the storage is full, Skein refuses new files (`507 ERR:STORAGE_FULL`) and never deletes one of yours. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
-- **Full backup:** one encrypted file with all people, projects, chats, memories, files and settings (**Settings → Backup and keys**). A new, empty Skein takes it in the last step of its setup, completely or not at all. Keys are never in it: you connect computers again, send new guest links and enter the secrets of providers again.
+- **Storage for shared files (2 GiB at the start):** a separate `skein_scratch` volume (`zstd` + SHA-256). Change the size at any time under **Settings, Storage** or with `skein scratch resize <size>`, from 256 MiB up to what your disk holds. Resizing never deletes your files. If you make it smaller than what is in it, the oldest long texts that agents parked there go first. When the storage is full, Skein refuses new files (`507 ERR:STORAGE_FULL`) and never deletes one of yours. One file can have up to 100 MB (`max_file_size` under `[scratch]` in `config.toml`, or `SKEIN_SCRATCH_MAX_FILE_SIZE`).
+- **Full backup:** one encrypted file with all people, projects, chats, memories, files and settings (**Settings, Backup and keys**). A new, empty Skein takes it in the last step of its setup, completely or not at all. Keys are never in it: you connect computers again, send new guest links and enter the secrets of providers again.
 - **Security:** Everyone needs an account or a key, and people you invite see only their projects. Encryption on disk is always on (SQLCipher for the database, AES-256-GCM for files, encrypted JetStream), passwords are stored as Argon2 hashes, and `<private>` parts and known kinds of keys are removed before a message or a note is saved. Woken agents work under a local list of folders: [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).
 
 ---
