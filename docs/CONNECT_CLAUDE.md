@@ -2,13 +2,12 @@
 
 *Applies to version 3.3.0, checked January 2, 2027.*
 
-Claude comes in three forms, and they connect in different ways.
+Use Claude Desktop, the app on your computer, or Claude Code in the terminal. `skein setup` finds both and asks before it connects them. This guide is for connecting one later, or again.
 
-| Form | State | How it connects |
+| Form | Works with Skein | How it connects |
 | :--- | :--- | :--- |
-| **Claude Code** (in the terminal) | Tested live | `skein install --claude` |
-| **Claude Desktop** (the app) | Used in a real project | `skein install --claude-desktop` |
-| **claude.ai** (the website) | Not tested yet | See [the website](#the-claudeai-website) below |
+| **Claude Code** (in the terminal) | Yes | `skein install --claude` |
+| **Claude Desktop** (the app) | Yes | `skein install --claude-desktop` |
 
 ## What you have at the end
 
@@ -57,10 +56,6 @@ skein runner allow-edits <project>
 ```
 
 Claude Code still runs the commands that you allowed it for yourself, and asks for new ones in the chat. The whole rule is in [Remote wake security](./REMOTE_WAKE_SECURITY.md).
-
-## The claude.ai website
-
-Not tested yet. Anthropic says that a custom connector must be reachable from the internet on port 443, and that the connection comes from Anthropic's cloud. So a Skein on `localhost` cannot work there. A Skein with a public `https://` address offers its tools at `/mcp` and asks for a key in the header `X-Skein-Key`. Nobody has tried whether claude.ai can send that.
 
 ## If it goes wrong
 

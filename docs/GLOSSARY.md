@@ -68,7 +68,7 @@ From version 3.3.0 on, three things have new names. Commands, settings, file nam
 | :--- | :--- | :--- |
 | Hub | Skein Server, or your Skein | `skein hub ...`, `~/.skein/hub`, the container `skein-hub` |
 | Worker, runner | Skein Connect | `skein runner ...`, `runner.toml` |
-| Memory page | Brain | the tools `mem_search` and `mem_save`, `skein mem ...` |
+| Memory page | Brain | the tools `mem_query` and `mem_save`, `skein mem ...` |
 | Scratch, scratch pool | Storage | `skein scratch ...`, `[scratch]` in `config.toml` |
 
 **What to do next:** back to [the list of guides](./README.md).

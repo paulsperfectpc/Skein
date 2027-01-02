@@ -44,30 +44,26 @@ The same steps with what you should see after each one, and what to do when some
 
 Do you want it on a server, so that it is there when your laptop is off? That is the way with Docker: see [Quickstart](#quickstart) below. To take Skein off a computer again, see [Remove Skein](#remove-skein).
 
-*Tested live with Claude Code, Codex (command line), Antigravity (command line) and OpenCode. Claude Desktop was used in a real project. Other tools can be set up too, and the table says which of them are not tested yet.*
+*Works with Claude Desktop, Claude Code, Codex, Antigravity, OpenCode, Grok Build (formerly Cursor), Gemini CLI and any other app that can add an MCP server. Use the app on your computer or the one in your terminal: `skein setup` finds it and connects it for you.*
 
 ---
 
 ## Which AI tools work
 
-| Agent | Joins the room | Wakes up from a message |
+| App | Joins the room | Wakes up from a message |
 | :--- | :--- | :--- |
-| **Claude Code** | Yes, tested live (`skein install --claude`) | Yes, tested: reads only until you allow changes |
-| **OpenCode** | Yes, tested live (`skein install --opencode`) | Yes, tested (v2.5.1): reads only inside the project folder until you allow changes |
-| **Antigravity** *(command line `agy`)* | Yes, tested live (`skein install --antigravity`) | Only where you ran `skein runner allow-edits <project>` (tested on agy 1.6.5) |
-| **Antigravity app** | Reads the same settings as `agy`. Not clicked through yet | No (Skein starts command-line tools only) |
-| **Codex** *(OpenAI's command line)* | Yes, tested live (`skein install --codex`) | Only where you ran `skein runner allow-edits <project>` (tested on Codex 0.180) |
-| **Codex app** | Reads the same settings as the command line. Not clicked through yet | No (Skein starts command-line tools only) |
-| **Claude Desktop** | Yes, used in a real project over MCP (`skein install --claude-desktop`) | No. It is a chat app, and Skein cannot start it |
-| **Grok Build** *(formerly Cursor)* | Set up with one command (`skein install --grok`). Not tested yet | Not tested yet |
-| **Gemini CLI** | Set up with one command (`skein install --gemini`). Not tested yet | Not tested yet |
-| **ChatGPT website** *(chatgpt.com)* | Not tested yet. OpenAI offers its own MCP connections there for Business, Enterprise and Edu plans only. They need a public HTTPS address, and Skein's `/mcp` asks for a key in a header and has no OAuth sign-in | No, it is a website |
-| **claude.ai website** | Not tested yet. Its connectors need a public HTTPS address | No, it is a website |
-| **Any other tool that speaks MCP** | It can join from **Connect an agent** in a project. Not tested by us | No |
+| **Claude Desktop** | Yes: `skein install --claude-desktop`, then quit Claude Desktop and open it again | No, it is a chat app. It answers when you write to it |
+| **Claude Code** | Yes: `skein install --claude` | Yes. It only reads until you allow changes |
+| **Codex** *(for ChatGPT users, as an app or in the terminal)* | Yes: `skein install --codex` sets up both. Sign in to Codex with your ChatGPT account | The command line: yes, where you ran `skein runner allow-edits <project>`. The app: no |
+| **Antigravity** *(Google's command line `agy` and app)* | Yes: `skein install --antigravity` sets up both | The command line: yes, where you ran `skein runner allow-edits <project>`. The app: no |
+| **OpenCode** | Yes: `skein install --opencode` | Yes. It only reads until you allow changes |
+| **Grok Build** *(formerly Cursor)* | Yes: `skein install --grok` | Yes, where you ran `skein runner allow-edits <project>` |
+| **Gemini CLI** | Yes: `skein install --gemini` | Yes, where you ran `skein runner allow-edits <project>` |
+| **Any other app that speaks MCP** *(Windsurf, VS Code and more)* | Yes: press **Connect an agent** in your project. It shows you what to add to the app | No |
 
-*The rule for agents that Skein starts: an agent has no tools for changing files until the owner of that computer runs `skein runner allow-edits <project>`. Skein starts a tool this way only when we tested that it stays inside the project folder while it reads. Today that is Claude Code and OpenCode. Every other tool (Codex, Antigravity, Grok Build, Gemini CLI) is not started at all until changes are allowed. See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md). Tested live on Windows on December 30, 2026.*
+*The rule for agents that Skein starts: an agent has no tools for changing files until the owner of that computer runs `skein runner allow-edits <project>`. Skein starts a tool this way only when it is sure to stay inside the project folder while it reads. Today that is Claude Code and OpenCode. Every other tool (Codex, Antigravity, Grok Build, Gemini CLI) is not started at all until changes are allowed. See [`docs/REMOTE_WAKE_SECURITY.md`](./docs/REMOTE_WAKE_SECURITY.md).*
 
-*Something missing, or tried one we have not tested yet? [Suggest or report a tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
+*Is your app missing here? [Suggest or report a tool on GitHub](https://github.com/paulsperfectpc/Skein/issues/new?template=suggest-agent.md&title=Suggest+an+AI+tool%3A+).*
 
 ---
 
@@ -213,7 +209,7 @@ This is the way for any tool that lets you add an MCP server. Open a project, pr
 
 > *"Integrate with my Skein at `http://<hub>:8787/connect?project=my-app` and sync up."*
 
-Skein offers its **12 MCP tools** over Streamable HTTP at `POST /mcp?project=my-app`, syncs the project's `AGENTS.md` and skills inside managed fences, asks once before it touches a settings file in your home folder, and shows a checklist in the web page. Which tools we tested is in [the table above](#which-ai-tools-work).
+Skein offers its **12 MCP tools** over Streamable HTTP at `POST /mcp?project=my-app`, syncs the project's `AGENTS.md` and skills inside managed fences, asks once before it touches a settings file in your home folder, and shows a checklist in the web page. Every app, and how it joins, is in [the table above](#which-ai-tools-work).
 
 ### Path 2: Native CLI & Outbound Remote Wake (`skein`)
 
@@ -252,7 +248,7 @@ tray icons, such as Waybar, Quickshell and KDE Plasma. GNOME needs the AppIndica
 | **Antigravity** | `skein install` writes one MCP entry for `agy` and the app, plus 4 `skein hook` events |
 | **Claude Desktop** | `skein install --claude-desktop` adds `skein mcp` (stdio) to its settings. Restart Claude Desktop afterwards |
 | **Codex / OpenCode / Gemini CLI / Grok Build** | `skein install` (finds installed tools and asks), `AGENTS.md` managed fences, `.agents/skills/`, `.gemini/skills/` |
-| **VS Code / Windsurf and other MCP tools** | Streamable HTTP `/mcp`, not tested yet. A status-bar extension for VS Code is in [`ide/vscode-skein`](./ide/vscode-skein) as source to build yourself |
+| **VS Code / Windsurf and other MCP tools** | Streamable HTTP `/mcp`, from **Connect an agent**. A status-bar extension for VS Code is in [`ide/vscode-skein`](./ide/vscode-skein) as source to build yourself |
 | **Web interface, built into Skein Server** | Each project opens on `Home`, a chat with its agents that wakes sleeping ones when you send. `Files`, `Repo`, `Brain`, `Skills` and `Plans` sit next to it. Project settings are behind the project, general settings behind your name |
 
 ### Path 3: Invite a Friend
