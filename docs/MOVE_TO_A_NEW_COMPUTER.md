@@ -30,7 +30,7 @@ Your Skein runs on the new computer, with the same people, projects, chats, memo
 
    You should see: **Save these two now**.
 
-5. Save the new backup password and the new recovery key. Throw the old two away: they belong to the old Skein.
+5. Save the new backup password and the new recovery key. Keep the old two as well, until you have given up the old Skein. They still belong to it.
 
    You should see: **Create your account**.
 
@@ -46,7 +46,7 @@ Your Skein runs on the new computer, with the same people, projects, chats, memo
 
 9. Check **Settings, Access from outside**. The access rules start fresh, because they belonged to the old network.
 
-10. When everything works, stop the old Skein Server. Keep its data until you are sure.
+10. When everything works, stop the old Skein Server. Keep its data, its backup password and its recovery key until you are sure.
 
 ## If it goes wrong
 

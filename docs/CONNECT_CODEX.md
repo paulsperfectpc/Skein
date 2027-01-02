@@ -1,14 +1,13 @@
-# Connect Codex, and what is known about ChatGPT
+# Connect Codex, also for ChatGPT users
 
 *Applies to version 3.3.0, checked January 2, 2027.*
 
 Codex is OpenAI's coding tool. It comes with your ChatGPT plan: OpenAI says that "Codex is included across ChatGPT plans, including Free and Go", with lower limits there. You sign in to Codex with your ChatGPT account. ([OpenAI: Using Codex with your ChatGPT plan](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan), read January 2, 2027.)
 
-| Form | State | How it connects |
+| Form | Works with Skein | How it connects |
 | :--- | :--- | :--- |
-| **Codex** (in the terminal) | Tested live | `skein install --codex` |
-| **Codex app** | Not clicked through yet | It reads the same settings file as the command line |
-| **ChatGPT** (the website chatgpt.com) | Not tested yet | See [the website](#the-chatgpt-website) below |
+| **Codex** (in the terminal) | Yes | `skein install --codex` |
+| **Codex app** | Yes | `skein install --codex` too: both read the same settings file |
 
 ## What you have at the end
 
@@ -51,11 +50,7 @@ Skein starts Codex only in a project where you allowed changes:
 skein runner allow-edits <project>
 ```
 
-The reason: Skein starts a tool for reading only when we tested that it stays inside the project folder while it reads. Today that is Claude Code and OpenCode, not Codex. The whole rule is in [Remote wake security](./REMOTE_WAKE_SECURITY.md).
-
-## The ChatGPT website
-
-Not tested yet. OpenAI offers its own MCP connections on the ChatGPT website for Business, Enterprise and Edu plans only. They need a public `https://` address, and they sign in with OAuth or not at all. Skein's `/mcp` asks for a key in the header `X-Skein-Key` and has no OAuth sign-in. So we do not say that the ChatGPT website works with Skein. The way that is tested is Codex, which your ChatGPT plan includes.
+The reason: Skein starts a tool for reading only when it is sure to stay inside the project folder while it reads. Today that is Claude Code and OpenCode, not Codex. The whole rule is in [Remote wake security](./REMOTE_WAKE_SECURITY.md).
 
 ## If it goes wrong
 

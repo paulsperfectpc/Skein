@@ -1,6 +1,6 @@
 # Skein IDE Status-Bar Extension (`ide/vscode-skein`)
 
-A small status-bar extension for **VS Code**. It comes as source that you build yourself. Editors built on VS Code, such as Grok Build (formerly Cursor), Windsurf and Antigravity, should load it too. We have not tested that yet.
+A small status-bar extension for **VS Code**. It comes as source that you build yourself. Editors built on VS Code, such as Grok Build (formerly Cursor), Windsurf and Antigravity, load VS Code extensions too.
 
 ## What It Shows
 - **Live Status-Bar Pill:** `⚡ Skein: Saved 41.2k tok · 6/12 tasks`

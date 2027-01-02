@@ -10,8 +10,8 @@ Pick what you want to do. Every guide has the same shape: what you have at the e
 | :--- | :--- |
 | Set up Skein for the first time | [First steps](./FIRST_STEPS.md) |
 | Connect Claude | [Connect Claude](./CONNECT_CLAUDE.md) |
-| Connect Codex, or know what works with ChatGPT | [Connect Codex](./CONNECT_CODEX.md) |
-| Know which AI tools are tested | [Which AI tools work](../README.md#which-ai-tools-work) |
+| Connect Codex, also for ChatGPT users | [Connect Codex](./CONNECT_CODEX.md) |
+| Know which AI apps work, and how each one joins | [Which AI tools work](../README.md#which-ai-tools-work) |
 | Look up a word | [Glossary](./GLOSSARY.md) |
 
 ## Work with others

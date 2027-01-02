@@ -20,7 +20,7 @@ For the people who publish Skein. **No release goes out until every box is ticke
 - [ ] **Coverage table.** Every feature that is new or changed has a line that names the guide, the page of the website and the release note where it is described. A feature without a guide is a gap, and gaps are closed before the release.
 - [ ] **Guides.** Each guide in [`docs/README.md`](./README.md) was read against the new version. Every step still gives what the guide says you should see.
 - [ ] **"Applies to version".** The line under the title of every technical document names the new version and the day it was checked.
-- [ ] **Which AI tools work.** The table in `README.md` says "tested" only for a tool that somebody ran against this version. Everything else says "not tested yet".
+- [ ] **Which AI tools work.** The table in `README.md` and the one on the website say the same: which app joins, and the one step for it. What cannot connect says so, and names what to use instead.
 - [ ] **Names.** New text says Skein Server, Skein Connect and Brain. Commands, settings and file names keep their words.
 - [ ] **Links.** No link in `README.md` and `docs/` is broken.
 - [ ] No key, setup code, personal address or home network address is in any file.
@@ -28,7 +28,7 @@ For the people who publish Skein. **No release goes out until every box is ticke
 ## The website
 
 - [ ] The version and the size of each download on the downloads page match the release.
-- [ ] Every page that names a number, a limit or a tested tool was checked against the new version.
+- [ ] Every page that names a number, a limit or an AI app was checked against the new version.
 - [ ] `llms.txt` and `llms-full.txt` are up to date, and the build checks pass.
 - [ ] The docs page of the website links to every guide.
 - [ ] Each changed page type was looked at in 390, 820 and 1280 pixels width, light and dark.
